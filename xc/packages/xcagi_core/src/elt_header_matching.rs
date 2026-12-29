@@ -87,11 +87,7 @@ mod python {
             reverse_ties,
         ))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(elt_header_match_score, m)?)?;
-        m.add_function(wrap_pyfunction!(elt_assign_header_pairs, m)?)?;
-        Ok(())
-    }
+    native_functions!(pub(crate) register; elt_header_match_score, elt_assign_header_pairs);
 }
 
 #[cfg(feature = "python")]

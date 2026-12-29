@@ -235,9 +235,7 @@ mod host {
             ContractOnly => Ok(None),
         }
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(verification_verdict, m)?)
-    }
+    native_functions!(pub(crate) register; verification_verdict);
 }
 
 #[test]

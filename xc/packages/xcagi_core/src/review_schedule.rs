@@ -558,21 +558,12 @@ mod python {
         )
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(valid_recovery_time, m)?)?;
-        m.add_function(wrap_pyfunction!(review_progress, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_schedule, m)?)?;
-        m.add_function(wrap_pyfunction!(readable_review_inputs, m)?)?;
-        m.add_function(wrap_pyfunction!(readable_review_budget, m)?)?;
-        m.add_function(wrap_pyfunction!(readable_review_receipts, m)?)?;
-        m.add_function(wrap_pyfunction!(readable_review_source, m)?)?;
-        m.add_function(wrap_pyfunction!(malformed_goal_checkpoint, m)?)?;
-        m.add_function(wrap_pyfunction!(review_input_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(review_response_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(review_recovery, m)?)?;
-        m.add_function(wrap_pyfunction!(review_outcome, m)?)?;
-        Ok(())
-    }
+    native_functions!(pub(crate) register;
+        valid_recovery_time, review_progress, valid_schedule, readable_review_inputs,
+        readable_review_budget, readable_review_receipts, readable_review_source,
+        malformed_goal_checkpoint, review_input_identity, review_response_matches,
+        review_recovery, review_outcome,
+    );
 }
 
 #[cfg(test)]

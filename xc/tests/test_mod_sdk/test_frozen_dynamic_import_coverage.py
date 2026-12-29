@@ -133,25 +133,11 @@ def _dynamic_targets() -> dict[str, str]:
         for package, groups in json.loads(catalog.read_text(encoding="utf-8")).items():
             for module, _names in groups:
                 targets.setdefault(f"{package}.{module}", "lazy service exports")
-    # The dispatcher resolves a declarative (kind, module, callback, cursor)
-    # table through import_module(module), rather than an import-call literal.
-    dispatcher = PRODUCT_ROOT / "app/application/agent_orchestrator/task_dispatcher.py"
-    tree = _parse(dispatcher)
-    if tree is not None:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "_FEEDBACK_COMPONENTS" for t in node.targets
-            ):
-                for kind, (module, _) in ast.literal_eval(node.value).items():
-                    targets.setdefault(f"app.application.{module}", f"dispatcher feedback {kind}")
-            if not isinstance(node, ast.Tuple) or len(node.elts) != 4:
-                continue
-            kind, module, callback, _cursor = node.elts
-            if all(
-                isinstance(value, ast.Constant) and isinstance(value.value, str)
-                for value in (kind, module, callback)
-            ) and module.value.startswith("app."):
-                targets.setdefault(module.value, f"dispatcher observer table: {kind.value}")
+    observers = catalog.parent / "dispatcher/observers.json"
+    if observers.exists():
+        for _, kind, module, _, _ in json.loads(observers.read_text(encoding="utf-8")):
+            if module is not None:
+                targets.setdefault(module, f"dispatcher observer table: {kind}")
     return targets
 
 
@@ -224,7 +210,18 @@ def test_dynamic_targets_exist_in_source_tree():
     )
 
 
-def test_dispatcher_observer_table_is_in_dynamic_coverage():
+@pytest.mark.parametrize(("sql", "pending"), [(False, False), (True, False), (False, True), (True, True)])
+def test_dispatcher_observer_table_is_in_dynamic_coverage(sql, pending):
+    from xcagi_core import recovery_plan
+
+    path = PRODUCT_ROOT / "packages/xcagi_core/src/dispatcher/observers.json"
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    scans, consumers = recovery_plan(sql, pending)
+    enabled = {"always"} | ({"sql"} if sql else set()) | ({"pending"} if pending else set())
+    assert scans == [tuple(row) for scope, *row in rows if scope in enabled]
+    assert consumers == [tuple(row) for scope, *row in rows if scope == "consumer"]
+    assert all(isinstance(module, str) and module for _, module, _, _ in consumers)
+    assert len({row[0] for row in scans}) == 13 + 5 * sql + pending
     assert {
         "app.application.employee_runtime.scheduler_failure_notice",
         "app.application.agent_orchestrator.purchase_recovery",

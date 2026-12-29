@@ -21,48 +21,32 @@ CAPABILITY = {"tool_id": "inventory", "action": "read", "schema_digest": "a" * 6
 
 
 def node(identity, *, kind="atomic", **extra):
+    capability = {"capability": CAPABILITY} if kind == "atomic" else {}
     return {
-        "node_id": identity,
-        "goal": f"Complete subgoal {identity}",
-        "kind": kind,
-        "covers": ["original"],
-        **({"capability": CAPABILITY} if kind == "atomic" else {}),
-        **extra,
+        "node_id": identity, "goal": f"Complete subgoal {identity}",
+        "kind": kind, "covers": ["original"], **capability, **extra,
     }
 
 
-def revise(nodes, previous=None, *, parent="root", calls=None, **extra):
-    return revise_hierarchy(
-        previous,
-        {
-            "expected_version": previous["version"] if previous else 0,
-            "parent_node_id": parent,
-            "reason": "Observed current capabilities and requirements.",
-            "nodes": nodes,
-            **extra,
-        },
-        original_goal=GOAL,
-        calls=calls or {},
-    )
+def revise(nodes, previous=None, *, parent="root", calls=None, goal=GOAL, limits=None, **extra):
+    proposal = {
+        "expected_version": previous["version"] if previous else 0,
+        "parent_node_id": parent, "reason": "Observed current capabilities and requirements.",
+        "nodes": nodes, **extra,
+    }
+    return revise_hierarchy(previous, proposal, original_goal=goal, calls=calls or {}, **(limits or {}))
 
 
 def receipt(identity, version=1, **extra):
     task_id, run_id = f"task_{identity}", f"run_{identity}"
     return {
-        "goal_node_id": identity,
-        "hierarchy_plan_version": version,
-        "tool_id": "inventory",
-        "action": "read",
-        "child_task_id": task_id,
-        "child_run_id": run_id,
-        "fingerprint": identity,
+        "goal_node_id": identity, "hierarchy_plan_version": version,
+        "tool_id": CAPABILITY["tool_id"], "action": CAPABILITY["action"],
+        "child_task_id": task_id, "child_run_id": run_id, "fingerprint": identity,
         "state": "completed",
         "receipt": {
-            "status": "completed",
-            "success": True,
-            "verified": True,
-            "task_id": task_id,
-            "run_id": run_id,
+            "status": "completed", "success": True, "verified": True,
+            "task_id": task_id, "run_id": run_id,
         },
         **extra,
     }
@@ -170,8 +154,10 @@ def test_empty_patch_cannot_discard_parent_obligation():
 
 def test_only_unstarted_branch_can_be_replaced_and_history_keeps_old_proposal():
     plan = revise([node("a"), node("b", kind="composite")])
+    plan = revise([node("child")], plan, parent="b")
     changed = revise([node("a"), node("c")], plan, calls={"a": receipt("a")})
-    assert "b" not in changed["nodes"]
+    assert set(changed["nodes"]) == {"root", "a", "c"}
+    assert "child" in plan["nodes"]
     assert changed["revisions"][0]["proposal"]["nodes"][1]["node_id"] == "b"
     assert changed["nodes"]["a"] == plan["nodes"]["a"]
 
@@ -181,29 +167,16 @@ def test_claimed_business_node_and_ancestors_are_never_rewritten(state):
     plan = revise([node("parent", kind="composite")])
     plan = revise([node("leaf")], plan, parent="parent")
     calls = {"c": receipt("leaf", 2, state=state)}
-    reject_revision(
-        "hierarchy_started_node", [node("replacement")], plan, parent="parent", calls=calls
-    )
-    reject_revision(
-        "hierarchy_started_node",
-        [node("parent", kind="composite", goal="A reinterpreted goal")],
-        plan,
-        calls=calls,
-    )
+    for parent in ("root", "parent"):
+        reject_revision("hierarchy_started_node", [node("replacement")], plan, parent=parent, calls=calls)
+    changed = node("parent", kind="composite", goal="A reinterpreted goal")
+    reject_revision("hierarchy_started_node", [changed], plan, calls=calls)
 
 
 def test_stale_version_and_changed_original_goal_cannot_commit():
     plan = revise([node("a")])
     reject_revision("hierarchy_version_conflict", [node("b")], plan, expected_version=0)
-    assert_error(
-        "hierarchy_goal_changed",
-        lambda: revise_hierarchy(
-            plan,
-            {"expected_version": 1, "reason": "new objective", "nodes": [node("b")]},
-            original_goal="Different objective",
-            calls={},
-        ),
-    )
+    reject_revision("hierarchy_goal_changed", [node("b")], plan, goal="Different objective")
 
 
 def test_repeated_plan_with_new_rationale_is_not_progress():
@@ -298,6 +271,8 @@ def test_composite_prerequisite_must_not_bypass_blocked_ancestor_with_leaf_recei
 def test_refining_composite_prerequisite_cannot_rewrite_started_leaf_dependencies(state):
     plan = revise([node("a", kind="composite"), node("b", depends_on=["a"])])
     plan = revise([node("a1")], plan, parent="a")
+    review = node("review", capability={**CAPABILITY, "tool_id": "employee", "action": "execute"})
+    reject_revision("hierarchy_started_node", [review], plan, parent="a", append_employees=True)
     calls = {"a1": receipt("a1", 2)}
     expanded = revise([node("a1"), node("a2")], plan, parent="a", calls=calls)
     assert expanded["execution_dependencies"]["b"] == ["a1", "a2"]
@@ -313,6 +288,15 @@ def test_composite_dependency_expansion_detects_cross_branch_cycle():
     reject_revision("hierarchy_dependency_cycle", [node("a1", depends_on=["b"])], plan, parent="a")
 
 
+def test_employee_append_cannot_reuse_or_replace_an_existing_child():
+    plan = revise([node("a")])
+    employee = {**CAPABILITY, "tool_id": "employee", "action": "execute"}
+    for extra in (node("a", capability=employee), node("b"), node("c", kind="composite")):
+        reject_revision("hierarchy_append_invalid", [extra], plan, append_employees=True)
+    added = revise([node("new", capability=employee)], plan, append_employees=True)
+    assert added["nodes"]["a"] == plan["nodes"]["a"] and "new" not in plan["nodes"]
+
+
 def test_node_cannot_move_between_parents_or_become_its_own_child():
     plan = revise([node("a", kind="composite"), node("b")])
     for child in [node("a"), node("b"), node("root")]:
@@ -325,10 +309,7 @@ def test_exact_and_normalized_redundant_goals_are_rejected(second_goal):
 
 
 def test_model_declared_resource_conflict_requires_execution_order():
-    nodes = [
-        node("a", exclusive_resources=["inventory"]),
-        node("b", exclusive_resources=["inventory"]),
-    ]
+    nodes = [node(k, exclusive_resources=["inventory"]) for k in ("a", "b")]
     reject_revision("hierarchy_resource_conflict", nodes)
     nodes[1]["depends_on"] = ["a"]
     assert revise(nodes)["execution_dependencies"]["b"] == ["a"]
@@ -348,52 +329,33 @@ def test_quote_bound_frozen_requirements_and_full_declared_coverage():
         {"requirement_id": "inventory", "source": "Inspect inventory"},
         {"requirement_id": "report", "source": "prepare the customer report"},
     ]
-    reject_revision(
-        "hierarchy_coverage_gap", [node("a", covers=["inventory"])], requirements=requirements
-    )
-    plan = revise(
-        [node("a", covers=["inventory"]), node("b", covers=["report"])], requirements=requirements
-    )
+    a, b = node("a", covers=["inventory"]), node("b", covers=["report"])
+    reject_revision("hierarchy_coverage_gap", [a], requirements=requirements)
+    plan = revise([a, b], requirements=requirements)
     assert plan["requirements_status"] == "model_proposed_not_independently_verified"
-    reject_revision(
-        "hierarchy_requirement_changed",
-        [node("c", covers=["inventory"])],
-        plan,
-        requirements=requirements[:1],
-    )
-    reject_revision(
-        "hierarchy_requirement_invalid",
-        [node("a")],
-        requirements=[{"requirement_id": "original", "source": "invented"}],
-    )
+    changed = node("c", covers=["inventory"])
+    reject_revision("hierarchy_requirement_changed", [changed], plan, requirements=requirements[:1])
+    forged = [{"requirement_id": "original", "source": "invented"}]
+    reject_revision("hierarchy_requirement_invalid", [node("a")], requirements=forged)
 
 
 def test_parent_permission_and_budget_are_upper_bounds_not_new_authority():
-    proposal = {"expected_version": 0, "reason": "known scope", "nodes": [node("a")]}
-
-    def apply(**limits):
-        return revise_hierarchy(None, proposal, original_goal=GOAL, calls={}, **limits)
-
-    plan = apply(allowed_actions=["inventory.read"], budget_units=9)
+    limits = {"allowed_actions": ["inventory.read"], "budget_units": 9}
+    plan = revise([node("a")], limits=limits)
     permitted = validate_hierarchy_call(plan, {}, node_id="a", **CAPABILITY)
     assert permitted["allowed_actions"] == ["inventory.read"]
     assert permitted["budget_units"] == 9
-    proposal["nodes"] = [node("a", allowed_actions=["inventory.read", "inventory.write"])]
-    assert_error("hierarchy_permission_expansion", lambda: apply(allowed_actions=["inventory.read"]))
-    proposal["nodes"] = [node("a", budget_units=5), node("b", budget_units=5)]
-    assert_error("hierarchy_budget_exceeded", lambda: apply(budget_units=9))
+    expanded = node("a", allowed_actions=["inventory.read", "inventory.write"])
+    reject_revision("hierarchy_permission_expansion", [expanded], limits=limits)
+    excess = [node("a", budget_units=5), node("b", budget_units=5)]
+    reject_revision("hierarchy_budget_exceeded", excess, limits=limits)
 
 
 def test_context_scope_cannot_grow_below_parent_and_blocked_parent_stops_child():
-    plan = revise(
-        [node("a", kind="composite", context_keys=["upload"], blocked_on="missing source")]
-    )
-    reject_revision(
-        "hierarchy_permission_expansion",
-        [node("a1", context_keys=["upload", "secrets"])],
-        plan,
-        parent="a",
-    )
+    parent = node("a", kind="composite", context_keys=["upload"], blocked_on="missing source")
+    plan = revise([parent])
+    expanded = node("a1", context_keys=["upload", "secrets"])
+    reject_revision("hierarchy_permission_expansion", [expanded], plan, parent="a")
     plan = revise([node("a1", context_keys=["upload"])], plan, parent="a")
     reject_call("hierarchy_precondition_missing", plan, {}, "a1")
     assert not hierarchy_snapshot(plan, {"c": receipt("a1", 2)})["completed"]
@@ -420,10 +382,7 @@ def test_three_level_completion_requires_every_original_receipt_then_original_go
 @pytest.mark.parametrize(
     "change",
     [
-        {"state": "unknown"},
-        {"state": "failed"},
-        {"state": "claimed"},
-        {"state": "verified"},
+        *({"state": state} for state in ("unknown", "failed", "claimed", "verified")),
         {"hierarchy_plan_version": None},
         {"hierarchy_plan_version": 99},
         {"action": "write"},
@@ -513,21 +472,14 @@ def test_model_candidate_comparison_is_recorded_as_estimate_without_selecting_fo
 @pytest.mark.parametrize(
     "change",
     [
-        {"expected_success": 1.1},
-        {"expected_success": -0.1},
-        {"expected_success": float("nan")},
-        {"expected_benefit": float("inf")},
-        {"expected_benefit": -1.0},
+        *({"expected_success": p} for p in (1.1, -0.1, float("nan"))),
+        *({"expected_benefit": b} for b in (float("inf"), -1.0)),
         {"estimated_cost_units": True},
     ],
 )
 def test_invalid_estimates_do_not_enter_durable_plan(change):
-    reject_revision(
-        "hierarchy_invalid",
-        [node("a")],
-        alternatives=[alternative(**change)],
-        selected_candidate_id="roll",
-    )
+    options = [alternative(**change)]
+    reject_revision("hierarchy_invalid", [node("a")], alternatives=options, selected_candidate_id="roll")
 
 
 @pytest.mark.parametrize(

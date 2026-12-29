@@ -4,14 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from xcagi_core import settled_receipt
+from xcagi_core import receipt_continuation, receipt_projection_allowed
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.domain.task_lifecycle.agent_runtime_results import (
-    ACTIVE_STATES,
-    WAITING_STATES,
-    model_unsettled,
-    receipt_state,
     receipt_verified,
     verified_receipt_artifacts,
 )
@@ -20,39 +16,11 @@ from app.domain.task_lifecycle.verification_schedule import readable_review_sour
 
 
 def projection_allowed(run: AgentRun) -> bool:
-    metadata = run.metadata.get("xiaox_runtime") or {}
-    queued = run.metadata.get("_xiaox_queued_request") or {}
-    return bool(
-        run.metadata.get("runtime_type") == "xiaox"
-        and run.status in {"waiting_user", "running", "blocked", "unknown"}
-        and run.metadata.get("runtime_goal_contract")
-        and readable_review_source(run)
-        and metadata.get("calls")
-        and not metadata.get("coordinator_active")
-        and metadata.get("revoked") is True
-        and metadata.get("close_reason") not in {"cancelled", "paused"}
-        and not model_unsettled(metadata)
-        and queued.get("state") != "queued"
-    )
+    return receipt_projection_allowed(run, readable_review_source)
 
 
 def _continuation_ready(run: AgentRun, rows: list[dict[str, Any]]) -> bool:
-    """Resume once on new settled child evidence; never replay the child itself."""
-    if not rows or not all(
-        receipt_verified(row) or settled_receipt(row, StepOutputs, execution_result_proven_not_executed, True)
-        for row in rows
-    ):
-        return False
-    previous = run.final_output.get("xiaox_result") or {}
-    if previous.get("exit_status") == "continuation_pending":
-        return True
-    prior = {str(row.get("call_id")): row for row in previous.get("business_receipts") or []}
-    unsettled = WAITING_STATES | ACTIVE_STATES
-    return any(
-        receipt_state(prior[str(row["call_id"])]) in unsettled
-        for row in rows
-        if str(row.get("call_id")) in prior
-    )
+    return receipt_continuation(run, rows, receipt_verified, StepOutputs, execution_result_proven_not_executed)
 
 
 def verified_draft_review_ready(

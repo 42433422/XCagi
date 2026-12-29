@@ -42,6 +42,7 @@ struct Walk<R> {
     seen: HashSet<usize>,
     start: usize,
     execution: bool,
+    saw_execution: bool,
     recheck: Option<R>,
     read_only_verdict: bool,
 }
@@ -70,6 +71,7 @@ impl<S> Walk<S> {
             seen: HashSet::new(),
             start: 0,
             execution,
+            saw_execution: false,
             recheck,
             read_only_verdict: false,
         }
@@ -150,7 +152,10 @@ impl<S> Walk<S> {
             "chat_payload" => Wrapper,
         );
         if self.execution {
-            children!("execution" => Wrapper);
+            if let Some(summary) = row.get("execution")? {
+                self.saw_execution |= summary.is_object();
+                push(summary, Wrapper);
+            }
         }
         for key in ["outputs", "node_outputs"] {
             let Some(values) = row.get(key)? else {
@@ -392,6 +397,38 @@ impl ResultEnvelopes {
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.walk.next(|v| v.bind(py).clone(), self.steps.bind(py))
     }
+}
+
+// A summary can make the outcome unknown, but cannot impose a wait on its
+// parent. Rewalk without summaries only when those views can differ. Defer
+// hashing malformed effects so an uncertain result still wins over a type error.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub(crate) fn queue_pending<'py>(
+    data: &Bound<'py, PyDict>,
+    steps: &Bound<'py, PyType>,
+    check: bool,
+) -> PyResult<Option<&'static str>> {
+    let mut walk = Walk::new(data.clone().into_any().unbind(), true, None);
+    let rows = std::iter::from_fn(|| {
+        walk.next(|row| row.bind(data.py()).clone(), steps)
+            .transpose()
+    });
+    let facts = Outcome::scan(rows, false, true)?;
+    let (_, pending, unknown, _) = facts.project();
+    Ok(if unknown {
+        None
+    } else if !check {
+        Some("")
+    } else if walk.saw_execution || facts.unchecked_effect {
+        Some(
+            Outcome::scan(python_rows(data, steps, false), true, true)?
+                .project()
+                .1,
+        )
+    } else {
+        Some(pending)
+    })
 }
 
 #[cfg(feature = "python")]

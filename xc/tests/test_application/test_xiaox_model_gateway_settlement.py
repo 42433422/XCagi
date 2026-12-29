@@ -33,39 +33,32 @@ from tests.test_application.test_xiaox_model_gateway import (
 )
 
 
-def test_connect_failure_retries_on_same_route_and_charges_each_attempt_once(gateway):
-    client, store, calls, response, app = gateway
-
-    def flaky(request):
-        if len(calls) < 3:
-            raise httpx.ConnectError("no connection", request=request)
-        return httpx.Response(200, json=response)
-
-    provider.mock(app, calls, flaky)
-    assert post(client).status_code == 200
-    assert len(calls) == 3 and len({str(call.url) for call in calls}) == 1
-    attempts = list(store.binding.metadata["model_requests"].values())
-    assert [item["state"] for item in attempts] == ["failed", "failed", "completed"]
-    assert [item["attempt"] for item in attempts] == [1, 2, 3]
-    assert len({item["request_group"] for item in attempts}) == 1
-    assert all(item["diagnostic"]["outcome"] == "not_started" for item in attempts[:2])
-    assert len(store.run.llm_calls) == 3 and ledger.get_model_wallet("71")["balance_units"] == 98
-    assert "runtime_failure_kind" not in store.run.metadata
-    assert "runtime_failure_stage" not in store.run.metadata
-
-
-def test_429_rejection_retries_with_original_task_deadline(gateway):
+@pytest.mark.parametrize("failure, count", [("connect", 3), ("rate_limit", 2)])
+def test_unissued_attempts_share_route_deadline_and_charge_once(gateway, failure, count):
     client, store, calls, response, app = gateway
     deadline = store.binding.metadata["deadline_at"]
 
-    provider.rate_limit(app, calls, response, retry_after="0")
-    assert post(client).status_code == 200 and len(calls) == 2
+    def flaky(request):
+        if len(calls) < count:
+            raise httpx.ConnectError("no connection", request=request)
+        return httpx.Response(200, json=response)
+
+    if failure == "connect":
+        provider.mock(app, calls, flaky)
+    else:
+        provider.rate_limit(app, calls, response, retry_after="0")
+    assert post(client).status_code == 200
+    assert len(calls) == count and len({str(call.url) for call in calls}) == 1
     assert store.binding.metadata["deadline_at"] == deadline
-    first = _first_attempt(store)
-    assert first["diagnostic"]["failure_kind"] == "rate_limited"
-    assert first["diagnostic"]["outcome"] == "not_started"
-    assert "runtime_failure_kind" not in store.run.metadata
-    assert "runtime_failure_reason" not in store.run.metadata
+    attempts = list(store.binding.metadata["model_requests"].values())
+    assert [item["state"] for item in attempts] == ["failed"] * (count - 1) + ["completed"]
+    assert [item["attempt"] for item in attempts] == list(range(1, count + 1))
+    assert len({item["request_group"] for item in attempts}) == 1
+    assert all(item["diagnostic"]["outcome"] == "not_started" for item in attempts[:-1])
+    if failure == "rate_limit":
+        assert attempts[0]["diagnostic"]["failure_kind"] == "rate_limited"
+    assert len(store.run.llm_calls) == count and ledger.get_model_wallet("71")["balance_units"] == 98
+    assert not {"runtime_failure_kind", "runtime_failure_stage", "runtime_failure_reason"} & store.run.metadata.keys()
 
 
 @pytest.mark.parametrize("failure", ["read_timeout", "http_503"])
@@ -339,21 +332,16 @@ def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
     assert caught.value.status_code == 408
 
 
-def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):
-    monkeypatch.delenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raising=False)
-    assert model_request_timeout_seconds() == 300.0
-
-
-def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
-    for raw, seconds in (("240", 240.0), ("5", 30.0), ("9999", 600.0), ("abc", 300.0)):
+@pytest.mark.parametrize("raw, seconds", [
+    (None, 300), ("240", 240), ("5", 30), ("9999", 600), ("abc", 300),
+    ("nan", 300), ("inf", 300), ("-inf", 300), ("30", 30), ("600", 600),
+])
+def test_model_request_timeout_is_configurable_and_bounded(monkeypatch, raw, seconds):
+    if raw is None:
+        monkeypatch.delenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raising=False)
+    else:
         monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
-        assert model_request_timeout_seconds() == seconds
-
-
-@pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
-def test_nonfinite_request_timeout_cannot_disable_the_deadline(monkeypatch, raw):
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
-    assert model_request_timeout_seconds() == 300.0
+    assert model_request_timeout_seconds() == seconds
 
 
 @pytest.mark.parametrize("as_date", [False, True])
@@ -556,7 +544,9 @@ def test_live_candidate_list_cannot_expand_the_tasks_bound_authorization(gateway
 @pytest.mark.parametrize("vendor", ["xiaomi", "local"])
 def test_text_budget_keeps_original_opaque_request_separate_from_wire(gateway, vendor, mocker):
     route = replace(gateway[-1].state.xiaox_model_route, upstream_vendor=vendor)
-    estimate = mocker.patch("xcagi_core.estimate_tokens", return_value=1)
+    import xcagi_core
+
+    estimate = mocker.spy(xcagi_core, "context_tokens")
     history = [
         {"type": "reasoning", "encrypted_content": "provider-record"},
         {"type": "compaction", "encrypted_content": "provider-summary"},
@@ -750,24 +740,43 @@ def test_subscription_switch_settles_only_backup(
     ]
 
 
-def test_market_stream_optional_null_delta_is_not_a_missing_model_identity(market_gateway):
+def _market_frames(payload, text):
+    created = {"id": payload["id"], "model": payload["model"], "status": "in_progress", "output": []}
+    return [
+        {"type": "response.created", "response": created},
+        {"type": "response.output_text.delta", "delta": text, "response": None},
+        {"type": "response.completed", "response": payload},
+    ]
+
+
+@pytest.mark.parametrize("tool_frame, receipt", [(False, True), (True, True), (True, False)])
+def test_market_nullable_frames_wait_for_terminal_receipt(market_gateway, tool_frame, receipt):
     from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
 
-    client, store, calls, _, _, control = market_gateway
+    client, store, calls, response, _, control = market_gateway
+    control["receipt"] = receipt
+    if tool_frame:
+        tool = provider.tool_call("nullable-tool", "update_plan", id="fc")
+        response["output"] = [tool, {"type": "message", "id": "msg"}]
 
     def frames(payload):
-        return [
-            {"type": "response.created", "response": {
-                "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
-            }},
-            {"type": "response.output_text.delta", "delta": "fixture", "response": None},
-            {"type": "response.completed", "response": payload},
-        ]
+        events = _market_frames(payload, "held" if tool_frame else "fixture")
+        if tool_frame:
+            events[1]["output_index"] = 1
+            events.insert(1, {"type": "response.output_item.added", "output_index": 0, "item": tool, "response": None})
+        return events
 
     control["stream_frames"] = frames
     received = post(client, model="enterprise/local-agent", stream=True)
-    assert received.status_code == 200
+    assert len(calls) == 1
+    assert ledger.get_model_wallet("71")["balance_units"] == 100
+    assert len(ledger.list_model_usage_entries(run_id=store.run.run_id)) == int(receipt)
     row = _first_attempt(store)
+    if tool_frame:
+        assert ("nullable-tool" in received.text) is receipt
+        assert row["state"] == ("completed" if receipt else "unknown")
+        return
+    assert received.status_code == 200
     trace = runtime_model_observation(store.run)["llm_trace"]
     assert row["state"] == "completed", (
         row["state"], row.get("model_identity_verified"), row.get("usage"),
@@ -777,35 +786,6 @@ def test_market_stream_optional_null_delta_is_not_a_missing_model_identity(marke
     assert trace["total_tokens"] == 2000
     assert row["usage"]["total_tokens"] == 2000
     assert "response.completed" in received.text and "model_identity_missing" not in received.text
-    assert len(calls) == 1
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
-    assert len(ledger.list_model_usage_entries(run_id=store.run.run_id)) == 1
-
-
-@pytest.mark.parametrize("receipt", [True, False])
-def test_market_null_tool_frames_still_wait_for_original_terminal_receipt(market_gateway, receipt):
-    client, store, calls, response, _, control = market_gateway
-    control["receipt"] = receipt
-    tool = provider.tool_call("nullable-tool", "update_plan", id="fc")
-    response["output"] = [tool, {"type": "message", "id": "msg"}]
-
-    def frames(payload):
-        return [
-            {"type": "response.created", "response": {
-                "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
-            }},
-            {"type": "response.output_item.added", "output_index": 0, "item": tool, "response": None},
-            {"type": "response.output_text.delta", "output_index": 1, "delta": "held", "response": None},
-            {"type": "response.completed", "response": payload},
-        ]
-
-    control["stream_frames"] = frames
-    received = post(client, model="enterprise/local-agent", stream=True)
-    assert len(calls) == 1
-    assert ("nullable-tool" in received.text) is receipt
-    assert _first_attempt(store)["state"] == ("completed" if receipt else "unknown")
-    assert ledger.get_model_wallet("71")["balance_units"] == 100
-    assert len(ledger.list_model_usage_entries(run_id=store.run.run_id)) == int(receipt)
 
 
 @pytest.mark.parametrize("invalid", ["unbound_delta", "created_null", "terminal_null", "malformed_delta", "wrong_identity"])
@@ -813,11 +793,7 @@ def test_market_null_identity_frames_remain_fail_closed(market_gateway, invalid)
     client, store, calls, _, _, control = market_gateway
 
     def frames(payload):
-        created = {"type": "response.created", "response": {
-            "id": payload["id"], "model": payload["model"], "status": "in_progress", "output": [],
-        }}
-        delta = {"type": "response.output_text.delta", "delta": "must-not-escape", "response": None}
-        terminal = {"type": "response.completed", "response": payload}
+        created, delta, terminal = _market_frames(payload, "must-not-escape")
         if invalid == "unbound_delta":
             return [delta, created, terminal]
         if invalid == "created_null":

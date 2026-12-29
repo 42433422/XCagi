@@ -99,6 +99,18 @@ MEMORY_V2_BLOCKED_SOURCES = {
 }
 
 
+def configured_memory_policy() -> MemoryPolicy:
+    return MemoryPolicy(
+        PolicyPorts(
+            types=lambda: MEMORY_V2_TYPES,
+            statuses=lambda: MEMORY_V2_STATUSES,
+            blocked_sources=lambda: MEMORY_V2_BLOCKED_SOURCES,
+            trusted_sources=lambda: MEMORY_V2_TRUSTED_SOURCES,
+            observed_sources=lambda: MEMORY_V2_OBSERVED_SOURCES,
+        )
+    )
+
+
 class _StoreOwner(Protocol):
     _store: MemoryStore
 
@@ -170,15 +182,7 @@ class UserMemoryService(MemorySingleton, MemoryOperations, NeuroEventPublisherMi
             return
         self._store = UserMemoryStore(storage_type=storage_type)
         access = self._bind_memory(sys.modules[__name__], "reassign")
-        self._policy = MemoryPolicy(
-            PolicyPorts(
-                types=lambda: MEMORY_V2_TYPES,
-                statuses=lambda: MEMORY_V2_STATUSES,
-                blocked_sources=lambda: MEMORY_V2_BLOCKED_SOURCES,
-                trusted_sources=lambda: MEMORY_V2_TRUSTED_SOURCES,
-                observed_sources=lambda: MEMORY_V2_OBSERVED_SOURCES,
-            )
-        )
+        self._policy = configured_memory_policy()
         self._candidates = CandidateMemory(
             access,
             CandidatePorts(

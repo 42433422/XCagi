@@ -8,8 +8,9 @@ an estimate, schema check or previous result into a successful new experiment.
 from __future__ import annotations
 
 import copy
-from collections import Counter
 from typing import Any
+
+from xcagi_core import strategy_quality
 
 from app.application.agent_orchestrator.plan_revision import PlanRevision, PlanRevisionError
 from app.application.agent_orchestrator.result_verification import (
@@ -349,91 +350,37 @@ def candidate_quality(run: AgentRun) -> dict[str, Any]:
     """Project a caller-read SQL snapshot; never infer calibration or policy gain."""
     ledger = run.metadata.get("strategy_candidates") or {}
     state = run.metadata.get("plan_revision") or {}
-    counts: Counter[str] = Counter(total=0, viable=0, rejected=0, stale=0, pending=0, committed=0)
-    candidates, results, batches = {}, {}, ledger.get("batches", [])
-    if not isinstance(batches, list):
-        raise PlanRevisionError("strategy_ledger_invalid", "Candidate batches must be a list")
-    for batch in batches:
-        for candidate in batch.get("candidates", []):
-            key = (batch["batch_id"], candidate["candidate_id"])
-            if key in candidates:
-                raise PlanRevisionError("strategy_ledger_invalid", "Duplicate candidate identity")
-            candidates[key] = (batch, candidate)
-        for result in batch.get("results") or []:
-            key = (batch["batch_id"], result["candidate_id"])
-            if key not in candidates or key in results:
-                raise PlanRevisionError("strategy_ledger_invalid", "Unbound candidate assessment")
-            results[key] = result
-    links, committed = [], set()
-    for row in state.get("history") or []:
-        selection = row.get("selected_strategy") or {}
-        key = (selection.get("batch_id"), selection.get("candidate_id"))
-        pair = candidates.get(key)
-        if pair is None:
-            continue
-        batch, candidate = pair
-        if (
-            row.get("base_version") != batch.get("base_version")
-            or row.get("proposal") != candidate.get("revision")
-            or selection.get("candidate_digest") != canonical_hash(candidate)
-            or selection.get("context_digest") != batch.get("context_digest")
-            or results.get(key, {}).get("status") != "viable"
-        ):
-            continue
-        committed.add(key)
-        links.append(
-            {"batch_id": key[0], "candidate_id": key[1], "plan_version": row.get("version")}
+
+    def observe(replacement_ids: set[Any]) -> tuple[bool, bool, list[str]]:
+        unknown = any(
+            call.status == "running"
+            or execution_result_outcome_unknown(call.output, include_execution=True)
+            for call in run.tool_calls
         )
-    for key, (batch, _candidate) in candidates.items():
-        counts["total"] += 1
-        status = results.get(key, {}).get("status", "pending")
-        if key in committed:
-            counts["committed"] += 1
-        elif status == "rejected":
-            counts["rejected"] += 1
-        elif batch.get("base_version") != state.get("version", 0) or status == "stale":
-            counts["stale"] += 1
-        elif status in {"viable", "pending"}:
-            counts[status] += 1
-        else:
-            raise PlanRevisionError("strategy_ledger_invalid", "Unknown candidate status")
-    unknown = any(
-        call.status == "running"
-        or execution_result_outcome_unknown(call.output, include_execution=True)
-        for call in run.tool_calls
-    )
-    current = [link for link in links if link["plan_version"] == state.get("version", 0)]
-    replacement_ids = {
-        node["node_id"]
-        for link in current
-        for node in candidates[(link["batch_id"], link["candidate_id"])][1]["revision"]["nodes"]
-    }
-    verified_calls = [
-        call.call_id
-        for step in run.steps
-        if step.node_id in replacement_ids
-        and verified_effect_receipt(run, step)
-        and (call := latest_step_call(run, step)) is not None
-    ]
-    report = summarize_verification(run)
-    outcome = (
-        "unknown"
-        if unknown
-        else "verified_local_effect"
-        if run.status == "completed" and report["accepted"] and verified_calls
-        else "unverified"
-        if run.status == "completed"
-        else "failed"
-        if run.status == "failed"
-        else "pending"
+        calls = [
+            call.call_id
+            for step in run.steps
+            if step.node_id in replacement_ids
+            and verified_effect_receipt(run, step)
+            and (call := latest_step_call(run, step)) is not None
+        ]
+        return unknown, bool(summarize_verification(run)["accepted"]), calls
+
+    counts, links, outcome, verified_calls = strategy_quality(
+        ledger,
+        state,
+        run.status,
+        canonical_hash,
+        lambda reason: PlanRevisionError("strategy_ledger_invalid", reason),
+        observe,
     )
     result = {
         "protocol": "strategy_quality.v1",
         "run_id": run.run_id,
-        "counts": dict(counts),
+        "counts": counts,
         "revision_links": links,
         "observed_outcome": outcome,
-        "verified_replacement_call_ids": sorted(verified_calls),
+        "verified_replacement_call_ids": verified_calls,
         "ledger_digest": canonical_hash(ledger),
         "current_preconditions": "not_revalidated_by_quality_projection",
         "calibration": "unavailable",

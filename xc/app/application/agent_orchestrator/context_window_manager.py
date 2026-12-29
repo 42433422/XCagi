@@ -48,32 +48,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _observe_context(stage: str, tokens: int) -> None:
-    """上下文指标为可观测性埋点，采集失败不能影响主流程。"""
+def _observe(metric: str, label: str, tokens: int | None = None) -> None:
+    """Metrics are independent of summary admission and accounting."""
     try:
         from app.utils import metrics
 
-        metrics.context_window_tokens.labels(stage=stage).observe(max(0, int(tokens)))
+        series = getattr(metrics, metric).labels(label)
+        if tokens is None:
+            series.inc()
+        else:
+            series.observe(max(0, int(tokens)))
     except RECOVERABLE_ERRORS:
-        logger.debug("context window metric skipped", exc_info=True)
-
-
-def _observe_compression(strategy: str) -> None:
-    try:
-        from app.utils import metrics
-
-        metrics.context_compression_total.labels(strategy=strategy).inc()
-    except RECOVERABLE_ERRORS:
-        logger.debug("context compression metric skipped", exc_info=True)
-
-
-def _observe_overflow(stage: str) -> None:
-    try:
-        from app.utils import metrics
-
-        metrics.context_window_overflow_total.labels(stage=stage).inc()
-    except RECOVERABLE_ERRORS:
-        logger.debug("context overflow metric skipped", exc_info=True)
+        logger.debug("context metric skipped: %s", metric, exc_info=True)
 
 
 __all__ = [
@@ -238,148 +224,120 @@ class ContextWindowManager:
             if context is not None and lock is None:
                 lock = context._compression_lock = asyncio.Lock()
             async with lock if lock is not None else nullcontext():
-                return await self._compress(
-                    messages or [],
-                    user_id,
-                    trace_id,
-                    provider,
-                    context,
-                    reserved_tokens,
-                    model,
-                    model_limits,
-                    output_tokens,
-                    external_tokens,
+                messages = messages or []
+                started = time.perf_counter()
+                if model_limits is not None:
+                    model_limits.assert_current()
+
+                self._validate_context(context)
+                pre_tokens = estimate_messages_tokens(messages)
+                budget = self._input_budget(
+                    model, model_limits, output_tokens, external_tokens, reserved_tokens
+                )
+                _observe("context_window_tokens", "pre", pre_tokens)
+                _observe("context_window_tokens", "budget", budget)
+                system = [m for m in messages if m.get("role") in {"system", "developer"}]
+                history = [m for m in messages if m.get("role") not in {"system", "developer"}]
+                cuts = HistoryCuts(history)
+                latest = history[cuts.latest :]
+                required = [*system, *latest]
+                required_tokens = pre_tokens if required == messages else estimate_messages_tokens(required)
+                if messages and required_tokens > budget:
+                    raise ContextWindowExceeded(
+                        "当前模型的输入预算不足以容纳系统指令、工具定义和本轮完整输入。",
+                        reason="fixed_context_overflow",
+                        budget_tokens=budget,
+                        required_tokens=required_tokens,
+                        system_tokens=estimate_messages_tokens(system),
+                        latest_turn_tokens=estimate_messages_tokens(latest),
+                        output_tokens=output_tokens,
+                        external_tokens=external_tokens,
+                        capability_source=getattr(model_limits, "source", "legacy_budget"),
+                    )
+                covered, summary_text, summary_call = 0, "", None
+                cache_valid = (
+                    context is not None
+                    and history[: len(context.conversation_history)] == context.conversation_history
+                )
+                if context is not None and cache_valid and context.summary:
+                    candidate = context.summary_covered_until + 1
+                    if (
+                        0 < candidate <= len(history)
+                        and cuts.can_resume(candidate)
+                        and context.summary_fingerprint == summary_fingerprint(history[:candidate])
+                    ):
+                        covered, summary_text = candidate, context.summary
+                cached = (
+                    [{"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text}]
+                    if summary_text
+                    else []
+                )
+                compressed = [*system, *cached, *history[covered:]]
+                strategy = "summarize" if cached else "noop"
+                post_tokens = pre_tokens if compressed == messages else estimate_messages_tokens(compressed)
+                if messages and post_tokens > budget:
+                    if not self._enabled:
+                        raise ContextWindowExceeded("上下文超过预算且压缩已关闭，原文未被裁剪。")
+                    start, summary_room = cuts.summary_window(
+                        covered, min(len(history), self._recent_keep),
+                        (budget, required_tokens, min(budget + 1, self._summarize_max_tokens)),
+                        lambda i: estimate_messages_tokens([*system, *history[i:]]),
+                    )
+                    old, recent = history[covered:start], history[start:]
+                    if not old or summary_room <= 0:
+                        raise ContextWindowExceeded("上下文无法完整保留最新输入与历史摘要，原文未被裁剪。")
+                    summary_text, summary_call = await self._summarize_messages(
+                        to_summarize=[*cached, *old],
+                        user_id=user_id,
+                        trace_id=trace_id,
+                        provider=provider,
+                        budget=self.budget_for(model),
+                        model=model,
+                        model_limits=model_limits,
+                        max_tokens=summary_room,
+                        context=context,
+                    )
+                    self._validate_context(context)
+                    if not summary_text:
+                        raise ContextWindowExceeded(
+                            "历史摘要生成失败，原文已保留，请重试或按历史引用分批读取。"
+                        )
+                    compressed = [
+                        *system,
+                        {"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text},
+                        *recent,
+                    ]
+                    post_tokens = estimate_messages_tokens(compressed)
+                    if post_tokens > budget:
+                        raise ContextWindowExceeded("摘要模型输出超过上下文预算，原文未被裁剪。")
+                    covered = start
+                    strategy = "summarize"
+                    if model_limits is not None:
+                        model_limits.assert_current()
+                    if context is not None and cache_valid and history[:covered] == context.conversation_history[:covered]:
+                        context.summary = summary_text
+                        context.summary_covered_until = covered - 1
+                        context.summary_fingerprint = summary_fingerprint(history[:covered])
+                _observe("context_window_tokens", "post", post_tokens)
+                _observe("context_compression_total", strategy)
+                if model_limits is not None:
+                    model_limits.assert_current()
+                return ContextCompressionResult(
+                    messages=compressed,
+                    strategy=strategy,
+                    pre_message_count=len(messages),
+                    post_message_count=len(compressed),
+                    pre_estimated_tokens=pre_tokens,
+                    post_estimated_tokens=post_tokens,
+                    tokens_saved=max(0, pre_tokens - post_tokens),
+                    summary_llm_call=summary_call,
+                    compression_latency_ms=(time.perf_counter() - started) * 1000,
+                    summary_text=summary_text,
+                    summary_covered_count=covered,
                 )
         except ContextWindowExceeded:
-            _observe_overflow("compress")
+            _observe("context_window_overflow_total", "compress")
             raise
-
-    async def _compress(
-        self,
-        messages,
-        user_id,
-        trace_id,
-        provider,
-        context,
-        reserved_tokens,
-        model=None,
-        model_limits=None,
-        output_tokens=0,
-        external_tokens=0,
-    ) -> ContextCompressionResult:
-        started = time.perf_counter()
-        if model_limits is not None:
-            model_limits.assert_current()
-
-        self._validate_context(context)
-        pre_tokens = estimate_messages_tokens(messages)
-        budget = self._input_budget(
-            model, model_limits, output_tokens, external_tokens, reserved_tokens
-        )
-        _observe_context("pre", pre_tokens)
-        _observe_context("budget", budget)
-        system = [m for m in messages if m.get("role") in {"system", "developer"}]
-        history = [m for m in messages if m.get("role") not in {"system", "developer"}]
-        cuts = HistoryCuts(history)
-        latest = history[cuts.latest :]
-        required = [*system, *latest]
-        required_tokens = pre_tokens if required == messages else estimate_messages_tokens(required)
-        if messages and required_tokens > budget:
-            raise ContextWindowExceeded(
-                "当前模型的输入预算不足以容纳系统指令、工具定义和本轮完整输入。",
-                reason="fixed_context_overflow",
-                budget_tokens=budget,
-                required_tokens=required_tokens,
-                system_tokens=estimate_messages_tokens(system),
-                latest_turn_tokens=estimate_messages_tokens(latest),
-                output_tokens=output_tokens,
-                external_tokens=external_tokens,
-                capability_source=getattr(model_limits, "source", "legacy_budget"),
-            )
-        covered, summary_text, summary_call = 0, "", None
-        cache_valid = (
-            context is not None
-            and history[: len(context.conversation_history)] == context.conversation_history
-        )
-        if cache_valid and context.summary:
-            candidate = context.summary_covered_until + 1
-            if (
-                0 < candidate <= len(history)
-                and cuts.can_resume(candidate)
-                and context.summary_fingerprint == summary_fingerprint(history[:candidate])
-            ):
-                covered, summary_text = candidate, context.summary
-        cached = (
-            [{"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text}]
-            if summary_text
-            else []
-        )
-        compressed = [*system, *cached, *history[covered:]]
-        strategy = "summarize" if cached else "noop"
-        post_tokens = pre_tokens if compressed == messages else estimate_messages_tokens(compressed)
-        if messages and post_tokens > budget:
-            if not self._enabled:
-                raise ContextWindowExceeded("上下文超过预算且压缩已关闭，原文未被裁剪。")
-            costs = {cuts.latest: required_tokens}
-
-            def fits(start):
-                costs[start] = estimate_messages_tokens([*system, *history[start:]])
-                return costs[start] + self._summarize_max_tokens <= budget
-
-            start = cuts.recent(covered, min(len(history), self._recent_keep), fits)
-            old, recent = history[covered:start], history[start:]
-            summary_room = budget - costs[start] - 32
-            if not old or summary_room <= 0:
-                raise ContextWindowExceeded("上下文无法完整保留最新输入与历史摘要，原文未被裁剪。")
-            summary_text, summary_call = await self._summarize_messages(
-                to_summarize=[*cached, *old],
-                user_id=user_id,
-                trace_id=trace_id,
-                provider=provider,
-                budget=self.budget_for(model),
-                model=model,
-                model_limits=model_limits,
-                max_tokens=min(self._summarize_max_tokens, summary_room),
-                context=context,
-            )
-            self._validate_context(context)
-            if not summary_text:
-                raise ContextWindowExceeded(
-                    "历史摘要生成失败，原文已保留，请重试或按历史引用分批读取。"
-                )
-            compressed = [
-                *system,
-                {"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text},
-                *recent,
-            ]
-            post_tokens = estimate_messages_tokens(compressed)
-            if post_tokens > budget:
-                raise ContextWindowExceeded("摘要模型输出超过上下文预算，原文未被裁剪。")
-            covered += len(old)
-            strategy = "summarize"
-            if model_limits is not None:
-                model_limits.assert_current()
-            if cache_valid and history[:covered] == context.conversation_history[:covered]:
-                context.summary = summary_text
-                context.summary_covered_until = covered - 1
-                context.summary_fingerprint = summary_fingerprint(history[:covered])
-        _observe_context("post", post_tokens)
-        _observe_compression(strategy)
-        if model_limits is not None:
-            model_limits.assert_current()
-        return ContextCompressionResult(
-            messages=compressed,
-            strategy=strategy,
-            pre_message_count=len(messages),
-            post_message_count=len(compressed),
-            pre_estimated_tokens=pre_tokens,
-            post_estimated_tokens=post_tokens,
-            tokens_saved=max(0, pre_tokens - post_tokens),
-            summary_llm_call=summary_call,
-            compression_latency_ms=(time.perf_counter() - started) * 1000,
-            summary_text=summary_text,
-            summary_covered_count=covered,
-        )
 
     async def _summarize_messages(
         self,
@@ -420,12 +378,12 @@ class ContextWindowManager:
             if model_limits is not None
             else budget - output_limit
         )
-        calls: list[LLMCall] = []
+        last_call: LLMCall | None = None
         batch_count = 0
         interrupted: StreamStopped | None = None
 
         async def invoke_summary(request):
-            nonlocal interrupted
+            nonlocal interrupted, last_call
             self._validate_context(context)
             call = LLMCall(
                 status="failed",
@@ -437,7 +395,7 @@ class ContextWindowManager:
                     "boundary_component": "openhands-condenser",
                 },
             )
-            calls.append(call)
+            last_call = call
             started = time.perf_counter()
             adapter = getattr(provider, "_adapter", None)
             call.provider_id = str(getattr(provider, "provider_id", "") or "")
@@ -474,11 +432,9 @@ class ContextWindowManager:
                     raise ValueError("incomplete_summary")
                 call.status = "completed"
                 return AIMessage(content=text)
-            except StreamStopped as exc:
-                interrupted = exc
-                call.status, call.error = "failed", type(exc).__name__
-                raise
-            except RECOVERABLE_ERRORS as exc:
+            except (StreamStopped, *RECOVERABLE_ERRORS) as exc:
+                if isinstance(exc, StreamStopped):
+                    interrupted = exc
                 call.status, call.error = "failed", type(exc).__name__
                 raise
             finally:
@@ -499,56 +455,60 @@ class ContextWindowManager:
         pending = message_adapter.validate_python(convert_to_messages(to_summarize))
         summary: list[AnyMessage] = []
         summary_runtime = get_service_registry().summary_runtime()
-        while pending:
+        offset = 0
+        cuts = None
+        while offset < len(pending):
             self._validate_context(context)
 
             def fits_batch(count):
-                text = get_buffer_string([*summary, *pending[:count]], format="xml")
+                text = get_buffer_string([*summary, *pending[offset : offset + count]], format="xml")
                 prompt = _SUMMARY_PROMPT.format(messages=text).rstrip()
                 return (
                     estimate_messages_tokens([{"role": "user", "content": prompt}])
                     <= summary_budget
                 )
 
-            count = HistoryCuts(convert_to_openai_messages(pending)).prefix(
-                len(pending), fits_batch
-            )
+            if cuts is None:
+                rows = convert_to_openai_messages(pending[offset:] if offset else pending)
+                index = HistoryCuts(rows)
+                # Expanded tool blocks and synthetic call IDs use batch-local positions.
+                if not offset and len(rows) == len(pending) and all(
+                    tool.get("id") for row in rows for tool in row.get("tool_calls") or ()
+                ):
+                    cuts = index
+                del rows
+                count = index.prefix(len(pending) - offset, fits_batch)
+            else:
+                count = cuts.batch(offset, fits_batch)
             if not count:
-                return "", calls[-1] if calls else None
+                return "", last_call
             batch_count = len(summary) + count
             try:
                 update = await middleware.abefore_model(
                     {
                         "messages": [
                             *summary,
-                            *pending[:count],
+                            *pending[offset : offset + count],
                             HumanMessage(content="保留当前轮次"),
                         ]
                     },
                     summary_runtime,
                 )
             except RECOVERABLE_ERRORS:
-                if interrupted is not None:
-                    raise interrupted
-                if model_limits is not None:
-                    model_limits.assert_current()
-                return "", calls[-1] if calls else None
+                update = None
+            # Middleware may convert failures to text. Never cache on interruption or account change.
             if interrupted is not None:
-                # LangChain can convert provider exceptions into summary text;
-                # a user stop must still abort the original conversation.
                 raise interrupted
             if model_limits is not None:
-                # LangChain may turn provider exceptions into an error summary;
-                # a credential change must still abort instead of caching it.
                 model_limits.assert_current()
-            if not update or not calls or calls[-1].status != "completed":
-                return "", calls[-1] if calls else None
+            if not update or last_call is None or last_call.status != "completed":
+                return "", last_call
             summary = message_adapter.validate_python(update["messages"][1:2])
             if not summary or not str(summary[0].content).strip():
-                return "", calls[-1]
-            pending = pending[count:]
+                return "", last_call
+            offset += count
         # Keep LangChain's summary message intact; no post-generation character clipping.
-        return str(summary[0].content), calls[-1] if calls else None
+        return str(summary[0].content), last_call
 
     @staticmethod
     def _record_summary_usage(call: LLMCall) -> None:
@@ -559,25 +519,15 @@ class ContextWindowManager:
                 record_model_usage,
             )
 
-            cost_units = estimate_llm_cost_units(
-                prompt_tokens=call.prompt_tokens,
-                completion_tokens=call.completion_tokens,
-                total_tokens=call.total_tokens,
-            )
-            call.cost_units = cost_units
-            call.billing_status = "metered" if cost_units else "unmetered"
+            from .trace_model_usage import _BILLING_FIELDS, _MODEL_FIELDS, _TOKEN_FIELDS
+            from .trace_payloads import _event_fields
+
+            call.cost_units = estimate_llm_cost_units(**_event_fields(call, *_TOKEN_FIELDS))
+            call.billing_status = "metered" if call.cost_units else "unmetered"
             call.billing_source = "estimated_token_units"
 
             record_model_usage(
-                provider_id=call.provider_id,
-                provider=call.provider,
-                model=call.model,
-                prompt_tokens=call.prompt_tokens,
-                completion_tokens=call.completion_tokens,
-                total_tokens=call.total_tokens,
-                cost_units=cost_units,
-                billing_status=call.billing_status,
-                billing_source=call.billing_source,
+                **_event_fields(call, *_MODEL_FIELDS, "cost_units", *_BILLING_FIELDS),
                 source="context_window_manager.summarize",
                 user_id=call.metadata.get("user_id", ""),
                 metadata=dict(call.metadata),

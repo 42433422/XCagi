@@ -18,11 +18,9 @@ def is_trusted_workbook_pack(employee_id: str, pack: dict) -> bool:
     )
 
 
-def is_deterministic_office_worker(employee_id: str, handler_list: list[str]) -> bool:
-    """Return whether a bundled Office pack can run without model cognition."""
+def is_office_pack(employee_id: str) -> bool:
+    """Look up Office membership after the runtime has selected a single direct handler."""
 
-    if handler_list != ["direct_python"]:
-        return False
     if employee_id in {WORKBOOK_WRITER, WORKBOOK_QC}:
         return True
     try:

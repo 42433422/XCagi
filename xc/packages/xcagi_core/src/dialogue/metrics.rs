@@ -17,13 +17,13 @@ grammar! {
 }
 type Field = (&'static str, &'static str);
 type Category = (&'static str, &'static str, &'static [&'static str]);
-const MARKET: &[Category] = &[
+pub(crate) const MARKET: &[Category] = &[
     ("listed", "在架", &["在架", "上架"]),
     ("pending", "待审", &["待审", "待审核", "审核中"]),
     ("restricted", "受限", &["受限", "限制"]),
     ("delisted", "下架", &["下架"]),
 ];
-const DELIVERY: &[Category] = &[
+pub(crate) const DELIVERY: &[Category] = &[
     (
         "standard",
         "购买交付",
@@ -153,8 +153,7 @@ pub fn metric_request(text: &str) -> Option<Request> {
 
 #[cfg(feature = "python")]
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(requests_arithmetic, m)?)?;
-    m.add_function(wrap_pyfunction!(metric_request, m)?)?;
+    native_functions!(m; requests_arithmetic, metric_request)?;
     m.add("MARKET_CATEGORIES", MARKET.to_vec())?;
     m.add("DELIVERY_CATEGORIES", DELIVERY.to_vec())
 }

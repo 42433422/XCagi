@@ -114,10 +114,16 @@ pub(crate) use host::register;
 #[cfg(feature = "python")]
 mod host {
     use super::*;
-    use crate::context::View;
+    use crate::{
+        context::View,
+        envelopes::python_rows,
+        outcomes::Outcome,
+        plan::same_fields,
+        verification::{child, flag, text, Row},
+    };
     use pyo3::{
         prelude::*,
-        types::{PyDict, PyList},
+        types::{PyDict, PyList, PyString, PyType},
     };
     type Obj<'p> = Bound<'p, PyAny>;
 
@@ -215,10 +221,130 @@ mod host {
             }),
         }
     }
+    // Admission proves that the original child exists, never that its effect completed.
+    #[pyfunction]
+    fn plan_admission_receipt(output: &Row<'_>) -> PyResult<bool> {
+        let Some(data) = child(output, "data")? else {
+            return Ok(false);
+        };
+        let status = data.as_any().field("status")?;
+        let state = match status.string() {
+            Some("waiting_user") => "waiting_approval",
+            Some(s @ ("queued" | "planning" | "running" | "retrying" | "completed")) => s,
+            _ => return Ok(false),
+        };
+        let ids = [
+            "protocol",
+            "task_id",
+            "turn_id",
+            "conversation_id",
+            "run_id",
+        ];
+        Ok(flag(output, "success", true)?
+            && flag(output, "pending_approval", state == "waiting_approval")?
+            && text(output, "execution_state", state)?
+            && output.len() == 4 + usize::from(output.contains("message")?)
+            && data.iter().all(|(key, _)| match key.string() {
+                Some("status" | "attempt") => true,
+                Some(id) => ids.contains(&id),
+                None => false,
+            }))
+    }
+
+    const STEP: &[&str] = &["step_id", "node_id", "tool_id", "action", "params"];
+    type Proof<'p> = (Obj<'p>, Obj<'p>, Obj<'p>, Obj<'p>);
+
+    #[pyfunction(signature=(original,step,proof=None))]
+    fn admission_invocation<'p>(
+        original: &Obj<'p>,
+        step: &Obj<'p>,
+        proof: Option<Proof<'p>>,
+    ) -> PyResult<bool> {
+        if !same_fields(original, step, STEP)? {
+            return Ok(false);
+        }
+        let Some((saved, call, output, codec)) = proof else {
+            return Ok(true);
+        };
+        let a = saved.getattr("metadata")?;
+        let b = call.getattr("metadata")?;
+        let digest = codec.call1((&output,))?;
+        Ok(same_fields(&saved, &call, STEP)?
+            && same_fields(&saved, &call, &["call_id", "output", "status"])?
+            && original.getattr("output")?.eq(saved.getattr("output")?)?
+            && saved.getattr("output")?.eq(output)?
+            && a.marked("verification_contract")?
+            && a.field("verification_contract")?
+                .eq(b.field("verification_contract")?)?
+            && a.field("verification_output_sha256")?.eq(&digest)?
+            && b.field("verification_output_sha256")?.eq(digest)?)
+    }
+
+    const WAIT: [&str; 6] = [
+        "queued", "planning", "running", "retrying", "pending", "accepted",
+    ];
+
+    // Like Codex multi_agents/wait, bind a live status to the selected receiver.
+    // The XCAGI host accepts only one unambiguous employee run across all envelopes.
+    #[pyfunction]
+    fn employee_delegation_id<'p>(
+        output: &Row<'p>,
+        steps: &Bound<'p, PyType>,
+    ) -> PyResult<Option<Bound<'p, PyString>>> {
+        let mut id: Option<Bound<'p, PyString>> = None;
+        let mut invalid = false;
+        let rows = python_rows(output, steps, false).map(|row| {
+            let row = row?;
+            invalid |= row.marked("error")?;
+            let run = row.field("agent_run_id")?;
+            if !invalid && run.is_truthy()? {
+                let value = run.str()?;
+                invalid = value
+                    .as_any()
+                    .ne(&*id.get_or_insert_with(|| value.clone()))?;
+            }
+            Ok(row)
+        });
+        let (_, pending, _, _) = Outcome::scan(rows, true, true)?.project();
+        Ok(id.filter(|_| !invalid && WAIT.contains(&pending)))
+    }
+
+    #[pyfunction]
+    fn employee_delegation_bound<'p>(
+        parent: &Obj<'p>,
+        child: &Obj<'p>,
+        step: &Obj<'p>,
+        task: &Obj<'p>,
+    ) -> PyResult<bool> {
+        let meta = parent.getattr("metadata")?;
+        let runtime = child.getattr("metadata")?.field("runtime_context")?;
+        let steps = parent.getattr("steps")?;
+        let calls = parent.getattr("tool_calls")?;
+        if steps.len()? != 1 || calls.len()? != 1 {
+            return Ok(false);
+        }
+        let saved = steps.get_item(0)?;
+        let employee = meta.field("admin_employee_id")?;
+        let params = step.getattr("params")?;
+        let parent_id = parent.getattr("run_id")?;
+        Ok(meta.marked("admin_employee_key")?
+            && child.getattr("run_id")?.ne(&parent_id)?
+            && runtime.field("parent_run_id")?.eq(parent_id)?
+            && meta.field("task_context")?.field("task_id")?.eq(task)?
+            && same_fields(&saved, step, &["tool_id", "action", "params"])?
+            && same_fields(&saved, &calls.get_item(0)?, STEP)?
+            && params.field("employee_id")?.eq(&employee)?
+            && runtime.field("parent_task_id")?.eq(task)?
+            && runtime.field("employee_id")?.eq(employee)?)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("VERIFICATION_PROTOCOL", PROTOCOL)?;
-        m.add_function(wrap_pyfunction!(verification_binding, m)?)?;
-        m.add_function(wrap_pyfunction!(verification_observation, m)?)
+        m.add("DELEGATION_WAIT", pyo3::types::PyTuple::new(m.py(), WAIT)?)?;
+        native_functions!(m;
+            plan_admission_receipt, admission_invocation, employee_delegation_id,
+            employee_delegation_bound, verification_binding, verification_observation,
+        )
     }
 }
 

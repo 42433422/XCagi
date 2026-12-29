@@ -41,6 +41,7 @@ def record_state_transition(
     requested_status: str,
     session=None,
     original_output=None,
+    merged: bool = False,
 ) -> None:
     """Append to the existing ledger only after persistence fences are applied.
 
@@ -48,38 +49,14 @@ def record_state_transition(
     locked persisted snapshot can supply prior audit records; discard candidate
     audit entries before deciding whether a new transition actually occurred.
     """
-    prior = previous.events if previous is not None else []
-    prior_ids = {event.event_id for event in prior}
-    audited = {event.event_id: event for event in prior if event.event_type == _STATE_EVENT}
-    run.events = [
-        copy.deepcopy(audited[event.event_id]) if event.event_id in audited else event
-        for event in run.events
-        # A state event that already carries a committed sequence is durable
-        # history (for example, from a previous SQL save); it is not a
-        # rolled-back candidate and must not be discarded here.
-        if event.event_type != _STATE_EVENT or event.event_id in audited or bool(event.sequence)
-    ]
-    retained = {event.event_id for event in run.events}
-    run.events[:0] = [copy.deepcopy(event) for key, event in audited.items() if key not in retained]
     from app.application.agent_orchestrator.trace_observation import (
         reconcile_appended_events,
         stamp_event,
     )
 
-    reconcile_appended_events(run, previous)
+    sequence, cause = reconcile_appended_events(run, previous, merged=merged)
     if previous is not None and previous.status == run.status:
         return
-    cause = next(
-        (
-            event
-            for event in reversed(run.events)
-            if event.event_id not in prior_ids
-            # A memory delivery intent observes the result, never causes it.
-            and event.event_type
-            not in {_STATE_EVENT, "run.observed", "runtime.memory_writeback.queued"}
-        ),
-        None,
-    )
     raw = str(cause.data.get("error_code") or "") if cause else ""
     label = cause.event_type if cause else None
     if cause and not (isinstance(label, str) and label.isascii()):
@@ -103,7 +80,7 @@ def record_state_transition(
             "from_status": previous.status if previous is not None else None,
             "to_status": run.status,
             "requested_status": requested_status,
-            "sequence": len(audited) + 1,
+            "sequence": sequence,
             "source_sha": observed_source_sha(),
             "reason_code": reason,
             "reason_recorded": reason != "reason_not_recorded",

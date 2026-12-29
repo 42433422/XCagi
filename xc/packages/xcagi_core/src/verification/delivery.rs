@@ -130,9 +130,5 @@ pub(super) mod host {
     ) -> PyResult<bool> {
         super::reply(row, request, origin, owner, original, incoming)
     }
-    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(delivery_claim, m)?)?;
-        m.add_function(wrap_pyfunction!(delivery_check, m)?)?;
-        m.add_function(wrap_pyfunction!(delivery_reply, m)?)
-    }
+    native_functions!(pub register; delivery_claim, delivery_check, delivery_reply);
 }

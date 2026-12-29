@@ -31,7 +31,7 @@ def source_bindings(monkeypatch):
 
 def load_source(name):
     path = ROOT / "app/application/agent_orchestrator" / (name + ".py")
-    spec = importlib.util.spec_from_file_location("isolated_" + name, path)
+    spec = importlib.util.spec_from_file_location("app.application.agent_orchestrator.isolated_" + name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

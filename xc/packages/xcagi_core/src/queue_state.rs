@@ -5,6 +5,18 @@ use crate::{
     task::{task_state, TERMINAL},
 };
 
+/// A fresh approval submission may park the original queued item, never
+/// resume another gate, replace an approver or take a worker's lease.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn queue_admission(state: &str, retryable: bool, approval: bool) -> bool {
+    use crate::task::adapted_task_transition;
+    let state = state.trim();
+    let token = state.to_ascii_lowercase();
+    let state = token.as_str();
+    (!approval || matches!(state, "created" | "queued"))
+        && adapted_task_transition("execution", state, "queued", retryable) == Some(true)
+}
+
 /// Only an explicit decision on the original request can release this wait.
 /// Actor and expiry checks remain fenced by the repository transaction.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
@@ -73,10 +85,12 @@ impl<'a> Release<'a> {
 #[cfg(feature = "python")]
 mod strict_json;
 #[cfg(feature = "python")]
+mod worker;
+#[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::{queue_approval, Release};
+    use super::{queue_admission, queue_approval, Release};
     use crate::queue::queue_parent_status;
     use crate::{memory_graph::object, verification::Row};
     use pyo3::{
@@ -84,7 +98,7 @@ mod python {
         prelude::*,
         types::{PyDict, PyInt, PyList, PyString, PyTuple},
     };
-    type Value<'py> = Bound<'py, PyAny>;
+    pub(super) type Value<'py> = Bound<'py, PyAny>;
 
     /// A live claim defers startup (None), a parked state never dispatches
     /// (false). Check the retry budget only after proving the checkpoint safe.
@@ -145,6 +159,34 @@ mod python {
         parked: bool,
     ) -> PyResult<Row<'py>> {
         fields(&Release::parked(state, code, parked), now, None)
+    }
+
+    /// Codex state/runtime/memories.rs refreshes ownership and lease together.
+    /// Keep live SQL expressions for both counters, never a stale scan value.
+    #[pyfunction]
+    fn queue_takeover<'py>(
+        row: &Value<'py>,
+        recovered: bool,
+        unverified: bool,
+        exhausted: bool,
+        current: &Value<'py>,
+        lease: &Value<'py>,
+    ) -> PyResult<(Row<'py>, &'static str)> {
+        let (state, code) = crate::queue::queue_claim(recovered, unverified, exhausted);
+        if state != "running" {
+            return Ok((queue_release(state, code, current, true)?, code));
+        }
+        let py = row.py();
+        let (owner, values): (Value<'_>, Row<'_>) = lease.call0()?.extract()?;
+        values.set_item(intern!(py, "state"), state)?;
+        values.set_item(intern!(py, "lease_owner"), owner)?;
+        for (key, increment) in [
+            (intern!(py, "execution_count"), 1),
+            (intern!(py, "recovery_count"), i32::from(recovered)),
+        ] {
+            values.set_item(key, row.getattr(key)?.add(increment)?)?;
+        }
+        Ok((values, code))
     }
 
     #[pyfunction]
@@ -254,7 +296,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
+    pub(super) fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
         Ok(dict_field!(current, "generation").eq(0)?
             && dict_field!(pending, "generation").eq(0)?
             && dict_field!(current, "runtime_status").eq("not_started")?
@@ -262,7 +304,7 @@ mod python {
     }
 
     #[pyfunction(signature=(current, waiting_model=false))]
-    fn queue_effects_open(current: &Row<'_>, waiting_model: bool) -> PyResult<bool> {
+    pub(super) fn queue_effects_open(current: &Row<'_>, waiting_model: bool) -> PyResult<bool> {
         if crate::request::model_unsettled(current, false)? && !waiting_model {
             return Ok(true);
         }
@@ -411,19 +453,13 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("QUEUE_RECORD_FIELDS", PyTuple::new(m.py(), RECORD_FIELDS)?)?;
-        m.add_function(wrap_pyfunction!(queue_record_model, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_record_models, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_parent_status, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_owns_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_initial, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_release, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_recovery_admission, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_remember, m)?)?;
-        m.add_function(wrap_pyfunction!(queue_change, m)?)?;
+        native_functions!(m;
+            queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
+            queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
+            queue_admission, queue_approval, queue_recovery_admission, queue_remember,
+            queue_change, queue_takeover,
+        )?;
+        super::worker::register(m)?;
         super::strict_json::register(m)
     }
 }

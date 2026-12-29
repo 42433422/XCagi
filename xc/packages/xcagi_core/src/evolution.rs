@@ -274,9 +274,8 @@ mod python {
         m.add("REFLECT_WHITELIST", PyFrozenSet::new(m.py(), ALLOWED)?)?;
         m.add("REFLECT_DENYLIST", PyFrozenSet::new(m.py(), DENIED)?)?;
         m.add("REFLECTION_STAGES", PyTuple::new(m.py(), STAGES)?)?;
-        m.add_function(wrap_pyfunction!(feedback_preference, m)?)?;
-        m.add_function(wrap_pyfunction!(reflection_transition, m)?)?;
-        m.add_function(wrap_pyfunction!(reflex_signature, m)?)?;
-        m.add_function(wrap_pyfunction!(mine_reflexes, m)?)
+        native_functions!(m;
+            feedback_preference, reflection_transition, reflex_signature, mine_reflexes,
+        )
     }
 }

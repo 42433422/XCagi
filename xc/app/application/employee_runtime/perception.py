@@ -6,6 +6,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import perception_file
+
 from app.application.shipment_excel_elt_security import ShipmentEltPathError, resolve_elt_path
 from app.domain.employee.perception_spec import (
     PERCEPTION_AUDIO,
@@ -16,13 +18,6 @@ from app.domain.employee.perception_spec import (
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
-
-_TEXT_EXT = {
-    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log",
-    ".yaml", ".yml", ".py", ".html", ".xml", ".rst",
-}
-_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif", ".webp"}
-_AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"}
 
 _MAX_DOC_CHARS = 200_000
 _KEYPOINT_TOPK = 5
@@ -40,25 +35,24 @@ class PerceptionPipeline:
         path_rejected = False
         if requested_path:
             try:
-                file_path = str(
-                    resolve_elt_path(
-                        requested_path,
-                        workspace_root=str(payload.get("workspace_root") or "") or None,
-                    )
-                )
+                root = str(payload.get("workspace_root") or "") or None
+                file_path = str(resolve_elt_path(requested_path, workspace_root=root))
             except ShipmentEltPathError:
                 logger.warning("employee perception rejected path outside workspace")
                 path_rejected = True
         task_hint = str(
             payload.get("user_request") or payload.get("task") or payload.get("query") or ""
         ).strip()
+        kind = perception_file(Path(file_path).suffix.lower()) if file_path else None
+        audio = file_path if kind == PERCEPTION_AUDIO else ""
         artifacts: dict[str, Any] = {}
 
         for modality, name, perceive in (
             (PERCEPTION_DOCUMENT, "document",
-             lambda: self._perceive_document(payload, file_path, task_hint)),
-            (PERCEPTION_IMAGE, "vision", lambda: self._perceive_vision(file_path)),
-            (PERCEPTION_AUDIO, "audio", lambda: self._perceive_audio(payload, file_path)),
+             lambda: self._perceive_document(payload, file_path, task_hint, kind)),
+            (PERCEPTION_IMAGE, "vision",
+             lambda: self._perceive_vision(file_path) if kind == PERCEPTION_IMAGE else None),
+            (PERCEPTION_AUDIO, "audio", lambda: self._perceive_audio(payload, audio)),
         ):
             if not self.spec.has(modality):
                 continue
@@ -77,28 +71,28 @@ class PerceptionPipeline:
         }
 
     # ---- document ----
-    def _resolve_text(self, payload: dict[str, Any], file_path: str) -> tuple[str, str]:
+    def _resolve_text(
+        self, payload: dict[str, Any], file_path: str, kind: str | None = None
+    ) -> tuple[str, str]:
         for key in ("text", "content", "document_text", "document"):
             v = payload.get(key)
             if isinstance(v, str) and v.strip():
                 return v[:_MAX_DOC_CHARS], f"payload.{key}"
-        if file_path:
-            p = Path(file_path)
-            if (
-                p.suffix.lower() in _TEXT_EXT and p.is_file()
-            ):  # lgtm[py/path-injection] -- process() resolves the path in the ETL sandbox
-                try:
+        p = Path(file_path)
+        if file_path and (kind or perception_file(p.suffix.lower())) == PERCEPTION_DOCUMENT:
+            try:
+                if p.is_file():  # lgtm[py/path-injection] -- process() resolves the path in the ETL sandbox
                     return p.read_text(encoding="utf-8", errors="ignore")[:_MAX_DOC_CHARS], "file"
-                except OSError:
-                    logger.debug("perception read text failed", exc_info=True)
+            except OSError:
+                logger.debug("perception read text failed", exc_info=True)
         return "", ""
 
     def _perceive_document(
-        self, payload: dict[str, Any], file_path: str, task_hint: str
+        self, payload: dict[str, Any], file_path: str, task_hint: str, kind: str | None
     ) -> dict[str, Any] | None:
-        text, source = self._resolve_text(payload, file_path)
+        text, source = self._resolve_text(payload, file_path, kind)
         if not text.strip():
-            if file_path and Path(file_path).suffix.lower() not in _TEXT_EXT:
+            if file_path and kind != PERCEPTION_DOCUMENT:
                 return {
                     "status": "skipped",
                     "reason": "二进制文档抽取未在感知层接入（请走 direct_python 文档包或传 text/content）",
@@ -140,8 +134,6 @@ class PerceptionPipeline:
 
     # ---- vision ----
     def _perceive_vision(self, file_path: str) -> dict[str, Any] | None:
-        if not file_path or Path(file_path).suffix.lower() not in _IMAGE_EXT:
-            return None
         if not Path(
             file_path
         ).is_file():  # lgtm[py/path-injection] -- process() resolves the path in the ETL sandbox
@@ -174,7 +166,7 @@ class PerceptionPipeline:
         transcript = payload.get("transcript") or payload.get("asr_text")
         if isinstance(transcript, str) and transcript.strip():
             return {"status": "ok", "transcript": transcript.strip()[:4000], "source": "payload"}
-        if file_path and Path(file_path).suffix.lower() in _AUDIO_EXT:
+        if file_path:
             return {
                 "status": "unavailable",
                 "reason": "ASR 未接入；请在输入提供 transcript 字段",

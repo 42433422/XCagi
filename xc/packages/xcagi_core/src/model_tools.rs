@@ -13,6 +13,31 @@ use pyo3::{
 use serde_json::{value::RawValue, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Model proposals and live dispatch share the same authority boundary.
+/// The three business targets select an existing object, never the host run.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn model_authority_override(keys: Vec<String>, tool: &str, action: &str) -> bool {
+    use crate::arguments::{CONTROL, IDENTITY};
+    let business = matches!(
+        (tool, action),
+        ("elt_import", "preview" | "execute") | ("enterprise_cognition", "evaluate")
+    );
+    #[rustfmt::skip]
+    const DISPATCH: &[&str] = &[
+        "human_approved", "approved_by", "approved_step_id", "approval_id", "approval_grant",
+        "approval_request_id", "approval_receipt", "runtime_context", "tool_schema_digest",
+        "idempotency_key", "business_action_id", "call_id", "tool_call_id", "step_id", "node_id",
+        "task_id", "parent_run_id",
+    ];
+    keys.iter().map(String::as_str).any(|key| {
+        key.starts_with('_')
+            || CONTROL.contains(&key)
+            || DISPATCH.contains(&key)
+            || (key == "run_id" && !business)
+            || (key != "authenticated_local_user_id" && IDENTITY.contains(&key))
+    })
+}
+
 #[derive(Debug)]
 pub enum ToolError {
     Request(u16, &'static str),
@@ -450,28 +475,13 @@ impl Node for Bound<'_, PyAny> {
         Ok(self.get_item(k)?)
     }
     fn lookup(&self, key: &'static str) -> Result<Option<Self>> {
-        // The closed field set avoids allocating a Python string per frame field.
-        macro_rules! read {
-            ($($field:literal),+) => {
-                match key { $($field=>intern!(self.py(),$field),)+ _=>unreachable!() }
-            };
-        }
-        let key = read!(
-            "type",
-            "name",
-            "namespace",
-            "tools",
-            "output",
-            "status",
-            "arguments",
-            "call_id",
-            "id",
-            "item",
-            "item_id",
-            "output_index",
-            "delta"
-        );
-        Ok(self.cast::<PyDict>().map_err(PyErr::from)?.get_item(key)?)
+        // Preserve malformed frame errors and use the shared cache for common fields.
+        let row = self.cast::<PyDict>().map_err(PyErr::from)?;
+        Ok(match key {
+            "delta" => row.get_item(intern!(self.py(), "delta")),
+            "output_index" => row.get_item(intern!(self.py(), "output_index")),
+            _ => crate::context::View::get(self, key),
+        }?)
     }
     fn index(&self) -> (bool, Option<usize>) {
         (self.is_exact_instance_of::<PyInt>(), self.extract().ok())
@@ -608,9 +618,143 @@ impl ModelToolContract {
     }
 }
 
+/// Codex McpToolOutput separates model context from the original receipt.
+/// XCAGI only projects a single settled call. A list can supply candidates
+/// before publication, but only a published contract can thin its audit data.
+pub fn projection<R: crate::verification::Report>(
+    row: &R,
+    kind: &str,
+) -> std::result::Result<Option<R>, R::Error> {
+    if !row.text("status", "completed")?
+        || !row.yes("success")?
+        || row.marked("pending_approval")?
+        || row.marked("needs_user_input")?
+        || row.marked("reconciliation_required")?
+    {
+        return Ok(None);
+    }
+    let calls = row.field("tool_calls")?;
+    let Some(mut items) = calls.list().filter(|it| it.len() == 1) else {
+        return Ok(None);
+    };
+    let Some(call) = items.next().filter(|v| v.is_object()) else {
+        return Ok(None);
+    };
+    let meta = call.field("metadata")?;
+    let verification = row.field("verification")?;
+    if kind == "catalog" {
+        return Ok((row.marked("call_id")?
+            && row.yes("verified")?
+            && meta.field("verification_contract")?.yes("read_only")?
+            && verification.text("status", "verified")?
+            && row.field("result_manifest")?.yes("complete")?)
+        .then_some(call));
+    }
+    if !row.yes("contract_checked")?
+        || !call.text("tool_id", "employee")?
+        || !call.text("status", "completed")?
+    {
+        return Ok(None);
+    }
+    if matches!(kind, "list" | "published") {
+        let output = call.field("output")?;
+        let data = output.field("data")?;
+        if !row.yes("execution_receipt_verified")?
+            || !call.text("action", "list")?
+            || !output.yes("success")?
+            || !data.is_list()
+        {
+            return Ok(None);
+        }
+        if kind == "published" {
+            let contract = row.field("employee_execution_contract")?;
+            if !row.nonempty(&["call_id"])?
+                || !data.truthy()?
+                || !contract.text("tool_id", "employee")?
+                || !contract.text("action", "execute")?
+                || !contract.marked("schema_digest")?
+            {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(call));
+    }
+    let proof = meta.field("verification")?;
+    if kind == "assignment"
+        && call.text("action", "execute")?
+        && row.yes("verified")?
+        && row.field("result_manifest")?.yes("complete")?
+        && verification.yes("accepted")?
+        && proof.yes("accepted")?
+    {
+        for check in proof.field("checks")?.list().into_iter().flatten() {
+            let evidence = check.field("evidence")?;
+            if check.text("source", "employee_assignment_run")?
+                && check.text("status", "passed")?
+                && evidence.yes("business_effect_verified")?
+            {
+                let delivery = evidence.field("verified_delivery")?;
+                return Ok(delivery
+                    .field("assignment_outputs")?
+                    .is_object()
+                    .then_some(delivery));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_projection<'py>(
+    row: &Bound<'py, PyAny>,
+    kind: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    projection(row, kind)
+}
+
+/// Ordered public fields for authorized search hits and settled model receipts.
+/// Borrow values so full audit data and original artifact references stay intact.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_model_fields<'py>(row: &Bound<'py, PyAny>, kind: &str) -> PyResult<Bound<'py, PyDict>> {
+    let py = row.py();
+    let view = PyDict::new(py);
+    macro_rules! copy {
+        ($($field:ident)+) => {
+            for key in [$(intern!(py, stringify!($field))),+] {
+                if row.contains(key)? {
+                    view.set_item(key, row.get_item(key)?)?;
+                }
+            }
+        };
+    }
+    match kind {
+        "employee" => {
+            copy!(employee_id label department area description allowed_actions actions_status)
+        }
+        "verification" => {
+            copy!(protocol status accepted independently_verified_steps contract_only_steps)
+        }
+        "call" => copy!(call_id tool_id action status cost_units),
+        "catalog" | "assignment" => {
+            copy!(call_id run_id task_id status success verified);
+            if kind == "assignment" {
+                copy!(contract_checked);
+            }
+            copy!(ai_cost_units_total needs_user_input pending_approval reconciliation_required);
+            if kind == "assignment" {
+                copy!(state_dimensions message feedback);
+            }
+        }
+        _ => return Err(PyValueError::new_err("unknown tool model projection")),
+    }
+    Ok(view)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(normalize_action, m)?)?;
+    native_functions!(m; normalize_action, tool_projection, tool_model_fields, model_authority_override)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

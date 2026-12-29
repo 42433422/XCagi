@@ -247,7 +247,7 @@ fn publish_runtime_goal<'py>(
 
 // Preserve planning diagnostics even if the user paused the run after the
 // budget was consumed. An active child or unresolved charge still owns the turn.
-fn budget_message(code: &str) -> Option<&'static str> {
+pub(crate) fn budget_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "model_call_budget_exhausted" => "本轮模型调用次数已达上限，任务未完成。",
         "tool_call_budget_exhausted" => "本轮工具调用次数已达上限，任务未完成。",
@@ -406,10 +406,7 @@ fn project_runtime_stop<'a>(
     Ok(status)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(runtime_budget_stop_reason, m)?)?;
-    m.add_function(wrap_pyfunction!(project_runtime_stop, m)?)?;
-    m.add_function(wrap_pyfunction!(settle_runtime_exit, m)?)?;
-    m.add_function(wrap_pyfunction!(project_runtime_receipts, m)?)?;
-    m.add_function(wrap_pyfunction!(publish_runtime_goal, m)?)
-}
+native_functions!(pub(super) register;
+    runtime_budget_stop_reason, project_runtime_stop, settle_runtime_exit,
+    project_runtime_receipts, publish_runtime_goal,
+);

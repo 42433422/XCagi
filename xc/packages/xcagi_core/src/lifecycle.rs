@@ -7,7 +7,11 @@ use crate::{
 
 mod control;
 mod requests;
+#[cfg(feature = "python")]
+mod trace;
 pub use control::*;
+#[cfg(feature = "python")]
+pub(crate) use requests::host::{bound_queue_turn, interrupted_queue_receipt};
 pub use requests::{queue_worker_turn, runtime_request_key};
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
@@ -23,6 +27,64 @@ const BAD_STATUS: &str = "运行事件状态与生命周期不一致";
 #[cfg_attr(feature = "python", pyo3::pyfunction(name = "valid_native_identity"))]
 pub fn valid_identity(id: &str) -> bool {
     !crate::recovery::blank(id) && id.chars().take(257).count() <= 256
+}
+
+/// Read-only replay of a single thread/turn. Unlike live TurnItems, a
+/// completion without a pending start is evidence of a gap, even on replay.
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "xcagi_core"))]
+pub struct ObservationTurn {
+    started: bool,
+    completed: bool,
+    pending: std::collections::HashSet<usize>,
+}
+
+#[cfg_attr(feature = "python", pyo3::pymethods)]
+impl ObservationTurn {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.completed
+    }
+
+    pub fn advance(&mut self, kind: &str, item: usize, interrupted: bool) -> Vec<&'static str> {
+        let mut faults = Vec::new();
+        if kind == "runtime.xiaox.turn.started" {
+            if self.started {
+                faults.push("turn_duplicate_start");
+            }
+            self.started = true;
+            return faults;
+        }
+        if !self.started {
+            faults.push("turn_start_missing");
+        }
+        if self.completed {
+            faults.push("event_after_turn_completion");
+        }
+        match kind {
+            "runtime.xiaox.turn.completed" => {
+                self.completed = true;
+                if interrupted {
+                    self.pending.clear();
+                } else if !self.pending.is_empty() {
+                    faults.push("item_completion_missing");
+                }
+            }
+            "runtime.xiaox.item.started" => {
+                self.pending.insert(item);
+            }
+            "runtime.xiaox.item.completed" if !self.pending.remove(&item) => {
+                faults.push("item_start_missing");
+            }
+            _ => {}
+        }
+        faults
+    }
 }
 
 /// Live bodies and the immutable SQL projection share a single identity and
@@ -549,18 +611,56 @@ mod python {
         if command.is_none() {
             return Ok(false);
         }
+        let py = command.py();
         if let Some(expected) = command_id {
-            if !command
-                .getattr(intern!(command.py(), "command_id"))?
-                .eq(expected)?
-            {
+            if !command.getattr(intern!(py, "command_id"))?.eq(expected)? {
                 return Ok(false);
             }
         }
-        Ok(command
-            .getattr(intern!(command.py(), "action"))?
-            .eq(action)?
-            && active_control(command)?)
+        Ok(command.getattr(intern!(py, "action"))?.eq(action)? && active_control(command)?)
+    }
+    // Codex interrupt_spawned_agent observes status before dispatch. XCAGI must
+    // also repair an earlier projection and honour the original cancel command.
+    #[pyfunction]
+    fn control_request<'py>(
+        status: &Obj<'py>,
+        cancel: bool,
+        command_id: &Obj<'py>,
+        current: &Obj<'py>,
+        transition: &Obj<'py>,
+    ) -> PyResult<(&'static str, Option<Obj<'py>>)> {
+        let target = if cancel { "cancelled" } else { "paused" };
+        let repair = status.eq(target)?;
+        if !repair {
+            if cancel {
+                status.hash()?;
+            }
+            let allowed = match status
+                .cast_exact::<pyo3::types::PyString>()
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .and_then(|s| crate::task::adapted_task_transition("agent", s, target, false))
+            {
+                Some(allowed) => allowed,
+                // Keep host normalization and its typed exception for legacy tokens.
+                None => transition.call1(("agent", status, target))?.is_truthy()?,
+            };
+            if !allowed {
+                return Ok(("ignore", None));
+            }
+        }
+        let phase = if repair { "repair" } else { "apply" };
+        if cancel {
+            let command = current.call0()?;
+            let expected = command_id.is_truthy()?.then_some(command_id);
+            if matches_control(&command, "cancel", expected)? {
+                return Ok((phase, Some(command)));
+            }
+            if expected.is_some() {
+                return Ok(("ignore", None));
+            }
+        }
+        Ok((phase, None))
     }
     #[pyfunction]
     fn control_phase<'py>(run: &Obj<'py>, command: &Obj<'py>) -> PyResult<&'static str> {
@@ -830,20 +930,17 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::control::register(m)?;
         requests::host::register(m)?;
-        m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
-        m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;
-        m.add_function(wrap_pyfunction!(control_phase, m)?)?;
-        m.add_function(wrap_pyfunction!(control_result, m)?)?;
-        m.add_function(wrap_pyfunction!(matches_control, m)?)?;
-        m.add_function(wrap_pyfunction!(restore_cancellation, m)?)?;
-        m.add_function(wrap_pyfunction!(restart_allowed, m)?)?;
-        m.add_function(wrap_pyfunction!(continuation_requires_history, m)?)?;
-        m.add_function(wrap_pyfunction!(rewind_continuation, m)?)?;
-        m.add_function(wrap_pyfunction!(safe_retry_error, m)?)?;
+        trace::register(m)?;
+        m.add_class::<ObservationTurn>()?;
+        native_functions!(m;
+            control_conflict, control_stops_execution, control_phase, control_result,
+            matches_control, control_request, restore_cancellation, restart_allowed,
+            continuation_requires_history, rewind_continuation, safe_retry_error,
+        )?;
 
-        m.add_function(wrap_pyfunction!(cancellation_cursor, m)?)?;
-        m.add_function(wrap_pyfunction!(valid_identity, m)?)?;
+        native_functions!(m; cancellation_cursor, valid_identity)?;
         m.add("LIFECYCLE_PROTOCOL", PROTOCOL)?;
         m.add(
             "MODEL_TERMINAL_STATES",
@@ -853,13 +950,10 @@ mod python {
             "LIFECYCLE_METHODS",
             pyo3::types::PyFrozenSet::new(m.py(), METHODS)?,
         )?;
-        m.add_function(wrap_pyfunction!(admit_lifecycle_attempt, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_refusal, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_summary, m)?)?;
-        m.add_function(wrap_pyfunction!(lifecycle_fact, m)?)?;
-        m.add_function(wrap_pyfunction!(validate_lifecycle_fact, m)?)?;
-        m.add_function(wrap_pyfunction!(receipt_transition, m)?)?;
-        m.add_function(wrap_pyfunction!(project_native_receipt, m)?)
+        native_functions!(m;
+            admit_lifecycle_attempt, lifecycle_refusal, lifecycle_summary, lifecycle_fact,
+            validate_lifecycle_fact, receipt_transition, project_native_receipt,
+        )
     }
 }
 

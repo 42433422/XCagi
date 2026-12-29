@@ -82,16 +82,13 @@ class TestIterPayloadDictsBranches:
         assert len(results) == 1  # only root
 
 
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# ===========================================================================
-
-
-# ===========================================================================
-# ===========================================================================
+def test_trace_walk_preserves_breadth_and_identity():
+    first, second = {"v": 1}, {"v": 1}
+    parent = {"data": first, "payload": second, "result": first}
+    first["result"] = parent
+    second["payload"] = {"v": 2}
+    rows = list(ct._iter_payload_dicts(parent))
+    assert list(map(id, rows)) == list(map(id, [parent, first, second, second["payload"]]))
 
 
 @pytest.mark.parametrize(
@@ -174,57 +171,28 @@ class TestAppendLlmCallsToRunBranches:
         mock_rec.assert_called_once()
 
 
-class TestRetrievalCallFromPayloadBranches:
-    def test_empty_payload_returns_none(self):
-        """Empty payload (no chunks/citations/error) returns None (branch 542->543)."""
-        result = ct._retrieval_call_from_payload({}, default_query="q")
+@pytest.mark.parametrize("payload,query,expected", [
+    ({}, "q", None),
+    ({"rag_error": "retriever down"}, "q", {"status": "failed", "error": "retriever down"}),
+    ({"chunks": [{"text": "chunk1"}], "query": "search"}, "default", {"status": "completed", "query": "search"}),
+    ({"citations": [{"source": "doc1"}]}, "q", {"status": "completed"}),
+    ({"chunks": [{"text": "x"}]}, "fallback-query", {"query": "fallback-query"}),
+    ({"chunks": [{"text": "x"}], "top_k": 5}, "q", {"top_k": 5}),
+    ({"chunks": [{"text": "x"}, {"text": "y"}, {"text": "z"}]}, "q", {"top_k": 3}),
+    ({"rag_error": "retrieval failed"}, "query", {"status": "failed", "error": "retrieval failed"}),
+    ({"chunks": [{"text": "chunk1", "chunk_index": 0}]}, "find something", {"status": "completed"}),
+    ({"citations": [{"source": "doc.pdf", "text": "ref"}]}, "q", {"status": "completed"}),
+    ({"chunks": [{"text": "c"}], "top_k": 5}, "q", {"top_k": 5}),
+])
+def test_retrieval_evidence(payload, query, expected):
+    result = ct._retrieval_call_from_payload(payload, default_query=query)
+    if expected is None:
         assert result is None
-
-    def test_with_error_returns_failed_call(self):
-        """With error, returns failed call."""
-        result = ct._retrieval_call_from_payload({"rag_error": "retriever down"}, default_query="q")
-        assert result is not None
-        assert result.status == "failed"
-        assert result.error == "retriever down"
-
-    def test_with_chunks_returns_completed_call(self):
-        """With chunks, returns completed call."""
-        result = ct._retrieval_call_from_payload(
-            {"chunks": [{"text": "chunk1"}], "query": "search"}, default_query="default"
-        )
-        assert result is not None
-        assert result.status == "completed"
-        assert len(result.chunks) == 1
-        assert result.query == "search"
-
-    def test_with_citations_returns_call(self):
-        """With citations, returns call."""
-        result = ct._retrieval_call_from_payload(
-            {"citations": [{"source": "doc1"}]}, default_query="q"
-        )
-        assert result is not None
-        assert len(result.citations) == 1
-
-    def test_default_query_used_when_no_query(self):
-        """Default query used when payload has no query."""
-        result = ct._retrieval_call_from_payload(
-            {"chunks": [{"text": "x"}]}, default_query="fallback-query"
-        )
-        assert result.query == "fallback-query"
-
-    def test_top_k_from_payload(self):
-        """top_k read from payload."""
-        result = ct._retrieval_call_from_payload(
-            {"chunks": [{"text": "x"}], "top_k": 5}, default_query="q"
-        )
-        assert result.top_k == 5
-
-    def test_top_k_defaults_to_chunk_count(self):
-        """top_k defaults to chunk count when not specified."""
-        result = ct._retrieval_call_from_payload(
-            {"chunks": [{"text": "x"}, {"text": "y"}, {"text": "z"}]}, default_query="q"
-        )
-        assert result.top_k == 3
+        return
+    assert result is not None
+    assert result.chunks == payload.get("chunks", [])
+    assert result.citations == payload.get("citations", [])
+    assert {key: getattr(result, key) for key in expected} == expected
 
 
 class TestExtractRetrievalCallsBranches:
@@ -279,91 +247,41 @@ class TestAppendRetrievalCallsToRunBranches:
         assert len(run.retrieval_calls) == 1
 
 
-class TestHasUserMemoryMarkerBranches:
-    def test_user_memory_rag_in_summary(self):
-        """'UserMemoryRAG' in summary string returns True (branch 690->691)."""
-        item = {"summary": "Some UserMemoryRAG context here"}
-        assert ct._has_user_memory_marker(item) is True
-
-    def test_user_memory_rag_in_memory_summary(self):
-        """'UserMemoryRAG' in memory_summary returns True."""
-        item = {"memory_summary": "UserMemoryRAG result"}
-        assert ct._has_user_memory_marker(item) is True
-
-    def test_user_memory_rag_in_prompt_memory(self):
-        """'UserMemoryRAG' in prompt_memory returns True."""
-        item = {"prompt_memory": "UserMemoryRAG data"}
-        assert ct._has_user_memory_marker(item) is True
-
-    def test_user_memory_rag_in_context(self):
-        """'UserMemoryRAG' in context returns True."""
-        item = {"context": "UserMemoryRAG info"}
-        assert ct._has_user_memory_marker(item) is True
-
-    def test_no_marker_returns_false(self):
-        """No marker keys and no UserMemoryRAG returns False."""
-        item = {"summary": "just a summary", "context": "some context"}
-        assert ct._has_user_memory_marker(item) is False
-
-    def test_marker_key_present(self):
-        """Marker key presence returns True."""
-        assert ct._has_user_memory_marker({"user_memory_rag": {}}) is True
-        assert ct._has_user_memory_marker({"userMemoryRag": {}}) is True
-        assert ct._has_user_memory_marker({"user_memory_hits": []}) is True
-        assert ct._has_user_memory_marker({"userMemoryHits": []}) is True
-        assert ct._has_user_memory_marker({"user_memory_error": "err"}) is True
-        assert ct._has_user_memory_marker({"userMemoryError": "err"}) is True
+@pytest.mark.parametrize("payload,expected", [
+    ({"summary": "Some UserMemoryRAG context here"}, True),
+    ({"memory_summary": "UserMemoryRAG result"}, True),
+    ({"prompt_memory": "UserMemoryRAG data"}, True),
+    ({"context": "UserMemoryRAG info"}, True),
+    ({"summary": "just a summary", "context": "some context"}, False),
+    ({"user_memory_rag": {}}, True), ({"userMemoryRag": {}}, True),
+    ({"user_memory_hits": []}, True), ({"userMemoryHits": []}, True),
+    ({"user_memory_error": "err"}, True), ({"userMemoryError": "err"}, True),
+])
+def test_memory_marker(payload, expected):
+    assert ct._has_user_memory_marker(payload) is expected
 
 
-class TestIterMemoryPayloadsBranches:
-    def test_nested_dict_yielded(self):
-        """Nested user_memory_rag dict is yielded (branch 707->708)."""
-        payload = {"user_memory_rag": {"summary": "mem"}}
-        results = list(ct._iter_memory_payloads(payload))
-        assert len(results) >= 1
-
-    def test_nested_camel_dict_yielded(self):
-        """Nested userMemoryRag dict is yielded."""
-        payload = {"userMemoryRag": {"summary": "mem"}}
-        results = list(ct._iter_memory_payloads(payload))
-        assert len(results) >= 1
-
-    def test_memory_reference_key_yielded(self):
-        """memory_reference dict is yielded."""
-        payload = {"memory_reference": {"hits": []}}
-        results = list(ct._iter_memory_payloads(payload))
-        assert len(results) >= 1
-
-    def test_non_dict_nested_skipped(self):
-        """Non-dict nested value is skipped (root has marker key so it's yielded)."""
-        payload = {"user_memory_rag": "not-a-dict"}
-        results = list(ct._iter_memory_payloads(payload))
-        # Root is yielded because it has the marker key, but nested non-dict is not
-        assert len(results) == 1
-        # The nested non-dict value is not yielded as a separate item
-        assert results[0] == payload
+@pytest.mark.parametrize("key,nested", [
+    ("user_memory_rag", {"summary": "mem"}), ("userMemoryRag", {"summary": "mem"}),
+    ("memory_reference", {"hits": []}), ("user_memory_rag", "not-a-dict"),
+])
+def test_memory_payloads(key, nested):
+    payload = {key: nested}
+    rows = list(ct._iter_memory_payloads(payload))
+    if isinstance(nested, dict):
+        assert nested in rows
+    else:
+        assert rows == [payload]
 
 
-class TestFirstListValueBranches:
-    def test_no_list_found_returns_empty(self):
-        """No list value found returns empty list (branch 712->716)."""
-        result = ct._first_list_value({"key1": "str", "key2": 42}, ("key1", "key2", "key3"))
-        assert result == []
-
-    def test_first_list_returned(self):
-        """First list value is returned (branch 714->712)."""
-        result = ct._first_list_value({"key1": [1, 2], "key2": [3, 4]}, ("key1", "key2"))
-        assert result == [1, 2]
-
-    def test_second_key_list_returned_when_first_not_list(self):
-        """Second key's list returned when first key is not a list."""
-        result = ct._first_list_value({"key1": "str", "key2": [3, 4]}, ("key1", "key2"))
-        assert result == [3, 4]
-
-    def test_empty_list_returned(self):
-        """Empty list is returned as-is."""
-        result = ct._first_list_value({"key1": []}, ("key1",))
-        assert result == []
+@pytest.mark.parametrize("item,keys,expected", [
+    ({"key1": "str", "key2": 42}, ("key1", "key2", "key3"), []),
+    ({"key1": [1, 2], "key2": [3, 4]}, ("key1", "key2"), [1, 2]),
+    ({"key1": "str", "key2": [3, 4]}, ("key1", "key2"), [3, 4]),
+    ({"key1": []}, ("key1",), []),
+])
+def test_first_list(item, keys, expected):
+    assert ct._first_list_value(item, keys) == expected
 
 
 class TestMemoryReferenceFromPayloadBranches:
@@ -447,36 +365,15 @@ class TestAppendMemoryReferencesToRunBranches:
         assert len(run.memory_references) == 1
 
 
-class TestIterExplicitArtifactPayloadsBranches:
-    def test_artifacts_dict_yielded(self):
-        """artifacts as dict is yielded (branch 891->892)."""
-        payload = {"artifacts": {"type": "doc", "name": "test"}}
-        results = list(ct._iter_explicit_artifact_payloads(payload))
-        assert len(results) >= 1
-
-    def test_artifacts_list_yielded(self):
-        """artifacts as list yields each dict (branch 893->894)."""
-        payload = {"artifacts": [{"name": "a1"}, {"name": "a2"}]}
-        results = list(ct._iter_explicit_artifact_payloads(payload))
-        assert len(results) >= 2
-
-    def test_artifact_single_dict_yielded(self):
-        """artifact single dict is yielded."""
-        payload = {"artifact": {"name": "single"}}
-        results = list(ct._iter_explicit_artifact_payloads(payload))
-        assert len(results) >= 1
-
-    def test_artifacts_list_with_non_dict_skipped(self):
-        """Non-dict items in artifacts list are skipped."""
-        payload = {"artifacts": ["str", 42, {"name": "valid"}]}
-        results = list(ct._iter_explicit_artifact_payloads(payload))
-        assert len(results) >= 1
-
-    def test_no_artifacts_returns_empty(self):
-        """No artifacts keys returns empty."""
-        payload = {"other": "value"}
-        results = list(ct._iter_explicit_artifact_payloads(payload))
-        assert len(results) == 0
+@pytest.mark.parametrize("payload,names", [
+    ({"artifacts": {"type": "doc", "name": "test"}}, ["test"]),
+    ({"artifacts": [{"name": "a1"}, {"name": "a2"}]}, ["a1", "a2"]),
+    ({"artifact": {"name": "single"}}, ["single"]),
+    ({"artifacts": ["str", 42, {"name": "valid"}]}, ["valid"]),
+    ({"other": "value"}, []),
+])
+def test_explicit_artifact_order(payload, names):
+    assert [row["name"] for row in ct._iter_explicit_artifact_payloads(payload)] == names
 
 
 @pytest.mark.parametrize("value, expected", [

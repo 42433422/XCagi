@@ -9,7 +9,13 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, plan_profile, type_matches
+from xcagi_core import (
+    WorkflowSchedule,
+    merge_workflow_state,
+    plan_profile,
+    type_matches,
+    workflow_node_update,
+)
 
 from app.application.agent_orchestrator.run_model_support import record_layout
 
@@ -57,6 +63,9 @@ class StateSchema:
     def get(self, key: str) -> StateField | None:
         return self.fields.get(key)
 
+    def contribute(self, update: dict[str, Any], output: dict[str, Any], internal: frozenset[str]) -> None:
+        workflow_node_update(update, self.fields, output, internal, _type_matches, _describe_type)
+
 
 _JSON_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object"}
 
@@ -76,66 +85,6 @@ def _type_matches(value: Any, expected: Any) -> bool:
     return False
 
 
-def _validate_and_merge(
-    result: dict[str, Any],
-    key: str,
-    value: Any,
-    field: StateField,
-) -> None:
-    if field.merge == "set":
-        if field.type is not None and not _type_matches(value, field.type):
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 类型不符: 期望 {_describe_type(field.type)}, "
-                f"实际 {_describe_type(type(value))}"
-            )
-        result[key] = value
-        return
-
-    if field.merge == "append":
-        # 该 key 的累积结果是一个 list；field.type 为 list 时视为"累积器"声明，
-        # 不逐项校验；否则按元素类型校验被追加的值。
-        if (
-            field.type is not None
-            and field.type is not list
-            and not _type_matches(value, field.type)
-        ):
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 'append' 元素类型不符: 期望 "
-                f"{_describe_type(field.type)}, 实际 {_describe_type(type(value))}"
-            )
-        existing = result.get(key)
-        if existing is None:
-            result[key] = [value]
-        elif isinstance(existing, list):
-            result[key] = [*existing, value]
-        else:
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 'append' 失败: 当前值不是 list "
-                f"(实际 {type(existing).__name__})"
-            )
-        return
-
-    if field.merge == "merge_dict":
-        if not isinstance(value, dict):
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 'merge_dict' 失败: 写入值不是 dict "
-                f"(实际 {type(value).__name__})"
-            )
-        existing = result.get(key)
-        if existing is None:
-            result[key] = dict(value)
-        elif isinstance(existing, dict):
-            result[key] = {**existing, **value}
-        else:
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 'merge_dict' 失败: 当前值不是 dict "
-                f"(实际 {type(existing).__name__})"
-            )
-        return
-
-    raise ValueError(f"未知 merge 语义 '{field.merge}'")
-
-
 def _describe_type(expected: Any) -> str:
     return getattr(expected, "__name__", str(expected))
 
@@ -152,43 +101,10 @@ def apply_state_schema(
     - 对 context 中已存在、但本轮 ``writes`` 未涉及的 schema key 做类型校验。
     - 类型或合并语义不符时抛出带明确信息的 ValueError，绝不静默丢数据。
     """
-    result = dict(context or {})
-    writes = writes or {}
-    field_map = schema.fields if schema is not None else {}
-
-    for key, value in writes.items():
-        field = field_map.get(key)
-        if field is not None:
-            _validate_and_merge(result, key, value, field)
-        else:
-            result[key] = value
-
-    for key, field in field_map.items():
-        if key in writes:
-            continue  # 本轮写入已在上层校验/归并
-        if key not in result or result[key] is None:
-            continue
-        expected = field.type
-        if field.merge == "append":
-            # 仅校验累积容器必须是 list（元素类型在写入时已校验）
-            if not isinstance(result[key], list):
-                raise ValueError(
-                    f"StateSchema 字段 '{key}' 'append' 校验失败: 当前值不是 list "
-                    f"(实际 {type(result[key]).__name__})"
-                )
-        elif field.merge == "merge_dict":
-            if not isinstance(result[key], dict):
-                raise ValueError(
-                    f"StateSchema 字段 '{key}' 'merge_dict' 校验失败: 当前值不是 dict "
-                    f"(实际 {type(result[key]).__name__})"
-                )
-        elif expected is not None and not _type_matches(result[key], expected):
-            raise ValueError(
-                f"StateSchema 字段 '{key}' 类型不符: 期望 {_describe_type(expected)}, "
-                f"实际 {_describe_type(type(result[key]))}"
-            )
-
-    return result
+    return merge_workflow_state(
+        dict(context or {}), schema.fields if schema is not None else {}, writes or {},
+        _type_matches, _describe_type,
+    )
 
 
 class ApprovalStatus(str, Enum):
@@ -371,21 +287,24 @@ _PLAN = record_layout(
 
 def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:
     """Detach the durable snapshot from mutable input, approval and routing data."""
-    return _PLAN.dump(plan)
+    return cast(dict[str, Any], _PLAN.dump(plan))
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
     """Stable digest used to bind approvals and resumable checkpoints to one graph."""
-    payload = plan_to_dict(plan)
+    return plan_snapshot_fingerprint(plan_to_dict(plan))
+
+
+def plan_snapshot_fingerprint(payload: dict[str, Any]) -> str:
+    """Bind an already detached plan without altering its diagnostic snapshot."""
     # Timings and diagnostic attempt counters cannot change execution authority.
     # The reviewed goal evidence and every business/approval field remain bound;
     # the durable run snapshot CAS still includes all observational metadata.
     metadata = dict(payload.get("metadata") or {})
     for key in ("planning_diagnostics", "goal_coverage_trace", "plan_shape_repair_trace"):
         metadata.pop(key, None)
-    payload["metadata"] = metadata
     encoded = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        {**payload, "metadata": metadata}, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -396,7 +315,7 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
         return None
     if isinstance(data, PlanGraph):
         return copy.deepcopy(data)
-    return _PLAN.restore(copy.deepcopy(data))
+    return cast(PlanGraph | None, _PLAN.restore(copy.deepcopy(data)))
 
 
 def _validate_run_reference(reference: Any) -> None:

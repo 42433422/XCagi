@@ -1,6 +1,8 @@
 //! Codex tools/src/json_schema/types.rs primitive and union types.
 //! Full contract validation stays with Draft202012Validator. This also serves
 //! XCAGI's legacy output checks and workflow state declarations.
+#[cfg(feature = "python")]
+pub(crate) mod validation;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
@@ -126,6 +128,76 @@ pub fn allows_empty_value(value: &Bound<'_, PyAny>, prop: &Bound<'_, PyAny>) -> 
         && schema.get_item("minLength")?.is_some_and(|n| {
             n.is_exact_instance_of::<PyInt>() && n.extract::<i64>().ok() == Some(0)
         }))
+}
+
+/// Compare the projection with the original execution copy before normalization.
+/// The native cloner preserves scalar identities. Never treat Python's True, 1,
+/// 1.0 or signed zeros as interchangeable. Unusual Mod data takes both checks.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn same_contract_input(projected: &Bound<'_, PyAny>, original: &Bound<'_, PyAny>) -> bool {
+    contract_tree::<false>(projected, original, 64, &mut 65536)
+}
+
+// Fast positive proof only. Unusual Mod data and oversized numbers continue
+// through the original JSON encoder, including its digit and depth checks.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn plain_contract_json(payload: &Bound<'_, PyAny>) -> bool {
+    contract_tree::<true>(payload, payload, 64, &mut 65536)
+}
+
+#[cfg(feature = "python")]
+fn contract_tree<const JSON: bool>(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    depth: u8,
+    remaining: &mut usize,
+) -> bool {
+    if depth == 0 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    if a.is(b) {
+        if a.is_none() || a.is_exact_instance_of::<PyString>() || a.is_exact_instance_of::<PyBool>()
+        {
+            return true;
+        }
+        if a.is_exact_instance_of::<PyInt>() {
+            return !JSON || a.extract::<i64>().is_ok();
+        }
+        if let Ok(n) = a.cast_exact::<PyFloat>() {
+            return !JSON || n.value().is_finite();
+        }
+        if !JSON {
+            return false;
+        }
+    }
+    let mut child = |x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>| {
+        contract_tree::<JSON>(x, y, depth - 1, remaining)
+    };
+    if let Ok(x) = a.cast_exact::<PyList>() {
+        if JSON {
+            return x.iter().all(|v| child(&v, &v));
+        }
+        return b.cast_exact::<PyList>().is_ok_and(|y| {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(v, w)| child(&v, &w))
+        });
+    }
+    if let Ok(x) = a.cast_exact::<PyDict>() {
+        if JSON {
+            return x
+                .iter()
+                .all(|(k, v)| k.is_exact_instance_of::<PyString>() && child(&v, &v));
+        }
+        return b.cast_exact::<PyDict>().is_ok_and(|y| {
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|((k, v), (l, w))| {
+                    k.is(&l) && k.is_exact_instance_of::<PyString>() && child(&v, &w)
+                })
+        });
+    }
+    false
 }
 
 // Preserve aliases within a schema but never share mutable data across tools.

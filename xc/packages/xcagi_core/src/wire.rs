@@ -608,13 +608,10 @@ fn py_wire_config(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
-    m.add_function(wrap_pyfunction!(wire_workspace, m)?)?;
-    m.add_function(wrap_pyfunction!(py_wire_config, m)?)?;
-    m.add_function(wrap_pyfunction!(py_linux_reexec, m)?)?;
-    m.add_function(wrap_pyfunction!(thread_binding, m)?)?;
-    m.add_function(wrap_pyfunction!(wire_thread, m)?)?;
-    m.add_function(wrap_pyfunction!(wire_thread_id, m)?)?;
+    native_functions!(m;
+        wire_workspace, py_wire_config, py_linux_reexec, thread_binding, wire_thread,
+        wire_thread_id,
+    )?;
     m.add("CODEX_PROTOCOL_VERSION", PROTOCOL)?;
-    m.add_function(wrap_pyfunction!(wire_history, m)?)?;
-    m.add_function(wrap_pyfunction!(wire_turn, m)?)
+    native_functions!(m; wire_history, wire_turn)
 }

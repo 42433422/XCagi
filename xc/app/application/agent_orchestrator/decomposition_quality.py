@@ -126,23 +126,34 @@ def _decomposition_contract(run: Any) -> dict:
 
 def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) -> dict:
     """Record a preflight in the SQL event transaction without granting access or mutating the plan."""
+    record, _ = _assess_plan(run, plan, tool_registry, executing=False)
+    return copy.deepcopy(record)
+
+
+def record_plan_preflight(run: Any, plan: Any, tool_registry: dict) -> str | None:
+    """Record and return this execution's live verdict, never an earlier assessment."""
+    return _assess_plan(run, plan, tool_registry, executing=True)[1]
+
+
+def _assess_plan(run: Any, plan: Any, tool_registry: dict | None, *, executing: bool) -> tuple[dict, str | None]:
     from app.application.workflow.planning_graph_policy import validate_required_params
     from app.application.workflow.workflow_types import (
-        plan_fingerprint,
+        plan_snapshot_fingerprint,
         plan_to_dict,
         validate_plan_graph,
     )
 
     contract = freeze_decomposition_rules(run)
     snapshot = plan_to_dict(plan)
-    plan_digest = plan_fingerprint(plan)
+    plan_digest = plan_snapshot_fingerprint(snapshot)
     graph_error = validate_plan_graph(plan)
     registry_digest = canonical_digest(tool_registry) if tool_registry is not None else None
     checks = {"structure": "FAIL" if graph_error else "PASS", "tool_inputs": "BLOCKED"}
+    input_error = None
     if tool_registry is not None:
-        checks["tool_inputs"] = (
-            "FAIL" if validate_required_params(copy.deepcopy(plan), tool_registry) else "PASS"
-        )
+        target = plan if executing and not graph_error else copy.deepcopy(plan)
+        input_error = validate_required_params(target, tool_registry)
+        checks["tool_inputs"] = "FAIL" if input_error else "PASS"
     identity = {
         "plan_sha256": plan_digest,
         "snapshot_sha256": canonical_digest(snapshot),
@@ -155,11 +166,12 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
     if not isinstance(history, list):
         raise ValueError("decomposition plan history is not a list")
     if history and all(history[-1].get(key) == value for key, value in identity.items()):
-        return copy.deepcopy(history[-1])
+        return history[-1], graph_error or input_error
     prior = history[-1] if history else {}
     revision = int(prior.get("plan_revision", 0)) + (prior.get("plan_sha256") != plan_digest)
     assessment_id = canonical_digest([run.run_id, identity, prior.get("sha256", "")])
-    actions = {canonical_digest([n.tool_id, n.action, n.params]) for n in plan.nodes}
+    nodes = snapshot["nodes"]
+    actions = {canonical_digest([n["tool_id"], n["action"], n["params"]]) for n in nodes}
     body = {
         "protocol": DECOMPOSITION_PROTOCOL,
         **identity,
@@ -170,9 +182,9 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
         "previous_sha256": prior.get("sha256", ""),
         "plan": snapshot,
         "metrics": {
-            "node_count": len(plan.nodes),
-            "declared_dependency_edges": sum(len(node.depends_on) for node in plan.nodes),
-            "repeated_action_candidates": len(plan.nodes) - len(actions),
+            "node_count": len(nodes),
+            "declared_dependency_edges": sum(len(n["depends_on"]) for n in nodes),
+            "repeated_action_candidates": len(nodes) - len(actions),
         },
         "preflight_status": max(checks.values(), key=("PASS", "BLOCKED", "FAIL").index),
         "semantic_status": "BLOCKED",
@@ -189,7 +201,7 @@ def record_plan_quality(run: Any, plan: Any, tool_registry: dict | None = None) 
         event_id=record["event_id"],
     )
     history.append(record)
-    return copy.deepcopy(record)
+    return record, graph_error or input_error
 
 
 def _plan_quality_history(run: Any) -> tuple[list[dict], bool]:

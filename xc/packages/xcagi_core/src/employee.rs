@@ -1,4 +1,6 @@
 //! Employee configuration decisions. The host retains identity, index hashing and I/O.
+#[cfg(feature = "python")]
+mod continuity;
 pub mod dispatch;
 pub mod workspace;
 #[cfg(feature = "python")]
@@ -378,6 +380,17 @@ pub fn memory_options(kind: &str, scope: &str, long_term: bool) -> (bool, bool, 
     (active, active && long_term, !active || !shared)
 }
 
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn perception_file(suffix: &str) -> &'static str {
+    match suffix {
+        ".txt" | ".md" | ".markdown" | ".csv" | ".tsv" | ".json" | ".log" | ".yaml" | ".yml"
+        | ".py" | ".html" | ".xml" | ".rst" => "document",
+        ".png" | ".jpg" | ".jpeg" | ".bmp" | ".gif" | ".tiff" | ".tif" | ".webp" => "image",
+        ".wav" | ".mp3" | ".m4a" | ".flac" | ".ogg" | ".aac" => "audio",
+        _ => "binary",
+    }
+}
+
 /// An explicit primary already enabled in the manifest retains its original position.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn perception_options(primary: &str, enabled: [bool; 3]) -> (&'static str, Vec<&'static str>) {
@@ -565,9 +578,33 @@ pub fn employee_cron_admission(
     }
     if discovery_failed || unaccounted != 0 {
         let shift = retries.min(5);
-        return (false, false, shift + 1, (15 << shift).min(300));
+        let delay = crate::task::backoff(shift as i32, 15., 2., 300.);
+        return (false, false, shift + 1, delay as u64);
     }
     (true, receipts, 0, 0)
+}
+
+/// Every registered scope needs a durable current-slot receipt. A failed
+/// business result accounts for admission but cannot make the tick successful.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_tick(
+    active: bool,
+    discovery_failed: bool,
+    counts: (usize, usize, usize),
+    retries: u64,
+) -> (bool, bool, bool, usize, u64, u64) {
+    let (registered, covered, successful) = counts;
+    let missing = registered.abs_diff(covered);
+    let (complete, admitted, retries, delay) =
+        employee_cron_admission(active, discovery_failed, missing, covered != 0, retries);
+    (
+        complete,
+        admitted,
+        admitted && successful == covered,
+        missing,
+        retries,
+        delay,
+    )
 }
 
 const MEMORY_PREFIX: &str = "emp:v2:";
@@ -629,6 +666,64 @@ fn employee_observation_scope(meta: &Bound<'_, PyDict>) -> PyResult<Option<bool>
             && employee_execution(meta, true)?)
         .then_some(private),
     )
+}
+
+/// As in Codex state::runtime::memories, check source eligibility before
+/// retention. XCAGI additionally binds the first valid execution to its owner.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_observation<'py>(
+    owner: &Bound<'py, PyAny>,
+    row: &Bound<'py, PyAny>,
+    retained: &Bound<'py, PyAny>,
+    expired: bool,
+    owns: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use crate::context::{Meter, View};
+    // The namespace parser only accepts ASCII hex. Unpaired surrogates and
+    // non-string owners cannot establish authority even on the shared path.
+    if !owner.string().is_some_and(employee_memory_owner) {
+        return Ok(None);
+    }
+    let py = owner.py();
+    let row = row.cast::<PyDict>()?;
+    if dict_field!(row, "source").ne(intern!(py, "agent_observation"))?
+        || dict_field!(row, "memory_type").ne(intern!(py, "episodic"))?
+    {
+        return Ok(None);
+    }
+    let status = dict_field!(row, "status");
+    status.hash()?;
+    let timestamp = dict_field!(row, "recorded_at_utc");
+    if !(status.eq(intern!(py, "pending"))? || status.eq(intern!(py, "active"))?)
+        || dict_field!(row, "source_policy").eq(intern!(py, "blocked"))?
+        || !dict_field!(row, "value").field("statement")?.nonblank()?
+        || !timestamp.is_string()
+    {
+        return Ok(None);
+    }
+    let marker = retained.call1((timestamp, expired))?;
+    if marker.is_none() {
+        return Ok(None);
+    }
+    for entry in dict_field!(row, "evidence").list().into_iter().flatten() {
+        if entry
+            .field("kind")?
+            .ne(intern!(py, "employee_execution_summary"))?
+            || !marker.call1((&entry,))?.is_truthy()?
+        {
+            continue;
+        }
+        let meta = entry.cast::<PyDict>()?;
+        if let Some(private) = employee_observation_scope(meta)? {
+            if owns.call1((owner, meta, private))?.is_truthy()? {
+                let data = meta.copy()?;
+                data.del_item("kind")?;
+                return Ok(Some(data));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Codex memory citations retain the originating thread. Employee observations
@@ -997,23 +1092,16 @@ fn employee_failure<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    continuity::register(m)?;
     dispatch::register(m)?;
     m.add_class::<workspace::EmployeePathGlob>()?;
-    m.add_function(wrap_pyfunction!(workspace::employee_glob_pattern, m)?)?;
-    m.add_function(wrap_pyfunction!(workspace::employee_workspace_paths, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_needs_translation, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_pack_match, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_schedule, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_gate_action, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_identity_card, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_continuity_scope, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_continuity_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(bound_task_parent, m)?)?;
-    m.add_function(wrap_pyfunction!(bound_task_children, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_historical_task, m)?)?;
+    native_functions!(m;
+        workspace::employee_glob_pattern, workspace::employee_workspace_paths,
+        employee_needs_translation, employee_pack_match, employee_schedule, employee_gate_action,
+        employee_identity_card, employee_failure, summarize_employee_result,
+        employee_action_bindings, employee_continuity_scope, employee_continuity_receipt,
+        bound_task_parent, bound_task_children, employee_historical_task,
+    )?;
     let waits = crate::task::WAITING
         .into_iter()
         .chain(["waiting_user"])
@@ -1022,27 +1110,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "EMPLOYEE_CONTINUITY_WAITING",
         pyo3::types::PyFrozenSet::new(m.py(), waits)?,
     )?;
-    m.add_function(wrap_pyfunction!(employee_cron_settled, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_state, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
-    m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_cron_incident, m)?)?;
-    m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
+    native_functions!(m;
+        employee_cron_settled, employee_cron_state, employee_cron_deadline, py_cron_window,
+        employee_cron_admission, employee_cron_tick, employee_cron_incident, requested_employee,
+        employee_payload,
+    )?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
-    m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_observation_scope, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_handoff_actions, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_handoff_pending, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_default_tools, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_conversation, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_flag, m)?)?;
-    m.add_function(wrap_pyfunction!(memory_options, m)?)?;
-    m.add_function(wrap_pyfunction!(perception_options, m)?)
+    native_functions!(m;
+        employee_memory_owner, employee_run_source, employee_memory_matches,
+        employee_observation_scope, employee_observation, employee_handoff_actions,
+        employee_handoff_pending, employee_tool_intersection, employee_default_tools,
+        employee_conversation, employee_flag, memory_options, perception_file,
+        perception_options,
+    )
 }
 
 #[test]
@@ -1099,6 +1179,10 @@ fn cron_keeps_order_and_rechecks_admission_only() {
     };
     assert_eq!(visit(false), (None, vec!["b", "a"]));
     assert_eq!(visit(true).0, Some(0));
+    let tick = |counts| employee_cron_tick(true, false, counts, 0);
+    assert_eq!(tick((2, 1, 1)), (false, false, false, 1, 1, 15));
+    assert_eq!(tick((2, 2, 1)), (true, true, false, 0, 0, 0));
+    assert_eq!(tick((2, 2, 2)), (true, true, true, 0, 0, 0));
     assert_eq!(
         employee_cron_admission(true, false, 1, true, 5),
         (false, false, 6, 300)

@@ -209,11 +209,9 @@ mod host {
         );
         Ok((false, message.into_pyobject(py)?.into_any()))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(workflow_failed_nodes, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_settlement, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_trace_retry, m)?)
-    }
+    native_functions!(pub(crate) register;
+        workflow_failed_nodes, workflow_settlement, workflow_trace_retry,
+    );
 }
 
 #[test]

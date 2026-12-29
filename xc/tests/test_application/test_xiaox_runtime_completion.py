@@ -43,11 +43,10 @@ def _business_receipt(status):
 def test_reply_with_verified_actions_never_claims_business_completion(turn):
     store = Store(goal_kind="reply", rows=[receipt()])
     result = turn(store, completion_mode="reply")
-    assert result["ok"] is True and result["verified_operations"] is True
-    assert result["exit_status"] == "reply_completed" and result["business_completed"] is False
-    stored = store.run.final_output["xiaox_result"]
-    assert stored["verified_operations"] is True and stored["business_completed"] is False
-    assert stored["exit_status"] == "reply_completed"
+    assert result["ok"] is True
+    for payload in (result, store.run.final_output["xiaox_result"]):
+        assert payload["verified_operations"] is True and payload["business_completed"] is False
+        assert payload["exit_status"] == "reply_completed"
 
 
 @pytest.mark.parametrize("verified", [False, True])
@@ -62,19 +61,11 @@ def test_sql_business_harness_preserves_reply_success_without_inventing_business
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     run = AgentRun(user_id=str(actor.user_id), message="创建销售订单", status="completed")
     result = {
-        "runtime": "xiaox",
-        "run_id": run.run_id,
-        "ok": True,
-        "exit_status": "reply_completed",
-        "execution_state": "completed",
-        "output": "模型自行声称业务全部完成",
-        "business_completed": False,
-        "verified_operations": verified,
-        "reply_completed": True,
+        "runtime": "xiaox", "run_id": run.run_id, "ok": True, "output": "模型自行声称业务全部完成",
+        "execution_state": "completed", "exit_status": "reply_completed", "reply_completed": True,
+        "business_completed": False, "verified_operations": verified,
     }
-    run.final_output[envelope] = (
-        result if envelope == "xiaox_result" else runtime_chat_payload(result)
-    )
+    run.final_output[envelope] = result if envelope == "xiaox_result" else runtime_chat_payload(result)
     repository.save(run)  # Run the actual save-time Business Harness, not a stub.
     saved = repository.get(run.run_id)
     business = ensure_terminal_business_result(saved)
@@ -144,26 +135,17 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(tu
     assert result["exit_status"] == "runtime_budget_exhausted" and exhausted.inputs == []
 
 
-@pytest.mark.parametrize(
-    "reason", ["tool_loop_detected", "tool_call_budget_exhausted", "model_call_budget_exhausted"]
-)
-@pytest.mark.parametrize(
-    "business_state,parent_state,execution_state",
-    [
-        ("running", "running", "running"),
-        ("queued", "running", "running"),
-        ("waiting_user", "waiting_user", "waiting_user"),
-        ("waiting_approval", "waiting_user", "waiting_user"),
-        ("waiting_input", "waiting_user", "waiting_user"),
-        ("unknown", "blocked", "unknown"),
-        ("cancelled", "cancelled", "cancelled"),
-        ("completed", "failed", "failed"),
-    ],
-)
+@pytest.mark.parametrize("reason", ["tool_loop_detected", "tool_call_budget_exhausted", "model_call_budget_exhausted"])
+@pytest.mark.parametrize("business_state,parent_state", [
+    ("running", "running"), ("queued", "running"), ("waiting_user", "waiting_user"),
+    ("waiting_approval", "waiting_user"), ("waiting_input", "waiting_user"),
+    ("unknown", "blocked"), ("cancelled", "cancelled"), ("completed", "failed"),
+])
 @pytest.mark.parametrize("stop_event", ["turn/started", "turn/completed"])
 def test_planning_stops_preserve_business_receipts_and_control_state(
-    turn, stop_event, reason, business_state, parent_state, execution_state
+    turn, stop_event, reason, business_state, parent_state
 ):
+    execution_state = "unknown" if business_state == "unknown" else parent_state
     store = Store()
     transport = Transport(store)
 
@@ -201,14 +183,9 @@ def test_planning_stops_preserve_business_receipts_and_control_state(
         assert not result.get("reconciliation_required")
 
 
-@pytest.mark.parametrize(
-    "status,verified,success",
-    [
-        ("completed", False, True),
-        ("completed", True, False),
-        ("failed", False, False),
-    ],
-)
+@pytest.mark.parametrize("status,verified,success", [
+    ("completed", False, True), ("completed", True, False), ("failed", False, False),
+])
 def test_unverified_and_failed_receipts_never_report_success(turn, status, verified, success):
     store = Store(rows=[receipt(status=status, verified=verified, success=success)])
     result = turn(store)
@@ -216,9 +193,16 @@ def test_unverified_and_failed_receipts_never_report_success(turn, status, verif
     assert store.run.status == "blocked"
 
 
-def test_unknown_outcome_is_durable_and_never_replayed(turn):
+@pytest.mark.parametrize("recovered", [False, True])
+def test_unknown_outcome_is_durable_and_never_replayed(turn, recovered):
     store = Store(rows=[_business_receipt("unknown")])
+    if recovered:
+        store.run.metadata.update(runtime_failure_kind="rate_limited",
+                                  runtime_failure_reason="已恢复的旧模型限流", runtime_failure_stage="model")
     result = turn(store)
+    if recovered:
+        assert result["failure_stage"] == "business" and result["failure_kind"] == "business_outcome_unknown"
+        assert "旧模型限流" not in result["failure_reason"]
     assert result["reconciliation_required"] is True
     assert store.run.status == "blocked" and store.run.metadata["non_retryable"] is True
     again = Transport(store)
@@ -292,19 +276,6 @@ def test_history_import_is_once_and_cannot_become_instructions(turn):
     started = [item for item in store.run.events if item.event_type == "runtime.xiaox.turn.started"]
     assert len(started) == 2 and len({item.data["turn_id"] for item in started}) == 2
     assert len({item.event_id for item in store.run.events}) == len(store.run.events)
-
-
-def test_business_unknown_is_not_classified_as_a_recovered_model_failure(turn):
-    store = Store(rows=[_business_receipt("unknown")])
-    store.run.metadata.update(
-        runtime_failure_kind="rate_limited",
-        runtime_failure_reason="已恢复的旧模型限流",
-        runtime_failure_stage="model",
-    )
-    result = turn(store)
-    assert result["failure_stage"] == "business"
-    assert result["failure_kind"] == "business_outcome_unknown"
-    assert "旧模型限流" not in result["failure_reason"]
 
 
 def test_waiting_input_requires_explicit_new_user_answer(turn):
@@ -385,44 +356,43 @@ def test_coordinator_lease_is_held_until_authoritative_terminal_projection(turn)
     assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
 
 
-def _lost_transport(store, events):
+@pytest.mark.parametrize("verified", [False, True])
+def test_transport_loss_cannot_restart_or_bypass_independent_goal_review(turn, verified):
+    store = Store(rows=[receipt() if verified else _business_receipt("unknown")])
     error = XiaoxTransportError("xiaox_connection_lost", "lost", outcome_unknown=True)
-    return Transport(store, events, error=error)
-
-
-def test_transport_loss_does_not_restart_or_fallback(turn):
-    store = Store(rows=[_business_receipt("unknown")])
-    transport = _lost_transport(store, completed()[:1])
+    events = completed("未核验的断线候选正文")[:2] if verified else completed()[:1]
+    transport = Transport(store, events, error=error)
     result = turn(store, transport)
     assert result["ok"] is False and result["reconciliation_required"] is True
-    assert len(transport.inputs) == 1 and len(transport.started) == 1
-    assert store.log.index("revoke") < store.log.index("interrupt") < store.log.index("exit")
-
-
-def test_verified_child_cannot_complete_task_without_independent_goal_review(turn):
-    store = Store(rows=[receipt()])
-    transport = _lost_transport(store, completed("未核验的断线候选正文")[:2])
-    result = turn(store, transport)
-    assert result["ok"] is False and result["business_completed"] is False
-    assert result["runtime_completed"] is False
+    assert len(transport.inputs) == len(transport.started) == 1
+    if not verified:
+        assert store.log.index("revoke") < store.log.index("interrupt") < store.log.index("exit")
+        return
+    assert result["business_completed"] is False and result["runtime_completed"] is False
     assert result["goal_coverage"]["completed"] is False
-    assert store.run.status == "blocked" and len(transport.started) == 1
-    assert result["reconciliation_required"] and not result["retryable"]
+    assert store.run.status == "blocked" and not result["retryable"]
     for payload in (result, store.run.final_output["xiaox_result"]):
         assert "未核验的断线候选正文" not in payload["output"]
         assert all(message["role"] == "user" for message in payload["session_messages"])
 
 
-def test_cancellation_is_not_overridden_by_already_verified_business_receipts(turn):
-    store = Store(rows=[receipt()])
+@pytest.mark.parametrize("controlled", [True, False])
+def test_cancellation_preserves_verified_or_unknown_receipts(turn, controlled):
+    store = Store(rows=[_business_receipt("unknown") if controlled else receipt()])
 
     def cancel(_event):
+        if controlled:
+            store.run.status = "cancelled"
         store.auth_error = "cancelled"
 
     result = turn(store, on_event=cancel)
-    assert result["ok"] is False and result["business_completed"] is False
-    assert result["exit_status"] == "cancelled"
-    assert "业务任务已完成" not in result["output"]
+    assert result["ok"] is False and result["exit_status"] == "cancelled"
+    if controlled:
+        assert result["execution_state"] == "unknown" and result["reconciliation_required"] is True
+        assert store.run.status == "cancelled" and store.run.metadata["non_retryable"] is True
+        assert store.run.final_output["xiaox_result"]["reconciliation_required"] is True
+    else:
+        assert result["business_completed"] is False and "业务任务已完成" not in result["output"]
 
 
 async def _idle_turn(setup_runtime, store):
@@ -441,22 +411,6 @@ async def test_cancel_revokes_before_interrupt_and_preserves_child_uncertainty(s
     with pytest.raises(asyncio.CancelledError):
         await running
     assert store.log.index("revoke") < store.log.index("interrupt") < store.log.index("exit")
-    assert store.run.status == "cancelled" and store.run.metadata["non_retryable"] is True
-    assert store.run.final_output["xiaox_result"]["reconciliation_required"] is True
-
-
-def test_controlled_cancellation_preserves_new_unknown_receipts_on_already_cancelled_parent(
-    turn,
-):
-    store = Store(rows=[_business_receipt("unknown")])
-
-    def cancelled_by_control(_event):
-        store.run.status = "cancelled"
-        store.auth_error = "cancelled"
-
-    result = turn(store, on_event=cancelled_by_control)
-    assert result["ok"] is False and result["exit_status"] == "cancelled"
-    assert result["execution_state"] == "unknown" and result["reconciliation_required"] is True
     assert store.run.status == "cancelled" and store.run.metadata["non_retryable"] is True
     assert store.run.final_output["xiaox_result"]["reconciliation_required"] is True
 
@@ -617,21 +571,37 @@ def test_read_completion_needs_a_deliverable_reply(setup_runtime, text):
     assert result["output"] == text if delivered else result["exit_status"] == "empty_reply"
 
 
-@pytest.mark.parametrize(("unique", "active"), [(True, True), (True, False), (False, True), (None, True)])
-def test_roster_by_id_needs_independently_checked_active_names(unique, active):
+@pytest.mark.parametrize("names,missing,ok", [
+    (["甲"], ["乙"], True), (["甲", "甲"], ["乙"], False), (["甲"], ["甲", "乙"], False),
+    (["甲"], [], False), (["甲", "丙"], ["乙"], False), (["甲"], None, False),
+])
+def test_contact_summary_consumes_each_requested_name_once(names, missing, ok):
+    from app.domain.task_lifecycle.runtime_receipts import catalog_summary
+
+    goal = {"request": {"text": "只报已匹配总数：甲、乙"}, "scope": {"completion_basis": "receipts"}}
+    args = {"tool_id": "customers", "action": "query", "params": {"customer_names": ["甲", "乙"]}}
+    output = {"success": True, "data": [{"customer_name": n} for n in names], "missing_names": missing}
+    result = catalog_summary(goal, args, dict(args, status="completed", output=output))
+    assert result == ({"success": True, "matched_count": 1} if ok else None)
+
+
+@pytest.mark.parametrize("unique,active,first_id", [
+    (True, True, 1), (True, False, 1), (False, True, 1), (None, True, 1), (True, True, True), (True, True, "1"),
+])
+def test_roster_by_id_needs_independently_checked_active_names(unique, active, first_id):
     from app.domain.task_lifecycle.runtime_receipts import contact_reply, ordered_reply
 
     row = receipt()
     operation = {"tool_id": "business_db", "action": "read", "params": {"entity": "customers", "ids": [1, 2]}}
     row.update(**operation, fingerprint=canonical_digest(operation))
     output = {"success": True, "data": [
-        {"unit_name": "甲店", "id": 1, "contact_phone": "123", "is_active": active},
+        {"unit_name": "甲店", "id": first_id, "contact_phone": "123", "is_active": active},
         {"unit_name": "乙店", "id": 2, "contact_phone": "", "is_active": True},
     ]}
     if unique is not None:
         output["unique_active_names"] = unique
     row["receipt"]["tool_calls"][0].update(**operation, output=output)
-    expected = "乙店 未登记电话\n甲店 123" if unique and active else ""
+    expected = "乙店 未登记电话\n甲店 123" if unique and active and type(first_id) is int else ""
     assert contact_reply(["乙店", "甲店"], [row]) == expected
     goal = {"request": {"text": _COUNT}}
     assert ordered_reply(goal, [row], "2") == ""  # A schema check cannot prove a count.

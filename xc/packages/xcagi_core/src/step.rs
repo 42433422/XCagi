@@ -1,5 +1,7 @@
 //! Codex FunctionCallOutputPayload.success is metadata, not proof of execution.
 //! Only host-verified admissions can exempt an unfinished plan from recovery.
+#[cfg(feature = "python")]
+mod execution;
 use crate::outcomes::{Outcome, Receipt};
 #[cfg(feature = "python")]
 use pyo3::{
@@ -141,8 +143,8 @@ fn step_recovery(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(receipt_retention, m)?)?;
-    m.add_function(wrap_pyfunction!(step_recovery, m)?)
+    execution::register(m)?;
+    native_functions!(m; receipt_retention, step_recovery)
 }
 
 #[test]

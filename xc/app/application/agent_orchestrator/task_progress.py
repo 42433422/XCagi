@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import progress_summary
+from xcagi_core import file_progress, task_progress
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_state_dimensions import _wait_reason as _wait_reason
@@ -16,38 +16,6 @@ if TYPE_CHECKING:
     from app.infrastructure.auth.agent_principal import AgentPrincipal
 
 _WAIT_STATES = {"approval": "waiting_approval", "input": "waiting_input", "authorization": "waiting_auth"}
-_STATUS_LABELS = {
-    "queued": "排队中",
-    "planning": "正在生成执行计划",
-    "running": "执行中",
-    "retrying": "正在重试",
-    "waiting_user": "等待处理",
-    "waiting_auth": "等待授权",
-    "waiting_input": "等待补充信息",
-    "waiting_approval": "等待审批",
-    "paused": "已暂停，可继续",
-    "blocked": "任务已阻塞，请核对原因",
-    "completed": "任务完成",
-    "failed": "执行失败",
-    "cancelled": "已取消",
-}
-_ELT_STAGE_LABELS = {
-    "pending": "未开始",
-    "queued": "等待预演",
-    "parsing": "正在解析文件",
-    "previewing": "正在生成预演",
-    "loading": "正在保存源数据",
-    "transforming": "正在校验数据",
-    "preview_ready": "预演完成，等待入库",
-    "executing": "正在执行导入",
-    "persisting": "正在写入业务数据",
-    "completed": "文件已完成",
-    "interrupted": "预演待继续",
-    "partial": "部分数据已写入",
-    "failed": "处理失败",
-    "unknown": "写入结果待核对",
-    "unverified": "没有可核对的回执",
-}
 
 
 def _elt_checkpoint_parts(row: Any, now: datetime, *, optional: bool = False) -> dict[str, Any]:
@@ -335,45 +303,13 @@ def _elt_file_progress(run: AgentRun, viewer: AgentPrincipal) -> dict[str, Any]:
             pass  # The new attempt's exact receipts remain visible on their own.
         files = prefix + files
 
-    completed, settled, current_index, percent = progress_summary(
-        [_step_token(file["status"]) for file in files], True, run.status == "completed"
-    )
-    current = files[current_index - 1]
-    written = sum(file["executed_rows"] for file in files)
     latest = max(
         (at.replace(tzinfo=at.tzinfo or UTC).astimezone(UTC).isoformat() for at in changed if at),
         default="",
     )
-    return {
-        "basis": "files",
-        "percent": percent,
-        "completed_units": completed,
-        "settled_units": settled,
-        "total_units": len(files),
-        "current_unit": current_index,
-        "indeterminate": False,
-        "detail": (
-            f"{completed}/{len(files)} 份已完成 · 已确认写入 {written} 行"
-            if legacy
-            else f"{current['name']} · {completed}/{len(files)} 份已完成 · 已确认写入 {written} 行"
-            if prefix
-            else f"{current['name']} · {completed}/{len(files)} 份已完成"
-        ),
-        "executed_rows": written,
-        "files": files,
-        "updated_at": max(latest, str(run.updated_at or "")),
-        **(
-            {
-                "stage": _ELT_STAGE_LABELS.get(
-                    current["stage"], _ELT_STAGE_LABELS.get(current["status"], "执行中")
-                )
-            }
-            if run.status == "running"
-            else {"stage": "结果待核对"}
-            if legacy
-            else {}
-        ),
-    }
+    return file_progress(
+        files, run.status, legacy, bool(prefix), max(latest, str(run.updated_at or ""))
+    )
 
 
 def _attempt_number(value: Any) -> int:
@@ -381,14 +317,6 @@ def _attempt_number(value: Any) -> int:
         return max(1, int(value or 1))
     except (TypeError, ValueError):
         return 1
-
-
-def _step_token(status: Any) -> str:
-    if isinstance(status, str):
-        return status if status.isascii() else ""
-    # Legacy rows can have scalar status values. Preserve rejection of containers.
-    hash(status)
-    return ""
 
 
 def task_progress_snapshot(
@@ -402,12 +330,6 @@ def task_progress_snapshot(
 
     status = str(run.status or "queued")
     steps = list(run.steps or [])
-    total = len(steps)
-    completed, settled, current_index, percent = progress_summary(
-        [_step_token(step.status) for step in steps], False, status == "completed"
-    )
-    current = steps[current_index - 1] if current_index else None
-
     control_request = run.metadata.get("control_request")
     control_action = (
         str(control_request.get("action") or "")
@@ -416,24 +338,19 @@ def task_progress_snapshot(
         else ""
     )
     wait_reason = _wait_reason(run)
-    stage = _STATUS_LABELS.get(_WAIT_STATES.get(wait_reason, status), "状态待同步")
-    if control_action == "pause":
-        stage = "正在请求暂停"
-    elif control_action == "cancel":
-        stage = "正在请求取消"
-
+    blocked = ""
     gateway_detail = ""
     if status == "blocked" and control_action not in {"pause", "cancel"}:
         result = run.final_output.get("xiaox_result")
         if isinstance(result, dict):
             reconciling = execution_result_outcome_unknown(result, include_execution=True)
             if reconciling:
-                stage = "结果待核对"
+                blocked = "unknown"
             elif (
                 result.get("failure_stage") == "runtime_setup"
                 and result.get("run_id", run.run_id) == run.run_id
             ):
-                stage = "运行准备受阻，请核对模型与服务配置"
+                blocked = "runtime_setup"
 
             if (
                 not steps
@@ -457,33 +374,13 @@ def task_progress_snapshot(
                     result, reconciling=reconciling, not_started=not_started, fallback=""
                 )
 
-    step_label = ""
-    if current is not None:
-        step_label = str(current.description or f"{current.tool_id}.{current.action}").strip()
-
     task_context = run.metadata.get("task_context")
     attempt = _attempt_number(task_context.get("attempt")) if isinstance(task_context, dict) else 1
-    snapshot = {
-        "percent": percent,
-        "completed_units": completed,
-        "settled_units": settled,
-        "total_units": total,
-        "current_unit": current_index,
-        "stage": stage,
-        "detail": step_label or gateway_detail,
-        "status": status,
-        "attempt": attempt,
-        "indeterminate": total == 0 and status != "completed",
-        "basis": "steps" if total else "status",
-        "updated_at": run.updated_at,
-    }
-    if wait_reason:
-        snapshot["wait_reason"] = wait_reason
-    if viewer is not None:
-        snapshot.update(_elt_file_progress(run, viewer))
-        if control_action in {"pause", "cancel"} or wait_reason:
-            snapshot["stage"] = stage
-    return snapshot
+    return task_progress(
+        status, steps, attempt, run.updated_at,
+        (_WAIT_STATES.get(wait_reason, status), wait_reason, control_action, blocked, gateway_detail),
+        _elt_file_progress(run, viewer) if viewer is not None else {},
+    )
 
 
 def progress_snapshot_of_task_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
@@ -499,20 +396,10 @@ def fallback_task_progress_snapshot(
     """Return a complete status-only snapshot for legacy task rows."""
 
     normalized_status = str(status or "queued")
-    return {
-        "percent": 100 if normalized_status == "completed" else 0,
-        "completed_units": 0,
-        "settled_units": 0,
-        "total_units": 0,
-        "current_unit": 0,
-        "stage": _STATUS_LABELS.get(normalized_status, "状态待同步"),
-        "detail": "",
-        "status": normalized_status,
-        "attempt": _attempt_number(attempt),
-        "indeterminate": normalized_status != "completed",
-        "basis": "status",
-        "updated_at": str(updated_at or ""),
-    }
+    return task_progress(
+        normalized_status, [], _attempt_number(attempt), str(updated_at or ""),
+        (normalized_status, "", "", "", ""), {},
+    )
 
 
 __all__ = [

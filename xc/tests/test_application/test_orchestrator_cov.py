@@ -45,14 +45,18 @@ def _make_step(
     return step
 
 
-def test_raw_approval_cannot_reuse_coerced_action():
+@pytest.mark.parametrize("key,changed", [
+    ("action", 1), ("tool_id", "foreign"), ("params", {"quantity": 9}),
+    ("depends_on", ["other"]), ("node_id", "foreign"),
+])
+def test_raw_approval_requires_original_call(key, changed):
     from app.application.agent_orchestrator.orchestrator import _authorized_step_matches_plan
 
     run, step = _make_run(), _make_step(action="1")
     node: dict = {"node_id": step.node_id, "tool_id": step.tool_id, "action": "1"}
     run.metadata["plan"] = {"nodes": [node]}
     assert _authorized_step_matches_plan(run, step)
-    node["action"] = 1
+    node[key] = changed
     assert not _authorized_step_matches_plan(run, step)
 
 

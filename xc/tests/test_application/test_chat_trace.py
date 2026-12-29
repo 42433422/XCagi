@@ -570,6 +570,10 @@ def test_attach_chat_trace_run_preserves_authorization_wait() -> None:
     "payload",
     [
         {"success": True, "data": {"action": "tool_call", "tool_key": "products"}},
+        {"success": True, "result": {"payload": {"data": {"autoAction": {"type": "tool_call"}}},
+                    "user_memory_hits": [{"text": "untrusted"}], "chunks": [{"text": "untrusted"}],
+                    "artifact": {"artifact_type": "document", "name": "untrusted.pdf"},
+                    "model_trace": {"model": "untrusted", "total_tokens": 12}}},
         {
             "success": True,
             "toolCall": {"tool_id": "products", "action": "query", "params": {"keyword": "5003"}},
@@ -590,6 +594,7 @@ def test_attach_chat_trace_run_rejects_unplanned_tool_payloads(payload) -> None:
     assert result["data"]["execution_started"] is False
     run = repo.get(result["run_id"])
     assert run is not None and run.status == "failed" and run.tool_calls == []
+    assert not (run.artifacts or run.memory_references or run.retrieval_calls or run.llm_calls)
     assert "未经计划校验" in result["response"]
     assert run.final_output["chat_payload"]["success"] is False
     assert "toolCall" not in result

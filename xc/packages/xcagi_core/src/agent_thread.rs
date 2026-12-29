@@ -379,13 +379,10 @@ mod python {
         learning_root(task, meta, intent)
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(task_descriptor, m)?)?;
-        m.add_function(wrap_pyfunction!(source_task_root, m)?)?;
-        m.add_function(wrap_pyfunction!(thread_owner_patch, m)?)?;
-        m.add_function(wrap_pyfunction!(thread_identity, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_thread_context, m)?)
-    }
+    native_functions!(pub(crate) register;
+        task_descriptor, source_task_root, thread_owner_patch, thread_identity,
+        employee_thread_context,
+    );
 }
 
 #[test]

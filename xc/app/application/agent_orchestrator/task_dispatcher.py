@@ -9,8 +9,11 @@ import os
 import threading
 import time
 import uuid
+from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable
+from functools import lru_cache
+from typing import TYPE_CHECKING, Callable, cast
 
 import xcagi_core as core
 from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
@@ -39,6 +42,9 @@ from app.application.agent_orchestrator.worker_repository import (
     assert_shared_task_storage,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, INFRA_TRANSIENT, RECOVERABLE_ERRORS
+
+if TYPE_CHECKING:
+    from .run_sql_repository import SQLAlchemyAgentRunRepository
 
 logger = logging.getLogger(__name__)
 _DRIVER_ERRORS = (SQLAlchemyTimeoutError, SQLAlchemyInterfaceError)
@@ -108,48 +114,17 @@ def _configured_worker_count() -> int:
         return 4
 
 
-_FEEDBACK_COMPONENTS = {
-    "observations": ("agent_orchestrator.observation_contract", "reconcile_pending_observations"),
-    "learning": ("neuro_learning", "maybe_trigger_online_learner"),
-    "files": ("local_file_access.indexer", "schedule_local_file_observations"),
-    "external": ("dataset_rag.auto_sync_scheduler", "ensure_source_observer"),
-}
 _HANDOFF_RETRY_SECONDS = 30.0
-# Preserve registration order. Only observers with a cursor retain scan position.
-_RECOVERY_SCANS = (
-    ("cancel_propagation", "app.application.agent_orchestrator.run_lifecycle",
-     "reconcile_cancelled_subtasks", True),
-    ("goal_verification", "app.application.agent_runtime.goal_verification_task",
-     "enqueue_pending_goal_verifications", True),
-    ("verification", "app.application.agent_orchestrator.verification_recovery",
-     "reconcile_pending_verifications", False),
-    ("recovery_learning", "app.application.agent_orchestrator.recovery_learning",
-     "reconcile_recovery_learning", True),
-    ("billing_refund", "app.application.agent_orchestrator.run_usage",
-     "reconcile_pending_tool_refunds", True),
-    ("terminal_memory", "app.application.agent_orchestrator.run_knowledge",
-     "reconcile_unavailable_terminal_memory", True),
-    ("selection_learning", "app.application.agent_orchestrator.plan_selection_feedback",
-     "reconcile_selection_learning", True),
-    ("outcome", "app.application.enterprise_cognition.outcomes", "reconcile_pending_outcomes", False),
-    ("continuation", "app.infrastructure.xiaox.receipt_projection", "resume_ready_xiaox_runs", True),
-    ("delivery", "app.application.ai_chat.queued_chat_delivery", "reconcile_pending_chat_replies", True),
-    ("inventory_review", "app.application.employee_runtime.inventory_review",
-     "replay_inventory_reviews", True),
-    ("feedback", None, "_recover_feedback", False),
-    ("telemetry", "app.infrastructure.llm.trace_store", "maintain_trace_delivery", False),
-)
-_SQL_RECOVERY_SCANS = (
-    ("file_review", "app.application.employee_runtime.file_review", "replay_file_reviews", True),
-    ("cron_failure_notice", "app.application.employee_runtime.scheduler_failure_notice",
-     "reconcile_cron_failure_notices", True),
-    ("purchase_notification", "app.application.agent_orchestrator.purchase_recovery",
-     "reconcile_purchase_notifications", True),
-    ("input_deadline", "app.application.agent_orchestrator.clarification_deadlines",
-     "reconcile_input_deadlines", True),
-    ("owner_reply", "app.application.agent_orchestrator.kellai_reply_observer",
-     "reconcile_owner_replies", True),
-)
+_recovery_plan = lru_cache(maxsize=4)(core.recovery_plan)
+_FEEDBACK_COMPONENTS = _recovery_plan(False, False)[1]
+
+
+def _feedback_consumer(module: str, function: str) -> Callable:
+    source = importlib.import_module(module)
+    try:
+        return cast(Callable, getattr(source, function))
+    except AttributeError as exc:
+        raise ImportError(function) from exc
 
 
 class AgentTaskDispatcher:
@@ -169,14 +144,10 @@ class AgentTaskDispatcher:
         self._run_repo = run_repository or get_agent_run_repository()
         assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._max_workers = max(1, int(max_workers or _configured_worker_count()))
-        (
-            self._poll_seconds,
-            self._lease_seconds,
-            self._heartbeat_seconds,
-            self._recovery_timeout_seconds,
-        ) = core.dispatch_intervals(
+        intervals = core.dispatch_intervals(
             float(poll_seconds), float(lease_seconds), float(heartbeat_seconds), float(recovery_timeout_seconds)
         )
+        self._poll_seconds, self._lease_seconds, self._heartbeat_seconds, self._recovery_timeout_seconds = intervals
         self._orchestrator_factory = orchestrator_factory or (
             lambda repository: AgentOrchestrator(repository=repository)
         )
@@ -186,8 +157,7 @@ class AgentTaskDispatcher:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._coordinator: threading.Thread | None = None
-        self._restart_requested = False
-        self._outcome_workers: dict[str, _RecoveryObserver] = {}
+        self._outcome_workers: dict[str, _RecoveryObserver] = defaultdict(_RecoveryObserver)
         self._deferred_handoffs = core.DeferredHandoffs()
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
         self._diagnostic_worker: threading.Thread | None = None
@@ -199,12 +169,11 @@ class AgentTaskDispatcher:
         self._feedback_completed_at = 0.0
 
     @property
-    def _durable(self) -> bool:
-        from app.application.agent_orchestrator.run_sql_repository import (
-            SQLAlchemyAgentRunRepository,
-        )
+    def _durable_repository(self) -> SQLAlchemyAgentRunRepository | None:
+        from app.application.agent_orchestrator import run_sql_repository
 
-        return isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
+        repo = self._run_repo
+        return repo if isinstance(repo, run_sql_repository.SQLAlchemyAgentRunRepository) else None
 
     @property
     def _retired(self):
@@ -220,12 +189,11 @@ class AgentTaskDispatcher:
 
     def start(self) -> None:
         with self._active_lock:
-            if _live(self._coordinator):
-                if self._stop.is_set():
-                    self._restart_requested = True
-                    self._wake.set()
+            action = self._active.request_start(_live(self._coordinator), self._stop.is_set())
+            if action == "wake":
+                self._wake.set()
+            if action != "start":
                 return
-            self._restart_requested = False
             # Older observers retain their stopped event after a timed-out stop.
             self._stop = threading.Event()
             coordinator = self._thread("coordinator", self._run_loop)
@@ -235,7 +203,7 @@ class AgentTaskDispatcher:
     def stop(self, *, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._active_lock:
-            self._restart_requested = False
+            self._active.request_stop()
             self._stop.set()
             self._wake.set()
             coordinator = self._coordinator
@@ -267,6 +235,9 @@ class AgentTaskDispatcher:
                 }
                 for item in self._active.workers()
             ]
+            stopped = self._stop.is_set()
+            live = _live(self._coordinator)
+            readbacks = len(self._recovery_reads)
             now = time.monotonic()
             recovery = {
                 name: item.snapshot(now, _live(item.thread), self._recovery_timeout_seconds)
@@ -277,10 +248,10 @@ class AgentTaskDispatcher:
             "max_workers": self._max_workers,
             "active_count": len(active),
             "active": active,
-            "running": _live(self._coordinator) and not self._stop.is_set(),
-            "draining": self._stop.is_set() and bool(active),
+            "running": live and not stopped,
+            "draining": stopped and bool(active),
             "recovery_observers": recovery,
-            "recovery_readbacks": len(self._recovery_reads),
+            "recovery_readbacks": readbacks,
             "feedback": {
                 **self._feedback_status,
                 "started_at": self._feedback_started_at,
@@ -293,36 +264,29 @@ class AgentTaskDispatcher:
         while True:
             # Drain and restart the same coordinator so there is never a second claim loop.
             with self._active_lock:
-                if self._stop.is_set() and not self._active_count():
-                    if not self._restart_requested:
-                        self._coordinator = None
-                        return
-                    self._restart_requested = False
-                    # Old observers must retain their cancelled event.
-                    self._stop = threading.Event()
+                restart = self._active.after_drain(self._stop.is_set())
+                if restart is False:
+                    self._coordinator = None
+                    return
+                if restart:
+                    self._stop = threading.Event()  # Old observers keep their cancelled event.
+            failed = False
             try:
                 if self._stop.is_set():
-                    # Keep admitted workers alive until their execution completes.
                     self._prune_and_heartbeat()
                 else:
                     self._dispatch_available()
             except _DISPATCH_CYCLE_ERRORS:
                 logger.exception("agent task dispatcher cycle failed; retrying")
-                delay = self._renewal_budget(failed=True)
-            else:
-                delay = self._renewal_budget()
-            if self._stop.is_set() and not self._active_count():
-                continue
-            self._wake.wait(timeout=delay)
-            self._wake.clear()
-
-    def _renewal_budget(self, *, failed: bool = False) -> float:
-        with self._active_lock:
-            due = self._active.earliest()
-        remaining = None if due is None else due - time.monotonic()
-        return core.renewal_delay(self._poll_seconds, failed, remaining)
+                failed = True
+            with self._active_lock:
+                delay = self._active.wait_delay(self._stop.is_set(), self._poll_seconds, failed, time.monotonic())
+            if delay is not None:
+                self._wake.wait(timeout=delay)
+                self._wake.clear()
 
     def _dispatch_available(self) -> None:
+        generation = self._stop
         assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._prune_and_heartbeat()
         self._recover_outcomes()
@@ -331,7 +295,7 @@ class AgentTaskDispatcher:
         while True:
             with self._active_lock:
                 action = self._active.admission(
-                    self._stop.is_set(), self._max_workers, admitted, time.monotonic()
+                    generation.is_set(), self._max_workers, admitted, time.monotonic()
                 )
             if action not in {"claim", "renew"}:
                 if action == "wake":
@@ -340,6 +304,9 @@ class AgentTaskDispatcher:
             if action == "renew":
                 self._prune_and_heartbeat()
             assert_shared_task_storage(self._run_repo, self._execution_repo)
+            # Codex admit_start rechecks cancellation after slow admission work.
+            if generation.is_set():
+                return
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
             execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
             if execution is None:
@@ -349,7 +316,7 @@ class AgentTaskDispatcher:
                 name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
             )
             with self._active_lock:
-                if self._stop.is_set():
+                if generation.is_set():
                     break
                 claim = (execution.run_id, owner_id, execution.execution_count)
                 item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
@@ -419,22 +386,18 @@ class AgentTaskDispatcher:
         """One worker per scan. A blocked thread retains its original SQL token."""
         if self._stop.is_set():
             return
-        scans = _RECOVERY_SCANS + (_SQL_RECOVERY_SCANS if self._durable else ())
+        durable = self._durable_repository is not None
         with self._active_lock:
-            if self._deferred_handoffs:
-                scans += (("handoff", None, "_retry_deferred_handoffs", False),)
-            for kind, module, function, has_cursor in scans:
-                observer = self._outcome_workers.get(kind)
-                if observer is None:
-                    observer = self._outcome_workers[kind] = _RecoveryObserver()
+            scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
+            for kind, module, function, mode in scans:
+                observer = self._outcome_workers[kind]
                 if not observer.begin(
                     time.monotonic(), self._stop.is_set(), _live(observer.thread),
-                    _HANDOFF_RETRY_SECONDS if kind == "handoff" else None,
+                    _HANDOFF_RETRY_SECONDS if mode == "handoff" else None,
                 ):
                     continue
-                cursor = observer.cursor if has_cursor else None
                 observer.thread = self._thread(
-                    f"recover-{kind}", self._recover_outcome, kind, module, function, cursor, observer, self._stop
+                    f"recover-{kind}", self._recover_outcome, kind, module, function, mode, observer, self._stop
                 )
                 try:
                     observer.thread.start()
@@ -488,7 +451,7 @@ class AgentTaskDispatcher:
         kind: str,
         module: str | None,
         function: str,
-        cursor: dict[str, str] | None,
+        mode: str,
         observer: _RecoveryObserver,
         stopped: threading.Event,
     ) -> None:
@@ -499,22 +462,22 @@ class AgentTaskDispatcher:
             return stopped.is_set() or time.monotonic() >= deadline
 
         try:
-            if not cancelled():
-                callback = getattr(self if module is None else importlib.import_module(module), function)
-                if cancelled():
-                    return
-                kwargs: dict[str, object] = {} if cursor is None else {"cursor": cursor}
-                if kind in {"verification", "outcome"}:
-                    kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
-                        kind, run_id, operation, stopped
-                    )
-                if kind == "telemetry":
-                    callback()
-                elif kind == "feedback":
-                    callback(stopped=cancelled)
-                else:
-                    callback(repository=self._run_repo, stopped=cancelled, **kwargs)
-                completed = not stopped.is_set()
+            if cancelled():
+                return
+            callback = getattr(self if module is None else importlib.import_module(module), function)
+            if cancelled():
+                return
+            kwargs: dict[str, object] = {} if mode == "standalone" else {"stopped": cancelled}
+            if mode not in {"standalone", "stopped"}:
+                kwargs["repository"] = self._run_repo
+            if mode == "cursor":
+                kwargs["cursor"] = observer.cursor
+            if mode == "submit":
+                kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
+                    kind, run_id, operation, stopped
+                )
+            callback(**kwargs)
+            completed = not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
             # Observer failure must never retry work or change business state.
             error_type = type(exc).__name__
@@ -534,6 +497,13 @@ class AgentTaskDispatcher:
                 logger.warning("agent recovery observer metric unavailable")
             self._wake.set()
 
+    @staticmethod
+    def _readback(kind: str, operation: Callable[[], object]) -> None:
+        try:
+            operation()
+        except BOUNDARY_ERRORS as exc:
+            logger.warning("agent %s original readback remains pending (%s)", kind, type(exc).__name__)
+
     def _submit_recovery_read(
         self,
         kind: str,
@@ -547,9 +517,7 @@ class AgentTaskDispatcher:
         def read() -> None:
             try:
                 if not stopped.is_set():
-                    operation()
-            except BOUNDARY_ERRORS as exc:
-                logger.warning("agent %s original readback remains pending (%s)", kind, type(exc).__name__)
+                    self._readback(kind, operation)
             finally:
                 with self._active_lock:
                     self._recovery_reads.pop(key, None)
@@ -576,31 +544,14 @@ class AgentTaskDispatcher:
         if stopped():
             return
         self._feedback_started_at = time.time()
-        status: dict[str, object] = {}
-        # Load each consumer only in its own failure boundary. Check cancellation
-        # after imports too: an old dispatcher may have stopped while waiting.
-        for name, (module, function) in _FEEDBACK_COMPONENTS.items():
-            try:
-                source = importlib.import_module(f"app.application.{module}")
-                try:
-                    consume = getattr(source, function)
-                except AttributeError as exc:
-                    raise ImportError(function) from exc
-                if stopped():
-                    if name == "files":
-                        self._feedback_status = status
-                    return
-                result = (
-                    consume(repository=self._run_repo, stopped=stopped)
-                    if name == "observations" else consume()
-                )
-                status[name] = core.learning_snapshot(result) if name == "learning" else result
-            except RECOVERABLE_ERRORS as exc:
-                status[name] = {"status": "error", "error": type(exc).__name__}
-                logger.warning("agent %s feedback remains pending (%s)", name, type(exc).__name__)
-            if name in {"observations", "files"} and stopped():
-                self._feedback_status = status
-                return
+        proceed, status = core.feedback_cycle(
+            stopped, _feedback_consumer, self._run_repo, RECOVERABLE_ERRORS, logger.warning, core.learning_snapshot
+        )
+        if status is None:
+            return
+        if not proceed:
+            self._feedback_status = status
+            return
         try:
             from app.application.enterprise_cognition.projection import (
                 register_enterprise_subscriptions,
@@ -635,7 +586,7 @@ class AgentTaskDispatcher:
             if tracer is not None:
                 with tracer.start_as_current_span("agent.observation_feedback") as span:
                     span.set_attribute("xcagi.feedback.completed_at", self._feedback_completed_at)
-                    for name in _FEEDBACK_COMPONENTS:
+                    for name, *_ in _FEEDBACK_COMPONENTS:
                         component = status.get(name)
                         if not isinstance(component, dict):
                             continue
@@ -661,9 +612,7 @@ class AgentTaskDispatcher:
             started = time.monotonic()
             try:
                 renewed = self._execution_repo.heartbeat(
-                    run_id,
-                    item.owner_id,
-                    execution_count=item.execution.execution_count,
+                    run_id, item.owner_id, execution_count=item.execution.execution_count,
                     lease_seconds=self._lease_seconds,
                 )
             except _HEARTBEAT_ERRORS:
@@ -674,30 +623,25 @@ class AgentTaskDispatcher:
                 self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
 
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
-        from contextlib import nullcontext
-
         from app.application.agent_orchestrator import cross_module_chain as chain
         from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
         )
 
-        durable = self._durable
-        repository = ClaimedRunRepository(self._run_repo, execution, owner_id) if durable else self._run_repo
-        error_code = ""
-        state = "failed"
-        abandon = False
-        xiaox_run = False
-        effect_token = _open_effect.set(
-            (self._execution_repo, execution.run_id, owner_id, execution.execution_count)
-        )
+        sql = self._durable_repository
+        repository = ClaimedRunRepository(sql, execution, owner_id) if sql is not None else self._run_repo
+        outcome = ("failed", "")
+        abandon = xiaox_run = False
+        claim = (execution.run_id, owner_id, execution.execution_count)
+        effect_token = _open_effect.set((self._execution_repo, *claim))
         try:
             from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
             from app.node_role import company_platform_host
 
             preview = self._run_repo.get(execution.run_id)
             if preview is None or not same_execution_run(preview, execution):
-                state, error_code = "unknown", "needs_verification"
+                outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             if company_platform_host():
                 from app.infrastructure.auth import agent_mod_scope as mod_scope
@@ -710,23 +654,22 @@ class AgentTaskDispatcher:
                 else:
                     authorized = mod_scope.company_control_session(context["_actor_authorization"])
                 if not authorized:
-                    state, error_code = "blocked", "desktop_host_required"
+                    outcome = ("blocked", "desktop_host_required")
                     return
             if has_legacy_runtime_binding(preview):
                 # Preserve legacy signed output for explicit reconciliation.
-                xiaox_run = True
-                state, error_code = "unknown", "needs_verification"
+                outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             orchestrator = self._orchestrator_factory(repository)
             if preview.metadata.get("runtime_type") == "xiaox":
                 from app.infrastructure.xiaox.queued_runtime import execute_queued_runtime
 
                 xiaox_run = True
-                if not durable:
+                if sql is None:
                     raise RuntimeError("queued Xiaox execution requires durable SQL storage")
                 with worker_claim_scope(self._run_repo, execution, owner_id):
                     result = execute_queued_runtime(self._run_repo, execution, owner_id)
-                state, error_code = xiaox_queue_outcome(result)
+                outcome = xiaox_queue_outcome(result)
                 return
             if chain.cross_module_ready(preview):
                 receipt = chain.execute_claimed_cross_module(
@@ -734,15 +677,13 @@ class AgentTaskDispatcher:
                     request_id=str(preview.metadata.get("approval_request_id") or ""),
                     finish=False,
                 )
-                state, error_code = cross_module_queue_outcome(preview, receipt)
+                outcome = cross_module_queue_outcome(preview, receipt)
                 return
-            scope = worker_claim_scope(self._run_repo, execution, owner_id) if durable else nullcontext()
+            scope = worker_claim_scope(self._run_repo, execution, owner_id) if sql is not None else nullcontext()
             with scope:
                 run = orchestrator.execute_dispatched_run(execution.run_id, recovered=execution.recovery_count > 0)
-            if run is None:
-                error_code = "worker_run_unavailable"
-            else:
-                state, error_code = dispatched_run_state(run)
+            report = dispatched_run_state(run) if run is not None else None
+            outcome = core.worker_outcome(report, failed=False, unverified=False)
         except EltCheckpointWorkerExited:
             abandon = True
             try:
@@ -756,38 +697,34 @@ class AgentTaskDispatcher:
             abandon = True
             logger.warning("transaction fault abandoned lease for %s", execution.run_id)
         except WorkerLeaseLost:
-            error_code = "worker_lease_lost"
+            outcome = ("failed", "worker_lease_lost")
             logger.info("worker stopped after lease loss for run %s", execution.run_id)
         except BOUNDARY_ERRORS:  # Includes timeout; settle the original run before the queue.
             logger.exception("agent task worker failed for run %s", execution.run_id)
-            error_code = "needs_verification" if xiaox_run else "worker_execution_failed"
+            outcome = core.worker_outcome(None, failed=True, unverified=xiaox_run)
             if xiaox_run:
-                state = "unknown"
-            else:
-                try:
-                    lifecycle = self._execution_repo.lifecycle(execution.run_id)
-                    failed_run = self._orchestrator_factory(repository).fail_dispatched_run(
-                        execution.run_id, open_effects=bool(lifecycle.get("effects"))
-                    )
-                    if failed_run is not None:
-                        state, code = dispatched_run_state(failed_run)
-                        error_code = code or (error_code if state == "failed" else "")
-                except WorkerLeaseLost:
-                    abandon = True
-                except BOUNDARY_ERRORS:
-                    # Keep the lease recoverable when the durable projection failed.
-                    abandon = True
-                    logger.exception("agent task failure receipt could not be persisted")
+                return
+            try:
+                lifecycle = self._execution_repo.lifecycle(execution.run_id)
+                failed_run = self._orchestrator_factory(repository).fail_dispatched_run(
+                    execution.run_id, open_effects=bool(lifecycle.get("effects"))
+                )
+                if failed_run is not None:
+                    outcome = core.worker_outcome(dispatched_run_state(failed_run), failed=True, unverified=False)
+            except WorkerLeaseLost:
+                abandon = True
+            except BOUNDARY_ERRORS:
+                # Keep the lease recoverable when the durable projection failed.
+                abandon = True
+                logger.exception("agent task failure receipt could not be persisted")
         finally:
             _open_effect.reset(effect_token)
             try:
-                if not abandon:
-                    finished = self._finish_claim(execution, owner_id, state, error_code)
-                    if finished is not None:
-                        self._observe_settled(finished)
+                if not abandon and (finished := self._finish_claim(execution, owner_id, *outcome)) is not None:
+                    self._observe_settled(finished)
             finally:
                 with self._active_lock:
-                    self._active.release((execution.run_id, owner_id, execution.execution_count))
+                    self._active.release(claim)
                 self._wake.set()
 
     def _finish_claim(
@@ -811,12 +748,10 @@ class AgentTaskDispatcher:
     def _observe_settled(self, finished: AgentTaskExecution) -> None:
         """Observe committed receipts in readback slots. Periodic scans cover saturation."""
         def learn() -> None:
-            from app.application.agent_orchestrator.recovery_learning import (
-                observe_recovery_learning,
-            )
+            from app.application.agent_orchestrator import recovery_learning
 
             committed = self._run_repo.get(finished.run_id)
-            if same_execution_run(committed, finished):
+            if committed is not None and same_execution_run(committed, finished):
                 if self._coordinator is not None and (
                     committed.metadata.get("runtime_context") or {}
                 ).get("parent_run_id"):
@@ -826,26 +761,20 @@ class AgentTaskDispatcher:
                         repository=self._run_repo, stopped=self._stop.is_set, settled_child=committed
                     ):
                         self._wake.set()
-                observe_recovery_learning(self._run_repo, committed)
+                recovery_learning.observe_recovery_learning(self._run_repo, committed)
 
         def outcome() -> None:
             from app.application.enterprise_cognition.outcomes import recover_terminal_outcome
 
             recover_terminal_outcome(finished.run_id, repository=self._run_repo)
 
-        def observe(kind: str, operation: Callable[[], None]) -> None:
-            if self._coordinator is not None:
+        for kind, operation in (("recovery_learning", learn), ("outcome", outcome)):
+            if operation is outcome and finished.state != "succeeded":
+                break
+            if self._coordinator is None:  # The caller releases its repository on return.
+                self._readback(kind, operation)
+            else:
                 self._submit_recovery_read(kind, finished.run_id, operation, self._stop)
-                return
-            # A single-claim caller releases its repository on return.
-            try:
-                operation()
-            except BOUNDARY_ERRORS as exc:
-                logger.warning("agent %s readback remains pending (%s)", kind, type(exc).__name__)
-
-        observe("recovery_learning", learn)
-        if finished.state == "succeeded":
-            observe("outcome", outcome)
 
 
 _dispatcher: AgentTaskDispatcher | None = None

@@ -18,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+import xcagi_core
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -99,20 +100,8 @@ def _import_approved_products(
         }
         record["delivery"] = receipt
         book.put(chain._DELIVERY_MODULE, tenant, run_id, record)
-    if (
-        not isinstance(receipt, dict)
-        or receipt.get("binding") != binding
-        or receipt.get("fingerprint") != fingerprint
-        or not isinstance(receipt.get("written"), list)
-        or len(receipt["written"]) != len(products)
-    ):
-        raise ValueError("导入回执与审批内容不一致")
-    seen: set[int] = set()
-    for item in receipt["written"]:
-        product_id = int(item["match_ref"])
-        if product_id in seen:
-            raise ValueError("导入回执含重复产品")
-        seen.add(product_id)
+    ids = xcagi_core.import_delivery_ids(receipt, binding, fingerprint, len(products))
+    for product_id, item in zip(ids, receipt["written"], strict=True):
         stored = (
             db.query(Product)
             .filter(Product.id == product_id, Product.tenant_id == int(tenant))
@@ -129,21 +118,17 @@ def _import_approved_products(
         execution_status="committed",
         body={
             "success": True,
-            "idempotency_key": str(checkpoint["idempotency_key"]),
-            "request_digest": fingerprint,
-            "execution_status": "committed",
-            "business_result_ref": _business_result_ref(checkpoint),
             "data": {
                 "run_id": run_id,
                 "task_id": str(checkpoint["task_id"]),
                 "status": "committed",
-                "stored_count": len(seen),
+                "stored_count": len(ids),
                 "replayed": replayed,
             },
         },
         overwrite=False,
     )
-    return {"count": len(seen), "replayed": replayed}, len(seen)
+    return {"count": len(ids), "replayed": replayed}, len(ids)
 
 
 def _business_result_ref(checkpoint: dict[str, Any]) -> dict[str, str]:
@@ -177,18 +162,17 @@ def _persist_http_result(
     current = book.get(chain._RESPONSE_MODULE, tenant, key)
     if current.get("body") and (not overwrite or current.get("execution_status") != "committed"):
         return
+    binding = {
+        "idempotency_key": key,
+        "request_digest": str(checkpoint.get("approval_fingerprint") or ""),
+        "execution_status": execution_status,
+        "business_result_ref": _business_result_ref(checkpoint),
+    }
     book.put(
         chain._RESPONSE_MODULE,
         tenant,
         key,
-        {
-            "idempotency_key": key,
-            "request_digest": str(checkpoint.get("approval_fingerprint") or ""),
-            "execution_status": execution_status,
-            "http_status": int(http_status),
-            "body": body,
-            "business_result_ref": _business_result_ref(checkpoint),
-        },
+        {**binding, "http_status": int(http_status), "body": {**body, **binding}},
     )
 
 
@@ -199,39 +183,21 @@ def settled_import_status(run: AgentRun, session: Session | None = None) -> str 
     from app.application.workflow.approval_persistence_writes import original_import_approval
     from app.db.session import get_db
 
-    if run.status != "completed" or run.metadata.get("cross_module_dispatch") != "approved":
+    candidate = xcagi_core.import_checkpoint(run)
+    if candidate is None:
         return None
-    context = run.metadata.get("runtime_context")
-    if not isinstance(context, dict) or context.get("cross_module_http") is not True:
-        return None
-    checkpoint = context.get("cross_module_checkpoint")
-    request_no = run.metadata.get("approval_request_id")
-    if not isinstance(checkpoint, dict) or not request_no or len(run.steps) != 1:
-        return None
-    step = run.steps[0]
-    if (step.tool_id, step.action, step.params) != (
-        "elt_import",
-        "execute",
-        checkpoint.get("elt_params"),
-    ):
-        return None
+    checkpoint, request_no = candidate
     try:
+        tenant = tenant_id_of_run(run)
         with (
-            tenant_scope(tenant_id_of_run(run)),
+            tenant_scope(int(tenant)),
             nullcontext(session) if session is not None else get_db() as db,
         ):
             row = original_import_approval(db, run)
-            if (
-                row is None
-                or row.status != "approved"
-                or str(row.tenant_id) != tenant_id_of_run(run)
-            ):
+            if row is None or row.status != "approved" or str(row.tenant_id) != tenant:
                 return None
             snapshot = _validated_snapshot(row)
-            if (
-                not snapshot
-                or snapshot["runtime_context"].get("cross_module_checkpoint") != checkpoint
-            ):
+            if not snapshot:
                 return None
             products = chain._approved_products(snapshot, run, checkpoint, request_no)
             approval = json.loads(row.business_data)
@@ -251,50 +217,9 @@ def settled_import_status(run: AgentRun, session: Session | None = None) -> str 
             )
     except (KeyError, TypeError, ValueError, SQLAlchemyError):
         return None
-    body = stored.get("body")
-    if not isinstance(body, dict):
-        return None
-    workflow, data = body.get("workflow"), body.get("data")
-    result = (run.final_output or {}).get("business_result")
-    if not isinstance(workflow, dict) or not isinstance(data, dict) or not isinstance(result, dict):
-        return None
-    phase = stored.get("execution_status")
-    sha = checkpoint.get("result_sha256")
-    binding = {
-        "idempotency_key": checkpoint["idempotency_key"],
-        "request_digest": checkpoint["approval_fingerprint"],
-        "business_result_ref": _business_result_ref(checkpoint),
-    }
-    if (
-        phase not in ("completed", "partial")
-        or body.get("execution_status") != phase
-        or stored.get("http_status") != 200
-        or data.get("status") != run.status
-        or workflow.get("verification_status") != phase
-        or result.get("status") != phase
-        or result.get("success") is not (phase == "completed")
-        or result.get("loaded_from_storage") is not True
-        or not sha
-        or workflow.get("result_sha256") != sha
-        or result.get("sha256") != sha
-        or workflow.get("stored_count") != len(products)
-        or data.get("stored_count") != len(products)
-        or any(
-            row.get(field) is not True
-            for row in (workflow, result)
-            for field in ("employee_success", "source_unchanged")
-        )
-        or any(stored.get(k) != value or body.get(k) != value for k, value in binding.items())
-        or body.get("success") is not True
-        or workflow.get("success") is not True
-        or workflow.get("workflow_executed") is not True
-        or workflow.get("loaded_from_storage") is not True
-        or workflow.get("approval_request_id") != request_no
-        or (data.get("run_id"), data.get("task_id"), data.get("final_output"))
-        != (run.run_id, checkpoint.get("task_id"), run.final_output)
-    ):
-        return None
-    return phase
+    return xcagi_core.settled_import_status(
+        run, checkpoint, stored, _business_result_ref(checkpoint), len(products)
+    )
 
 
 def load_cross_module_http_result(
@@ -416,19 +341,16 @@ def _execute_claimed_cross_module(
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.db.session import get_db
 
+    def finish_claim(receipt: dict[str, Any]) -> None:
+        if finish:
+            state, code = cross_module_queue_outcome(run, receipt)
+            queue.finish(run.run_id, owner, state, execution_count=execution_count, error_code=code)
+
     context = run.metadata.get("runtime_context") or {}
     checkpoint = context.get("cross_module_checkpoint")
     if not isinstance(checkpoint, dict) or run.status == "rejected":
         receipt = chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
-        if finish:
-            state, error_code = cross_module_queue_outcome(run, receipt)
-            queue.finish(
-                run.run_id,
-                owner,
-                state,
-                execution_count=execution_count,
-                error_code=error_code,
-            )
+        finish_claim(receipt)
         return receipt
     previous = copy.deepcopy(run)
     if run.status == "queued":
@@ -493,19 +415,14 @@ def _execute_claimed_cross_module(
             item.artifact_id == artifact["artifact_id"] for item in run.artifacts
         ):
             run.artifacts.append(artifact_from_dict(artifact))
-        accepted = bool(
-            verification["accepted"]
-            and employee_ok
-            and source_unchanged
-            and download_sha == checkpoint["result_sha256"]
+        accepted, business_status, run.status, success = xcagi_core.import_outcome(
+            verification, employee_ok, source_unchanged, download_sha, checkpoint["result_sha256"]
         )
-        business_status = verification["status"] if accepted else "failed"
-        run.status = "completed" if accepted else "failed"
         run.final_output = {
             "business_result": {
                 "protocol": BUSINESS_HARNESS_PROTOCOL,
                 "status": business_status,
-                "success": accepted and verification["status"] == "completed",
+                "success": success,
                 "summary": f"导入 {stored_count} 条，异常 {anomaly_count} 条",
                 "file_name": "result.xlsx",
                 "sha256": download_sha,
@@ -535,10 +452,6 @@ def _execute_claimed_cross_module(
         )
         response_body = {
             "success": accepted,
-            "idempotency_key": str(checkpoint["idempotency_key"]),
-            "request_digest": str(checkpoint.get("approval_fingerprint") or ""),
-            "execution_status": business_status,
-            "business_result_ref": _business_result_ref(checkpoint),
             "data": {
                 "run_id": run.run_id,
                 "task_id": str(checkpoint["task_id"]),
@@ -559,15 +472,7 @@ def _execute_claimed_cross_module(
                 overwrite=True,
             )
             db.commit()
-        if finish:
-            state, error_code = cross_module_queue_outcome(run, receipt)
-            queue.finish(
-                run.run_id,
-                owner,
-                state,
-                execution_count=execution_count,
-                error_code=error_code,
-            )
+        finish_claim(receipt)
         for event, details in (
             (
                 "approval.decided",
@@ -784,9 +689,7 @@ def _resume_cross_module_http(
         return chain._workflow_receipt(request_id, success=False, loaded_from_storage=False)
     orchestrator = AgentOrchestrator()
     run = orchestrator.get_run(str(checkpoint.get("run_id") or ""))
-    if run is None:
-        return chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
-    if run.status == "rejected":
+    if run is None or run.status == "rejected":
         return chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
     chain._approved_products(workflow, run, checkpoint, request_id)
     source = Path(checkpoint["source_path"])
@@ -813,25 +716,23 @@ def _resume_cross_module_http(
         return _stored_receipt(run, request_id) or chain._workflow_receipt(
             request_id, success=False, loaded_from_storage=True
         )
-    if run.metadata.get("cross_module_dispatch") == "approved" and current.state in {
-        "queued",
-        "claimed",
-        "running",
-    }:
+    approved = run.metadata.get("cross_module_dispatch") == "approved"
+    if approved and current.state in {"queued", "claimed", "running"}:
         return drive_cross_module_execution(orchestrator, run, queue, request_id)
     if run.status not in {"waiting_user", "waiting_approval"} and not (
-        run.status == "queued" and run.metadata.get("cross_module_dispatch") == "approved"
+        approved and run.status == "queued"
     ):
         return chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
     previous = copy.deepcopy(run)
-    if run.metadata.get("cross_module_dispatch") != "approved":
+    if not approved:
         run.metadata["cross_module_dispatch"] = "approved"
         run.status = "queued"
         run.add_event("task.queued", "审批已通过，任务进入执行队列", {"priority": 1})
     try:
+        runs, durable_queue = chain._approval_repositories(orchestrator._repo, queue)
         published = publish_workspace_approval(
-            orchestrator._repo,
-            queue,
+            runs,
+            durable_queue,
             run,
             previous,
             requested_by=chain._QUEUE_OWNER,

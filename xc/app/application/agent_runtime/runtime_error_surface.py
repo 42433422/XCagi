@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_message, gateway_message
+from xcagi_core import AgentTurn, execution_message, gateway_message
 
 if TYPE_CHECKING:
     from app.application.agent_runtime.configuration import RuntimeSetupError
@@ -207,25 +207,7 @@ def apply_setup_failure(
 
 def apply_native_capability_rejection(result: dict[str, Any], *, pending_model: bool) -> bool:
     """Unify an explicit local 422 without overriding uncertain receipts."""
-    if (
-        result.get("execution_state") != "failed"
-        or result.get("reconciliation_required")
-        or pending_model
-        or result.get("error_code")
-        in ("model_call_budget_exhausted", "tool_call_budget_exhausted", "tool_loop_detected")
-    ):
-        return False
-    terminal = next(
-        (
-            event
-            for event in reversed(result.get("trajectory") or [])
-            if event.get("event") == "turn/completed"
-            and event.get("turn_id") == result.get("turn_id")
-            and event.get("native_error_code")
-            in ("model_capability_unverified", "qualification_host_changed")
-        ),
-        None,
-    )
+    terminal = None if pending_model else AgentTurn.failure_event(result, qualification=True)
     if terminal is None:
         return False
     message = (
@@ -248,12 +230,9 @@ def apply_native_capability_rejection(result: dict[str, Any], *, pending_model: 
         failure_reason=message,
         retryable=False,
         resume_required=False,
-        **(
-            {"required_capabilities": terminal["native_required_capabilities"]}
-            if terminal.get("native_required_capabilities")
-            else {}
-        ),
     )
+    if required := terminal.get("native_required_capabilities"):
+        result["required_capabilities"] = required
     return True
 
 

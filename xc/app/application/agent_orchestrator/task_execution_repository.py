@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates, queue_enqueue, queue_release
+from xcagi_core import dispatch_candidates, queue_enqueue
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
@@ -38,6 +38,7 @@ from app.application.agent_orchestrator.task_execution_models import (
     require_execution_identity,
     resumed_execution_state,
     same_execution_run,
+    stage_enqueue,
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
@@ -54,7 +55,6 @@ from app.domain.task_lifecycle.control import (
     MemoryBook,
     TaskLifecycleError,
     approval_actor_allowed,
-    claim_target,
     record_queue_event,
     remember,
 )
@@ -106,6 +106,7 @@ class InMemoryTaskExecutionRepository:
         priority: int = 100,
         idempotency_key: str = "",
         fingerprint: str = "",
+        _approver: str | None = None,
     ) -> AgentTaskExecution:
         now = utc_now_iso()
         with self._lock:
@@ -127,15 +128,11 @@ class InMemoryTaskExecutionRepository:
                 and not safe_continuation_error(run)
                 and not self._book.get("agent", row.tenant_id, row.run_id).get("effects")
             )
-            if row.state in LEASED_STATES or not execution_requeue_allowed(
-                row.state, retryable=retryable
-            ):
+            values = enqueue_fields(now, priority, requested_by, previous, retryable, _approver is not None)
+            if values is None:
                 return copy.deepcopy(row)
-            _apply(row, enqueue_fields(now, priority, requested_by))
-            if previous != row.state:
-                record_queue_event(
-                    self._book, row, now, previous, row.state, "task_enqueued", row.requested_by
-                )
+            _apply(row, values)
+            _apply(row, stage_enqueue(self._book, row, previous, now, _approver))
             return self._publish_locked(row)
 
     @contextmanager
@@ -220,12 +217,7 @@ class InMemoryTaskExecutionRepository:
         approver: str = "",
     ) -> AgentTaskExecution:
         """Queue then park before any other worker can observe the queued row."""
-        with self._lock:
-            self.enqueue(run, requested_by=requested_by, priority=priority)
-            parked = self.request_approval(run.run_id, approver or run.user_id)
-            if parked is None:
-                raise RuntimeError("审批队列行未能持久化")
-            return parked
+        return self.enqueue(run, requested_by=requested_by, priority=priority, _approver=str(approver or ""))
 
     def claim(
         self,
@@ -248,13 +240,12 @@ class InMemoryTaskExecutionRepository:
                 recovered = row.state in LEASED_STATES
                 previous = row.state
                 body = self._book.get("agent", row.tenant_id, row.run_id)
-                target, code = claim_target(
-                    recovered, bool(body.get("effects")), row.execution_count
+                values, code = claim_fields(
+                    row, row.execution_count, recovered, bool(body.get("effects")),
+                    current, owner_id, lease_seconds, lambda: current,
                 )
-                if target == "running":
-                    _apply(row, claim_fields(row, owner_id, current, lease_seconds, recovered))
-                else:
-                    _apply(row, queue_release(target, code, current))
+                _apply(row, values)
+                target = values["state"]
                 record_queue_event(self._book, row, current, previous, target, code, owner_id)
                 self._publish_locked(row)
                 if target == "running":
@@ -321,6 +312,7 @@ class InMemoryTaskExecutionRepository:
         state: str,
         *,
         error_code: str,
+        approver: str | None = None,
     ) -> AgentTaskExecution | None:
         requested = queue_transition(row.state, state)
         if requested is None:
@@ -336,6 +328,7 @@ class InMemoryTaskExecutionRepository:
             utc_now_iso(),
             jitter_ratio=self._jitter_ratio,
             rng=self._rng,
+            approver=approver,
             preserve_paused_deadline=True,
         )
         _apply(row, values)
@@ -361,14 +354,11 @@ class InMemoryTaskExecutionRepository:
     def request_approval(self, run_id: str, approver: str) -> AgentTaskExecution | None:
         with self._lock:
             row = self._rows.get(str(run_id or ""))
-            if row is None or not execution_transition_allowed(row.state, "waiting_approval"):
+            if row is None:
                 return None
-            if row.state in APPROVAL_STATES:
-                return copy.deepcopy(row)
-            body = self._book.get("agent", row.tenant_id, row.run_id)
-            body["approver"] = str(approver or "")
-            self._book.put("agent", row.tenant_id, row.run_id, body)
-            return self._transition_locked(row, "waiting_approval", error_code="approval_requested")
+            return self._transition_locked(
+                row, "waiting_approval", error_code="approval_requested", approver=str(approver or row.user_id or "")
+            )
 
     def resolve_approval(self, run_id: str, decision: str, actor: str) -> AgentTaskExecution | None:
         with self._lock:

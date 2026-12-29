@@ -41,16 +41,11 @@ def runtime_environment(plan: dict) -> dict[str, str]:
         "XDG_CONFIG_HOME": str(state / "config"),
         "XDG_DATA_HOME": str(state / "data"),
         "XDG_CACHE_HOME": str(state / "cache"),
-        "TMPDIR": str(state / "tmp"),
-        "TMP": str(state / "tmp"),
-        "TEMP": str(state / "tmp"),
+        **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(state / "tmp")),
         "XCMAX_XIAOX_PROVIDER_KEY": plan["provider_token"],
         "XCMAX_XIAOX_MCP_TOKEN": plan["mcp_token"],
-        # The model/MCP endpoints are private loopback. Some HTTP clients read a
-        # host-wide system proxy without honouring its loopback exceptions, which
-        # turns every local call into a proxy 502. Pin an explicit bypass.
-        "NO_PROXY": "127.0.0.1,localhost,::1",
-        "no_proxy": "127.0.0.1,localhost,::1",
+        # Keep private model and MCP calls off system proxies.
+        **dict.fromkeys(("NO_PROXY", "no_proxy"), "127.0.0.1,localhost,::1"),
     }
     # Windows needs these OS locations to load system libraries. No inherited
     # PATH, proxy, Python, Xiaox, cloud-account or provider credential is copied.
@@ -67,28 +62,6 @@ def launch_arguments(plan_path: Path) -> tuple[str, ...]:
     if getattr(sys, "frozen", False):
         return (sys.executable, "--xcagi-xiaox-launch", str(plan_path))
     return (sys.executable, "-I", str(Path(__file__).resolve()), str(plan_path))
-
-
-def stop_owned_posix_group(process: Any) -> bool:
-    """Stop the live Xiaox launcher and ordinary descendants in its private session.
-
-    Never signal the host group or a numeric group from an already reaped PID.
-    A child that starts a different session is outside this containment boundary.
-    """
-    if os.name == "nt" or process.returncode is not None:
-        return False
-    import signal
-
-    pid = process.pid
-    if type(pid) is not int or pid <= 1:
-        return False
-    try:
-        if os.getsid(pid) != pid or os.getpgid(pid) != pid:
-            return False
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return False
-    return True
 
 
 def _windows_kernel() -> Any:

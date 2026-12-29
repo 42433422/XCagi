@@ -11,6 +11,8 @@ from xcagi_core import (
     ResultEnvelopes,
     execution_outcome,
     proven_not_executed,
+    queue_pending,
+    result_assessment,
     result_error,
     surface_policy,
 )
@@ -103,7 +105,7 @@ def verification_supports_owned_screen_completion(report: Any, contract: Any, ou
     return _surface_completion(report, contract, output, owned=True)
 
 
-def _surface_completion(report, contract, output, *, owned):
+def _surface_completion(report: Any, contract: Any, output: Any, *, owned: bool) -> bool:
     """After host readback, bind the original digests to the native scope decision."""
     from app.domain.autonomy.browser_policy import BROWSER_ACTIONS, BROWSER_OBSERVATIONS
     from app.domain.browser_receipt import evidence_hash
@@ -130,10 +132,10 @@ def _surface_completion(report, contract, output, *, owned):
         ):
             return False
         if owned:
-            return evidence["assertion_sha256"] == evidence_hash(assertion)
+            return bool(evidence["assertion_sha256"] == evidence_hash(assertion))
         if (
             contract.get("contract_sha256") != evidence_hash({k: v for k, v in contract.items() if k != "contract_sha256"})
-            or execution_result_error(output) or execution_result_requires_reconciliation(output)
+            or any(result_assessment(output, StepOutputs))
         ):
             return False
         if acceptance["scope"] == "recorded_document_origin":
@@ -144,7 +146,7 @@ def _surface_completion(report, contract, output, *, owned):
                 and observed.get("assertion_sha256") == evidence_hash(assertion)
                 and observed.get("expected_sha256") == observed.get("observed_sha256") == evidence_hash(assertion["expected"])
             )
-        return evidence["assertion_sha256"] == evidence_hash(assertion)
+        return bool(evidence["assertion_sha256"] == evidence_hash(assertion))
     except (TypeError, ValueError):
         return False
 
@@ -259,6 +261,11 @@ def execution_result_proven_not_executed(data: dict[str, Any]) -> bool:
     return proven_not_executed(data, execution_result_envelopes(data, include_execution=True))
 
 
+def execution_queue_pending(data: dict[str, Any]) -> str | None:
+    """None means uncertain. An embedded execution can veto completion but never impose a wait."""
+    return queue_pending(data, StepOutputs, True)
+
+
 def execution_result_pending_state(data: dict[str, Any]) -> str:
     rows = execution_result_envelopes(data)
     return execution_outcome(rows, check_pending=True, stop_on_unknown=True)[1]
@@ -275,8 +282,7 @@ def normalize_execution_result(data: dict[str, Any]) -> dict[str, Any]:
     Retain its original identity/evidence while making the outer status usable
     by execution, billing and graph consumers. Business status is not run state.
     """
-    error = execution_result_error(data)
-    requires_reconciliation = execution_result_requires_reconciliation(data)
+    error, requires_reconciliation = result_assessment(data, StepOutputs)
     if not (error or requires_reconciliation):
         return data
     result = dict(data)

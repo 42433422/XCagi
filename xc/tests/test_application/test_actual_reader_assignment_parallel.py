@@ -360,6 +360,10 @@ def test_two_real_signed_reader_instances_overlap(
 
     for change in (
         {"verified": False},
+        {"contract_checked": 1},
+        {"result_manifest": {"complete": 1}},
+        {"result_manifest": {"complete": True, "sources": None}},
+        {"result_manifest": {"complete": True, "sources": [{"artifacts": False}]}},
         {"status": "failed", "success": False},
         {"reconciliation_required": True},
         {"pending_approval": True},

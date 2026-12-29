@@ -362,11 +362,7 @@ mod host {
             Ok((entries, deps))
         }
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(revision_graph, m)?)?;
-        m.add_function(wrap_pyfunction!(revision_groups, m)?)?;
-        Ok(())
-    }
+    native_functions!(pub(crate) register; revision_graph, revision_groups);
 }
 
 #[test]

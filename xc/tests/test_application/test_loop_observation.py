@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,15 @@ from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 from tests.test_application.test_enterprise_outcomes import runtime as runtime
 
 
+@contextmanager
+def _sql(url, *, create=True):
+    engine = create_engine(url)
+    try:
+        yield SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine), auto_create=create)
+    finally:
+        engine.dispose()
+
+
 def _run():
     run = AgentRun(user_id="owner", message="Inspect the original authorized result")
     run.add_event("run.created")
@@ -38,32 +48,30 @@ def _run():
 def _observe(run, method, payload=None, **kwargs):
     if payload is None and method == "turn/started":
         payload = {"turn": {"status": "inProgress"}}
-    return record_sdk_event(
-        run, run.metadata["xiaox_runtime"], event(method, payload, **kwargs), round_number=1
-    )
+    data = event(method, payload, **kwargs)
+    return record_sdk_event(run, run.metadata["xiaox_runtime"], data, round_number=1)
 
 
 def _complete(run):
-    _observe(run, "turn/started", {"turn": {"status": "inProgress"}})
+    _observe(run, "turn/started")
     for method, status in (("item/started", "inProgress"), ("item/completed", "completed")):
         _observe(run, method, {"item": {"id": "call", "type": "mcpToolCall", "status": status}})
     _observe(run, "turn/completed", {"turn": {"status": "completed"}})
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(
-        run,
-        {"exit_status": "completed", "thread_id": "thread-one", "turn_id": "turn-one"},
-        [],
-    )
+    _finish(run, exit_status="completed", turn_id="turn-one")
     return run
+
+
+def _finish(run, **fields):
+    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
+    record_runtime_exit(run, {"thread_id": "thread-one", **fields}, [])
+    return {item["code"] for item in inspect_observation(run)["findings"]}
 
 
 def test_sql_reopen_and_late_writer_keep_all_unsampled_events_ordered(tmp_path, monkeypatch):
     monkeypatch.setenv("XCAGI_GENAI_TRACE_ENABLED", "0")
     monkeypatch.setenv("XCAGI_GENAI_TRACE_SAMPLE_RATE", "0")
-    engine = create_engine(f"sqlite:///{tmp_path / 'observation.db'}")
-    factory = sessionmaker(bind=engine)
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    try:
+    url = f"sqlite:///{tmp_path / 'observation.db'}"
+    with _sql(url) as repository:
         initial = repository.save(_run())
         first, second = repository.get(initial.run_id), repository.get(initial.run_id)
         first.add_event("tool.started", data={"call_id": "approved-original"})
@@ -71,7 +79,7 @@ def test_sql_reopen_and_late_writer_keep_all_unsampled_events_ordered(tmp_path, 
         original = [row.to_dict() for row in committed.events]
         second.add_event("runtime.progress", data={"receipt_id": "independent"})
         repository.save(second)
-        reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    with _sql(url, create=False) as reopened:
         actual = reopened.get(initial.run_id)
         assert [row.to_dict() for row in actual.events[: len(original)]] == original
         assert actual.events[-1].event_type == "runtime.progress"
@@ -79,16 +87,14 @@ def test_sql_reopen_and_late_writer_keep_all_unsampled_events_ordered(tmp_path, 
         assert [row.data[ENVELOPE_KEY]["sequence"] for row in actual.events] == list(
             range(1, len(actual.events) + 1)
         )
-    finally:
-        engine.dispose()
 
 
 def test_native_replay_keeps_original_id_and_detects_conflicting_payload():
     original = _run()
-    data = _observe(original, "turn/started", {"turn": {"status": "inProgress"}})
+    data = _observe(original, "turn/started")
     replayed = agent_run_from_dict(json.loads(json.dumps(original.to_dict())))
     before = copy.deepcopy(replayed.to_dict())
-    assert _observe(replayed, "turn/started", {"turn": {"status": "inProgress"}}) is None
+    assert _observe(replayed, "turn/started") is None
     assert len(replayed.events) == len(original.events)
     assert replayed.events[-1].to_dict() == original.events[-1].to_dict()
     assert replayed.to_dict() == before
@@ -105,9 +111,7 @@ def test_native_lifecycle_and_feedback_share_sql_order_after_stale_save_and_rest
     from app.application.agent_orchestrator.observation_contract import record_observation
 
     path = f"sqlite:///{tmp_path / 'combined-observation.db'}"
-    engine = create_engine(path)
-    try:
-        repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    with _sql(path) as repository:
         saved = repository.save(_run())
         current, stale = repository.get(saved.run_id), repository.get(saved.run_id)
         previous = copy.deepcopy(current)
@@ -119,26 +123,16 @@ def test_native_lifecycle_and_feedback_share_sql_order_after_stale_save_and_rest
             stale, source="model", source_id="original-feedback", payload={"idea": "a"}
         )
         repository.save(stale)
-    finally:
-        engine.dispose()
-    engine = create_engine(path)
-    try:
-        reopened = SQLAlchemyAgentRunRepository(
-            session_factory=sessionmaker(bind=engine), auto_create=False
-        )
+    with _sql(path, create=False) as reopened:
         actual = reopened.get(saved.run_id)
         assert [row.to_dict() for row in actual.events[: len(original)]] == original
-        assert (
-            actual.metadata["xiaox_runtime"]["lifecycle"]
-            == committed.metadata["xiaox_runtime"]["lifecycle"]
-        )
-        assert inspect_observation(actual)["status"] == "PASS"
-        assert inspect_observation(actual)["round_count"] == 1
-        assert (
-            [row.sequence for row in actual.events]
-            == [row.data[ENVELOPE_KEY]["sequence"] for row in actual.events]
-            == list(range(1, len(actual.events) + 1))
-        )
+        runtime = actual.metadata["xiaox_runtime"]
+        assert runtime["lifecycle"] == committed.metadata["xiaox_runtime"]["lifecycle"]
+        report = inspect_observation(actual)
+        assert report["status"] == "PASS" and report["round_count"] == 1
+        positions = list(range(1, len(actual.events) + 1))
+        assert [row.sequence for row in actual.events] == positions
+        assert [row.data[ENVELOPE_KEY]["sequence"] for row in actual.events] == positions
         before = copy.deepcopy(actual.to_dict())
         record_observation(
             actual, source="model", source_id="original-feedback", payload={"idea": "a"}
@@ -147,8 +141,6 @@ def test_native_lifecycle_and_feedback_share_sql_order_after_stale_save_and_rest
         assert actual.to_dict() == before
         assert len([row for row in actual.events if row.event_type == "observation.recorded"]) == 1
         assert not actual.tool_calls
-    finally:
-        engine.dispose()
 
 
 def test_loop_stamp_preserves_frozen_business_payload_across_restart_and_lost_ack(runtime):
@@ -173,21 +165,16 @@ def test_loop_stamp_preserves_frozen_business_payload_across_restart_and_lost_ac
     assert recover(runtime) == 1
     first = runtime.repo.get(runtime.run.run_id)
     business = next(row for row in first.events if row.event_type == "enterprise.outcome_observed")
-    assert (
-        business.data["observation"].get("observation_id") == first.metadata[KEY]["observation_id"]
-    )
-    assert business.data["observation"]["after"]["value"] == "2"
+    payload = business.data["observation"]
+    assert payload.get("observation_id") == first.metadata[KEY]["observation_id"]
+    assert payload["after"]["value"] == "2"
     assert business.data["_loop_observation"]["protocol"] == "agent-loop-observation.v1"
     assert business.data["_loop_observation"]["sequence"] == business.sequence
     frozen = copy.deepcopy(business.to_dict())
     old_engine = runtime.sessions.kw["bind"]
     url = str(old_engine.url)
     old_engine.dispose()
-    engine = create_engine(url)
-    try:
-        reopened = SQLAlchemyAgentRunRepository(
-            session_factory=sessionmaker(bind=engine), auto_create=False
-        )
+    with _sql(url, create=False) as reopened:
         runtime.state["after"] = snapshot(0, seconds=-1)
         assert recover(runtime, repository=reopened, now=1011) == 1
         final = reopened.get(first.run_id)
@@ -200,8 +187,6 @@ def test_loop_stamp_preserves_frozen_business_payload_across_restart_and_lost_ac
         assert len(memories) == 1 and memories[0]["memory_id"] == lost_ack[0]
         assert memories[0]["value"]["after"]["value"] == "2"
         assert inspect_observation(final)["status"] == "PASS"
-    finally:
-        engine.dispose()
 
 
 @pytest.mark.parametrize("changed", ["revoked", "generation", "attempt", "terminal", "thread"])
@@ -236,10 +221,7 @@ def test_plan_observation_cannot_bypass_native_authority_or_revive_closed_turn(c
         (lambda run: run.events[1].data.update(run_id="other"), "event_correlation_broken"),
         (lambda run: run.events[1].data.update(task_id="other"), "event_correlation_broken"),
         (lambda run: run.events.pop(), "checkpoint_evidence_missing"),
-        (
-            lambda run: run.events[1].data.update({ENVELOPE_KEY: "corrupt"}),
-            "observation_envelope_invalid",
-        ),
+        (lambda run: run.events[1].data.update({ENVELOPE_KEY: "corrupt"}), "observation_envelope_invalid"),
         (
             lambda run: run.events[1].data[ENVELOPE_KEY].update(sequence="2"),
             "event_sequence_discontinuous",
@@ -255,15 +237,24 @@ def test_lost_duplicate_out_of_order_and_foreign_evidence_never_passes(mutate, e
     assert expected in {item["code"] for item in report["findings"]}
 
 
+@pytest.mark.parametrize("status", ["completed", "interrupted", "failed"])
+def test_turn_history_checks_item_gaps_and_late_events_in_order(status):
+    run = _complete(_run())
+    run.events[3].event_type = "runtime.xiaox.turn.plan.updated"
+    run.events[4].data["status"] = status
+    run.add_event("runtime.xiaox.item.completed", data=copy.deepcopy(run.events[3].data))
+    expected = ["item_completion_missing"] if status == "completed" else []
+    expected.append("event_after_turn_completion")
+    if status != "completed":
+        expected.append("item_start_missing")
+    assert [row["code"] for row in inspect_observation(run)["findings"]] == expected
+
+
 def test_terminal_sdk_success_requires_closed_original_round():
     run = _run()
-    _observe(run, "turn/started", {"turn": {"status": "inProgress"}})
+    _observe(run, "turn/started")
     assert inspect_observation(run)["status"] == "BLOCKED"
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(run, {"thread_id": "thread-one", "turn_id": "turn-one"}, [])
-    assert "turn_completion_missing" in {
-        item["code"] for item in inspect_observation(run)["findings"]
-    }
+    assert "turn_completion_missing" in _finish(run, turn_id="turn-one")
 
 
 def test_loss_of_every_native_callback_cannot_certify_successful_execution():
@@ -271,11 +262,7 @@ def test_loss_of_every_native_callback_cannot_certify_successful_execution():
 
     run = _run()
     run.add_event("runtime.xiaox.started", data={"thread_id": "thread-one"})
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(run, {"thread_id": "thread-one", "exit_status": "completed"}, [])
-    assert "native_round_evidence_missing" in {
-        item["code"] for item in inspect_observation(run)["findings"]
-    }
+    assert "native_round_evidence_missing" in _finish(run, exit_status="completed")
     assert grade_trace(run)["checks"]["observation_complete"] == "FAIL"
 
 
@@ -288,9 +275,8 @@ def test_legacy_prefix_is_not_silently_certified_complete():
 
 
 def test_committed_legacy_loop_envelope_is_read_without_rewriting_business_fields(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-loop-envelope.db'}")
-    try:
-        repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    url = f"sqlite:///{tmp_path / 'legacy-loop-envelope.db'}"
+    with _sql(url) as repository:
         legacy = _run()
         first = legacy.events[0]
         first.data["observation"] = first.data.pop(ENVELOPE_KEY)
@@ -303,14 +289,11 @@ def test_committed_legacy_loop_envelope_is_read_without_rewriting_business_field
             "runtime.observed", data={"observation": {"protocol": "business.v1", "amount": 17}}
         )
         repository.save(saved)
-        reopened = SQLAlchemyAgentRunRepository(
-            session_factory=sessionmaker(bind=engine), auto_create=False
-        ).get(legacy.run_id)
+    with _sql(url, create=False) as reader:
+        reopened = reader.get(legacy.run_id)
         assert [row.to_dict() for row in reopened.events[: len(prefix)]] == prefix
         assert reopened.events[-1].data["observation"] == {"protocol": "business.v1", "amount": 17}
         assert inspect_observation(reopened)["status"] == "PASS"
-    finally:
-        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -334,14 +317,8 @@ def test_structured_plan_keeps_versions_and_constraints_without_private_text():
     )
     _observe(run, "turn/started")
     for status in ("pending", "completed"):
-        _observe(
-            run,
-            "turn/plan/updated",
-            {
-                "explanation": "PRIVATE_REASONING",
-                "plan": [{"step": "PRIVATE_STEP", "status": status}],
-            },
-        )
+        plan = [{"step": "PRIVATE_STEP", "status": status}]
+        _observe(run, "turn/plan/updated", {"explanation": "PRIVATE_REASONING", "plan": plan})
     plans = [row for row in run.events if row.event_type.endswith("plan.updated")]
     assert [row.data["plan_version"] for row in plans] == [1, 2]
     assert plans[0].data["constraints_digest"] == plans[1].data["constraints_digest"]
@@ -352,10 +329,8 @@ def test_structured_plan_keeps_versions_and_constraints_without_private_text():
 
 
 def test_original_sdk_plans_survive_sql_restart_and_late_save_without_exporting_text(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'decomposition-history.db'}")
-    factory = sessionmaker(bind=engine)
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    try:
+    url = f"sqlite:///{tmp_path / 'decomposition-history.db'}"
+    with _sql(url) as repository:
         run = _run()
         _observe(run, "turn/started")
         first = {"plan": [{"step": "PRIVATE first plan", "status": "pending"}]}
@@ -368,7 +343,7 @@ def test_original_sdk_plans_survive_sql_restart_and_late_save_without_exporting_
         assert repository.save_if_unchanged(current, previous)
         stale.add_event("run.observed", data={"late_diagnostic": True})
         repository.save(stale)
-        reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    with _sql(url, create=False) as reopened:
         actual = reopened.get(saved.run_id)
         history = actual.metadata["decomposition_sdk_plan_history"]
         assert [item["plan"] for item in history] == [first["plan"], revised["plan"]]
@@ -380,10 +355,8 @@ def test_original_sdk_plans_survive_sql_restart_and_late_save_without_exporting_
         corrupted = copy.deepcopy(actual)
         corrupted.metadata["decomposition_sdk_plan_history"][0]["plan"][0]["status"] = "completed"
         with pytest.raises(ValueError, match="decomposition evidence"):
-            repository.save(corrupted)
+            reopened.save(corrupted)
         assert reopened.get(saved.run_id).metadata["decomposition_sdk_plan_history"] == history
-    finally:
-        engine.dispose()
 
 
 def test_progress_requires_new_verified_original_receipt():
@@ -401,20 +374,25 @@ def test_progress_requires_new_verified_original_receipt():
     assert not run.events[-1].data["changed_receipt_ids"]
 
 
-def test_actual_runtime_automatically_records_round_and_independent_exit(setup_runtime):
+def _verified_reply(setup_runtime, events):
     invoke, _ = setup_runtime
     store = Store(goal_kind="reply")
-    events = completed("private final reply")
-    events.insert(1, event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}))
-    events.insert(
-        2, event("turn/plan/updated", {"plan": [{"step": "PRIVATE_PLAN", "status": "completed"}]})
-    )
     result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
     integrity = result["observation_integrity"]
     assert result["ok"] and integrity["status"] == "PASS", (
         integrity,
         [row.event_type for row in store.run.events if ENVELOPE_KEY not in row.data],
     )
+    return store, result
+
+
+def test_actual_runtime_automatically_records_round_and_independent_exit(setup_runtime):
+    events = completed("private final reply")
+    events.insert(1, event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}))
+    events.insert(
+        2, event("turn/plan/updated", {"plan": [{"step": "PRIVATE_PLAN", "status": "completed"}]})
+    )
+    store, result = _verified_reply(setup_runtime, events)
     assert result["observation_integrity"]["round_count"] == 1
     assert store.run.metadata["trace_quality_contract"]["rules"]
     terminal = store.run.events[-1]
@@ -432,8 +410,6 @@ def test_actual_runtime_automatically_records_round_and_independent_exit(setup_r
 
 
 def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajectory(setup_runtime):
-    invoke, _ = setup_runtime
-    store = Store(goal_kind="reply")
     events = completed("private reply")
     plan = event("turn/plan/updated", {"plan": [{"step": "private", "status": "completed"}]})
     events[1:1] = [
@@ -442,12 +418,7 @@ def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajec
         plan,
         copy.deepcopy(plan),
     ]
-    result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
-    integrity = result["observation_integrity"]
-    assert result["ok"] and integrity["status"] == "PASS", (
-        integrity,
-        [row.event_type for row in store.run.events if ENVELOPE_KEY not in row.data],
-    )
+    store, result = _verified_reply(setup_runtime, events)
     assert len([row for row in result["trajectory"] if row["event"] == "turn/started"]) == 1
     assert len([row for row in result["trajectory"] if row["event"] == "turn/plan/updated"]) == 1
     assert len([row for row in store.run.events if row.event_type.endswith("plan.updated")]) == 1

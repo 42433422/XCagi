@@ -105,7 +105,7 @@ class TestAudio:
 
     def test_audio_file_without_transcript_unavailable(self):
         pipe = PerceptionPipeline({"perception": {"audio": {"enabled": True}}})
-        out = pipe.process({"file_path": "rec.mp3"})
+        out = pipe.process({"file_path": "rec.MP3"})
         aud = out["artifacts"].get("audio")
         assert aud is not None
         assert aud["status"] == "unavailable"

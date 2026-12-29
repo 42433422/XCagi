@@ -64,6 +64,7 @@ pub struct Outcome {
     pub(crate) cancelled: bool,
     pub(crate) rejected_receipt: bool,
     accepted: bool,
+    pub(crate) unchecked_effect: bool,
     effect: Option<&'static str>,
 }
 
@@ -232,6 +233,8 @@ impl Outcome {
                             facts.acknowledge(label)
                         } else if check_pending {
                             pending_error = state.hash_check().err();
+                        } else {
+                            facts.unchecked_effect = true;
                         }
                     }
                 }
@@ -253,8 +256,8 @@ pub fn execution_facts(
 
 #[cfg(feature = "python")]
 pub(crate) use python::{
-    execution_outcome, execution_phase, execution_wait_flags, legacy_rejection, message, register,
-    result_error, step_approval, visit,
+    assessment, execution_outcome, execution_phase, execution_wait_flags, legacy_rejection,
+    message, register, result_error, step_approval, visit,
 };
 
 /// Approval takes precedence over a simultaneous request for user input.
@@ -593,20 +596,35 @@ mod python {
 
     // Preserve first explicit negative check. A bare failure flag is weaker
     // than an explanation in any subsequent canonical envelope.
-    #[pyfunction]
-    pub(crate) fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
-        let mut failure = None;
-        for item in rows.try_iter()? {
-            let row = item?.cast_into::<PyDict>()?;
-            let err = dict_field!(&row, "error");
-            if err.is_truthy()? {
-                return err.str()?.extract();
+    #[derive(Default)]
+    struct Errors<'py> {
+        failure: Option<Bound<'py, PyDict>>,
+        explicit: Option<String>,
+    }
+    impl<'py> Errors<'py> {
+        fn observe(&mut self, row: &Bound<'py, PyAny>) -> PyResult<()> {
+            if self.explicit.is_none() {
+                let row = row.cast::<PyDict>()?;
+                self.explicit = Self::error(row)?;
+                if self.explicit.is_none()
+                    && self.failure.is_none()
+                    && (flag!(row, "success", false) || flag!(row, "ok", false))
+                {
+                    self.failure = Some(row.clone());
+                }
             }
-            if let Some(error) = report_error(&row)? {
-                return Ok(error);
+            Ok(())
+        }
+        fn error(row: &Bound<'py, PyDict>) -> PyResult<Option<String>> {
+            let err = dict_field!(row, "error");
+            if err.is_truthy()? {
+                return err.str()?.extract().map(Some);
+            }
+            if let Some(error) = report_error(row)? {
+                return Ok(Some(error));
             }
             let mut pending = false;
-            let complete = visit(&row, false, None, |s| {
+            let complete = visit(row, false, None, |s| {
                 pending |= unfinished().any(|v| v == s)
             })?;
             if pending
@@ -619,9 +637,9 @@ mod python {
                 || (!complete
                     && (flag!(row, "execution_accepted", true) || flag!(row, "accepted", true)))
             {
-                return message(&row, &["message"], "任务尚未完成");
+                return message(row, &["message"], "任务尚未完成").map(Some);
             }
-            let outputs = dict_field!(&row, "outputs");
+            let outputs = dict_field!(row, "outputs");
             if !outputs.is_none() {
                 let valid = if let Ok(dict) = outputs.cast::<PyDict>() {
                     dict.iter().all(|(_, v)| v.is_instance_of::<PyDict>())
@@ -631,17 +649,57 @@ mod python {
                         .is_ok_and(|items| items.iter().all(|v| v.is_instance_of::<PyDict>()))
                 };
                 if !valid {
-                    return Ok("任务结果无效".into());
+                    return Ok(Some("任务结果无效".into()));
                 }
             }
-            if failure.is_none() && (flag!(row, "success", false) || flag!(row, "ok", false)) {
-                failure = Some(row);
+            Ok(None)
+        }
+        fn finish(self) -> PyResult<String> {
+            match (self.explicit, self.failure) {
+                (Some(error), _) => Ok(error),
+                (_, Some(row)) => message(&row, &["message", "summary"], "任务执行失败"),
+                _ => Ok(String::new()),
             }
         }
-        match failure {
-            Some(row) => message(&row, &["message", "summary"], "任务执行失败"),
-            None => Ok(String::new()),
+    }
+    #[pyfunction]
+    pub(crate) fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
+        let mut errors = Errors::default();
+        for item in rows.try_iter()? {
+            errors.observe(&item?)?;
+            if errors.explicit.is_some() {
+                break;
+            }
         }
+        errors.finish()
+    }
+
+    // One envelope walk. An early failure does not settle a later unknown write.
+    // Only the boolean task view can stop immediately on unknown evidence.
+    pub(crate) fn assessment<'py>(
+        data: &Bound<'py, PyDict>,
+        steps: &Bound<'py, pyo3::types::PyType>,
+        task: bool,
+    ) -> PyResult<(String, bool)> {
+        let mut errors = Errors::default();
+        let rows = crate::envelopes::python_rows(data, steps, false).map(|item| {
+            let row = item?;
+            errors.observe(&row)?;
+            Ok(row)
+        });
+        let facts = Outcome::scan(rows, false, task)?;
+        if task && facts.unknown {
+            return Ok((String::new(), true));
+        }
+        Ok((errors.finish()?, facts.project().3))
+    }
+
+    #[pyfunction]
+    fn result_assessment<'py>(
+        data: &Bound<'py, PyDict>,
+        steps: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<(String, bool)> {
+        assessment(data, steps, false)
     }
 
     fn explicit_no_effect(row: &Bound<'_, PyDict>) -> PyResult<bool> {
@@ -730,21 +788,13 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("UNFINISHED_STATES", PyFrozenSet::new(m.py(), unfinished())?)?;
-        m.add_function(wrap_pyfunction!(workflow_interaction, m)?)?;
-        m.add_function(wrap_pyfunction!(workflow_rejection, m)?)?;
-        m.add_function(wrap_pyfunction!(result_error, m)?)?;
-        m.add_function(wrap_pyfunction!(proven_not_executed, m)?)?;
-        m.add_function(wrap_pyfunction!(legacy_rejection, m)?)?;
-        m.add_function(wrap_pyfunction!(execution_phase, m)?)?;
-        m.add_function(wrap_pyfunction!(step_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(trace_status, m)?)?;
-        m.add_function(wrap_pyfunction!(execution_wait_flags, m)?)?;
-        m.add_function(wrap_pyfunction!(crate::dispatch::execution_rollup, m)?)?;
-        m.add_function(wrap_pyfunction!(crate::dispatch::progress_units, m)?)?;
-        m.add_function(wrap_pyfunction!(crate::dispatch::progress_summary, m)?)?;
-        m.add_function(wrap_pyfunction!(crate::queue::queue_transition, m)?)?;
-        m.add_function(wrap_pyfunction!(execution_result_states, m)?)?;
-        m.add_function(wrap_pyfunction!(execution_outcome, m)?)
+        native_functions!(m;
+            workflow_interaction, workflow_rejection, result_assessment, result_error,
+            proven_not_executed, legacy_rejection, execution_phase, step_approval, trace_status,
+            execution_wait_flags, crate::dispatch::execution_rollup,
+            crate::dispatch::progress_units, crate::dispatch::progress_summary,
+            crate::queue::queue_transition, execution_result_states, execution_outcome,
+        )
     }
 }
 

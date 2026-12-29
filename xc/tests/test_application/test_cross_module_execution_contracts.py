@@ -92,8 +92,10 @@ def test_late_approval_rejection_preserves_a_canonical_terminal_run(contract_cli
 
 def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client, monkeypatch):
     from app.application.agent_orchestrator import cross_module_chain as chain
+    from app.application.agent_orchestrator import cross_module_execution as imports
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
     from app.db.models.agent import AgentRunRecord
+    from app.domain.task_lifecycle.control import SessionBook
 
     env = contract_client
     task_id = "contract-bound-import"
@@ -144,6 +146,25 @@ def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client
         assert {int(item["match_ref"]) for item in delivery["written"]} == {
             row.id for row in products
         }
+        book = SessionBook(db)
+        key = (chain._RESPONSE_MODULE, "1", checkpoint["idempotency_key"])
+        assert imports.settled_import_status(run, db) == "completed"
+        damaged = book.get(*key)
+        damaged["body"]["workflow"]["stored_count"] = 2.0
+        book.put(*key, damaged)
+        assert imports.settled_import_status(run, db) is None
+        # Even consistent receipt edits must agree with the approved anomaly count.
+        damaged["execution_status"] = damaged["body"]["execution_status"] = "partial"
+        damaged["body"]["workflow"].update(stored_count=2, verification_status="partial")
+        run.final_output["business_result"].update(status="partial", success=False)
+        damaged["body"]["data"]["final_output"] = run.final_output
+        book.put(*key, damaged)
+        assert imports.settled_import_status(run, db) is None
+        delivery["written"][1]["match_ref"] = int(delivery["written"][0]["match_ref"])
+        book.put(chain._DELIVERY_MODULE, "1", run.run_id, {"delivery": delivery})
+        with pytest.raises(ValueError, match="重复产品"):
+            imports._import_approved_products(db, checkpoint, checkpoint["qualifying"])
+        db.rollback()
     replay = env["client"].post("/api/agent/tasks", json=_task_body(env, task_id))
     assert replay.status_code == 200 and replay.json()["idempotent_replay"] is True
     body = replay.json()

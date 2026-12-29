@@ -367,6 +367,65 @@ impl AgentTurn {
         Ok(self.finish(!missing_items(&turn)?))
     }
 
+    /// As in Codex handle_turn_complete, errors belong to their original turn.
+    /// Only explicit qualification evidence may precede the final trajectory row.
+    #[staticmethod]
+    fn failure_event<'py>(result: &Row<'py>, qualification: bool) -> PyResult<Option<Obj<'py>>> {
+        if !text(result, "execution_state", "failed")?
+            || dict_field!(result, "reconciliation_required").is_truthy()?
+        {
+            return Ok(None);
+        }
+        if qualification {
+            if dict_field!(result, "error_code")
+                .extract::<&str>()
+                .ok()
+                .and_then(crate::run_result::budget_message)
+                .is_some()
+            {
+                return Ok(None);
+            }
+        } else if !text(result, "failure_stage", "runtime")?
+            || !text(result, "failure_kind", "failed")?
+        {
+            return Ok(None);
+        }
+        let log = dict_field!(result, "trajectory");
+        if !log.is_truthy()? {
+            return Ok(None);
+        }
+        let turn = dict_field!(result, "turn_id");
+        let limit = if qualification { log.len()? } else { 1 };
+        for i in 1..=limit {
+            let event = log.get_item(-(i as isize))?;
+            if field!(&event, "event")?.eq("turn/completed")?
+                && field!(&event, "turn_id")?.eq(&turn)?
+                && if qualification {
+                    matches!(
+                        field!(&event, "native_error_code")?.extract::<&str>(),
+                        Ok("model_capability_unverified" | "qualification_host_changed")
+                    )
+                } else {
+                    field!(&event, "status")?.eq("failed")?
+                        && field!(&event, "native_error_kind")?.is_truthy()?
+                }
+            {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An answer cannot consume a separate approval or authorization.
+    #[staticmethod]
+    fn continuation(status: &str, answering: bool) -> Option<bool> {
+        match status {
+            "waiting_approval" | "waiting_auth" => (!answering).then_some(true),
+            "waiting_user" | "waiting_input" => Some(true),
+            _ => Some(false),
+        }
+    }
+
     /// Query the existing request ledger and child receipt grammar directly.
     /// Unknown effects take precedence even over a pending user correction.
     fn follow_up<'py>(
@@ -417,9 +476,9 @@ impl AgentTurn {
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(native_terminal_observed, m)?)?;
-    m.add_function(wrap_pyfunction!(native_item_completion_missing, m)?)?;
-    m.add_function(wrap_pyfunction!(native_attempt_unsettled, m)?)?;
+    native_functions!(m;
+        native_terminal_observed, native_item_completion_missing, native_attempt_unsettled,
+    )?;
     m.add_class::<AgentTurn>()?;
-    m.add_function(wrap_pyfunction!(reserve_turn_retry, m)?)
+    native_functions!(m; reserve_turn_retry)
 }

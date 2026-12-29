@@ -244,12 +244,9 @@ mod python {
         )?;
         Ok(added)
     }
-    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(has_user_memory_marker, m)?)?;
-        m.add_function(wrap_pyfunction!(trace_sources, m)?)?;
-        m.add_function(wrap_pyfunction!(trace_fields, m)?)?;
-        m.add_function(wrap_pyfunction!(trace_additions, m)?)
-    }
+    native_functions!(pub register;
+        has_user_memory_marker, trace_sources, trace_fields, trace_additions,
+    );
 }
 #[cfg(feature = "python")]
 pub(super) use python::register;

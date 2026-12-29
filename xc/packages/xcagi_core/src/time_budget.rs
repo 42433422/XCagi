@@ -160,9 +160,15 @@ pub fn merge(intervals: &mut Intervals) -> Result<(), &'static str> {
 
 /// Python 3.12+ sum uses Neumaier compensation. Persisted totals are compared exactly.
 pub fn duration(intervals: &[[f64; 2]], compensated: bool) -> f64 {
+    positive_sum(
+        intervals.iter().map(|[start, end]| end - start),
+        compensated,
+    )
+}
+
+pub(crate) fn positive_sum(deltas: impl IntoIterator<Item = f64>, compensated: bool) -> f64 {
     let (mut sum, mut correction) = (0.0_f64, 0.0);
-    for [start, end] in intervals {
-        let delta = end - start;
+    for delta in deltas {
         let next = sum + delta;
         if compensated {
             correction += (sum.max(delta) - next) + sum.min(delta);
@@ -257,8 +263,14 @@ fn active_time_totals(
     extend(&mut measured, &state.get_item("measured")?)?;
     extend(&mut measured, extra)?;
     merge(&mut measured).map_err(PyValueError::new_err)?;
+    let (elapsed, reserved) = totals(state, &measured)?;
+    Ok((measured, elapsed, reserved))
+}
+
+#[cfg(feature = "python")]
+fn totals(state: &Bound<'_, PyAny>, measured: &[[f64; 2]]) -> PyResult<(f64, f64)> {
     let compensated = state.py().version_info().minor >= 12;
-    let elapsed = duration(&measured, compensated);
+    let elapsed = duration(measured, compensated);
     let mut pending = Vec::new();
     let unconfirmed = state.get_item("unconfirmed")?.call_method0("values")?;
     for row in unconfirmed.try_iter()? {
@@ -270,7 +282,7 @@ fn active_time_totals(
     }
     let mut reserved = 0.0;
     if !pending.is_empty() {
-        pending.extend_from_slice(&measured);
+        pending.extend_from_slice(measured);
         merge(&mut pending).map_err(PyValueError::new_err)?;
         reserved = (duration(&pending, compensated) - elapsed).max(0.0);
     }
@@ -278,7 +290,130 @@ fn active_time_totals(
         time_seconds(&state.get_item("initial_seconds")?)? + elapsed,
     ))?;
     let legacy = time_seconds(&state.call_method1("get", ("legacy_reserved_seconds", 0))?)?;
-    Ok((measured, total, valid(Some(reserved + legacy))?))
+    Ok((total, valid(Some(reserved + legacy))?))
+}
+
+/// Only host observations can advance an open child. Post evidence before
+/// replacing its reserve, including the deadline tail of a lost lease.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn fold_time_segments<'p>(
+    runtime: &Bound<'p, PyAny>,
+    state: &Bound<'p, PyAny>,
+    now: f64,
+    children: &Bound<'p, PyAny>,
+    observe: &Bound<'p, PyAny>,
+    commit: &Bound<'p, PyAny>,
+) -> PyResult<()> {
+    use crate::context::View;
+    use pyo3::types::PyDict;
+    let pending = state.get_item("unconfirmed")?;
+    let mut spans = Intervals::new();
+    let mut legacy = false;
+    let flush = |batch: &mut Intervals| commit.call1((runtime, std::mem::take(batch)));
+    for pair in children.try_iter()? {
+        let (child, segments): (Bound<'p, PyAny>, Bound<'p, PyAny>) = pair?.extract()?;
+        if child.is_none() {
+            legacy = true;
+            continue;
+        }
+        for item in segments.try_iter()? {
+            let row = item?;
+            let key = format!("{}:{}", child.str()?, row.get_item("attempt")?.str()?);
+            let stamp = |field: &str| time_seconds(&row.get_item(field)?);
+            let start = stamp("started_at")?;
+            let mut seen = start.max(stamp("observed_at")?);
+            if !row.field("finished_at")?.is_none() {
+                spans.push([start, start.max(stamp("finished_at")?)]);
+                if pending.contains(&key)?
+                    || (pending.is_truthy()?
+                        && state.field("legacy_reserved_seconds")?.is_truthy()?)
+                {
+                    flush(&mut spans)?;
+                    pending.call_method1("pop", (&key, row.null()))?;
+                }
+                continue;
+            }
+            let mut expiry = stamp("lease_expires_at")?;
+            let active = if row.field("lease_run_id")?.is_truthy()? {
+                let queue = observe.call1((&row,))?;
+                if !queue.is_none() {
+                    seen = seen.max(time_seconds(&queue.get_item("observed")?)?);
+                    expiry = expiry.max(time_seconds(&queue.get_item("expires")?)?);
+                }
+                queue.field("active")?.is_true()
+            } else {
+                runtime.field("coordinator_active")?.is_true()
+                    && runtime
+                        .field("generation")?
+                        .eq(row.get_item("parent_generation")?)?
+            };
+            seen = seen.min(expiry);
+            spans.push([start, start.max(seen)]);
+            flush(&mut spans)?;
+            let (stop, status) = if active && expiry > now {
+                (now, "live_unobserved")
+            } else {
+                (expiry.max(stamp("deadline_at")?), "lease_tail_unknown")
+            };
+            let tail = PyDict::new(row.py());
+            tail.set_item("start", seen)?;
+            tail.set_item("end", seen.max(stop))?;
+            tail.set_item("state", status)?;
+            pending.set_item(key, tail)?;
+        }
+    }
+    flush(&mut spans)?;
+    if legacy && !state.field("legacy_reserved_seconds")?.is_truthy()? {
+        let remaining = time_seconds(&state.get_item("limit")?)?
+            - time_seconds(&state.get_item("verification_seconds")?)?
+            - time_seconds(&runtime.get_item("active_seconds")?)?
+            - time_seconds(&runtime.get_item("active_reserved_seconds")?)?;
+        state.set_item("legacy_reserved_seconds", remaining.max(0.0))?;
+        commit.call1((runtime,))?;
+    }
+    Ok(())
+}
+
+/// Both unions are sorted and disjoint. Equal elapsed time cannot excuse a gap.
+pub fn preserves_intervals(previous: &[[f64; 2]], mut measured: &[[f64; 2]]) -> bool {
+    for [start, end] in previous {
+        while matches!(measured.first(), Some([_, stop]) if stop <= start) {
+            measured = &measured[1..];
+        }
+        if !matches!(measured.first(), Some([lo, hi]) if lo <= start && hi >= end) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn validate_active_time(
+    runtime: &Bound<'_, PyAny>,
+    state: &Bound<'_, PyAny>,
+    previous: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    use crate::context::View;
+    let measured = interval_union(&state.get_item("measured")?)?;
+    if let Some(old) = previous {
+        let prior = interval_union(&old.get_item("measured")?)?;
+        if !preserves_intervals(&prior, &measured) {
+            return Err(PyValueError::new_err(
+                "measured active time cannot decrease",
+            ));
+        }
+    }
+    let (elapsed, reserved) = totals(state, &measured)?;
+    if !runtime.field("active_seconds")?.eq(elapsed)?
+        || !runtime.field("active_reserved_seconds")?.eq(reserved)?
+    {
+        return Err(PyValueError::new_err(
+            "active time totals differ from original interval evidence",
+        ));
+    }
+    Ok(())
 }
 
 /// Measured activity excludes the unobserved tail. Never lend a review
@@ -326,21 +461,154 @@ fn active_time_remaining(
     Ok(remaining(limit, elapsed, pending, execution))
 }
 
+/// Codex shares one work budget across threads. An XCAGI write must retain
+/// the original observations, child attempts and independent review reserve.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn preserve_time_budget<'p>(
+    metadata: &Bound<'p, PyAny>,
+    previous: &Bound<'p, PyAny>,
+    host_write: bool,
+) -> PyResult<()> {
+    use crate::context::View;
+    use pyo3::types::PyDict;
+    type Obj<'a> = Bound<'a, PyAny>;
+    macro_rules! ensure {
+        ($ok:expr => $why:expr) => {
+            if !($ok) {
+                return Err(PyValueError::new_err($why));
+            }
+        };
+    }
+    fn ledger<'a>(meta: &Obj<'a>) -> PyResult<Obj<'a>> {
+        let value = match meta.get("xiaox_runtime")? {
+            Some(v) => v,
+            None => meta
+                .get("codex_runtime")?
+                .filter(View::is_object)
+                .unwrap_or_else(|| meta.null()),
+        };
+        ensure!(!value.is_truthy()? || value.is_object() => INVALID);
+        Ok(value)
+    }
+    fn matches(a: &Obj<'_>, b: &Obj<'_>, keys: &[&'static str]) -> PyResult<bool> {
+        for &k in keys {
+            if a.field(k)?.ne(b.field(k)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn seconds(v: &Obj<'_>, key: &'static str) -> PyResult<f64> {
+        v.get(key)?.as_ref().map_or(Ok(0.), time_seconds)
+    }
+    let (prior, current) = (ledger(previous)?, ledger(metadata)?);
+    let child = previous.field("execution")?.field("active_time")?;
+    let next = metadata.field("execution")?.field("active_time")?;
+    ensure!(host_write || (next.eq(&child)? && matches(&current, &prior, &[
+        "active_budget", "active_reserved_seconds", "active_started_at", "deadline_at", "execution_deadline_at",
+    ])?) => "active time accounting requires the original host transaction");
+    let used = prior.get("active_seconds")?;
+    if let Some(before) = &used {
+        let after = current.get("active_seconds")?;
+        ensure!(after.is_some() && seconds(&current, "active_seconds")? >= time_seconds(before)?
+            => "original measured active time cannot decrease");
+    }
+    let config = current.field("runtime_config")?;
+    let review = current.field("verification_budget")?;
+    let original = prior.field("runtime_config")?;
+    let limit = original.field("max_active_seconds")?;
+    let reserve = prior.field("verification_budget")?.field("seconds")?;
+    if !limit.is_none() {
+        let value = config.field("max_active_seconds")?;
+        ensure!(!value.is_none() && time_seconds(&value)? <= time_seconds(&limit)?
+            => "original active time limit cannot increase or disappear");
+    }
+    if !reserve.is_none() {
+        let value = review.field("seconds")?;
+        ensure!(!value.is_none() && time_seconds(&value)? >= time_seconds(&reserve)?
+            => "original verification time reserve cannot decrease or disappear");
+    }
+    let old = prior.field("active_budget")?;
+    let new = current.field("active_budget")?;
+    let frozen = old.is_truthy()?;
+    if !frozen && new.is_truthy()? {
+        let initial = new.get_item("initial_seconds")?;
+        ensure!(if let Some(n) = used {initial.eq(n)?} else {initial.eq(0)?}
+            => "time accounting must retain original pre-upgrade consumption");
+    }
+    if frozen || original.get("max_active_seconds")?.is_some() {
+        let calls = prior.field("calls")?;
+        if calls.is_truthy()? {
+            const BINDING: &str = "original time budget child binding cannot change or disappear";
+            let live = current.field("calls")?;
+            ensure!(live.is_object() => BINDING);
+            for (key, before) in calls.cast::<PyDict>()?.iter() {
+                let after = live
+                    .cast::<PyDict>()?
+                    .get_item(key)?
+                    .ok_or_else(|| PyValueError::new_err(BINDING))?;
+                ensure!(before.is_object() && after.is_object()
+                    && matches(&after, &before, &["child_task_id"])?
+                    && (!before.field("child_run_id")?.is_truthy()? || matches(&after, &before, &["child_run_id"])?)
+                    => BINDING);
+            }
+        }
+    }
+    if frozen {
+        ensure!(new.is_truthy()? && matches(&new, &old, &["version", "initial_seconds", "limit", "verification_seconds"])?
+            => "original active time budget cannot be reset");
+        const LEGACY: &str = "legacy time uncertainty cannot be erased or refunded";
+        if let Some(rows) = old.get("legacy_unresolved")? {
+            let held = new.field("legacy_unresolved")?;
+            for (key, expected) in rows.cast::<PyDict>()?.iter() {
+                ensure!(held.is_object() && held.call_method1("get", (key,))?.eq(expected)? => LEGACY);
+            }
+        }
+        ensure!(seconds(&new, "legacy_reserved_seconds")?.ge(&seconds(&old, "legacy_reserved_seconds")?) => LEGACY);
+        ensure!(new.field("version")?.eq(1)? => "original active time accounting is invalid");
+        validate_active_time(&current, &new, Some(&old))?;
+        ensure!(old.get_item("limit")?.ge(seconds(&config, "max_active_seconds")?)?
+            => "original active time limit cannot increase");
+        let minimum = old.get_item("verification_seconds")?;
+        let actual = review.get("seconds")?.unwrap_or_else(|| minimum.clone());
+        ensure!(minimum.le(time_seconds(&actual)?)? => "independent verification time reserve cannot decrease");
+    }
+    if child.is_truthy()? {
+        ensure!(next.is_truthy()? && matches(&next, &child, &["version", "parent_run_id", "parent_call_id"])?
+            => "child time budget identity cannot change");
+        let (prior, current) = (child.get_item("segments")?, next.get_item("segments")?);
+        ensure!(current.len()? >= prior.len()? => "original child activity cannot be deleted");
+        for pair in prior.try_iter()?.zip(current.try_iter()?) {
+            let (before, after) = (pair.0?, pair.1?);
+            ensure!(matches(&after, &before, &[
+                "attempt", "started_at", "parent_generation", "lease_run_id", "lease_owner", "execution_count", "deadline_at",
+            ])? && !after.get_item("observed_at")?.lt(before.get_item("observed_at")?)?
+                => "original child activity cannot be rewritten");
+            ensure!(before.field("finished_at")?.is_none() || after.eq(&before)? => "finished child activity is immutable");
+        }
+    }
+    let context = previous.field("runtime_context")?;
+    let delegated = child.is_truthy()? || context.field("source")?.eq("xiaox_runtime")?;
+    if frozen || delegated {
+        let current = metadata.field("runtime_context")?;
+        ensure!(matches(&current, &context, &["parent_run_id", "parent_task_id", "root_run_id"])?
+            && (!delegated || matches(&current, &context, &["source"])?)
+            => "original time budget source or ancestry cannot change");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_TOOL_TIMEOUT_SECONDS", DEFAULT_TOOL_TIMEOUT_SECONDS)?;
-    m.add_function(wrap_pyfunction!(py_tool_budget, m)?)?;
-    m.add_function(wrap_pyfunction!(named_tool_timeout_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(io_seconds, m)?)?;
+    native_functions!(m; py_tool_budget, named_tool_timeout_seconds, io_seconds)?;
     m.add("REVIEW_MAX_SECONDS", REVIEW_MAX_SECONDS)?;
-    m.add_function(wrap_pyfunction!(verification_time_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(review_envelope, m)?)?;
-    m.add_function(wrap_pyfunction!(review_output_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(verification_window, m)?)?;
-    m.add_function(wrap_pyfunction!(active_time_remaining, m)?)?;
-    m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(interval_union, m)?)?;
-    m.add_function(wrap_pyfunction!(active_time_totals, m)?)
+    native_functions!(m;
+        verification_time_seconds, review_envelope, review_output_tokens, verification_window,
+        active_time_remaining, time_seconds, interval_union, validate_active_time,
+        preserve_time_budget, fold_time_segments, active_time_totals,
+    )
 }
 
 #[test]

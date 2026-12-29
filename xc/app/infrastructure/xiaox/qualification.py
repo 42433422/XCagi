@@ -17,7 +17,6 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -203,46 +202,17 @@ def _probe_mcp_server(probe: _Probe):
 def _market_receipt(
     response: dict, route: ModelRoute | PlatformModelReceiptScope, request_id: str
 ) -> dict:
-    proof = response.get("xcagi")
-    if not isinstance(proof, dict) or any(
-        proof.get(key) != value
-        for key, value in {
-            "schema": "xcmax.responses-billing.v1",
-            "provider": route.provider_id,
-            "model": route.model.removeprefix(route.provider_id + "/"),
-            "key_source": route.key_source,
-            "config_revision": route.config_revision,
-            "client_request_id": request_id,
-            "usage": response.get("usage"),
-        }.items()
-    ):
-        raise _QualificationError("runtime_billing_evidence_missing")
-    byok = route.key_source in {"byok", "user", "user_override"}
-    if (
-        proof.get("billing_status") != ("byok" if byok else "settled")
-        or type(proof.get("billed")) is not bool
-        or byok
-        and proof.get("billed") is not False
-        or not isinstance(proof.get("request_id"), str)
-        or not proof["request_id"]
-        or not byok
-        and (not isinstance(proof.get("hold_no"), str) or not proof["hold_no"])
-    ):
-        raise _QualificationError("runtime_billing_evidence_missing")
+    from app.infrastructure.billing.model_reservation import (
+        ModelReservationError,
+        verified_platform_receipt,
+    )
+
     try:
-        amount = Decimal(proof["charge_amount"])
-        if (
-            not amount.is_finite()
-            or amount < 0
-            or byok
-            and amount != 0
-            or amount > 0
-            and proof.get("billed") is not True
-        ):
-            raise InvalidOperation
-    except (KeyError, ValueError, TypeError, InvalidOperation):
+        return verified_platform_receipt(
+            route, request_id, response.get("xcagi"), response.get("usage"), probe=True
+        )
+    except ModelReservationError:
         raise _QualificationError("runtime_billing_evidence_missing") from None
-    return {key: proof.get(key) for key in ("request_id", "hold_no", "billing_status", "billed")}
 
 
 async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> Response:

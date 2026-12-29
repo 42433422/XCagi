@@ -127,6 +127,31 @@ impl HistoryCuts {
         Ok(cut(n))
     }
 
+    /// Binary search only advances its lower bound on a successful probe.
+    /// Keep that cost, falling back to the indivisible latest turn.
+    pub fn summary_window<E>(
+        &self,
+        covered: usize,
+        keep: usize,
+        (budget, required, reserve): (usize, usize, usize),
+        mut measure: impl FnMut(usize) -> Result<usize, E>,
+    ) -> Result<(usize, usize), E> {
+        let mut retained = required;
+        let start = self.recent(covered, keep, |index| {
+            let cost = measure(index)?;
+            let fits = cost.saturating_add(reserve) <= budget;
+            if fits {
+                retained = cost;
+            }
+            Ok(fits)
+        })?;
+        // Leave room for summary framing even when the preferred output cannot fit.
+        Ok((
+            start,
+            reserve.min(budget.saturating_sub(retained).saturating_sub(32)),
+        ))
+    }
+
     // A summary cannot consume an unresolved final call, even when all
     // messages fit. A cached summary is separate from the original history.
     pub fn prefix<E>(
@@ -134,11 +159,24 @@ impl HistoryCuts {
         length: usize,
         fits: impl FnMut(usize) -> Result<bool, E>,
     ) -> Result<usize, E> {
-        let count = fitting(length, fits)?;
-        if count == length && self.safe.get(length) == Some(&true) {
-            return Ok(length);
-        }
-        Ok(self.starts[self.starts.partition_point(|&i| i <= count) - 1])
+        self.prefix_from(0, length, fits)
+    }
+
+    // Codex compact.rs uses source positions across a history snapshot. Keep
+    // the same cut index while the host consumes successive complete batches.
+    fn prefix_from<E>(
+        &self,
+        offset: usize,
+        end: usize,
+        fits: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<usize, E> {
+        let stop = offset + fitting(end - offset, fits)?;
+        let boundary = if stop == end && self.safe.get(end) == Some(&true) {
+            end
+        } else {
+            self.starts[self.starts.partition_point(|&i| i <= stop) - 1]
+        };
+        Ok(boundary - offset)
     }
 }
 
@@ -166,6 +204,26 @@ impl HistoryCuts {
     fn py_recent(&self, covered: usize, keep: usize, fits: &Bound<'_, PyAny>) -> PyResult<usize> {
         self.recent(covered, keep, |n| fits.call1((n,))?.is_truthy())
     }
+    #[pyo3(name = "summary_window")]
+    fn py_window(
+        &self,
+        covered: usize,
+        keep: usize,
+        limits: (usize, usize, usize),
+        measure: &Bound<'_, PyAny>,
+    ) -> PyResult<(usize, usize)> {
+        self.summary_window(covered, keep, limits, |n| measure.call1((n,))?.extract())
+    }
+    fn batch(&self, offset: usize, fits: &Bound<'_, PyAny>) -> PyResult<usize> {
+        if self.starts.binary_search(&offset).is_err() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid batch boundary",
+            ));
+        }
+        self.prefix_from(offset, self.safe.len() - 1, |n| {
+            fits.call1((n,))?.is_truthy()
+        })
+    }
     #[pyo3(name = "prefix")]
     fn py_prefix(&self, length: usize, fits: &Bound<'_, PyAny>) -> PyResult<usize> {
         self.prefix(length, |n| fits.call1((n,))?.is_truthy())
@@ -186,5 +244,16 @@ fn tool_pair_survives_followup() {
     messages.extend([json!({"role":"tool","tool_call_id":"id"}), user]);
     let after = HistoryCuts::new(&messages).unwrap();
     assert!(after.can_resume(4) && !after.can_resume(2));
+    assert_eq!(after.prefix_from(4, 5, |n| Ok::<_, ()>(n == 1)), Ok(1));
+    assert_eq!(after.prefix_from(4, 5, |_| Ok::<_, ()>(false)), Ok(0));
     assert_eq!(after.recent(0, 1, |_| Ok::<_, ()>(false)), Ok(4));
+    let costs = |i| Ok::<_, ()>(500 - 100 * i);
+    assert_eq!(
+        after.summary_window(0, 5, (160, 100, 64), costs),
+        Ok((4, 28))
+    );
+    assert_eq!(
+        after.summary_window(0, 5, (132, 100, 64), costs),
+        Ok((4, 0))
+    );
 }

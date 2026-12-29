@@ -339,10 +339,10 @@ fn employee_spawn<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EmployeeGraph>()?;
-    m.add_function(wrap_pyfunction!(employee_request_scope, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_assignment_scope_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_handoff_link, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_spawn, m)?)
+    native_functions!(m;
+        employee_request_scope, employee_assignment_scope_matches, employee_handoff_link,
+        employee_spawn,
+    )
 }
 
 #[test]

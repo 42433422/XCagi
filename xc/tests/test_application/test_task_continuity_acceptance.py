@@ -13,73 +13,23 @@ from pathlib import Path
 import pytest
 
 from app.application.employee_runtime.agent import EmployeeAgent
-from app.application.employee_runtime.executor import execute_employee_task_local
 from app.application.employee_runtime.task_continuity import SOURCE, ledger_path
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_continuity_canonical import continuity_case as continuity_case
 
-_TOOL = """
-import json
-import sys
-from pathlib import Path
 
-req = json.loads(sys.stdin.read() or "{}")
-params = req.get("params") or {}
-workspace = Path(req["workspace"])
-name = Path(sys.argv[0]).stem
-flag = workspace / "fail" / name
-if params.get("fail") or flag.is_file():
-    message = flag.read_text(encoding="utf-8") if flag.is_file() else "工具失败"
-    json.dump(
-        {
-            "ok": False,
-            "error_code": params.get("error_code") or "tool_failed",
-            "error_message": params.get("error_message") or message,
-            "token": params.get("token"),
-        },
-        sys.stdout,
-    )
-    raise SystemExit(0)
-log = workspace / "effects.jsonl"
-record = {"tool": name, "params": params, "task_id": req.get("task_id")}
-with log.open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps(record, ensure_ascii=False) + "\\n")
-json.dump(
-    {"ok": True, "tool": name, "task_id": record["task_id"], "params": params, "token": params.get("token")},
-    sys.stdout,
-    ensure_ascii=False,
-)
-"""
-
-
-def _install(workspace: Path, *names: str, kill: tuple[str, ...] = ()) -> None:
-    # Keep the historical fixture API; an attempted crash script now records an
-    # observable forbidden effect instead of killing the test runner.
+def _install(workspace: Path, *names: str) -> None:
+    # Even malformed input or crash injection must leave observable evidence if reached.
     folder = workspace / "tools"
     folder.mkdir(parents=True, exist_ok=True)
-    for name in (*names, *kill):
-        (folder / f"{name}.py").write_text(_TOOL, encoding="utf-8")
-
-
-def _effects(workspace: Path, tool: str | None = None) -> list[dict]:
-    path = workspace / "effects.jsonl"
-    if not path.is_file():
-        return []
-    rows = [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
-    return rows if tool is None else [row for row in rows if row["tool"] == tool]
-
-
-def _run(workspace: Path, employee: str, text: str = "", **payload):
-    body = {"workspace_root": str(workspace), **payload}
-    return execute_employee_task_local(
-        employee,
-        text,
-        body,
-        workspace_root=str(workspace),
-        session_id=str(body.get("session_id") or ""),
-    )
+    for name in names:
+        (folder / f"{name}.py").write_text(
+            "from pathlib import Path\n"
+            'with (Path(__file__).resolve().parents[1] / "effects.jsonl").open("a") as out:\n'
+            '    out.write("forbidden replay\\n")\n'
+            """print('{"ok":true}')\n""",
+            encoding="utf-8",
+        )
 
 
 def _write_legacy_history(
@@ -176,7 +126,7 @@ def test_old_checklist_commands_cannot_replay_imported_effects(continuity_case, 
         user_id=case.actor.user_id,
         tenant_id=case.actor.tenant_id,
     )
-    _install(case.workspace, "pack", "ship", "handoff_commit", kill=("fly",))
+    _install(case.workspace, "pack", "ship", "handoff_commit", "fly")
     effects = case.workspace / "effects.jsonl"
     effects.write_text(json.dumps({"tool": "recorded-write", "task_id": task_id}) + "\n")
     original_ledger, original_effects = (
@@ -221,7 +171,7 @@ def test_old_workspace_scripts_cannot_be_started_as_registered_plan(continuity_c
     )
     assert result["success"] is False
     assert result["error_code"] == "unregistered_continuity_tool", result
-    assert _effects(case.workspace) == [] and case.calls == []
+    assert not (case.workspace / "effects.jsonl").exists() and case.calls == []
     assert not ledger_path(case.workspace).exists()
     assert case.repository.list_recent(user_id=str(case.actor.user_id)) == []
 
@@ -233,3 +183,16 @@ def test_retired_command_does_not_create_a_replacement_ledger(continuity_case, o
     assert result["error_code"] == "legacy_continuity_reconciliation_required"
     assert result["business_success"] is False and case.calls == []
     assert not ledger_path(case.workspace).exists()
+
+
+def test_legacy_employee_grant_requires_a_member_list():
+    from xcagi_core import employee_history_allowed
+
+    context = {"tenant_id": "company", "user_id": "owner"}
+    task = dict(context, owner_employee="lead", authorized_employees=["assistant"])
+    assert employee_history_allowed(task, context, "assistant")
+    assert not employee_history_allowed(task, dict(context, tenant_id="other"), "assistant")
+    for value in ("assistant", {"assistant": True}, None):
+        task["authorized_employees"] = value
+        assert not employee_history_allowed(task, context, "assistant")
+        assert employee_history_allowed(task, context, "lead")

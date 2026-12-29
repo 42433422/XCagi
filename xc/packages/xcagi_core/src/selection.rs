@@ -520,6 +520,40 @@ fn select_plans<'py>(
     report.set_item("selected_candidate_id", selected)
 }
 
+pub type ForecastInput = (String, Option<f64>, String, u64, u64);
+
+/// Model estimates and historical observations have different provenance.
+/// Scenarios use the host baseline weights and never credit a verified effect.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn selection_projection(rows: Vec<ForecastInput>, selected: Option<&str>) -> String {
+    use serde_json::json;
+    let mut forecasts = serde_json::Map::new();
+    for (id, value, source, cost, duration) in rows {
+        let source = match source.as_str() {
+            "model_estimate" => "model",
+            "measured" => "historical",
+            _ => "unknown",
+        };
+        forecasts.insert(id, json!({
+            "success_probability": {"value":value,"source":source,"scope":"verified_selected_revision_effects"},
+            "cost_units": {"value":cost,"source":"host","scope":"selected_revision_tool_calls",
+                "bound":"catalogue_floor_or_model_estimate"},
+            "duration_ms": {"value":duration,"source":"host","scope":"selected_revision_call_makespan",
+                "bound":"single_attempt_catalogue_bound_excluding_queue_and_retries"}
+        }));
+    }
+    let mut weights = serde_json::Map::from_iter(WEIGHTS.map(|(k, v)| (k.to_owned(), json!(v))));
+    weights.insert("quality".into(), json!(0.20));
+    weights.insert("time".into(), json!(0.15));
+    json!([[
+        {"name":"duration_x2","duration_multiplier":2.0},
+        {"name":"cost_x2","cost_multiplier":2.0},
+        {"name":"original_worker_unavailable","unavailable_resources":["original_worker"]},
+        {"name":"selected_candidate_failure","failed_candidates":selected.filter(|id| !id.is_empty()).into_iter().collect::<Vec<_>>()},
+        {"name":"time_priority_sensitivity","weights":weights}
+    ],forecasts]).to_string()
+}
+
 pub type Signal = (&'static str, f64, &'static str, f64);
 pub type Estimate = Option<(f64, f64)>;
 
@@ -1258,28 +1292,18 @@ fn revision_judgments<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     feedback::python::register(m)?;
-    m.add_function(wrap_pyfunction!(revision_features, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_failures, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_response, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_judgments, m)?)?;
-    m.add_function(wrap_pyfunction!(goal_source_spans, m)?)?;
+    native_functions!(m;
+        selection_projection, revision_features, revision_failures, revision_response,
+        revision_judgments, goal_source_spans,
+    )?;
 
-    m.add_function(wrap_pyfunction!(obligation_mismatches, m)?)?;
-    m.add_function(wrap_pyfunction!(goal_span_errors, m)?)?;
-    m.add_function(wrap_pyfunction!(review_tally, m)?)?;
-    m.add_function(wrap_pyfunction!(review_segment_items, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_review_text, m)?)?;
-    m.add_function(wrap_pyfunction!(inventory_error, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_calibration, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_forecast, m)?)?;
-    m.add_function(wrap_pyfunction!(paired_delta, m)?)?;
-    m.add_function(wrap_pyfunction!(signals, m)?)?;
-    m.add_function(wrap_pyfunction!(selection_schedule, m)?)?;
-    m.add_function(wrap_pyfunction!(select_plans, m)?)?;
-    m.add_function(wrap_pyfunction!(candidate_score, m)?)?;
+    native_functions!(m;
+        obligation_mismatches, goal_span_errors, review_tally, review_segment_items,
+        plan_review_text, inventory_error, plan_calibration, plan_forecast, paired_delta,
+        signals, selection_schedule, select_plans, candidate_score,
+    )?;
     m.add("PLAN_WEIGHTS", WEIGHTS.into_py_dict(m.py())?)?;
-    m.add_function(wrap_pyfunction!(stress_plan, m)?)?;
-    m.add_function(wrap_pyfunction!(uncovered_goals, m)?)
+    native_functions!(m; stress_plan, uncovered_goals)
 }
 
 #[test]

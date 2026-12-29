@@ -136,10 +136,10 @@ pub fn progress_summary(
 
 #[cfg(feature = "python")]
 use {
-    crate::verification::Row,
+    crate::{envelopes::queue_pending, verification::Row},
     pyo3::{
         prelude::*,
-        types::{PyDict, PyInt, PyList, PySet},
+        types::{PyDict, PyInt, PyList, PySet, PyType},
     },
 };
 
@@ -269,6 +269,35 @@ fn scan_waits_for_release_and_preserves_errors() {
 /// The dispatcher holds its lock across admission and thread registration.
 #[cfg(feature = "python")]
 #[pyfunction]
+fn queue_xiaox<'a, 'py>(
+    state: &'a str,
+    result: &Row<'py>,
+    steps: &Bound<'py, PyType>,
+) -> PyResult<(&'a str, Option<&'static str>)> {
+    use crate::{context::View, outcomes::Receipt};
+    let row = result.as_any();
+    let complete = state == "completed" && row.yes("ok")?;
+    let pending = queue_pending(result, steps, complete)?;
+    let error = row.marked("error_code")?;
+    let denied = !error
+        && state == "failed"
+        && row.field("failure_stage")?.equals("model")?
+        && row
+            .field("failure_kind")?
+            .equals("model_admission_denied")?;
+    let (status, code) = xiaox_outcome(
+        state,
+        pending.is_none(),
+        complete && pending == Some(""),
+        row.yes("requires_token")?,
+        row.yes("needs_user_input")?,
+        error || denied,
+    );
+    Ok((status, code.or(denied.then_some("model_admission_denied"))))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
 fn recovery_read_available(
     reads: &Row<'_>,
     kind: &Bound<'_, PyAny>,
@@ -357,10 +386,8 @@ fn learning_snapshot<'py>(learning: &Row<'py>) -> PyResult<Row<'py>> {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RecoveryScan>()?;
-    m.add_function(wrap_pyfunction!(observer_due, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatched_state, m)?)?;
-    m.add_function(wrap_pyfunction!(xiaox_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(cross_module_outcome, m)?)?;
-    m.add_function(wrap_pyfunction!(learning_snapshot, m)?)?;
-    m.add_function(wrap_pyfunction!(recovery_read_available, m)?)
+    native_functions!(m;
+        queue_pending, queue_xiaox, observer_due, dispatched_state, xiaox_outcome,
+        cross_module_outcome, learning_snapshot, recovery_read_available,
+    )
 }

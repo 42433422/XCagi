@@ -93,6 +93,7 @@ def test_byok_remains_free_and_keeps_platform_receipt(account_usage):
         {"client_request_id": "other"},
         {"billing_status": "pending"},
         {"billed": False},
+        {"billed": 1},
         {"hold_no": ""},
         {"charge_amount": "NaN"},
         {"charge_amount": "-1"},
@@ -105,6 +106,18 @@ def test_unbound_or_unsettled_receipt_cannot_release_a_task(account_usage, overr
     with pytest.raises(ModelReservationError):
         record_platform_model_usage(**account_usage)
     assert ledger.list_model_usage_entries(run_id="run-1") == []
+
+
+def test_zero_charge_keeps_probe_hold_requirement_separate_from_execution(account_usage):
+    from app.infrastructure.xiaox.qualification import _market_receipt, _QualificationError
+
+    proof = account_usage["receipt"]
+    proof.update(billed=False, hold_no="", charge_amount="0.00")
+    response = {"xcagi": proof, "usage": proof["usage"]}
+    with pytest.raises(_QualificationError, match="runtime_billing_evidence_missing"):
+        _market_receipt(response, account_usage["route"], "req-1")
+    row = record_platform_model_usage(**account_usage)
+    assert row["metadata"]["platform_receipt"]["charge_amount"] == "0.00"
 
 
 def test_missing_receipt_is_allowed_only_for_known_unstarted_attempt(account_usage):

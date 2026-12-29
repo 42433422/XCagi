@@ -259,11 +259,10 @@ mod python {
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::ledger::host::register(m)?;
-        m.add_function(wrap_pyfunction!(route_setup_unavailable, m)?)?;
-        m.add_function(wrap_pyfunction!(market_route_contract, m)?)?;
-        m.add_function(wrap_pyfunction!(qualification_superseded, m)?)?;
-        m.add_function(wrap_pyfunction!(qualification_probe, m)?)?;
-        m.add_function(wrap_pyfunction!(qualification_failure_state, m)?)
+        native_functions!(m;
+            route_setup_unavailable, market_route_contract, qualification_superseded,
+            qualification_probe, qualification_failure_state,
+        )
     }
 }
 

@@ -19,6 +19,10 @@ pub fn conflict(handlers: &[&str]) -> bool {
             .is_some()
 }
 
+fn text_handler(name: &str) -> bool {
+    matches!(name, "echo" | "llm_md")
+}
+
 pub fn routes<E>(
     handlers: &[&str],
     (pack, skill, development): (bool, bool, bool),
@@ -37,7 +41,7 @@ pub fn routes<E>(
         .map(|s| match *s {
             "agent" => Agent,
             "direct_python" => Direct,
-            "echo" | "llm_md" => Text,
+            name if text_handler(name) => Text,
             _ => Unsupported,
         })
         .collect())
@@ -126,6 +130,28 @@ mod host {
         conflict(&tokens(&handlers))
     }
 
+    #[pyfunction]
+    fn employee_cognition(
+        handlers: Vec<Obj<'_>>,
+        conversation: (bool, bool),
+        skill: (bool, bool),
+        direct_input: bool,
+        deterministic: &Obj<'_>,
+    ) -> PyResult<(bool, bool, bool, bool)> {
+        let names = tokens(&handlers);
+        let (chat, context) = conversation;
+        let explicit = skill == (true, true) && !context;
+        let text = !names.is_empty() && names.iter().all(|s| text_handler(s));
+        let reply = context || !explicit && (chat || text);
+        let defer = reply || !explicit && names.contains(&"agent");
+        let direct = names == ["direct_python"];
+        let skip = explicit
+            || !reply
+                && direct
+                && (direct_input || skill.0 || deterministic.call0()?.is_truthy()?);
+        Ok((reply, defer, skip, direct))
+    }
+
     // Only a trusted installed contract can attest read-only execution.
     #[pyfunction]
     fn employee_handler_receipt<'py>(
@@ -212,12 +238,10 @@ mod host {
         }
         Ok(object!(py; task:task,handlers:handlers,outputs:outputs,summary:summary))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(employee_management_call, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_handlers_conflict, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_local_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_handler_receipt, m)?)
-    }
+    native_functions!(pub(crate) register;
+        employee_cognition, employee_management_call, employee_handlers_conflict,
+        employee_local_actions, employee_handler_receipt,
+    );
 }
 
 #[cfg(feature = "python")]

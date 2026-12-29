@@ -136,10 +136,10 @@ pub(super) mod host {
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         use super::{goal_recovery_decision, goal_recovery_stop};
-        m.add_function(wrap_pyfunction!(goal_recovery_review, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_recovery_stop, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_recovery_decision, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_recovery_worker, m)?)
+        native_functions!(m;
+            goal_recovery_review, goal_recovery_stop, goal_recovery_decision,
+            goal_recovery_worker,
+        )
     }
 }
 

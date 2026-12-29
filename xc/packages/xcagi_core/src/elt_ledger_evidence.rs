@@ -173,9 +173,7 @@ mod python {
         }
         Ok(evidence.finish())
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(elt_ledger_column_evidence, m)?)
-    }
+    native_functions!(pub(crate) register; elt_ledger_column_evidence);
 }
 
 #[cfg(feature = "python")]

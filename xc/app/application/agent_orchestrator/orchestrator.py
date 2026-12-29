@@ -9,11 +9,13 @@ from typing import Any, cast
 from uuid import UUID
 
 from xcagi_core import (
-    catalog_receipt_matches,
+    authorized_step_matches_plan as _authorized_step_matches_plan,
+)
+from xcagi_core import (
+    catalog_terminal_matches,
     plan_approvals,
     plan_dispatch_step,
     plan_preflight,
-    same_planned_call,
 )
 
 from app.application.agent_orchestrator.clarification import (
@@ -117,38 +119,21 @@ def _execution_registry(context: dict[str, Any], plan: PlanGraph | None = None) 
 
 def _audit_plan(
     plan: PlanGraph, active: list[AgentStep], context: dict[str, Any], *, executing: AgentRun | None = None
-) -> tuple[str, dict[str, AgentStep], set[str], WorkflowNode, Any]:
+) -> tuple[str, dict[str, AgentStep] | None, set[str] | None, Any, Any]:
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.workflow.planning_graph_policy import validate_required_params
 
     def validate() -> str | None:
         registry = _execution_registry(context, plan)
         if executing is not None:
-            from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+            from app.application.agent_orchestrator.decomposition_quality import (
+                record_plan_preflight,
+            )
 
-            record_plan_quality(executing, plan, tool_registry=registry)
-            if error := validate_plan_graph(plan):
-                return error
+            return record_plan_preflight(executing, plan, registry)
         return validate_required_params(plan, registry)
 
     return plan_preflight(plan, active, context, actor_tool_denial, validate)
-
-
-def _authorized_step_matches_plan(run: AgentRun, step: AgentStep) -> bool:
-    """The frozen plan is the authorization. A later param or dependency edit cannot reuse it."""
-    stored = run.metadata.get("plan")
-    nodes = stored.get("nodes") if isinstance(stored, dict) else None
-    if not isinstance(nodes, list) or not nodes:
-        return True
-    for node in nodes:
-        if isinstance(node, dict) and node.get("node_id") == step.node_id:
-            # Preserve raw tool/action identity before the record loader coerces it to text.
-            frozen = WorkflowNode(
-                step.node_id, node.get("tool_id"), node.get("action"),
-                dict(node.get("params") or {}), depends_on=list(node.get("depends_on") or []),
-            )
-            return same_planned_call(frozen, step)
-    return False
 
 
 def _mark_prior_effects_for_reconciliation(run: AgentRun, error_code: str) -> list[str]:
@@ -180,49 +165,9 @@ def _mark_prior_effects_for_reconciliation(run: AgentRun, error_code: str) -> li
 
 def _verified_catalog_terminal(run: AgentRun, step: AgentStep) -> dict[str, Any] | None:
     """A terminal receipt is not permission to replay a non-retryable operation."""
+    if not catalog_terminal_matches(run, step):
+        return None
     output = step.output
-    recovery = run.metadata.get("recovery")
-    if (
-        len(run.steps) != 1
-        or run.steps[0] is not step
-        or step.tool_id != "catalog_products_v1"
-        or step.action not in {"append_price", "correct_price"}
-        or not isinstance(step.params, dict)
-        or step.params.get("action") != step.action
-        or not isinstance(output, dict)
-        or not isinstance(run.metadata.get("catalog_price_binding"), dict)
-        or not isinstance(run.metadata.get("runtime_context"), dict)
-        or not catalog_receipt_matches(output)
-        or step.status != ("completed" if output["success"] else "failed")
-        or (recovery is not None and not isinstance(recovery, dict))
-        or (
-            isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-        )
-        or output.get("business_action_id") != f"agent:{run.run_id}:{step.step_id}"
-        or output.get("data")
-        != {"id": step.params.get("product_id"), "operation_id": step.params.get("operation_id")}
-        or len(run.tool_calls) != 1
-    ):
-        return None
-    verification = output.get("business_verification")
-    data = output.get("data")
-    if (
-        not isinstance(verification, dict)
-        or verification.get("verified") is not True
-        or verification.get("source_binding_verified") is not True
-        or not isinstance(data, dict)
-        or type(data.get("id")) is not int
-        or not isinstance(data.get("operation_id"), str)
-    ):
-        return None
-    call = run.tool_calls[0]
-    if (
-        (call.step_id, call.node_id, call.tool_id, call.action, call.params)
-        != (step.step_id, step.node_id, step.tool_id, step.action, step.params)
-        or call.status != step.status
-        or call.output != output
-    ):
-        return None
     try:
         from app.application.agent_orchestrator.catalog_product_edit import (
             action_context,
@@ -1075,7 +1020,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         failure, steps_by_node, approval_ids, node, detail = _audit_plan(
             plan, active_steps, runtime_context, executing=run
         )
-        if failure == "nodes":
+        if failure == "nodes" or steps_by_node is None:
             reject_plan("计划图节点与已保存执行步骤不一致，拒绝执行", "workflow_node_set_mismatch", graph=True)
             return
         if failure == "call":
@@ -1118,7 +1063,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         if failure == "invalid":
             reject_plan(f"执行前计划审核未通过：{detail}", "workflow_plan_audit_rejected")
             return
-        if failure == "approvals":
+        if failure == "approvals" or approval_ids is None:
             reject_plan("审批计划节点清单无效，拒绝执行", "approval_plan_invalid")
             return
         if failure == "policy":

@@ -61,7 +61,4 @@ fn worker_session_id<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(worker_stream_frame, m)?)?;
-    m.add_function(wrap_pyfunction!(worker_session_id, m)?)
-}
+native_functions!(pub(super) register; worker_stream_frame, worker_session_id);

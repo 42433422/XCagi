@@ -88,7 +88,10 @@ def test_parser_recursion_keeps_transport_fact(monkeypatch):
 def test_changed_host_does_not_blame_model_capabilities():
     facts = _facts('{"detail":{"code":"qualification_host_changed"}}')
     result = {"execution_state": "failed", "turn_id": "t",
-              "trajectory": [{"event": "turn/completed", "turn_id": "t", **facts}]}
+              "trajectory": [
+                  {"event": "turn/completed", "turn_id": "t", **facts},
+                  {"event": "turn/completed", "turn_id": "foreign", **_QUALIFICATION},
+              ]}
     assert apply_native_capability_rejection(result, pending_model=False)
     assert "程序版本" in result["error"] and result["execution_state"] == "blocked"
 

@@ -10,9 +10,9 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app.db.cron_discovery_index import (
-    INDEX,
-    FUNCTION,
     _POSTGRES_FUNCTION,
+    FUNCTION,
+    INDEX,
     create_index,
     indexed_due_candidates,
     install,
@@ -30,7 +30,8 @@ def test_cron_depth_repair_preserves_raw_runs_and_existing_index(admission_sessi
     def payload(job):
         return json.dumps({"metadata": {"cron_occurrence": {"job_id": job}}})
 
-    deep = '{"metadata":{},"payload":' + "[" * 20000 + "0" + "]" * 20000 + "}"
+    # 20k levels still fit a 2 MiB PostgreSQL 16 stack on macOS arm64.
+    deep = '{"metadata":{},"payload":' + "[" * 40_000 + "0" + "]" * 40_000 + "}"
     with admission_sessions() as db:
         bind = db.connection()
         postgres = bind.dialect.name == "postgresql"

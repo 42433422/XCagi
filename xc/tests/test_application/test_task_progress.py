@@ -26,12 +26,24 @@ def _step(name: str, status: str) -> AgentStep:
     )
 
 
+def _progress_run(message, status, *steps):
+    return AgentRun(user_id="owner", message=message, status=status, steps=list(steps))
+
+
+def _employee(node, employee, status="pending"):
+    return AgentStep(
+        node_id=node,
+        tool_id="employee",
+        action="execute",
+        status=status,
+        params={"employee_id": employee},
+    )
+
+
 def test_progress_is_derived_from_durable_steps_and_current_stage() -> None:
-    run = AgentRun(
-        user_id="owner",
-        message="统一进度",
-        status="running",
-        steps=[_step("one", "completed"), _step("two", "running"), _step("three", "pending")],
+    run = _progress_run(
+        "统一进度", "running",
+        _step("one", "completed"), _step("two", "running"), _step("three", "pending"),
     )
     run.metadata["task_context"] = {"attempt": 2}
 
@@ -54,12 +66,7 @@ def test_progress_is_derived_from_durable_steps_and_current_stage() -> None:
 
 
 def test_progress_preserves_control_stage_and_never_marks_cancelled_as_complete() -> None:
-    run = AgentRun(
-        user_id="owner",
-        message="取消任务",
-        status="cancelled",
-        steps=[_step("one", "completed"), _step("two", "skipped")],
-    )
+    run = _progress_run("取消任务", "cancelled", _step("one", "completed"), _step("two", "skipped"))
     run.metadata["control_request"] = {"action": "cancel", "status": "requested"}
 
     progress = task_progress_snapshot(run)
@@ -83,22 +90,15 @@ def test_completed_and_legacy_tasks_have_complete_progress_contract() -> None:
     assert legacy_progress["stage"] == "执行中"
     assert legacy_progress["indeterminate"] is True
 
-    inconsistent = AgentRun(
-        user_id="owner",
-        message="历史不一致任务",
-        status="completed",
-        steps=[_step("one", "completed"), _step("two", "running")],
+    inconsistent = _progress_run(
+        "历史不一致任务", "completed",
+        _step("one", "completed"), _step("two", "running"),
     )
     assert task_progress_snapshot(inconsistent)["percent"] == 50
 
 
 def test_task_from_run_persists_progress_for_lightweight_stream_snapshots() -> None:
-    run = AgentRun(
-        user_id="owner",
-        message="流式进度",
-        status="running",
-        steps=[_step("one", "completed"), _step("two", "pending")],
-    )
+    run = _progress_run("流式进度", "running", _step("one", "completed"), _step("two", "pending"))
     run.metadata["task_context"] = {"task_id": "task-progress", "attempt": 1}
 
     task = task_from_run(run)
@@ -108,19 +108,7 @@ def test_task_from_run_persists_progress_for_lightweight_stream_snapshots() -> N
 
 
 def test_task_snapshot_projects_explicit_employee_identity_without_runtime_credentials() -> None:
-    run = AgentRun(
-        user_id="owner",
-        message="打印标签",
-        status="running",
-        steps=[
-            AgentStep(
-                node_id="print",
-                tool_id="employee",
-                action="execute",
-                params={"employee_id": "label-print"},
-            )
-        ],
-    )
+    run = _progress_run("打印标签", "running", _employee("print", "label-print"))
     run.metadata["runtime_context"] = {"_actor_authorization": {"private": "secret"}}
     snapshot = task_from_run(run).to_dict()
     assert snapshot["metadata"]["employee_id"] == "label-print"
@@ -138,26 +126,9 @@ def test_task_snapshot_projects_explicit_employee_identity_without_runtime_crede
 
 
 def test_employee_snapshot_preserves_serial_and_parallel_assignment_status() -> None:
-    run = AgentRun(
-        user_id="owner",
-        message="两个员工协作",
-        status="running",
-        steps=[
-            AgentStep(
-                node_id="one",
-                tool_id="employee",
-                action="execute",
-                status="completed",
-                params={"employee_id": "first"},
-            ),
-            AgentStep(
-                node_id="two",
-                tool_id="employee",
-                action="execute",
-                status="running",
-                params={"employee_id": "second"},
-            ),
-        ],
+    run = _progress_run(
+        "两个员工协作", "running",
+        _employee("one", "first", "completed"), _employee("two", "second", "running"),
     )
     metadata = task_from_run(run).metadata
     assert metadata["employee_id"] == "second"
@@ -191,6 +162,32 @@ def test_verified_read_only_reply_does_not_inherit_business_write_warning() -> N
     assert task_from_run(run).metadata["reconciliation_required"] is True
 
 
+def _upload(upload_id, name, sha, owner=2):
+    from app.db.models.elt import EltUpload
+
+    return EltUpload(
+        id=upload_id, owner_user_id=owner, tenant_id=3, file_name=name,
+        suffix=".xlsx", size_bytes=1, sha256=sha, storage_path="",
+    )
+
+
+def _import_step(paths, *, node="elt", **kwargs):
+    return AgentStep(
+        node_id=node, tool_id="elt_import", action="execute",
+        params={"file_paths": paths}, **kwargs,
+    )
+
+
+def _viewer():
+    from app.infrastructure.auth.agent_principal import AgentPrincipal
+
+    return AgentPrincipal(user_id="2", tenant_id="3", mod_authorization={"mod_id": "coating-industry"})
+
+
+def _file_counts(progress):
+    return progress["completed_units"], progress["total_units"], progress["executed_rows"]
+
+
 @pytest.fixture
 def elt_progress_engine():
     from app.db.db_base import Base
@@ -213,19 +210,12 @@ def test_durable_file_progress_reads_only_exact_owned_file_and_companion_slots(
 ):
     from app import db
     from app.application.elt.service_support import dump_json
-    from app.db.models.elt import EltRun, EltUpload
+    from app.db.models.elt import EltRun
     from app.domain.shared_services.tools_workflow_elt import durable_elt_checkpoint_ids
-    from app.infrastructure.auth.agent_principal import AgentPrincipal
     from app.request_active_mod_ctx import get_request_active_mod_id
 
     paths = [str(UUID(int=i)) for i in range(1, 4)]
-    step = AgentStep(
-        node_id="elt",
-        tool_id="elt_import",
-        action="execute",
-        status="running",
-        params={"file_paths": paths},
-    )
+    step = _import_step(paths, status="running")
     run = AgentRun(user_id="2", message="导入", status="running", steps=[step])
     run.metadata.update(
         runtime_context={"tenant_id": 3, "_mod_authorization": {"mod_id": "coating-industry"}},
@@ -236,28 +226,14 @@ def test_durable_file_progress_reads_only_exact_owned_file_and_companion_slots(
     factory = sessionmaker(bind=engine)
     now = datetime.now(UTC)
     completed_id, active_id = slots[paths[0]], slots[paths[1]]
-    upload_defaults = {
-        "tenant_id": 3,
-        "suffix": ".xlsx",
-        "size_bytes": 1,
-        "sha256": "source",
-        "storage_path": "",
-    }
     row_defaults = {"owner_user_id": 2, "tenant_id": 3, "file_sha256": "source"}
     receipt = {"run_id": completed_id, "target_type": "products", "executed_rows": 3}
     with factory.begin() as tx:
-        tx.add_all(
-            [
-                EltUpload(**upload_defaults, id=paths[0], owner_user_id=2, file_name="完成.xlsx"),
-                EltUpload(**upload_defaults, id=paths[1], owner_user_id=2, file_name="附表.xlsx"),
-                EltUpload(
-                    **upload_defaults,
-                    id=paths[2],
-                    owner_user_id=99,
-                    file_name="另一个账号的文件.xlsx",
-                ),
-            ]
-        )
+        tx.add_all([
+            _upload(paths[0], "完成.xlsx", "source"),
+            _upload(paths[1], "附表.xlsx", "source"),
+            _upload(paths[2], "另一个账号的文件.xlsx", "source", owner=99),
+        ])
         tx.flush()
         tx.add_all(
             [
@@ -308,9 +284,7 @@ def test_durable_file_progress_reads_only_exact_owned_file_and_companion_slots(
 
     event.listen(engine, "before_cursor_execute", capture)
     monkeypatch.setattr(db, "SessionLocal", scoped_session)
-    viewer = AgentPrincipal(
-        user_id="2", tenant_id="3", mod_authorization={"mod_id": "coating-industry"}
-    )
+    viewer = _viewer()
     progress = task_progress_snapshot(run, viewer=viewer)
     assert progress["basis"] == "files" and progress["percent"] == 33
     assert progress["current_unit"] == 2 and progress["completed_units"] == 1
@@ -342,18 +316,13 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
     from app import db
     from app.application.agent_orchestrator import run_repository
     from app.application.elt.service_support import dump_json
-    from app.db.models.elt import EltRun, EltUpload
+    from app.db.models.elt import EltRun
     from app.domain.shared_services.tools_workflow_elt import durable_elt_checkpoint_ids
-    from app.infrastructure.auth.agent_principal import AgentPrincipal
 
     names = [f"文件{i}.xlsx" for i in range(1, 23)]
     upload_ids = [str(UUID(int=i)) for i in range(1, 23)]
-    step = AgentStep(
-        node_id="elt",
-        tool_id="elt_import",
-        action="execute",
-        status="failed",
-        params={"file_paths": names},
+    step = _import_step(
+        names, status="failed",
         output={
             "error_code": "tool_worker_exited",
             "outcome": "unknown",
@@ -396,19 +365,7 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
         )
 
     with factory.begin() as tx:
-        tx.add_all(
-            EltUpload(
-                id=upload_ids[i],
-                owner_user_id=2,
-                tenant_id=3,
-                file_name=name,
-                suffix=".xlsx",
-                size_bytes=1,
-                sha256="sha",
-                storage_path="",
-            )
-            for i, name in enumerate(names)
-        )
+        tx.add_all(_upload(key, name, "sha") for key, name in zip(upload_ids, names, strict=True))
         tx.flush()
         tx.add(receipt_row("first", upload_ids[0], "abnormal", 0, {"chat_import_origin": origin}))
         for i in range(1, 13):
@@ -452,15 +409,9 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
             tx.add(unverified)
 
     monkeypatch.setattr(db, "SessionLocal", factory)
-    viewer = AgentPrincipal(
-        user_id="2", tenant_id="3", mod_authorization={"mod_id": "coating-industry"}
-    )
+    viewer = _viewer()
     progress = task_progress_snapshot(run, viewer=viewer)
-    assert (progress["completed_units"], progress["total_units"], progress["executed_rows"]) == (
-        13,
-        22,
-        141,
-    )
+    assert _file_counts(progress) == (13, 22, 141)
     assert progress["stage"] == "结果待核对" and progress["status"] == "blocked"
     assert progress["detail"] == "13/22 份已完成 · 已确认写入 141 行"
     assert progress["percent"] == 59 and progress["current_unit"] == 14
@@ -473,13 +424,7 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
     repo.save(run)
     monkeypatch.setattr(run_repository, "get_agent_run_repository", lambda: repo)
     tail_ids = upload_ids[13:]
-    tail_step = AgentStep(
-        node_id="import_remaining",
-        tool_id="elt_import",
-        action="execute",
-        status="running",
-        params={"file_paths": tail_ids},
-    )
+    tail_step = _import_step(tail_ids, node="import_remaining", status="running")
     continuation = AgentRun(
         user_id="2",
         message="继续",
@@ -506,11 +451,7 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
         },
     )
     before = task_progress_snapshot(continuation, viewer=viewer)
-    assert (before["completed_units"], before["total_units"], before["executed_rows"]) == (
-        13,
-        22,
-        141,
-    )
+    assert _file_counts(before) == (13, 22, 141)
     assert before["files"][13]["status"] == "pending"
 
     checkpoint = durable_elt_checkpoint_ids(continuation.run_id, tail_step.step_id, tail_ids)[
@@ -519,17 +460,23 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
     with factory.begin() as tx:
         tx.add(receipt_row(checkpoint, tail_ids[0], "products", 4, {}))
     after = task_progress_snapshot(continuation, viewer=viewer)
-    assert (after["completed_units"], after["total_units"], after["executed_rows"]) == (14, 22, 145)
+    assert _file_counts(after) == (14, 22, 145)
     assert after["current_unit"] == 15
     assert [file["name"] for file in after["files"]] == names
 
     continuation.metadata["task_context"]["parent_run_id"] = "other"
     unlinked = task_progress_snapshot(continuation, viewer=viewer)
-    assert (unlinked["completed_units"], unlinked["total_units"], unlinked["executed_rows"]) == (
-        1,
-        9,
-        4,
-    )
+    assert _file_counts(unlinked) == (1, 9, 4)
+
+
+def _blocked_snapshot(changes, **failure):
+    run = _progress_run("你好", "blocked")
+    if failure:
+        failure.update(run_id=run.run_id, ok=False)
+    run.final_output["xiaox_result"] = {"error": "private diagnostic", **failure, **changes}
+    snapshot = task_progress_snapshot(run)
+    assert "private diagnostic" not in str(snapshot)
+    return snapshot
 
 
 @pytest.mark.parametrize(("receipt", "label"), [
@@ -538,11 +485,9 @@ def test_legacy_blocked_import_shows_only_original_native_receipts(
     ({"reconciliation_required": True, "failure_stage": "runtime_setup"}, "结果待核对"),
 ])
 def test_blocked_without_steps_reports_only_known_cause(receipt, label):
-    run = AgentRun(user_id="owner", message="你好", status="blocked")
-    run.final_output["xiaox_result"] = {**receipt, "error": "private diagnostic"}
-    snapshot = task_progress_snapshot(run)
+    snapshot = _blocked_snapshot(receipt)
     assert snapshot["stage"] == label
-    assert snapshot["indeterminate"] and "private diagnostic" not in str(snapshot)
+    assert snapshot["indeterminate"]
 
 
 @pytest.mark.parametrize(
@@ -569,19 +514,10 @@ def test_blocked_without_steps_reports_only_known_cause(receipt, label):
     ],
 )
 def test_gateway_progress_uses_only_bound_public_evidence(changes, expected, excluded):
-    run = AgentRun(user_id="owner", message="你好", status="blocked")
-    run.final_output["xiaox_result"] = {
-        "run_id": run.run_id,
-        "ok": False,
-        "error_code": "runtime_unavailable",
-        "failure_stage": "runtime_startup",
-        "failure_kind": "transient",
-        "error": "private diagnostic",
-        **changes,
-    }
-    snapshot = task_progress_snapshot(run)
+    snapshot = _blocked_snapshot(
+        changes, error_code="runtime_unavailable", failure_stage="runtime_startup", failure_kind="transient"
+    )
     assert expected in snapshot["detail"] and excluded not in snapshot["detail"]
-    assert "private diagnostic" not in str(snapshot)
     if not expected:
         assert not snapshot["detail"]
     if expected == "结果尚需核对":
@@ -622,19 +558,10 @@ def test_original_startup_failure_matches_chat_after_sql_readback(setup_gateway,
     ],
 )
 def test_setup_hint_requires_matching_blocked_run_without_other_outcomes(changes):
-    run = AgentRun(user_id="owner", message="你好", status="blocked")
-    run.final_output["xiaox_result"] = {
-        "run_id": run.run_id,
-        "ok": False,
-        "error_code": "runtime_policy_blocked",
-        "execution_state": "blocked",
-        "failure_stage": "runtime_setup",
-        "error": "private diagnostic",
-        **changes,
-    }
-    snapshot = task_progress_snapshot(run)
+    snapshot = _blocked_snapshot(
+        changes, error_code="runtime_policy_blocked", execution_state="blocked", failure_stage="runtime_setup"
+    )
     assert not snapshot["detail"]
-    assert "private diagnostic" not in str(snapshot)
     if "run_id" in changes:
         assert snapshot["stage"] == "任务已阻塞，请核对原因"
     if "reconciliation_required" in changes:

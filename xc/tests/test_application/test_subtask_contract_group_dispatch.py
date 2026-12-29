@@ -82,22 +82,15 @@ def _drain_original(repository, queue, run_id):
     return repository.get(run_id)
 
 
+def _post_super(service, actor, group, text, **options):
+    scope = {"user_id": actor.user_id, "group_id": group["id"]}
+    service.add_member(**scope, member={"employee_id": "codex-super-employee", "name": "Codex"})
+    return asyncio.run(service.post_message(**scope, text=text, dispatch=True, **options))
+
+
 def _started_super_group(core):
-    service, group = core.group_service, core.group
-    service.add_member(
-        user_id=core.actor.user_id,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "Codex"},
-    )
-    result = asyncio.run(
-        service.post_message(
-            user_id=core.actor.user_id,
-            group_id=group["id"],
-            text="核对原交付",
-            mentions=["codex-super-employee"],
-            dispatch=True,
-        )
-    )
+    service = core.group_service
+    result = _post_super(service, core.actor, core.group, "核对原交付", mentions=["codex-super-employee"])
     order, parent = _root(core.repo, service, result)
     assert parent.status == "queued" and not parent.tool_calls
     parent = _drain_original(core.repo, core.queue, parent.run_id)
@@ -237,22 +230,33 @@ def native_group(dynamic_chat_runtime, local_tools, monkeypatch, tmp_path):
     return state
 
 
+def _post_native(state, text="查询群聊原客户的原始客户编号"):
+    result = asyncio.run(state.service.post_message(
+        user_id=state.actor.user_id, group_id=state.group["id"], text=text, dispatch=True
+    ))
+    order, parent = _root(state.repository, state.service, result)
+    assert all(report["status"] == "queued" for report in result["work_orders"])
+    return order, parent
+
+
+def _replay(state, group, order, *, persist):
+    return asyncio.run(state.service._dispatch_work(
+        group=group,
+        members=[{"employee_id": "group-reporter", "name": "报告员工"}],
+        task=order["payload"]["task"],
+        user_id=state.actor.user_id,
+        sender_name="我",
+        persist=persist,
+    ))
+
+
 def test_group_native_employee_uses_one_sql_parent_and_frozen_independent_child(
     native_group, monkeypatch, pre_receipt
 ):
     state = native_group
-    result = asyncio.run(
-        state.service.post_message(
-            user_id=state.actor.user_id,
-            group_id=state.group["id"],
-            text="查询群聊原客户的原始客户编号",
-            dispatch=True,
-        )
-    )
-    order, parent = _root(state.repository, state.service, result)
+    order, parent = _post_native(state)
     assert order["payload"]["protocol"] == GROUP_CONTRACT_PROTOCOL
     assert parent.status == "queued" and not parent.tool_calls
-    assert all(report["status"] == "queued" for report in result["work_orders"])
     parent = _drain_original(state.repository, state.queue, parent.run_id)
     if parent.status == "waiting_user":
         parent = _approve(state.repository, parent, state.actor, state.actor.context)
@@ -337,16 +341,7 @@ def test_group_native_employee_uses_one_sql_parent_and_frozen_independent_child(
         if row["id"] == state.group["id"]
     )
     with group_runtime_turn(user_message):
-        _, repeated = asyncio.run(
-            state.service._dispatch_work(
-                group=group,
-                members=[{"employee_id": "group-reporter", "name": "报告员工"}],
-                task=order["payload"]["task"],
-                user_id=state.actor.user_id,
-                sender_name="我",
-                persist=True,
-            )
-        )
+        _, repeated = _replay(state, group, order, persist=True)
     assert repeated == reports
     assert before == [run.to_dict() for run in state.repository.list_recent(limit=30)]
     assert (
@@ -363,16 +358,7 @@ def test_group_native_employee_uses_one_sql_parent_and_frozen_independent_child(
 
     monkeypatch.setattr(state.service, "_read_messages", stale_first_read)
     with group_runtime_turn(user_message):
-        _, stale_snapshot_replay = asyncio.run(
-            state.service._dispatch_work(
-                group=group,
-                members=[{"employee_id": "group-reporter", "name": "报告员工"}],
-                task=order["payload"]["task"],
-                user_id=state.actor.user_id,
-                sender_name="我",
-                persist=False,
-            )
-        )
+        _, stale_snapshot_replay = _replay(state, group, order, persist=False)
     assert stale_snapshot_replay == reports
     assert before == [run.to_dict() for run in state.repository.list_recent(limit=30)]
 
@@ -388,15 +374,7 @@ def test_group_native_employee_uses_one_sql_parent_and_frozen_independent_child(
 )
 def test_group_refusal_or_uncertain_message_never_dispatches_replacement(native_group, summary):
     state = native_group
-    result = asyncio.run(
-        state.service.post_message(
-            user_id=state.actor.user_id,
-            group_id=state.group["id"],
-            text="修复原工单",
-            dispatch=True,
-        )
-    )
-    order, original = _root(state.repository, state.service, result)
+    order, original = _post_native(state, "修复原工单")
     [assignment] = order["payload"]["assignments"]
     # Historical employee/relay messages can say 'completed' while describing a refusal.
     state.service._append_messages(
@@ -428,15 +406,7 @@ def test_group_chat_cannot_promote_a_forged_report_or_foreign_work_order(native_
     from app.db.models.agent import AgentRunRecord
 
     state = native_group
-    result = asyncio.run(
-        state.service.post_message(
-            user_id=state.actor.user_id,
-            group_id=state.group["id"],
-            text="查询群聊原客户的原始客户编号",
-            dispatch=True,
-        )
-    )
-    order, parent = _root(state.repository, state.service, result)
+    order, parent = _post_native(state)
     parent = _drain_original(state.repository, state.queue, parent.run_id)
     if parent.status == "waiting_user":
         parent = _approve(state.repository, parent, state.actor, state.actor.context)
@@ -651,16 +621,7 @@ def test_group_super_employee_rejects_non_administrator_before_any_child_dispatc
     actor = trusted_actor(role="user", tenant_id=7)
     service = _service(tmp_path / "ordinary", actor.context)
     group = service.create_group(user_id=actor.user_id, name="普通账户群")
-    service.add_member(
-        user_id=actor.user_id,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "Codex"},
-    )
-    result = asyncio.run(
-        service.post_message(
-            user_id=actor.user_id, group_id=group["id"], text="执行外部工具", dispatch=True
-        )
-    )
+    result = _post_super(service, actor, group, "执行外部工具")
     _, parent = _root(core.repo, service, result)
     parent = _drain_original(core.repo, core.queue, parent.run_id)
     if parent.status == "waiting_user":
@@ -728,20 +689,7 @@ def test_super_admission_keeps_original_running_parent_authorization(
 def test_unscoped_admin_group_dispatch_is_blocked_without_sql_or_employee_execution(core, tmp_path):
     service = _service(tmp_path, core.context)
     group = service.create_group(user_id=core.actor.user_id, name="无租户管理群")
-    service.add_member(
-        user_id=core.actor.user_id,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "Codex"},
-    )
-    result = asyncio.run(
-        service.post_message(
-            user_id=core.actor.user_id,
-            group_id=group["id"],
-            text="执行任务",
-            mentions=["codex-super-employee"],
-            dispatch=True,
-        )
-    )
+    result = _post_super(service, core.actor, group, "执行任务", mentions=["codex-super-employee"])
     assert result["work_orders"][0]["raw"]["error_code"] == "contract_scope_required"
     assert result["work_orders"][0]["status"] == "blocked"
     assert core.repo.list_recent() == []
@@ -856,10 +804,7 @@ def test_missing_original_step_does_not_break_group_history(native_group):
 
     state = native_group
     identity = {"user_id": state.actor.user_id, "group_id": state.group["id"]}
-    result = asyncio.run(
-        state.service.post_message(**identity, text="查询群聊原客户的原始客户编号", dispatch=True)
-    )
-    order, parent = _root(state.repository, state.service, result)
+    order, parent = _post_native(state)
     with state.actor.factory.begin() as db:
         record = db.get(AgentRunRecord, parent.run_id)
         original = record.payload_json
@@ -882,11 +827,7 @@ def test_missing_original_step_does_not_break_group_history(native_group):
 
 def test_original_turn_with_unreadable_order_cannot_be_dispatched_again(native_group, monkeypatch):
     state = native_group
-    identity = {"user_id": state.actor.user_id, "group_id": state.group["id"]}
-    result = asyncio.run(
-        state.service.post_message(**identity, text="查询群聊原客户的原始客户编号", dispatch=True)
-    )
-    order, parent = _root(state.repository, state.service, result)
+    order, parent = _post_native(state)
     rows = state.service._read_messages()
     user_message = next(row for row in rows if row["id"] == order["payload"]["group_message_id"])
     for row in rows:
@@ -899,16 +840,7 @@ def test_original_turn_with_unreadable_order_cannot_be_dispatched_again(native_g
         lambda *_a, **_kw: pytest.fail("must not submit an ambiguous order"),
     )
     with group_runtime_turn(user_message), pytest.raises(ValueError, match="原工单"):
-        asyncio.run(
-            state.service._dispatch_work(
-                group=state.group,
-                members=[{"employee_id": "group-reporter", "name": "报告员工"}],
-                task=order["payload"]["task"],
-                user_id=state.actor.user_id,
-                sender_name="我",
-                persist=True,
-            )
-        )
+        _replay(state, state.group, order, persist=True)
     assert state.service._read_messages() == rows
     assert [run.run_id for run in state.repository.list_recent()] == [parent.run_id]
     assert not state.transports

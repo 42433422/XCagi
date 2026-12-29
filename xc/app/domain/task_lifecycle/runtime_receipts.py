@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 import xcagi_core
-from xcagi_core import artifact_proofs, receipt_agreement, verified_files
+from xcagi_core import artifact_proofs, contact_coverage, receipt_agreement, verified_files
 
 from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -78,18 +78,26 @@ def receipt_read_complete(row: dict[str, Any], *, peers=()) -> bool:
     return bool(receipt) and verification_supports_business_completion(receipt.get("verification"))
 
 
+CONTACT_COLUMNS = '{"receipt_columns":["customer_name","contact_phone"]}'
 PRODUCT_FIELDS = ("model_number", "name", "specification", "unit", "price")
 PRODUCT_FIELDS_SET = frozenset(PRODUCT_FIELDS)
 PRODUCT_COLUMNS = json.dumps({"receipt_columns": PRODUCT_FIELDS}, separators=(",", ":"))
 
 
-def product_order(contract: dict) -> list[str]:
-    """Only project a literal roster. Conditions and extra instructions need the full model view."""
+def _roster(contract, kind):
+    """Only standalone product lists may replace the full model view."""
     request = contract.get("request") or {}
-    scope = contract.get("scope") or {}
-    if request.get("input_data") or request.get("context_evidence") or scope.get("requested_deliverable"):
-        return []
-    return xcagi_core.receipt_roster(request.get("text") or "", "products")[1]
+    if kind == "products" and (request.get("input_data") or request.get("context_evidence")
+                               or (contract.get("scope") or {}).get("requested_deliverable")):
+        return "", []
+    return xcagi_core.receipt_roster(request.get("text") or "", kind)
+
+
+def _single_read(row):
+    if row.get("read_only") is True and receipt_verified(row):
+        calls = row["receipt"].get("tool_calls")
+        if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict):
+            return calls[0]
 
 
 def _count_reply(answer, output, count, *, products=False):
@@ -155,14 +163,11 @@ def product_reply(order, rows, output="", answers=(), *, initial_count=""):
 
     records = {}
     for row in rows:
-        if (row.get("read_only") is not True or not receipt_verified(row)
-                or (row.get("tool_id"), row.get("action")) != ("products", "query")
+        call = _single_read(row)
+        if (call is None or (row.get("tool_id"), row.get("action")) != ("products", "query")
                 or row["receipt"]["verification"].get("status") != "verified"):
             return ""
-        calls = row["receipt"].get("tool_calls")
-        if not isinstance(calls, list) or len(calls) != 1:
-            return ""
-        batch = product_records(row.get("params"), calls[0])
+        batch = product_records(row.get("params"), call)
         if not batch or records.keys() & batch.keys():
             return ""
         records.update(batch)
@@ -190,8 +195,8 @@ def catalog_batches(goal, *, reference=True):
     request, scope = goal.get("request") or {}, goal.get("scope") or {}
     if scope.get("completion_basis") != "receipts":
         return False, {}
-    count, keys = count_roster(goal)
-    keys = keys or product_order(goal)
+    count, keys = _roster(goal, "count")
+    keys = keys or _roster(goal, "products")[1]
     if not keys or len({k.casefold() if reference else k for k in keys}) != len(keys):
         return False, {}
     if reference and (scope.get("requested_deliverable")
@@ -216,7 +221,7 @@ def ordered_read_hint(contract):
         if count:
             return hint + "根据上下文选客户或产品，不明确时先澄清。核验齐所有批次后只报各批 matched_count 之和，重试的同一批只计一次。"
         return hint + f"用 products.query 核对。全部核验通过后只输出 {PRODUCT_COLUMNS}，宿主按原回执填表并标明缺项。"
-    if (contract.get("scope") or {}).get("completion_basis") == "receipts" and contact_order(contract):
+    if (contract.get("scope") or {}).get("completion_basis") == "receipts" and _roster(contract, "contacts")[1]:
         return f"通过 customers.query 的 customer_names 按原名单查询并核对缺失。取得完整回执后只输出 {CONTACT_COLUMNS}，宿主按原顺序填入客户名和电话。"
 
 
@@ -347,33 +352,18 @@ def render_ordered_reply(facts, rows, output):
 
 def ordered_reply(contract, rows, output="", answers=(), *, marker=None):
     """None leaves unrelated replies untouched. Empty rejects a mismatch before delivery."""
-    if marker in (None, CONTACT_COLUMNS) and (order := contact_order(contract)):
+    if marker in (None, CONTACT_COLUMNS) and (order := _roster(contract, "contacts")[1]):
         return contact_reply(order, rows, output, answers)
-    if marker in (None, PRODUCT_COLUMNS) and (order := product_order(contract)):
+    if marker in (None, PRODUCT_COLUMNS) and (order := _roster(contract, "products")[1]):
         return product_reply(order, rows, output, answers)
     if marker is None:
-        count, names = count_roster(contract)
+        count, names = _roster(contract, "count")
         if names:
             if any((row.get("tool_id"), row.get("action")) == ("products", "query") for row in rows):
                 return product_reply(names, rows, output, answers, initial_count=count)
             if any(_customer_read(row) for row in rows):
                 return contact_reply(names, rows, output, answers, initial_count=count)
     return None
-
-
-def count_roster(contract):
-    """The receipt determines the entity. A count never requests a table."""
-    text = (contract.get("request") or {}).get("text") or ""
-    return xcagi_core.receipt_roster(text, "count")
-
-
-CONTACT_COLUMNS = '{"receipt_columns":["customer_name","contact_phone"]}'
-
-
-def contact_order(contract: dict) -> list[str]:
-    """Only a literal, ordered roster specifies both the requested fields and the row set."""
-    text = (contract.get("request") or {}).get("text") or ""
-    return xcagi_core.receipt_roster(text, "contacts")[1]
 
 
 def _customer_read(row):
@@ -383,17 +373,6 @@ def _customer_read(row):
         action == ("business_db", "read")
         and isinstance(params, dict) and params.get("entity") == "customers"
     )
-
-
-def _covers_contacts(keys, data, absent, key):
-    if not isinstance(data, list) or not isinstance(absent, list) or (absent and key == "id"):
-        return False
-    if any(not isinstance(item, dict) or (key == "id" and item.get("is_active") is not True) for item in data):
-        return False
-    seen = [item.get(key) for item in data] + absent
-    if not isinstance(keys, list) or not all(type(k) in (int, str) for k in keys + seen):
-        return False
-    return len(set(seen)) == len(seen) and set(seen) == set(keys)
 
 
 def catalog_summary(goal, arguments, call):
@@ -410,7 +389,7 @@ def catalog_summary(goal, arguments, call):
         if (call.get("action") != "query"
                 or call.get("status") != "completed" or call.get("params") != params
                 or not isinstance(output, dict) or output.get("success") is not True
-                or not _covers_contacts(order, output.get("data"), output.get("missing_names"), "customer_name")):
+                or not contact_coverage(order, output.get("data"), output.get("missing_names"), False)):
             return None
     elif not product_records(params, call):
         return None
@@ -427,14 +406,10 @@ def contact_reply(order, rows, output="", answers=(), *, initial_count="") -> st
     """Project only requested pairs, or verify a plain text or Markdown answer against them."""
     contacts = {}
     for row in rows:
-        if row.get("read_only") is not True or not receipt_verified(row):
-            return ""
-        params = row.get("params")
-        calls = row["receipt"].get("tool_calls")
-        if not isinstance(params, dict) or not isinstance(calls, list) or len(calls) != 1:
-            return ""
-        call = calls[0]
-        if not isinstance(call, dict) or any(call.get(k) != row.get(k) for k in ("tool_id", "action", "params")):
+        call, params = _single_read(row), row.get("params")
+        if call is None or not isinstance(params, dict) or any(
+            call.get(k) != row.get(k) for k in ("tool_id", "action", "params")
+        ):
             return ""
         result = call.get("output")
         if not isinstance(result, dict) or result.get("success") is not True:
@@ -446,17 +421,14 @@ def contact_reply(order, rows, output="", answers=(), *, initial_count="") -> st
             row["receipt"]["verification"].get("status") != "verified" or call.get("status") != "completed"
         ):
             return ""
-        if row["tool_id"] == "customers":
-            field = key = "customer_name"
-            keys = params.get("customer_names")
-            if keys is None and result.get("total") == 1:
-                keys = [params.get("keyword") or params.get("unit_name")]
-        else:
-            # An ID lookup alone cannot identify the unique active owner of a name.
-            if result.get("unique_active_names") is not True:
-                return ""
-            field, key, keys = "unit_name", "id", params.get("ids")
-        if not _covers_contacts(keys, data, absent, key):
+        by_id = row["tool_id"] != "customers"
+        if by_id and result.get("unique_active_names") is not True:
+            return ""
+        field = "unit_name" if by_id else "customer_name"
+        keys = params.get("ids" if by_id else "customer_names")
+        if not by_id and keys is None and result.get("total") == 1:
+            keys = [params.get("keyword") or params.get("unit_name")]
+        if not contact_coverage(keys, data, absent, by_id):
             return ""
         for item in data:
             name = item.get(field)
@@ -480,7 +452,7 @@ def contact_reply(order, rows, output="", answers=(), *, initial_count="") -> st
         count = sum(contacts[name] is not None for name in order)
         if (reply := _count_reply(latest, output, count)) is not None:
             return reply
-        if contact_order({"request": {"text": latest}}) != order:
+        if xcagi_core.receipt_roster(latest, "contacts")[1] != order:
             return ""
     pairs = [(name, contacts[name][1] if contacts[name] else "未匹配") for name in order]
     expected = "\n".join(f"{name} {phone}" for name, phone in pairs)
@@ -525,7 +497,7 @@ def verified_receipt_artifacts(
                 "previous_version": marker["previous_version"],
             }
 
-    files = {}
+    files: dict[tuple[str, str], dict[str, Any] | None] = {}
     protocol = "xcagi.result-verification.v1"
     for row in rows:
         if not isinstance(row, dict) or draft_action(row) != drafts or not receipt_verified(row):
@@ -538,14 +510,7 @@ def verified_receipt_artifacts(
         checked = artifact_proofs(verification.get("steps") or [], run_id, protocol=protocol)
         for item, publication in verified_files(run_id, checked, receipt.get("artifacts") or [],
                                                 DRAFT, publication_for if drafts else None):
-            identity = (run_id, item["artifact_id"])
-            digest, kind = item["metadata"]["sha256"], item["artifact_type"]
-            prior = files.setdefault(identity, {
-                "run_id": run_id, "artifact_id": identity[1], "name": item["name"], "uri": item["uri"],
-                "artifact_type": kind, "metadata": {"sha256": digest}, **publication,
-            })
-            if prior and (prior["metadata"]["sha256"] != digest or prior["artifact_type"] != kind):
-                files[identity] = None
+            xcagi_core.record_receipt_file(files, run_id, item, DRAFT, publication)
     return [file for file in files.values() if file]
 
 

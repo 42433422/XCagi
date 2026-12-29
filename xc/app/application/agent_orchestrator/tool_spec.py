@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
 
-from xcagi_core import AIOPEN_OUTPUT, clone_contract, tool_action_policy
+from xcagi_core import AIOPEN_OUTPUT, clone_contract, same_contract_input, tool_action_policy
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
 from xcagi_core import default_fixture as _default_fixture
 from xcagi_core import receipt_permission as _receipt_permission
@@ -32,6 +31,14 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.json_records import canonical_digest
 
 RiskLevel = Literal["low", "medium", "high"]
+
+# Preserve prompt order independently of the dataclass constructor and Mod policy keys.
+_WIRE_FIELDS = (
+    "tool_id", "action", "description", "input_schema", "output_schema", "risk", "permission",
+    "cost_units", "timeout_seconds", "retry", "idempotent", "version", "read_only",
+    "read_only_if_unset", "owner_mod_id", "required_params", "availability", "contract_samples",
+    "test_fixtures",
+)
 
 
 @dataclass(frozen=True)
@@ -105,28 +112,9 @@ class ToolActionSpecV2:
         return self.contract_samples
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            **deepcopy(self.policy),
-            "tool_id": self.tool_id,
-            "action": self.action,
-            "description": self.description,
-            "input_schema": self.input_schema,
-            "output_schema": self.output_schema,
-            "risk": self.risk,
-            "permission": self.permission,
-            "cost_units": self.cost_units,
-            "timeout_seconds": self.timeout_seconds,
-            "retry": self.retry,
-            "idempotent": self.idempotent,
-            "version": self.version,
-            "read_only": self.read_only,
-            "read_only_if_unset": list(self.read_only_if_unset),
-            "owner_mod_id": self.owner_mod_id,
-            "required_params": self.required_params,
-            "availability": self.availability,
-            "contract_samples": self.contract_samples,
-            "test_fixtures": self.contract_samples,  # compat alias
-        }
+        result = {**clone_contract(self.policy), **{key: getattr(self, key) for key in _WIRE_FIELDS}}
+        result["read_only_if_unset"] = list(self.read_only_if_unset)
+        return result
 
 
 @dataclass(frozen=True)
@@ -151,11 +139,8 @@ def _unknown_action(tool_id: str, action: str) -> ToolValidationResult:
 
 
 def _schema_from_required(required_params: list[str]) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "required": list(required_params),
-        "properties": {key: {"not": {"type": "null"}} for key in required_params},
-    }
+    properties = {key: {"not": {"type": "null"}} for key in required_params}
+    return {"type": "object", "required": list(required_params), "properties": properties}
 
 
 def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> None:
@@ -176,8 +161,7 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
             input_schema = {"type": "object", "properties": {}}
         input_schema = clone_contract(input_schema)
         raw_required = input_schema.get("required")
-        required = list(raw_required) if isinstance(raw_required, list) else []
-        required_params = [str(item) for item in required]
+        required_params = [str(item) for item in raw_required] if isinstance(raw_required, list) else []
         risk, idempotent = _aiopen_tool_risk(action)
         fixture = clone_contract(_SPECIAL_TOOL_CONTRACTS.get(("aiopen", action))) or _default_fixture(
             "aiopen", action, input_schema, output_schema
@@ -190,12 +174,10 @@ def _add_aiopen_tool_specs(specs: dict[tuple[str, str], ToolActionSpecV2]) -> No
             permission=_special_permission("aiopen", action),
             cost_units=_cost_units("aiopen", action, risk),
             timeout_seconds=30,
-            retry=dict(DEFAULT_RETRY),
             idempotent=idempotent,
             # api_catalog reads the live account's canonical capability projection.
             # Other low-risk AIOPEN actions still need explicit side-effect review.
             read_only=action == "api_catalog",
-            required_params=required_params,
             availability="aiopen",
         )
         description = str(tool.get("description") or f"AIOPEN {action}")
@@ -328,17 +310,15 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 raise ValueError(f"Duplicate capability identity: {tool_id}.{normalized_action}")
             required = action_meta.get("required_params")
             required_params = [str(x) for x in required] if isinstance(required, list) else []
-            declared_input = action_meta.get("input_schema")
-            declared_output = action_meta.get("output_schema")
-            input_schema = input_schemas.get(identity, declared_input)
-            if not isinstance(input_schema, dict):
+            output_schema = _SPECIAL_OUTPUT_SCHEMAS.get(identity, action_meta.get("output_schema"))
+            if not isinstance(output_schema, dict):
+                output_schema = _DEFAULT_OUTPUT_SCHEMA
+            input_schema = input_schemas.get(identity, action_meta.get("input_schema"))
+            if isinstance(input_schema, dict):
+                input_schema = clone_contract(input_schema)
+                required_params.extend(str(x) for x in input_schema.get("required") or [])
+            else:
                 input_schema = _schema_from_required(required_params)
-            output_schema = _SPECIAL_OUTPUT_SCHEMAS.get(
-                identity,
-                declared_output if isinstance(declared_output, dict) else _DEFAULT_OUTPUT_SCHEMA,
-            )
-            input_schema = clone_contract(input_schema)
-            required_params.extend(str(x) for x in input_schema.get("required") or [])
             required_params = list(dict.fromkeys(required_params))
             input_schema["required"] = list(required_params)
             contract_samples = (
@@ -369,7 +349,7 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                     "input.plan 按下方精确 schema 提交，经过原审批、真实写出和独立 QC。"
                     "公式按文本保存，不能宣称数值已重算。先用 employee.list 查看可用员工。"
                 )
-            spec = ToolActionSpecV2(
+            specs[identity] = ToolActionSpecV2(
                 tool_id=tool_id,
                 action=normalized_action,
                 description=description,
@@ -389,7 +369,6 @@ def _compile_tool_specs(registry: dict[str, Any]) -> _SpecMap:
                 policy=clone_contract(access.pop("policy")),
                 **access,
             )
-            specs[identity] = spec
     return specs
 
 
@@ -430,7 +409,8 @@ def _validate_input_schema_with_references(
         unresolved_placeholders,
     )
 
-    params = host_reference_params(spec.tool_id, spec.action, params)[0]
+    original = params
+    params = host_reference_params(spec.tool_id, spec.action, original)[0]
     has_references = bool(unresolved_placeholders(params))
     if has_references and allow_references_from is None:
         return False, "参数含有尚未解析的前序结果引用"
@@ -439,13 +419,10 @@ def _validate_input_schema_with_references(
     # Domain-specific cross-field checks need concrete values. Defer only those
     # checks that depend on a reference; the full JSON shape is still checked now.
     defer_domain_checks = has_references or bool(allow_missing_fields)
-    missing = (
-        []
-        if defer_domain_checks
-        else missing_shipment_call_fields(spec.tool_id, spec.action, params)
-    )
-    if missing:
-        return False, "缺少有效出货参数：" + "、".join(missing)
+    if not defer_domain_checks:
+        missing = missing_shipment_call_fields(spec.tool_id, spec.action, params)
+        if missing:
+            return False, "缺少有效出货参数：" + "、".join(missing)
     if (spec.tool_id, spec.action) == ("shipment_records", "create") and "purchase_unit" in params:
         params["unit_name"] = params.get("unit_name") or params["purchase_unit"]
     if not defer_domain_checks:
@@ -465,17 +442,12 @@ def _validate_input_schema_with_references(
                 validated_quote_request(params)
         except ValueError as exc:
             return False, str(exc)
-    # For a concrete live call, domain checks and exact execution checks often
-    # refer to the very same JSON payload. Keep both checks when a domain
-    # projection or normalization has changed it, or planning defers fields.
-    same_exact_payload = False
-    if exact_payload is not None and allow_references_from is None and not allow_missing_fields:
-        try:
-            same_exact_payload = params == exact_payload and json.dumps(
-                params, sort_keys=True, allow_nan=False
-            ) == json.dumps(exact_payload, sort_keys=True, allow_nan=False)
-        except (TypeError, ValueError, RecursionError):
-            pass
+    # Compare before the validator normalizes arrays. Projected or deferred
+    # arguments never stand in for the exact call without a matching contract.
+    reuse = (
+        exact_payload is not None and allow_references_from is None
+        and not allow_missing_fields and same_contract_input(params, exact_payload)
+    )
     result = _validate_input_payload(
         spec.input_schema or {},
         params,
@@ -483,13 +455,10 @@ def _validate_input_schema_with_references(
         allow_missing_fields=allow_missing_fields,
     )
     if exact_payload is not None and result[0]:
-        if same_exact_payload:
-            # Carry over the established schema normalizations to the exact
-            # execution copy, without mutating the caller's arguments.
-            exact_payload.clear()
-            exact_payload.update(deepcopy(params))
-        else:
+        if not reuse:
             return _validate_input_payload(spec.input_schema or {}, exact_payload)
+        exact_payload.clear()
+        exact_payload.update(params if params is original else clone_contract(params))
     return result
 
 
@@ -525,24 +494,14 @@ def validate_tool_spec_fixtures() -> dict[str, list[str]]:
             continue
         for index, fixture in enumerate(spec.contract_samples):
             name = str(fixture.get("name") or f"fixture_{index}")
-            input_payload = fixture.get("input")
-            if not isinstance(input_payload, dict):
-                errors.setdefault(key, []).append(f"{name}: input must be object")
-                continue
-            input_result = validate_tool_call(tool_id, action, input_payload)
-            if not input_result.ok:
-                errors.setdefault(key, []).append(
-                    f"{name}: input {input_result.error_code}: {input_result.message}"
-                )
-            output_payload = fixture.get("output")
-            if not isinstance(output_payload, dict):
-                errors.setdefault(key, []).append(f"{name}: output must be object")
-                continue
-            output_result = validate_tool_result(tool_id, action, output_payload)
-            if not output_result.ok:
-                errors.setdefault(key, []).append(
-                    f"{name}: output {output_result.error_code}: {output_result.message}"
-                )
+            for side, check in (("input", validate_tool_call), ("output", validate_tool_result)):
+                payload = fixture.get(side)
+                if not isinstance(payload, dict):
+                    errors.setdefault(key, []).append(f"{name}: {side} must be object")
+                    break
+                result = check(tool_id, action, payload)
+                if not result.ok:
+                    errors.setdefault(key, []).append(f"{name}: {side} {result.error_code}: {result.message}")
     return errors
 
 
@@ -570,7 +529,7 @@ def validate_tool_call(
     if spec is None or (spec.tool_id, spec.action) != (normalized_tool_id, normalized_action):
         return _unknown_action(normalized_tool_id, normalized_action)
 
-    payload = deepcopy(params or {})
+    payload = clone_contract(params or {})
     if spec.tool_id == "business_db" and any(k in payload for k in ("sql", "raw_sql", "query_sql")):
         return ToolValidationResult(
             ok=False,
@@ -581,7 +540,7 @@ def validate_tool_call(
             message="business_db 不接受任意 SQL，请使用 entity/operation/payload。",
         )
 
-    exact_payload = deepcopy(params or {}) if require_exact_input else None
+    exact_payload = clone_contract(params or {}) if require_exact_input else None
     ok, message = _validate_input_schema_with_references(
         spec,
         payload,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from xcagi_core import refresh_ai_cost
+import xcagi_core
 
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -29,42 +29,18 @@ from .trace_payloads import (
 _ATTEMPT_FIELDS = ("request_group", "attempt", "trace_id", "span_id")
 _RESULT_FIELDS = ("error_code", "provider_response_id", "started_at", "finished_at")
 _TRACE_METADATA = _ATTEMPT_FIELDS + _RESULT_FIELDS
+_SOURCE_FIELDS = (
+    "call_id", "callId", "request_id", "requestId", *_ATTEMPT_FIELDS,
+    "status", "state", "error", *_RESULT_FIELDS,
+)
+_TOKEN_FIELDS = {"prompt_tokens": "promptTokens", "completion_tokens": "completionTokens", "total_tokens": "totalTokens"}
+_BILLING_FIELDS = ("billing_status", "billing_source")
+_MODEL_FIELDS = ("provider_id", "provider", "model", *_TOKEN_FIELDS)
 
 
-def _iter_llm_trace_payloads(
-    payload: dict[str, Any],
-) -> Iterator[dict[str, Any]]:
-    seen: set[int] = set()
-    for item in _iter_payload_dicts(payload):
-        has_trace = False
-        for key in ("_xcagi_trace", "llm_trace", "llmTrace", "model_trace"):
-            candidate = item.get(key)
-            if isinstance(candidate, dict):
-                has_trace = has_trace or bool(candidate)
-                if id(candidate) not in seen:
-                    seen.add(id(candidate))
-                    yield candidate
-        if has_trace:
-            continue  # The same response's usage is already represented by its trace.
-        usage = item.get("usage")
-        if not isinstance(usage, dict):
-            continue
-        if item.get("model") or item.get("provider") or item.get("provider_id"):
-            trace = {
-                "provider_id": item.get("provider_id"),
-                "provider": item.get("provider"),
-                "model": item.get("model"),
-                "prompt_tokens": usage.get("prompt_tokens", usage.get("input_tokens")),
-                "completion_tokens": usage.get("completion_tokens", usage.get("output_tokens")),
-                "total_tokens": usage.get("total_tokens"),
-            }
-            for key in (
-                "call_id", "callId", "request_id", "requestId", *_ATTEMPT_FIELDS,
-                "status", "state", "error", *_RESULT_FIELDS,
-            ):
-                if key in item:
-                    trace[key] = item[key]
-            yield trace
+def _iter_llm_trace_payloads(payload: dict[str, Any], *, rows=None) -> Iterator[dict[str, Any]]:
+    source = _iter_payload_dicts(payload) if rows is None else rows
+    yield from xcagi_core.model_trace_sources(source, _SOURCE_FIELDS)
 
 
 def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
@@ -78,81 +54,53 @@ def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
         # Public readback is not another physical request. Its original gateway
         # already reserved and settled usage in the authoritative SQL ledger.
         return None
-    provider_id = str(trace.get("provider_id") or trace.get("providerId") or "").strip()
-    provider = str(
-        trace.get("provider")
-        or trace.get("provider_name")
-        or trace.get("providerName")
-        or provider_id
-    ).strip()
-    model = str(
-        trace.get("model") or trace.get("model_name") or trace.get("modelName") or ""
-    ).strip()
-    prompt_tokens = _coerce_trace_int(trace.get("prompt_tokens", trace.get("promptTokens")))
-    completion_tokens = _coerce_trace_int(
-        trace.get("completion_tokens", trace.get("completionTokens"))
-    )
-    total_tokens = _coerce_trace_int(trace.get("total_tokens", trace.get("totalTokens")))
-    latency_ms = _coerce_trace_float(trace.get("latency_ms", trace.get("latencyMs")))
+
+    def text(*keys: str, default: str = "") -> str:
+        for key in keys:
+            if value := trace.get(key):
+                return str(value).strip()
+        return default
+
+    provider_id = text("provider_id", "providerId")
+    provider = text("provider", "provider_name", "providerName", default=provider_id)
+    model = text("model", "model_name", "modelName")
+    tokens: dict[str, Any] = {k: _coerce_trace_int(trace.get(k, trace.get(alias))) for k, alias in _TOKEN_FIELDS.items()}
     raw_cost = trace.get("cost_units", trace.get("costUnits"))
-    cost_units = _coerce_trace_int(raw_cost)
-    if raw_cost is None:
-        cost_units = estimate_llm_cost_units(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-        )
-    billing_status = str(trace.get("billing_status") or trace.get("billingStatus") or "").strip()
-    billing_source = str(trace.get("billing_source") or trace.get("billingSource") or "").strip()
+    cost_units = estimate_llm_cost_units(**tokens) if raw_cost is None else _coerce_trace_int(raw_cost)
     error = str(trace.get("error") or "")
-    status = normalize_call_status(
-        trace.get("status", trace.get("state")),
-        default="unknown"
-        if "status" in trace or "state" in trace
-        else "failed"
-        if error
-        else "completed",
-    )
-    request_id = str(trace.get("request_id") or trace.get("requestId") or "").strip()
-    call_id = str(trace.get("call_id") or trace.get("callId") or request_id or "").strip()
-    if not any((provider_id, provider, model, prompt_tokens, completion_tokens, total_tokens, error, call_id)):
+    default = "unknown" if "status" in trace or "state" in trace else ("failed" if error else "completed")
+    status = normalize_call_status(trace.get("status", trace.get("state")), default=default)
+    request_id = text("request_id", "requestId")
+    call_id = text("call_id", "callId", default=request_id)
+    if not any((provider_id, provider, model, *tokens.values(), error, call_id)):
         return None
+    fields: dict[str, Any] = {"call_id": call_id} if call_id else {}
     return LLMCall(
         provider_id=provider_id,
         provider=provider,
         model=model,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-        latency_ms=latency_ms,
+        **tokens,
+        **fields,
+        latency_ms=_coerce_trace_float(trace.get("latency_ms", trace.get("latencyMs"))),
         cost_units=cost_units,
-        billing_status=billing_status or ("metered" if cost_units else "unmetered"),
-        billing_source=billing_source or "estimated_token_units",
+        billing_status=text("billing_status", "billingStatus") or ("metered" if cost_units else "unmetered"),
+        billing_source=text("billing_source", "billingSource") or "estimated_token_units",
         status=status,
         error=error,
         metadata={
             "raw_trace": _trace_safe_value(trace),
             **({"request_id": request_id} if request_id else {}),
-            **{
-                key: _trace_safe_value(trace[key])
-                for key in _TRACE_METADATA
-                if key in trace
-            },
+            **{k: _trace_safe_value(trace[k]) for k in _TRACE_METADATA if k in trace},
         },
-        **({"call_id": call_id} if call_id else {}),
     )
 
 
-def _extract_llm_calls(payload: dict[str, Any]) -> list[LLMCall]:
-    calls: dict[str, LLMCall] = {}
-    for trace in _iter_llm_trace_payloads(payload):
-        call = _llm_call_from_trace(trace)
-        if call is None:
-            continue
-        signature = call.call_id
-        previous = calls.get(signature)
-        calls[signature] = merge_llm_call(previous, call) if previous is not None else call
-    return list(calls.values())
+def _extract_llm_calls(payload: dict[str, Any], *, rows=None) -> list[LLMCall]:
+    calls: list[LLMCall] = []
+    traces = _iter_llm_trace_payloads(payload, rows=rows)
+    incoming = (call for trace in traces if (call := _llm_call_from_trace(trace)) is not None)
+    xcagi_core.merge_model_calls(calls, incoming, merge_llm_call, None)
+    return calls
 
 
 def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | None:
@@ -164,23 +112,13 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
         entry = record_model_usage(
             run_id=run.run_id,
             user_id=run.user_id,
-            provider_id=call.provider_id,
-            provider=call.provider,
-            model=call.model,
-            prompt_tokens=call.prompt_tokens,
-            completion_tokens=call.completion_tokens,
-            total_tokens=call.total_tokens,
-            cost_units=call.cost_units,
-            billing_status=call.billing_status,
-            billing_source=call.billing_source,
+            **_event_fields(call, *_MODEL_FIELDS, "cost_units", *_BILLING_FIELDS),
             source="agent_run.llm_trace",
             usage_key=f"{run.run_id}:{call.call_id}",
             metadata={
                 "usage_scope": usage_scope_of_run(run),
                 "llm_call_id": call.call_id,
-                "channel": run.metadata.get("channel"),
-                "source": run.metadata.get("source"),
-                "trace_mode": run.metadata.get("trace_mode"),
+                **{key: run.metadata.get(key) for key in ("channel", "source", "trace_mode")},
             },
         )
     except RECOVERABLE_ERRORS as exc:
@@ -188,13 +126,8 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
         run.add_event(
             "billing.record_failed",
             "LLM 用量账本写入失败",
-            {
-                "call_id": call.call_id,
-                "provider": call.provider or call.provider_id,
-                "model": call.model,
-                "cost_units": call.cost_units,
-                "error": str(exc),
-            },
+            {**_event_fields(call, "call_id", "model", "cost_units"),
+             "provider": call.provider or call.provider_id, "error": str(exc)},
         )
         return None
     call.billing_status = str(entry.get("billing_status") or call.billing_status)
@@ -205,47 +138,22 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
         "status": "recorded",
         "cost_units": int(entry.get("cost_units") or 0),
     }
-    raw_wallet_debit = entry.get("wallet_debit")
-    wallet_debit: dict[str, Any] = (
-        dict(raw_wallet_debit) if isinstance(raw_wallet_debit, dict) else {}
-    )
-    if wallet_debit:
-        call.metadata["wallet_debit"] = wallet_debit
-    from .run_usage import RunUsageLedger
-
-    RunUsageLedger.refresh_model_usage_metadata(run, entry)
-    event_payload = {
+    raw = entry.get("wallet_debit")
+    wallet = dict(raw) if isinstance(raw, dict) else {}
+    if wallet:
+        call.metadata["wallet_debit"] = wallet
+    xcagi_core.post_usage(run.metadata, entry, True)
+    ok, event, message = xcagi_core.model_debit(run.metadata, wallet, call.billing_status)
+    if not ok:
+        run.status = "failed"
+        run.error = message
+    run.add_event(event, message, {
         "usage_id": entry.get("usage_id"),
-        "call_id": call.call_id,
+        **_event_fields(call, "call_id", "model", "total_tokens", *_BILLING_FIELDS),
         "provider": call.provider or call.provider_id,
-        "model": call.model,
-        "total_tokens": call.total_tokens,
         "cost_units": entry.get("cost_units"),
-        "billing_status": call.billing_status,
-        "billing_source": call.billing_source,
-        "wallet_debit": wallet_debit,
-    }
-    if call.billing_status == "debited":
-        if "balance_after_units" in wallet_debit:
-            run.metadata["model_wallet_balance_units"] = wallet_debit.get("balance_after_units", 0)
-        if "balance_after_yuan" in wallet_debit:
-            run.metadata["model_wallet_balance_yuan"] = (wallet_debit or {}).get(
-                "balance_after_yuan"
-            )
-        run.add_event("billing.debited", "LLM 用量已从模型钱包扣减", event_payload)
-    elif call.billing_status == "insufficient_balance":
-        run.status = "failed"
-        run.error = "AI wallet balance insufficient"
-        run.metadata["model_wallet_balance_units"] = (wallet_debit or {}).get(
-            "balance_after_units", 0
-        )
-        run.add_event("billing.insufficient_balance", run.error, event_payload)
-    elif call.billing_status == "market_debit_failed":
-        run.status = "failed"
-        run.error = "AI market wallet debit failed"
-        run.add_event("billing.debit_failed", run.error, event_payload)
-    else:
-        run.add_event("billing.recorded", "LLM 用量已写入模型账本", event_payload)
+        "wallet_debit": wallet,
+    })
     return entry
 
 
@@ -259,7 +167,7 @@ class ModelUsageRecorder:
         self.refresh_budget = refresh_budget
 
     def refresh_cost(self, run: AgentRun) -> None:
-        refresh_ai_cost(run.metadata)
+        xcagi_core.refresh_ai_cost(run.metadata)
         self.refresh_budget(run)
 
     def refresh(self, run: AgentRun) -> None:
@@ -267,32 +175,16 @@ class ModelUsageRecorder:
         self.refresh_budget(run)
 
     def append(self, run: AgentRun, calls: list[LLMCall]) -> None:
-        existing = {call.call_id: index for index, call in enumerate(run.llm_calls)}
-        for call in calls:
-            signature = call.call_id
-            if signature in existing:
-                index = existing[signature]
-                previous = run.llm_calls[index]
-                call = merge_llm_call(previous, call)
-                if call is previous:
-                    continue
-                run.llm_calls[index] = call
-                if previous.status == call.status == "completed":
-                    continue  # A late settlement is not another model execution.
-            else:
-                existing[signature] = len(run.llm_calls)
-                run.llm_calls.append(call)
+        def observe(call: LLMCall) -> None:
             run.add_event(
                 f"llm.{call.status}",
                 f"记录 LLM 调用 {call.provider or call.provider_id}/{call.model}".rstrip("/"),
-                _event_fields(
-                    call, "call_id", "provider_id", "provider", "model", "prompt_tokens",
-                    "completion_tokens", "total_tokens", "latency_ms", "cost_units",
-                    "billing_status", "billing_source",
-                ),
+                _event_fields(call, "call_id", *_MODEL_FIELDS, "latency_ms", "cost_units", *_BILLING_FIELDS),
             )
             if call.status == "completed" and recorded_llm_usage(call) is None:
                 self.record_usage(run, call)
+
+        xcagi_core.merge_model_calls(run.llm_calls, calls, merge_llm_call, observe)
         if run.llm_calls:
             self.refresh(run)
 

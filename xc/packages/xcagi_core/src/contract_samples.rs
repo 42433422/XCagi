@@ -1,11 +1,26 @@
 //! Ordered planner examples are data, not executable tool calls. As in Codex
 //! core/src/mcp_tool_approval_templates.rs, embed the reviewed JSON at build
 //! time. Never consult user files or regenerate the catalog for each request.
-use serde_json::Value;
+use serde_json::{json, Value};
+
+// One record per tool/action example. Preserve both action and variant order
+// when presenting the existing host contract.
+type Example = (&'static str, &'static str, &'static str, Value, Value);
 
 pub fn catalog() -> Vec<(&'static str, &'static str, Vec<Value>)> {
-    serde_json::from_str(include_str!("contract_samples.json"))
-        .expect("invalid embedded action examples")
+    let rows: Vec<Example> = serde_json::from_str(include_str!("contract_samples.json"))
+        .expect("invalid embedded action examples");
+    let mut groups = indexmap::IndexMap::new();
+    for (tool, action, name, input, output) in rows {
+        groups
+            .entry((tool, action))
+            .or_insert_with(Vec::new)
+            .push(json!({"name":name, "input":input, "output":output}));
+    }
+    groups
+        .into_iter()
+        .map(|((t, a), rows)| (t, a, rows))
+        .collect()
 }
 
 #[cfg(feature = "python")]

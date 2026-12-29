@@ -167,9 +167,7 @@ fn requires_actions(state: &Row<'_>) -> PyResult<bool> {
     Ok(false)
 }
 
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(requires_actions, m)?)?;
-    m.add_function(wrap_pyfunction!(admit_react_turn, m)?)?;
-    m.add_function(wrap_pyfunction!(react_progress, m)?)?;
-    m.add_function(wrap_pyfunction!(repair_tasks, m)?)
-}
+native_functions!(pub(crate) register;
+    super::snapshot::task_progress, super::snapshot::file_progress, requires_actions,
+    admit_react_turn, react_progress, repair_tasks,
+);

@@ -554,6 +554,17 @@ def scope_book(sqlite_engine):
     return SQLAlchemyAgentRunRepository(session_factory=factory), factory
 
 
+def test_bulk_read_excludes_wrong_run_identity_but_keeps_raw_evidence(scope_book):
+    repo, factory = scope_book
+    valid, broken = [repo.save(AgentRun(user_id="owner", message=m)) for m in ("ok", "bad")]
+    with factory.begin() as db:
+        db.query(AgentRunRecord).filter_by(run_id=broken.run_id).update({"payload_json": "{}"})
+    observed = {}
+    rows = repo.get_many([valid.run_id, broken.run_id], observed=observed)
+    assert list(rows) == [valid.run_id] and rows[valid.run_id].run_id == valid.run_id
+    assert observed[broken.run_id] == "{}" and repo.get(broken.run_id) is None
+
+
 def test_sqlite_migration_indexes_task_and_scope_reads_without_changing_history(scope_book):
     from pathlib import Path
 

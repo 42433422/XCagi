@@ -179,6 +179,8 @@ def test_mcp_employee_list_publishes_fresh_execution_contract(
                 {**prior, "needs_user_input": True},
                 {**prior, "status": "unknown"},
                 {**prior, "success": False, "error_code": "permission_denied"},
+                {**prior, "execution_receipt_verified": 1},
+                {**prior, "tool_calls": prior["tool_calls"] * 2},
                 {**prior, "employee_execution_contract": {}},
                 {**prior, "employee_execution_contract": {
                     **prior["employee_execution_contract"], "action": "list",

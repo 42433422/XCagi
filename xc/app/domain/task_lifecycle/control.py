@@ -11,17 +11,13 @@ from pydantic_core import from_json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
-from xcagi_core import queue_claim, queue_settle, strict_receipt_json_safe, unique_json_object
 from xcagi_core import queue_remember as remember
+from xcagi_core import queue_settle, strict_receipt_json_safe, unique_json_object
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
     retry_delay_seconds,
 )
-
-
-def claim_target(recovered: bool, unverified: bool, attempts: int) -> tuple[str, str]:
-    return queue_claim(recovered, unverified, int(attempts or 0) >= DEFAULT_MAX_ATTEMPTS)
 
 
 class TaskLifecycleError(ValueError):

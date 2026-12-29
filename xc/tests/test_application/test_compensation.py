@@ -160,23 +160,18 @@ def test_plan_metadata_can_opt_out() -> None:
 def test_server_switch_off_skips_execution(monkeypatch) -> None:
     monkeypatch.setenv("XCAGI_COMPENSATION", "off")
     run = _run(_created_product())
-    calls: list[tuple] = []
-
-    executed = run_compensations(
-        run,
-        plan=_plan(),
-        execute=lambda *args: calls.append(args) or {"success": True},
-        runtime_context={},
-    )
-
-    assert executed == []
-    assert calls == []
+    executed, calls = _record_compensations(run, {})
+    assert executed == calls == []
 
 
 def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
     monkeypatch.delenv("XCAGI_COMPENSATION", raising=False)
     specs = {
-        ("products", "create"): {"tool_id": "products", "action": "delete", "params_from": {"id": "id"}},
+        ("products", "create"): {
+            "tool_id": "products",
+            "action": "delete",
+            "params_from": {"id": "id"},
+        },
         ("customers", "update"): {"tool_id": "customers", "action": "restore", "params": {}},
     }
     monkeypatch.setattr(
@@ -257,15 +252,9 @@ def test_compensation_failure_is_recorded_without_raising(monkeypatch) -> None:
 def test_compensations_are_not_repeated(monkeypatch) -> None:
     _declare_undo(monkeypatch, "undo")
     run = _run(_created_product())
-    calls: list[tuple] = []
-    execute = lambda tool_id, action, params, source_step_id: (
-        calls.append((tool_id, action)) or _verified_compensation(run, tool_id, action, params)
-    )
-
-    run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
-    run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
-
-    assert len(calls) == 1
+    _, first = _record_compensations(run, {})
+    _, second = _record_compensations(run, {})
+    assert len(first) == 1 and second == []
 
 
 def test_registry_declares_create_compensation() -> None:
@@ -329,12 +318,7 @@ def test_safe_compensation_obeys_original_cost_budget():
     run = _run(metadata={"ai_cost_budget_units": 1, "ai_cost_units_total": 1})
     service._repo.save(run)
     result = execute_authorized_compensation(
-        service,
-        run,
-        "products",
-        "query",
-        {},
-        runtime_context={},
+        service, run, "products", "query", {}, runtime_context={}
     )
     assert result == {"success": False, "error_code": "budget_exceeded", "outcome": "not_started"}
     assert run.steps == []
@@ -498,9 +482,19 @@ def test_legacy_raw_success_without_any_verification_contract_never_completes():
     assert len(calls) == 1 and run.tool_calls == []
 
 
-def test_unverified_original_completed_step_never_authorizes_undo():
+@pytest.mark.parametrize(
+    "block", ["missing", "manual", "non_retryable", "cancelled", "timed_out", "rejected"]
+)
+def test_unverified_original_completed_step_never_authorizes_undo(block):
     run = _run(_created_product("source", output={"id": 7}))
-    run.tool_calls.clear()
+    if block == "missing":
+        run.tool_calls.clear()
+    elif block == "manual":
+        run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
+    elif block == "non_retryable":
+        run.metadata["non_retryable"] = True
+    else:
+        run.status = block
     results = run_compensations(
         run,
         plan=_plan(),
@@ -528,17 +522,11 @@ def test_original_unknown_blocks_undo_but_known_failure_is_not_unknown():
     )
     run = _run(source, failed, metadata={"non_retryable": True})
     run.status = "unknown"
-    calls = []
-
-    def execute(tool_id, action, params, source_step_id):
-        calls.append(action)
-        return _verified_compensation(run, tool_id, action, params)
-
-    first = run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
+    first, calls = _record_compensations(run, {})
     assert calls == [] and first[0]["outcome"] == "not_started"
     run.status = "failed"
-    run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
-    assert calls == ["delete"]
+    _, calls = _record_compensations(run, {})
+    assert [action for _, action, _ in calls] == ["delete"]
     assert run.metadata["compensated_node_ids"] == ["source"]
 
 
@@ -651,14 +639,7 @@ def test_revoked_access_cannot_erase_an_already_verified_compensation():
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 
     run = _run(_created_product("source", output={"id": 7}))
-    run_compensations(
-        run,
-        plan=_plan(),
-        execute=lambda tool, action, params, source_step_id: _verified_compensation(
-            run, tool, action, params
-        ),
-        runtime_context={},
-    )
+    _record_compensations(run, {})
     assert run.metadata["compensated_node_ids"] == ["source"]
     original = copy.deepcopy(run.metadata["compensation_results"][0])
     run_compensations(
@@ -1004,10 +985,7 @@ def test_nonfailed_parent_cannot_authorize_new_compensation(status):
 def test_failure_compensation_never_saves_after_losing_original_parent(monkeypatch, loss):
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda *a: {"tool_id": "products", "action": "query"},
-    )
+    _declare_undo(monkeypatch, "query")
     service = _orchestrator_for_compensation()
     run = _run(_created_product("original", idempotent=False))
     run.error = "original failure"
@@ -1053,10 +1031,7 @@ def test_failure_compensation_never_saves_after_losing_original_parent(monkeypat
 
 
 def test_failed_attempt_is_not_compensated_and_prior_results_are_preserved(monkeypatch):
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for",
-        lambda *a: {"tool_id": "products", "action": "delete"},
-    )
+    _declare_undo(monkeypatch, "delete")
     run = _run(
         _created_product("n2"),
         metadata={
@@ -1081,9 +1056,7 @@ def test_failed_attempt_is_not_compensated_and_prior_results_are_preserved(monke
 
 
 def test_pending_success_flag_does_not_claim_compensation(monkeypatch):
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
-    )
+    _declare_undo(monkeypatch, "delete")
     run = _run(_created_product())
     result = run_compensations(
         run,
@@ -1097,9 +1070,7 @@ def test_pending_success_flag_does_not_claim_compensation(monkeypatch):
 
 @pytest.mark.parametrize("unknown", ["exception", "missing", "pending"])
 def test_unidentified_compensation_outcome_never_replays(monkeypatch, unknown):
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
-    )
+    _declare_undo(monkeypatch, "delete")
     run = _run(_created_product())
     calls = []
 
@@ -1124,9 +1095,7 @@ def test_compensation_identity_is_per_original_step_and_never_undoes_its_own_ste
     monkeypatch, independently_verified
 ):
 
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "query"}
-    )
+    _declare_undo(monkeypatch, "query")
     service = _orchestrator_for_compensation()
     service._step_cost_units = lambda step: 0
     calls = []
@@ -1217,14 +1186,14 @@ def changing_compensation_registry(monkeypatch):
     def invoke():
         apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
 
-    return version, permission, calls, run, invoke
+    return version, permission, calls, run, invoke, service
 
 
 @pytest.mark.parametrize("history_saved", [True, False])
 def test_unknown_original_compensation_cannot_create_another_after_registry_changes(
     changing_compensation_registry, history_saved
 ):
-    version, permission, calls, run, invoke = changing_compensation_registry
+    version, permission, calls, run, invoke, _ = changing_compensation_registry
     invoke()
     assert calls == [{"id": 1}]
     assert run.metadata["compensation_results"][0]["outcome_unknown"] is True
@@ -1236,10 +1205,33 @@ def test_unknown_original_compensation_cannot_create_another_after_registry_chan
     assert run.metadata["compensation_results"][-1]["compensation_step_id"] == run.steps[1].step_id
 
 
+@pytest.mark.parametrize("sources", [["wrong"], ["a", "b"]])
+def test_damaged_source_binding_cannot_dispatch_again(changing_compensation_registry, sources):
+    _, _, calls, run, invoke, service = changing_compensation_registry
+    invoke()
+    # Restore a corrupted record. Saving over the good copy would repair it.
+    run.steps[-1].depends_on = sources
+    service._repo = type(service._repo)()
+    service._repo.save(run)
+    assert service._repo.get(run.run_id).steps[-1].depends_on == sources
+    result = execute_authorized_compensation(
+        service,
+        run,
+        "products",
+        "undo",
+        {"id": 2},
+        runtime_context={},
+        source_step_id=run.steps[0].step_id,
+    )
+    assert result["error_code"] == "compensation_verification_required"
+    assert calls == [{"id": 1}]
+    assert run.metadata["compensated_node_ids"] == []
+
+
 def test_proven_unstarted_approval_block_can_recheck_after_authorization(
     changing_compensation_registry,
 ):
-    version, permission, calls, run, invoke = changing_compensation_registry
+    version, permission, calls, run, invoke, _ = changing_compensation_registry
     permission[0] = False
     invoke()
     assert calls == []

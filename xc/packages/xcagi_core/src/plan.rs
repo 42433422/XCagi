@@ -1,4 +1,6 @@
 //! Ordered workflow scheduling. Match graphlib's discovery order for diagnostics.
+#[cfg(feature = "python")]
+mod approval;
 pub mod attempt;
 pub mod clarification;
 pub mod preflight;
@@ -269,7 +271,7 @@ impl Record for Bound<'_, PyAny> {
                 _=>self.getattr(key)
             }}
         }
-        fields!(step_id node_id action tool_id params depends_on status output risk idempotent
+        fields!(branches target condition step_id node_id action tool_id params depends_on status output risk idempotent
                 read_only call_id metadata run_id employee_id message user_id event_type data event_id sequence
                 plan_id nodes steps)
         .map(Some)
@@ -828,29 +830,22 @@ pub fn product_import_verdict(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(product_preview_error, m)?)?;
-    m.add_function(wrap_pyfunction!(product_import_verdict, m)?)?;
-    m.add_function(wrap_pyfunction!(dependency_order, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_bindings, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_calls, m)?)?;
-    m.add_function(wrap_pyfunction!(revision_effects_safe, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_dispatch_step, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_approvals, m)?)?;
-    m.add_function(wrap_pyfunction!(can_replay_interrupted_read, m)?)?;
-    m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;
-    m.add_function(wrap_pyfunction!(preflight::python::plan_preflight, m)?)?;
-    m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
-    m.add_function(wrap_pyfunction!(catalog_action_matches, m)?)?;
+    native_functions!(m;
+        product_preview_error, product_import_verdict, dependency_order, plan_bindings,
+        revision_calls, revision_effects_safe, plan_dispatch_step, plan_approvals,
+        can_replay_interrupted_read, continuation_allowed, preflight::python::plan_preflight,
+        same_planned_call, catalog_action_matches,
+    )?;
+    approval::register(m)?;
     attempt::python::register(m)?;
     revision::register(m)?;
     revision_execution::register(m)?;
     revision_storage::register(m)?;
     clarification::python::register(m)?;
-    m.add_function(wrap_pyfunction!(clarification_target, m)?)?;
-    m.add_function(wrap_pyfunction!(clarification_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(clarification_fields, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_profile, m)?)?;
-    m.add_function(wrap_pyfunction!(plan_order, m)?)
+    native_functions!(m;
+        clarification_target, clarification_candidates, clarification_fields, plan_profile,
+        plan_order,
+    )
 }
 
 #[test]

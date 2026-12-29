@@ -255,12 +255,9 @@ mod python {
             || Ok(result_error(rows)?.is_empty()),
         )
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(super::revision_recovery, m)?)?;
-        m.add_function(wrap_pyfunction!(http_failure_kind, m)?)?;
-        m.add_function(wrap_pyfunction!(exception_recovery, m)?)?;
-        m.add_function(wrap_pyfunction!(receipt_recovery, m)?)
-    }
+    native_functions!(pub(crate) register;
+        super::revision_recovery, http_failure_kind, exception_recovery, receipt_recovery,
+    );
 }
 #[test]
 fn uncertain_writes_do_not_inherit_transport_retries() {

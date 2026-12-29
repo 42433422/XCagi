@@ -372,9 +372,8 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("DEVELOPMENT_ACTIONS", PyTuple::new(m.py(), TOOLS)?)?;
-        m.add_function(wrap_pyfunction!(development_junit, m)?)?;
-        m.add_function(wrap_pyfunction!(development_action, m)?)?;
-        m.add_function(wrap_pyfunction!(development_rows, m)?)?;
-        m.add_function(wrap_pyfunction!(development_deliveries, m)?)
+        native_functions!(m;
+            development_junit, development_action, development_rows, development_deliveries,
+        )
     }
 }

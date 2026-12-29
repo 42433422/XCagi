@@ -250,6 +250,6 @@ mod workflow {
             "tool_unavailable",
         ]);
         m.add("WORKFLOW_LOCAL_FAILURES", PyFrozenSet::new(m.py(), local)?)?;
-        m.add_function(wrap_pyfunction!(workflow_attempts, m)?)
+        native_functions!(m; workflow_attempts)
     }
 }

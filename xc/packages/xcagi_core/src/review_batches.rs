@@ -120,10 +120,7 @@ fn review_manifest_match(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(merge_goal_reviews, m)?)?;
-    m.add_function(wrap_pyfunction!(review_manifest_match, m)?)
-}
+native_functions!(pub(crate) register; merge_goal_reviews, review_manifest_match);
 
 #[cfg(test)]
 #[test]

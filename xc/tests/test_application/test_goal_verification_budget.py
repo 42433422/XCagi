@@ -3,6 +3,7 @@
 import copy
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,15 +27,9 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 from app.infrastructure.xiaox.model_gateway import MODEL_PATH, ModelGatewayContractError, _finish
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.test_application.test_xiaox_binding import make_binding
-from tests.test_application.test_xiaox_goal_verifier import (
-    goal,
-    response,
-    review,
-)
-from tests.test_application.test_xiaox_goal_verifier import (
-    verifier as verifier,
-)
+from tests.fixtures.xiaox_goal_review import goal, make_binding, response, review
+from tests.fixtures.xiaox_goal_review import verifier as verifier
+from tests.test_application.test_xiaox_binding import binding_error
 from tests.test_application.test_xiaox_model_gateway import gateway as gateway
 from tests.test_application.test_xiaox_model_gateway import post
 
@@ -46,17 +41,12 @@ def reserve(run, metadata, *, calls=24, seconds=120):
 
 
 def reviewing(run, metadata):
-    # Stay on the live grant generation. A frozen fixture inventory may already
-    # have reserved generation 1, so create() starts at 2; overwriting that
-    # would make later claim_call see token_invalid instead of verification_only.
+    # Keep the live grant generation. A frozen inventory may already have spent generation 1.
     generation = int(metadata.get("generation") or 1)
     metadata.update(active_phase="verification", generation=generation)
     run.metadata[JOB_KEY] = {
-        "job_id": "verify-original",
-        "generation": generation,
-        "state": "running",
-        "version": VERIFIER_VERSION,
-        "input_digest": "original-evidence",
+        "job_id": "verify-original", "generation": generation, "state": "running",
+        "version": VERIFIER_VERSION, "input_digest": "original-evidence",
     }
 
 
@@ -85,10 +75,16 @@ def test_budget_is_reserved_once_inside_original_limits(gateway):
     assert "reserved_cost_units" not in store.run.metadata
 
 
-def test_large_source_budget_reserves_all_batches_without_extending_original_limits(gateway):
+@pytest.fixture
+def large_source(gateway):
     _, store, _, _, _ = gateway
     store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
     store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+    return store
+
+
+def test_large_source_budget_reserves_all_batches_without_extending_original_limits(large_source):
+    store = large_source
     budget = reserve(store.run, store.binding.metadata, calls=24, seconds=120)
     assert budget["source_batches"] == 16
     assert budget["model_calls"] == 16 and budget["max_model_calls"] == 17
@@ -98,10 +94,8 @@ def test_large_source_budget_reserves_all_batches_without_extending_original_lim
 
 
 @pytest.mark.parametrize("insufficient", ["calls", "cost"])
-def test_large_source_admission_rejects_inadequate_original_budget(gateway, insufficient):
-    _, store, _, _, _ = gateway
-    store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
-    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+def test_large_source_admission_rejects_inadequate_original_budget(large_source, insufficient):
+    store = large_source
     if insufficient == "cost":
         store.run.metadata["ai_cost_budget_units"] = 100
     with pytest.raises(XiaoxBindingError, match="预算不足"):
@@ -145,12 +139,8 @@ def test_original_small_budget_keeps_a_review_slot_for_compensation_without_rese
 
 @pytest.mark.parametrize(
     "field,value",
-    [
-        ("per_call_cost_units", -32),
-        ("per_call_cost_units", True),
-        ("model_calls", 1.5),
-        ("max_model_calls", -1),
-    ],
+    [("per_call_cost_units", -32), ("per_call_cost_units", True),
+     ("model_calls", 1.5), ("max_model_calls", -1)],
 )
 def test_corrupt_review_reserve_cannot_offset_model_charge(gateway, field, value):
     from app.infrastructure.billing.model_usage import get_model_wallet
@@ -196,43 +186,47 @@ def test_inadequate_budget_preserves_original_ledger(gateway, limit, used, amoun
             ai_cost_budget_units=amount, ai_cost_units_total=spent, reserved_cost_units=held
         )
     original = copy.deepcopy(metadata)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("verification_budget_insufficient"):
         reserve(store.run, metadata, calls=limit)
-    assert error.value.code == "verification_budget_insufficient"
     assert not calls and metadata == original and "verification_budget" not in metadata
 
 
-def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):
+@pytest.mark.parametrize("code", [429, 402])
+def test_execution_cannot_consume_final_review_allowance(gateway, monkeypatch, code):
     client, store, calls, _, _ = gateway
+    metadata = store.binding.metadata
     monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
-    reserve(store.run, store.binding.metadata)
-    store.binding.metadata["model_requests"] = {
-        str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
-    }
-    assert post(client).status_code == 429 and not calls
-    assert "model_call_limit" not in store.binding.metadata
+    reserve(store.run, metadata)
+    if code == 429:
+        metadata["model_requests"] = {
+            str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
+        }
+    else:
+        store.run.metadata["ai_cost_budget_units"] = 127
+    assert post(client).status_code == code and not calls
+    if code == 429:
+        assert "model_call_limit" not in store.binding.metadata
     reviewing(store.run, store.binding.metadata)
-    assert post_review(client).status_code == 200
-    assert len(calls) == 1 and verification_reserve(store.binding.metadata) == (2, 64)
+    assert post_review(client).status_code == 200 and len(calls) == 1
+    if code == 429:
+        assert verification_reserve(store.binding.metadata) == (2, 64)
+    else:
+        assert store.run.metadata["ai_cost_units_total"] == 2
 
 
-def test_execution_cannot_consume_final_review_cost_allowance(gateway):
-    client, store, calls, _, _ = gateway
+@pytest.fixture
+def review_gateway(gateway):
+    store = gateway[1]
     reserve(store.run, store.binding.metadata)
-    store.run.metadata["ai_cost_budget_units"] = 127
-    assert post(client).status_code == 402 and not calls
     reviewing(store.run, store.binding.metadata)
-    assert post_review(client).status_code == 200
-    assert len(calls) == 1 and store.run.metadata["ai_cost_units_total"] == 2
+    return gateway
 
 
-def test_gateway_records_streamed_review_receipt_and_settles_once(gateway):
+def test_gateway_records_streamed_review_receipt_and_settles_once(review_gateway):
     from app.infrastructure.billing.model_reservation import settle_model_usage
     from app.infrastructure.billing.model_usage import get_model_wallet
 
-    client, store, calls, raw, _ = gateway
-    reserve(store.run, store.binding.metadata)
-    reviewing(store.run, store.binding.metadata)
+    client, store, calls, raw, _ = review_gateway
     store.run.metadata[JOB_KEY]["progress"] = {"batch_id": "batch-2", "state": "requesting"}
     result = post_review(client, stream=True, metadata={"verification_batch_id": "forged-batch"})
     assert result.status_code == 200 and len(calls) == 1
@@ -284,29 +278,22 @@ def test_child_envelope_leaves_review_cost_and_review_phase_cannot_dispatch(trus
 
     store.update(run.run_id, initialize)
     kwargs = {
-        "tool_id": "products",
-        "action": "query",
-        "params": {},
-        "read_only": True,
+        "tool_id": "products", "action": "query", "params": {}, "read_only": True,
         "generation": grant.binding.metadata["generation"],
     }
     child, created = store.claim_call(run.run_id, "child", **kwargs)
     assert created and child["budget_units"] == child["reservation_units"] == 68
     assert store.get(run.run_id).run.metadata["reserved_cost_units"] == 68
     store.update(run.run_id, reviewing)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("verification_only"):
         store.authenticate(grant.mcp_token, "mcp")
-    assert error.value.code == "verification_only"
     assert store.authenticate(grant.model_token, "model").run_id == run.run_id
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("verification_only"):
         store.claim_call(run.run_id, "another-child", **kwargs)
-    assert error.value.code == "verification_only"
 
 
-def test_gateway_keeps_settled_review_before_response_and_rejects_overwrite(gateway):
-    client, store, calls, raw, _ = gateway
-    reserve(store.run, store.binding.metadata)
-    reviewing(store.run, store.binding.metadata)
+def test_gateway_keeps_settled_review_before_response_and_rejects_overwrite(review_gateway):
+    client, store, calls, raw, _ = review_gateway
     assert post_review(client).status_code == 200
     request_id, row = next(iter(store.binding.metadata["model_requests"].items()))
     assert row["verification_input_digest"] == "original-evidence"
@@ -315,21 +302,15 @@ def test_gateway_keeps_settled_review_before_response_and_rejects_overwrite(gate
     changed = {**raw, "id": "different-response"}
     with pytest.raises(ModelGatewayContractError) as error:
         _finish(
-            store,
-            store.run.run_id,
-            request_id,
-            usage=row["usage"],
-            usage_key=row["usage_key"],
-            verification_response=changed,
+            store, store.run.run_id, request_id, usage=row["usage"],
+            usage_key=row["usage_key"], verification_response=changed,
         )
     assert error.value.code == "verification_response_conflict"
     assert row["verification_response"] == raw and len(calls) == len(store.run.llm_calls) == 1
 
 
-def test_unsettled_review_never_becomes_replayable(gateway):
-    client, store, calls, raw, _ = gateway
-    reserve(store.run, store.binding.metadata)
-    reviewing(store.run, store.binding.metadata)
+def test_unsettled_review_never_becomes_replayable(review_gateway):
+    client, store, calls, raw, _ = review_gateway
     raw.pop("usage")
     assert post_review(client).status_code == 502
     assert post_review(client).status_code == 409
@@ -340,11 +321,7 @@ def test_unsettled_review_never_becomes_replayable(gateway):
 
 def check(verifier, **kwargs):
     return verify_runtime_goal(
-        XiaoxBinding(verifier.run),
-        verifier.config,
-        rows=verifier.rows,
-        output=verifier.output,
-        **kwargs,
+        XiaoxBinding(verifier.run), verifier.config, rows=verifier.rows, output=verifier.output, **kwargs
     )
 
 
@@ -424,14 +401,10 @@ def test_invalid_gap_cannot_become_new_or_cached_compensation(verifier, defect, 
         assert previous["status"] == "needs_work"
         raw = previous["review"]
     missing = raw["goals"][1]
-    if defect == "new_goal":
-        missing["source"] = "新建未经原请求要求的付款"
-    elif defect == "source_id":
-        missing["source_id"] = "history"
-    elif defect == "evidence":
-        missing["evidence_ids"] = ["child-does-not-exist"]
-    else:
-        missing["kind"] = "approve_and_pay"
+    missing.update({
+        "new_goal": {"source": "新建未经原请求要求的付款"}, "source_id": {"source_id": "history"},
+        "evidence": {"evidence_ids": ["child-does-not-exist"]}, "schema": {"kind": "approve_and_pay"},
+    }[defect])
     assert not valid_compensation_review(raw, contract, snapshot, verifier.output)
     if persisted:
         previous["report_digest"] = canonical_digest(
@@ -451,14 +424,9 @@ def test_invalid_gap_cannot_become_new_or_cached_compensation(verifier, defect, 
     assert verifier.rows[0]["receipt"]["verified"]
 
 
-def test_compensation_validation_allows_original_unmet_objective_without_declaring_success(
-    verifier,
-):
-    verifier.run.metadata["runtime_context"]["_runtime_goal_constraints"] = {
-        "objective": "查询second"
-    }
-    contract = build_goal_contract(verifier.run)
-    verifier.run.metadata["runtime_goal_contract"] = contract
+def test_compensation_validation_allows_original_unmet_objective_without_declaring_success(verifier):
+    verifier.run.metadata["runtime_context"]["_runtime_goal_constraints"] = {"objective": "查询second"}
+    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.freeze(
         {"source": "查询first", "kind": "read"},
         {"source": "查询second", "source_id": "objective", "kind": "read"},
@@ -484,10 +452,7 @@ def test_compensation_validation_allows_original_unmet_objective_without_declari
 
 
 @pytest.mark.parametrize("defect", [None, "evidence_id", "source_excerpt"])
-def test_unmet_file_goal_can_lack_complete_input_but_cannot_supply_fabricated_citations(
-    verifier,
-    defect,
-):
+def test_unmet_file_goal_can_lack_complete_input_but_cannot_supply_fabricated_citations(verifier, defect):
     raw = review(
         {**goal(), "file_basis": "independent"},
         {
@@ -509,55 +474,32 @@ def test_unmet_file_goal_can_lack_complete_input_but_cannot_supply_fabricated_ci
     snapshot = goal_evidence_snapshot(contract, verifier.rows[:1], verifier.output)
     if defect:
         raw["goals"][1]["file_citations"][0][defect] = "fabricated"
-    assert valid_compensation_review(
-        raw,
-        contract,
-        snapshot,
-        verifier.output,
-        file_evidence=file_evidence,
-    ) is (defect is None)
-    _, errors = validate_goal_review(
-        raw,
-        contract,
-        snapshot,
-        verifier.output,
-        file_evidence=file_evidence,
-    )
+    evidence = raw, contract, snapshot, verifier.output
+    assert valid_compensation_review(*evidence, file_evidence=file_evidence) is (defect is None)
+    _, errors = validate_goal_review(*evidence, file_evidence=file_evidence)
     assert errors  # A real partial source still does not satisfy the original goal.
+
+
+def _window(phase="verification", generation=3, total=1000, execution=500):
+    job = {"job_id": "original", "generation": generation, "state": "running"}
+    return SimpleNamespace(metadata={JOB_KEY: job}), {
+        "active_phase": phase, "generation": generation,
+        "deadline_at": total, "execution_deadline_at": execution,
+    }
 
 
 @pytest.mark.parametrize("phase", ["execution", "verification"])
 @pytest.mark.parametrize(
     ("deadline", "expected"),
-    [
-        pytest.param(10**400, 0.0, id="huge-integer"),
-        (True, 0.0),
-        (False, 0.0),
-        (-1, 0.0),
-        (None, 0.0),
-        ("123", 0.0),
-        (float("inf"), 0.0),
-        (float("nan"), 0.0),
-        (0, 0.0),
-        (123, 123.0),
-        (123.25, 123.25),
-        (1e308, 1e308),
-    ],
+    [pytest.param(10**400, 0.0, id="huge-integer"),
+     *((v, 0.0) for v in (True, False, -1, None, "123", float("inf"), float("nan"))),
+     *((v, float(v)) for v in (0, 123, 123.25, 1e308))],
 )
 def test_phase_deadline_uses_original_finite_time_authority(tmp_path, phase, deadline, expected):
     import sqlite3
     from contextlib import closing
-    from types import SimpleNamespace
 
-    run = SimpleNamespace(
-        metadata={JOB_KEY: {"job_id": "original", "generation": 3, "state": "running"}}
-    )
-    metadata = {
-        "active_phase": phase,
-        "generation": 3,
-        "deadline_at": 1000,
-        "execution_deadline_at": 500,
-    }
+    run, metadata = _window(phase)
     key = "deadline_at" if phase == "verification" else "execution_deadline_at"
     metadata[key] = deadline
     original = json.dumps(metadata, sort_keys=True)
@@ -576,15 +518,11 @@ def test_phase_deadline_uses_original_finite_time_authority(tmp_path, phase, dea
 
 @pytest.mark.parametrize("generation", [True, 1.0])
 def test_numerically_equal_generation_cannot_release_verification_budget(generation):
-    from types import SimpleNamespace
-
     from xcagi_core import goal_review_active
 
-    job = {"job_id": "original", "generation": 1, "state": "running"}
-    run = SimpleNamespace(metadata={JOB_KEY: job})
-    metadata = {
-        "active_phase": "verification", "generation": generation, "deadline_at": 600, "execution_deadline_at": 400
-    }
+    run, metadata = _window(generation=1, total=600, execution=400)
+    job = run.metadata[JOB_KEY]
+    metadata["generation"] = generation
     assert review_window(run, metadata) == ("", 400)
     assert not goal_review_active(job, "original", generation, None)
     job["generation"], metadata["generation"] = generation, 1
@@ -593,17 +531,8 @@ def test_numerically_equal_generation_cannot_release_verification_budget(generat
 
 
 def test_phase_deadline_keeps_original_fallback_and_verifier_identity():
-    from types import SimpleNamespace
-
-    run = SimpleNamespace(
-        metadata={JOB_KEY: {"job_id": "original", "generation": 3, "state": "running"}}
-    )
-    metadata = {
-        "active_phase": "verification",
-        "generation": 4,
-        "deadline_at": 1000,
-        "execution_deadline_at": 500,
-    }
+    run, metadata = _window()
+    metadata["generation"] += 1
     assert phase_deadline(run, metadata) == 500.0
     del metadata["execution_deadline_at"]
     assert phase_deadline(run, metadata) == 1000.0

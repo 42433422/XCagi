@@ -407,7 +407,7 @@ pub fn settled_failure<R: Receipt>(
 /// Failed writes still require the original explicit no-effect proof.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn settled_receipt<'py>(
+pub(crate) fn settled_receipt<'py>(
     row: &Dict<'py>,
     steps: &Value<'py>,
     rejected: &Value<'py>,
@@ -440,6 +440,64 @@ fn settled_receipt<'py>(
 use crate::manifest::valid_id;
 
 #[cfg(feature = "python")]
+fn file_identity(run: &str, item: &Dict<'_>, id: &Value<'_>, sha: &Value<'_>) -> PyResult<bool> {
+    let kind = dict_field!(item, "artifact_type");
+    let aid = id.extract::<&str>().unwrap_or_default();
+    Ok(valid_id(aid)
+        && matches!(kind.extract::<&str>(), Ok("file" | "office_document"))
+        && sha.extract::<&str>().is_ok_and(crate::digest_text)
+        && dict_field!(item, "uri").eq(format!("/api/agent/runs/{run}/artifacts/{aid}"))?)
+}
+
+/// Scope identity to the originating run, as in Codex thread_attachments.rs.
+/// A conflicting version stays hidden even if a later copy matches the first.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn record_receipt_file<'py>(
+    files: &Dict<'py>,
+    run: &str,
+    item: &Dict<'py>,
+    key: &Bound<'py, PyString>,
+    publication: Option<&Dict<'py>>,
+) -> PyResult<()> {
+    use crate::memory_graph::object;
+    let py = item.py();
+    let Some(meta) = child(item, "metadata")? else {
+        return Ok(());
+    };
+    let id = dict_field!(item, "artifact_id");
+    let sha = dict_field!(&meta, "sha256");
+    // Direct receipts already passed verified_files. A descendant must
+    // independently match its original manifest and must never be a draft.
+    if publication.is_none()
+        && (!valid_id(run) || meta.contains(key)? || !file_identity(run, item, &id, &sha)?)
+    {
+        return Ok(());
+    }
+    let name = item
+        .get_item("name")?
+        .unwrap_or_else(|| PyString::new(py, "").into_any());
+    let row = object!(py; run_id:run,artifact_id:&id,name:name,uri:dict_field!(item,"uri"),
+        artifact_type:dict_field!(item,"artifact_type"),metadata:object!(py;sha256:sha));
+    if let Some(extra) = publication {
+        row.update(extra.as_mapping())?;
+    }
+    let identity = (run, &id);
+    let Some(prior) = files.get_item(identity)? else {
+        return files.set_item(identity, row);
+    };
+    if let Ok(old) = prior.cast::<PyDict>() {
+        if (publication.is_none() && old.ne(&row)?)
+            || dict_field!(old, "metadata").ne(dict_field!(&row, "metadata"))?
+            || dict_field!(old, "artifact_type").ne(dict_field!(&row, "artifact_type"))?
+        {
+            files.set_item(identity, py.None())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
 fn verified_files<'py>(
     run: &Value<'py>,
@@ -458,18 +516,15 @@ fn verified_files<'py>(
         let Ok(item) = raw?.cast_into::<PyDict>() else {
             continue;
         };
-        let Ok(meta) = dict_field!(&item, "metadata").cast_into::<PyDict>() else {
+        let Some(meta) = child(&item, "metadata")? else {
             continue;
         };
-        let kind = dict_field!(&item, "artifact_type");
         let id = dict_field!(&item, "artifact_id");
-        let name = dict_field!(&item, "name");
         let sha = dict_field!(&meta, "sha256");
-        if !matches!(kind.extract::<&str>(), Ok("file" | "office_document"))
-            || !id.extract::<&str>().is_ok_and(valid_id)
+        let name = dict_field!(&item, "name");
+        if !file_identity(run, &item, &id, &sha)?
             || !name.is_instance_of::<PyString>()
             || !name.call_method0(intern!(py, "strip"))?.is_truthy()?
-            || !sha.extract::<&str>().is_ok_and(crate::digest_text)
         {
             continue;
         }
@@ -487,8 +542,7 @@ fn verified_files<'py>(
         } else {
             continue;
         };
-        let uri = format!("/api/agent/runs/{run}/artifacts/{}", id.extract::<&str>()?);
-        if checked.contains((&id, &sha, hash))? && dict_field!(&item, "uri").eq(&uri)? {
+        if checked.contains((&id, &sha, hash))? {
             files.push((item, publication));
         }
     }
@@ -1581,30 +1635,14 @@ fn continuation_refusal(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     reads::register(m)?;
-    m.add_function(wrap_pyfunction!(accept_call_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(reservation_settled, m)?)?;
-    m.add_function(wrap_pyfunction!(models_closed, m)?)?;
-    m.add_function(wrap_pyfunction!(continuation_refusal, m)?)?;
-    m.add_function(wrap_pyfunction!(raw_execution, m)?)?;
-    m.add_function(wrap_pyfunction!(run_execution, m)?)?;
-    m.add_function(wrap_pyfunction!(verified_receipt_step, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_http_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(child_effects, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_index, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_attempts, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_snapshot_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(rejection_history, m)?)?;
-    m.add_function(wrap_pyfunction!(child_completion, m)?)?;
-    m.add_function(wrap_pyfunction!(child_call_projection, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_identity_matches, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_disposition, m)?)?;
-    m.add_function(wrap_pyfunction!(browser_observation_verified, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_roster, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_count, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_brief, m)?)?;
-    m.add_function(wrap_pyfunction!(receipt_agreement, m)?)?;
-    m.add_function(wrap_pyfunction!(settled_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(verified_files, m)?)
+    native_functions!(m;
+        accept_call_receipt, reservation_settled, models_closed, continuation_refusal,
+        raw_execution, run_execution, verified_receipt_step, receipt_http_failure, child_effects,
+        receipt_index, receipt_attempts, receipt_snapshot_matches, rejection_history,
+        child_completion, child_call_projection, receipt_identity_matches, receipt_disposition,
+        browser_observation_verified, receipt_roster, receipt_count, employee_brief,
+        receipt_agreement, settled_receipt, record_receipt_file, verified_files,
+    )
 }
 
 #[test]

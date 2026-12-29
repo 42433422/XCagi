@@ -13,30 +13,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from xcagi_core import (
-    EMPLOYEE_CONTINUITY_WAITING as _WAIT_STATES,
-)
-from xcagi_core import (
-    bound_task_children as bound_task_children,
-)
-from xcagi_core import (
-    bound_task_parent as bound_task_parent,
-)
-from xcagi_core import (
-    employee_continuity_receipt,
-    employee_continuity_scope,
-    employee_historical_task,
-)
-from xcagi_core import (
-    named_tool_timeout_seconds as _named_timeout,
-)
+import xcagi_core as core
 
 from app.application.employee_runtime.workspace_io import workspace_directory, workspace_file
 
-SOURCE = "employee_runtime.task_continuity"
-CONTINUE_TEXT = "继续执行剩余任务"
-CANONICAL_PROTOCOL = "employee.continuity.plan.v1"
-_CANONICAL_ACTIONS = frozenset({"start", "read", "pause", "resume", "retry_step", "cancel"})
+SOURCE = core.EMPLOYEE_CONTINUITY_SOURCE
+CANONICAL_PROTOCOL = core.EMPLOYEE_CONTINUITY_PROTOCOL
+CONTINUE_TEXT = core.EMPLOYEE_CONTINUE_TEXT
+bound_task_children = core.bound_task_children
+bound_task_parent = core.bound_task_parent
 Gate = Callable[[str, str, dict[str, Any]], dict[str, Any]]
 
 
@@ -72,7 +57,7 @@ def task_admission_origin(context: dict[str, Any], workspace: str | Path) -> dic
 
 def named_tool_timeout_seconds(name: str) -> float | None:
     """ELT skips the short 8s limit; a trusted invocation budget still applies."""
-    seconds: float | None = _named_timeout(str(name or ""))
+    seconds: float | None = core.named_tool_timeout_seconds(str(name or ""))
     return seconds
 
 
@@ -96,7 +81,8 @@ def _step_from(task_id: str, raw: dict[str, Any], index: int) -> dict[str, Any]:
 
 
 def _public_task(task: dict[str, Any]) -> dict[str, Any]:
-    return _clone(employee_historical_task(task))
+    snapshot: dict[str, Any] = _clone(core.employee_historical_task(task))
+    return snapshot
 
 
 def _blank_evidence() -> dict[str, Any]:
@@ -154,13 +140,8 @@ def _retired(task_id: str = "") -> dict[str, Any]:
 
 def retired_continuity_command(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Reject retired commands without reading or revealing any original task."""
-    operation = str(payload.get("op") or "")
-    task_id = str(payload.get("agent_run_id") or payload.get("task_id") or "")
-    if operation not in _CANONICAL_ACTIONS or (
-        task_id and not task_id.startswith("run_") and operation != "read"
-    ):
-        return _retired(task_id)
-    return None
+    route, task_id = core.employee_continuity_route(payload)
+    return _retired(task_id) if route == "retired" else None
 
 
 class TaskContinuityRuntime:
@@ -260,10 +241,9 @@ class TaskContinuityRuntime:
     ) -> dict[str, Any]:
         from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 
-        operation = str(payload.get("op") or "")
-        task_id = str(payload.get("agent_run_id") or payload.get("task_id") or "")
-        if rejected := retired_continuity_command(payload):
-            return rejected
+        operation, task_id = core.employee_continuity_route(payload)
+        if operation == "retired":
+            return _retired(task_id)
         context = dict(self._trusted_context)
         denial = validate_actor_context(context)
         if denial:
@@ -272,7 +252,7 @@ class TaskContinuityRuntime:
             session_id and session_id != context.get("session_id")
         ):
             return _failure("continuity_scope_mismatch", "任务身份或会话与已授权范围不一致")
-        if operation == "read" and not task_id.startswith("run_"):
+        if operation == "history":
             return self._read_legacy(employee_id, task_id, context)
         if (
             context.get("employee_id") != employee_id
@@ -290,19 +270,16 @@ class TaskContinuityRuntime:
         context.update(workspace_root=str(self.workspace), workspace_path=str(self.workspace))
         from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
+        if operation == "invalid_start":
+            return _retired(task_id)
         orchestrator = AgentOrchestrator()
         if operation == "start":
-            if task_id or any(
-                payload.get(key) is not None for key in ("execute_limit", "children", "chain")
-            ):
-                return _retired(task_id)
             return self._start(orchestrator, employee_id, text, payload, context)
         run = orchestrator.get_run(task_id)
         if run is None or not self._matches(run, employee_id, context):
             return _failure("continuity_run_unavailable", "当前范围没有可核验的原任务")
         for step in run.steps:
-            denied = self._authorize(step.tool_id, step.action, step.params, context)
-            if denied:
+            if denied := self._authorize(step.tool_id, step.action, step.params, context):
                 return denied
         # A new chat/tool request may ask about this run, but must never replace
         # its original admission, parent, turn, step, idempotency key, or budgets.
@@ -316,8 +293,10 @@ class TaskContinuityRuntime:
             elif operation == "cancel":
                 run = orchestrator.cancel_run(task_id, requested_by=str(context["user_id"]))
             elif operation == "resume":
-                if run.status != "paused":
-                    # Reading a completed/waiting receipt is never approval or retry.
+                resume, check_effects = core.employee_continuity_resume(
+                    run.status, run.metadata.get("control")
+                )
+                if not resume:
                     return _project_run(run, employee_id)
                 from app.application.agent_orchestrator.run_lifecycle import (
                     continuation_conversation_error,
@@ -326,11 +305,8 @@ class TaskContinuityRuntime:
 
                 if error := continuation_conversation_error(run, context):
                     return _failure("continuity_reconciliation_required", error, task_id=task_id)
-                if (run.metadata.get("control") or {}).get("resume_status") not in _WAIT_STATES:
-                    if error := safe_continuation_error(run):
-                        return _failure(
-                            "continuity_reconciliation_required", error, task_id=task_id
-                        )
+                if check_effects and (error := safe_continuation_error(run)):
+                    return _failure("continuity_reconciliation_required", error, task_id=task_id)
                 from app.application.agent_orchestrator.task_execution_repository import (
                     get_task_execution_repository,
                 )
@@ -366,15 +342,7 @@ class TaskContinuityRuntime:
     ) -> dict[str, Any]:
         self._read()
         task = self.state["tasks"].get(task_id)
-        if (
-            not isinstance(task, dict)
-            or any(
-                str(task.get(key) or "") != str(context.get(key) or "")
-                for key in ("user_id", "tenant_id")
-            )
-            or employee_id
-            not in {task.get("owner_employee"), *(task.get("authorized_employees") or [])}
-        ):
+        if task is None or not core.employee_history_allowed(task, context, employee_id):
             return _failure("continuity_run_unavailable", "当前范围没有可读取的原任务")
         return {
             "success": True,
@@ -426,48 +394,16 @@ class TaskContinuityRuntime:
             canonical_digest as canonical_hash,
         )
 
-        raw_steps = payload.get("steps")
-        if not isinstance(raw_steps, list) or not raw_steps:
-            return _failure("continuity_plan_required", "新任务需要明确的已注册工具步骤")
-        nodes: list[WorkflowNode] = []
-        for index, raw in enumerate(raw_steps):
-            if not isinstance(raw, dict):
-                return _failure("continuity_plan_invalid", "任务步骤必须是对象")
-            tool_id, action = raw.get("tool_id"), raw.get("action")
-            if not tool_id and isinstance(raw.get("tool"), str) and "." in raw["tool"]:
-                tool_id, action = raw["tool"].rsplit(".", 1)
-            if not isinstance(tool_id, str) or not isinstance(action, str):
-                return _failure(
-                    "unregistered_continuity_tool",
-                    "任务仅接受已注册的 tool_id 与 action；工作区脚本不能执行",
-                )
-            params = raw.get("params", {})
-            if not isinstance(params, dict):
-                return _failure("schema_validation_failed", "工具参数必须是对象")
-            if denied := self._authorize(tool_id, action, params, context):
-                return denied
-            spec = get_tool_action_spec(tool_id, action)
-            if spec is None:
-                return _failure("unregistered_continuity_tool", "工具动作未注册")
-            node_id = raw.get("step_id", f"s{index + 1}")
-            depends_on = raw.get("depends_on", [nodes[-1].node_id] if nodes else [])
-            if (
-                not isinstance(node_id, str)
-                or not isinstance(depends_on, list)
-                or any(not isinstance(dep, str) for dep in depends_on)
-            ):
-                return _failure("continuity_plan_invalid", "任务节点与依赖格式无效")
-            nodes.append(
-                WorkflowNode(
-                    node_id=node_id,
-                    tool_id=spec.tool_id,
-                    action=spec.action,
-                    params=dict(params),
-                    depends_on=list(depends_on),
-                    risk=spec.risk,
-                    idempotent=spec.idempotent,
-                )
-            )
+        nodes = core.employee_continuity_nodes(
+            payload.get("steps"),
+            lambda tool, action, params: self._authorize(tool, action, params, context),
+            get_tool_action_spec,
+            WorkflowNode,
+            _failure,
+        )
+        if isinstance(nodes, dict):
+            return nodes
+        origin = task_admission_origin(context, self.workspace)
         plan = PlanGraph(
             plan_id="employee-continuity",
             intent=str(payload.get("goal") or text),
@@ -476,7 +412,7 @@ class TaskContinuityRuntime:
                 "source": SOURCE,
                 "employee_continuity_protocol": CANONICAL_PROTOCOL,
                 "employee_id": employee_id,
-                "workspace_sha256": task_admission_origin({}, self.workspace)["workspace_sha256"],
+                "workspace_sha256": origin["workspace_sha256"],
                 "runtime_allowed_actions": list(context["employee_tool_allowlist"]),
                 "employee_gate_contract": context["_employee_gate_contract"],
             },
@@ -490,7 +426,7 @@ class TaskContinuityRuntime:
             + canonical_hash(
                 {
                     "plan": plan_to_dict(plan),
-                    "origin": task_admission_origin(context, self.workspace),
+                    "origin": origin,
                     "turn_id": str(context.get("turn_id") or ""),
                     "request_key": str(payload.get("request_id") or ""),
                 }
@@ -499,15 +435,7 @@ class TaskContinuityRuntime:
         parent_id = str(context.get("run_id") or "")
         if parent_id:
             parent = orchestrator.get_run(parent_id)
-            saved = parent.metadata.get("runtime_context") or {} if parent else {}
-            if (
-                parent is None
-                or str(parent.user_id) != str(context["user_id"])
-                or any(
-                    saved.get(key) != context.get(key)
-                    for key in ("tenant_id", "_actor_authorization", "_mod_authorization")
-                )
-            ):
+            if parent is None or not core.employee_continuity_bound(parent, context, None):
                 return _failure(
                     "continuity_parent_unavailable", "原父任务身份无法核验，未启动子任务"
                 )
@@ -533,20 +461,12 @@ class TaskContinuityRuntime:
             canonical_digest as canonical_hash,
         )
 
-        if run is None or str(run.user_id) != str(context.get("user_id")):
-            return False
-        saved = run.metadata.get("runtime_context") or {}
-        plan = run.metadata.get("plan") or {}
-        metadata = plan.get("metadata") or {}
-        return (
-            metadata.get("employee_continuity_protocol") == CANONICAL_PROTOCOL
-            and metadata.get("source") == SOURCE
-            and run.metadata.get("plan_sha256") == canonical_hash(plan)
-            and metadata.get("employee_id") == employee_id
-            and metadata.get("workspace_sha256")
-            == task_admission_origin({}, self.workspace)["workspace_sha256"]
-            and employee_continuity_scope(saved, context, metadata)
+        proof = (
+            employee_id,
+            task_admission_origin({}, self.workspace)["workspace_sha256"],
+            canonical_hash,
         )
+        return core.employee_continuity_bound(run, context, proof)
 
 
 def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
@@ -559,7 +479,7 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
         return _failure("continuity_run_unavailable", "原任务已不可用")
     verified = summarize_verification(run)
     business = (run.final_output or {}).get("business_result") or {}
-    accepted, completed, independent = employee_continuity_receipt(
+    accepted, completed, independent = core.employee_continuity_receipt(
         run.status, effect_safe_completion_steps(run), verified, business
     )
     state = child_result_state(run)
@@ -612,24 +532,23 @@ def audit_employee_task_ledger(workspace_root: str | Path) -> dict[str, Any]:
     }
 
 
+def _action(task: str, body: dict[str, Any]) -> str | None:
+    return core.employee_continuity_action(
+        str(task or ""), str(body.get("continuity_action") or ""), "steps" in body
+    )
+
+
 def continuity_requested(task: str, input_data: dict[str, Any] | None) -> bool:
     """Pure selector; callers establish employee authority before dispatching."""
-    body = input_data or {}
-    return bool(
-        str(body.get("continuity_action") or "").strip()
-        or "steps" in body
-        or str(task or "").strip() == CONTINUE_TEXT
-    )
+    return _action(task, input_data or {}) is not None
 
 
 def continuity_command(task: str, payload: dict[str, Any] | None) -> dict[str, Any] | None:
     """Normalize only explicit continuity input; this performs no I/O or authorization."""
     body = dict(payload or {})
-    if not continuity_requested(task, body):
+    if (action := _action(task, body)) is None:
         return None
-    body["op"] = str(body.get("continuity_action") or "").strip() or (
-        "start" if "steps" in body else "resume"
-    )
+    body["op"] = action
     return body
 
 

@@ -659,14 +659,15 @@ def enqueue_pending_goal_verifications(
     cursor: dict[str, str] | None = None,
 ) -> int:
     """Use the existing durable queue; this scan never calls a model or tool."""
-    from sqlalchemy import tuple_
-
-    from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_runtime.goal_admission import INVENTORY_KEY, inventory_recovery_ready
     from app.db.models.agent import AgentRunRecord
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
-    from app.infrastructure.xiaox.queued_runtime import enqueue_resume, stage_queued_request
+    from app.infrastructure.xiaox.queued_runtime import (
+        enqueue_resume,
+        resume_candidates,
+        stage_resume_request,
+    )
     from app.infrastructure.xiaox.receipts import resume_error
 
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
@@ -678,20 +679,7 @@ def enqueue_pending_goal_verifications(
             AgentRunRecord.status == "blocked",
             due_checkpoint(AgentRunRecord.payload_json, db.get_bind().dialect.name, now),
         )
-        if cursor:
-            query = query.filter(
-                tuple_(AgentRunRecord.updated_at, AgentRunRecord.run_id)
-                > (cursor["updated_at"], cursor["run_id"])
-            )
-        records = (
-            query.order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)
-            .limit(max(1, min(int(limit), 100)))
-            .all()
-        )
-        candidates = [
-            (repository._record_to_run(record), record.updated_at, record.run_id)
-            for record in records
-        ]
+        candidates = resume_candidates(repository, query, cursor, max(1, min(int(limit), 100)))
     if not candidates and cursor is not None:
         cursor.clear()
     store = XiaoxBindingStore(repository)
@@ -741,31 +729,12 @@ def enqueue_pending_goal_verifications(
                 "pending_model_checkpoint"
             )
 
-            resume = {"model_checkpoint_request_id": checkpoint} if checkpoint else {}
-
             def enqueue(parent: Any, metadata: dict[str, Any]) -> None:
                 if not eligible(parent, _current_rows(metadata)):
                     raise XiaoxBindingError("goal_verification_changed", "核验检查点已变化")
                 if inventory:
                     parent.metadata[INVENTORY_KEY]["recovery_count"] += 1
-                parent.metadata.setdefault("runtime_requests", {})[key] = {
-                    "digest": job["job_id"],
-                    "state": "admitted",
-                    "created_at": utc_now_iso(),
-                    "source": source,
-                    **resume,
-                }
-                stage_queued_request(
-                    parent,
-                    key,
-                    {
-                        "task": parent.message,
-                        **resume,
-                        "input_data": copy.deepcopy(parent.metadata.get("_xiaox_input_data")),
-                        "history": copy.deepcopy(parent.metadata.get("_xiaox_history")),
-                        "answer_to_waiting_input": False,
-                    },
-                )
+                stage_resume_request(parent, key, job["job_id"], source, checkpoint=checkpoint)
 
             enqueue_resume(store, binding.run, enqueue, model_checkpoint=checkpoint)
             queued += 1

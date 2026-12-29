@@ -8,8 +8,10 @@ for reconciliation; it is never silently converted into a free call.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from typing import Any, TypedDict
+
+from xcagi_core import platform_receipt_error, valid_model_usage
 
 from app.infrastructure.billing import model_usage as ledger
 
@@ -31,6 +33,22 @@ class ModelReservationError(RuntimeError):
         self.reconciliation_required = reconciliation_required
 
 
+class _Identity(TypedDict):
+    run_id: str
+    user_id: str
+    provider_id: str
+    provider: str
+    model: str
+    source: str
+
+
+def _identity(run_id: str, user_id: str, provider: str, model: str) -> _Identity:
+    return {
+        "run_id": run_id, "user_id": user_id, "provider_id": provider,
+        "provider": provider, "model": model, "source": "xiaox.model_gateway",
+    }
+
+
 def reserve_model_usage(
     *,
     usage_key: str,
@@ -42,22 +60,13 @@ def reserve_model_usage(
     usage_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     reserved = ledger.estimate_llm_cost_units(total_tokens=token_ceiling)
+    identity = _identity(run_id, user_id, provider_id, model)
 
     def validate_existing(entry: dict[str, Any]) -> None:
         metadata = entry.get("metadata") or {}
         if (
-            any(
-                entry.get(key) != value
-                for key, value in {
-                    "run_id": run_id,
-                    "user_id": user_id,
-                    "provider_id": provider_id,
-                    "provider": provider_id,
-                    "model": model,
-                    "entry_type": "model_call",
-                    "source": "xiaox.model_gateway",
-                }.items()
-            )
+            entry.get("entry_type") != "model_call"
+            or any(entry.get(k) != v for k, v in identity.items())
             or metadata.get("reservation_units") != reserved
             or ("usage_scope" in metadata and metadata["usage_scope"] != usage_scope)
         ):
@@ -65,13 +74,8 @@ def reserve_model_usage(
 
     entry = ledger.record_model_usage(
         usage_key=usage_key,
-        run_id=run_id,
-        user_id=user_id,
-        provider_id=provider_id,
-        provider=provider_id,
-        model=model,
+        **identity,
         cost_units=reserved,
-        source="xiaox.model_gateway",
         metadata={
             "reservation_units": reserved,
             "usage_status": "reserved",
@@ -93,7 +97,7 @@ def settle_model_usage(usage_key: str, usage: dict[str, int]) -> dict[str, Any]:
     if any(type(usage.get(key)) is not int or usage[key] < 0 for key in keys):
         raise ModelReservationError("Verified model usage is required for settlement")
     values = {key: usage[key] for key in keys}
-    if values["total_tokens"] < values["prompt_tokens"] + values["completion_tokens"]:
+    if not valid_model_usage(values):
         raise ModelReservationError("Model usage totals do not match")
     actual_cost = ledger.estimate_llm_cost_units(**values)
     with ledger._usage_key_lock(usage_key):
@@ -162,6 +166,38 @@ def settle_model_usage(usage_key: str, usage: dict[str, int]) -> dict[str, Any]:
         return dict(entry)
 
 
+def verified_platform_receipt(route, request_id, proof, usage, *, probe=False) -> dict:
+    expected = {
+        "schema": "xcmax.responses-billing.v1",
+        "provider": route.provider_id,
+        "model": route.model.removeprefix(route.provider_id + "/"),
+        "key_source": route.key_source,
+        "config_revision": route.config_revision,
+        "client_request_id": request_id,
+    }
+    if issue := platform_receipt_error(proof, expected, usage, probe):
+        raise ModelReservationError(issue)
+    # Preserve the platform's decimal precision and each wire representation.
+    try:
+        raw = proof.get("charge_amount")
+        amount = Decimal(raw if probe else str(raw))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ModelReservationError("Platform billing amount is invalid") from exc
+    if not amount.is_finite() or amount < 0 or (amount and not proof["billed"]):
+        raise ModelReservationError("Platform billing amount is invalid")
+    if probe:
+        return {key: proof.get(key) for key in ("request_id", "hold_no", "billing_status", "billed")}
+    return {
+        **expected,
+        "request_id": proof["request_id"],
+        "hold_no": str(proof.get("hold_no") or ""),
+        "billed": proof["billed"],
+        "charge_amount": str(amount),
+        "billing_status": proof["billing_status"],
+        "usage": dict(usage),
+    }
+
+
 def record_platform_model_usage(
     *,
     usage_key: str,
@@ -174,90 +210,23 @@ def record_platform_model_usage(
     usage_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Audit an authenticated platform settlement without debiting either wallet."""
-    if (
-        any(
-            type(usage.get(k)) is not int or usage[k] < 0
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
-        )
-        or usage["total_tokens"] < usage["prompt_tokens"] + usage["completion_tokens"]
-    ):
+    if not valid_model_usage(usage):
         raise ModelReservationError("Platform response usage is invalid")
     cost = ledger.estimate_llm_cost_units(**usage)
     if receipt is None and any(usage.values()):
         raise ModelReservationError("Platform settlement receipt is missing")
     if receipt is not None:
-        expected = {
-            "schema": "xcmax.responses-billing.v1",
-            "provider": route.provider_id,
-            "model": route.model.removeprefix(route.provider_id + "/"),
-            "key_source": route.key_source,
-            "config_revision": route.config_revision,
-            "client_request_id": request_id,
-        }
-        if not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items()):
-            raise ModelReservationError("Platform settlement does not match the authorized request")
-        raw = receipt.get("usage")
-        if (
-            not isinstance(raw, dict)
-            or any(
-                type(raw.get(k)) is not int or raw[k] != usage[v]
-                for k, v in (
-                    ("input_tokens", "prompt_tokens"),
-                    ("output_tokens", "completion_tokens"),
-                )
-            )
-            or (
-                type(raw.get("total_tokens")) is not int
-                or raw["total_tokens"] != usage["total_tokens"]
-            )
-        ):
-            raise ModelReservationError("Platform settlement usage does not match the response")
-        byok = route.key_source in {"byok", "user", "user_override"}
-        if (
-            receipt.get("billing_status") != ("byok" if byok else "settled")
-            or type(receipt.get("billed")) is not bool
-            or (byok and receipt["billed"])
-            or not isinstance(receipt.get("request_id"), str)
-            or not receipt["request_id"]
-            or (receipt["billed"] and not receipt.get("hold_no"))
-        ):
-            raise ModelReservationError("Platform billing has not completed")
-        from decimal import InvalidOperation
-
-        try:
-            amount = Decimal(str(receipt.get("charge_amount")))
-        except (InvalidOperation, ValueError, TypeError) as exc:
-            raise ModelReservationError("Platform billing amount is invalid") from exc
-        if (
-            not amount.is_finite()
-            or amount < 0
-            or (byok and amount != 0)
-            or (amount > 0 and not receipt["billed"])
-        ):
-            raise ModelReservationError("Platform billing amount is invalid")
-        receipt = {
-            **expected,
-            "request_id": receipt["request_id"],
-            "hold_no": str(receipt.get("hold_no") or ""),
-            "billed": receipt["billed"],
-            "charge_amount": str(amount),
-            "billing_status": receipt["billing_status"],
-            "usage": dict(usage),
-        }
-    entry = {
+        receipt = verified_platform_receipt(route, request_id, receipt, usage)
+    identity = _identity(run_id, user_id, route.provider_id, route.model)
+    entry: dict[str, Any] = {
         "usage_id": usage_key,
         "usage_key": usage_key,
         "entry_type": "model_call",
-        "run_id": run_id,
-        "user_id": user_id,
-        "provider_id": route.provider_id,
-        "provider": route.provider_id,
-        "model": route.model,
+        **identity,
         **usage,
         "cost_units": cost,
         "billing_status": "metered" if cost else "unmetered",
         "billing_source": "platform_xcagi",
-        "source": "xiaox.model_gateway",
         "metadata": {
             "platform_receipt": receipt,
             "usage_status": "settled",
@@ -275,20 +244,8 @@ def record_platform_model_usage(
         if recorded.get("metadata") != metadata or any(
             recorded.get(k) != entry[k]
             for k in (
-                "run_id",
-                "user_id",
-                "provider_id",
-                "provider",
-                "model",
-                "entry_type",
-                "source",
-                "prompt_tokens",
-                "completion_tokens",
-                "total_tokens",
-                "cost_units",
-                "wallet_backend",
-                "billing_source",
-                "billing_status",
+                *identity, "entry_type", "prompt_tokens", "completion_tokens", "total_tokens",
+                "cost_units", "wallet_backend", "billing_source", "billing_status",
             )
         ):
             raise ModelReservationError("Existing platform settlement cannot be rebound")

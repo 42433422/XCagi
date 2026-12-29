@@ -54,6 +54,18 @@ def test_committed_transitions_have_causal_ids_and_do_not_repeat(repository):
     ]
 
 
+def test_committed_event_data_survives_mutation_of_both_save_objects(repository):
+    run = AgentRun(user_id="u", message="task", status="running")
+    run.add_event("run.started", data={"history": ["original"]})
+    repository.save(run)
+    run.events[0].data["history"].append("forged")
+    returned = repository.save(run)
+    for candidate in (run, returned):
+        assert candidate.events[0].data["history"] == ["original"]
+        candidate.events[0].data["history"].clear()
+    assert repository.get(run.run_id).events[0].data["history"] == ["original"]
+
+
 def test_cancelled_state_fences_late_writer_and_failed_cas_adds_no_audit(repository):
     from app.application.agent_orchestrator.run_lifecycle import RunLifecycleMixin
 

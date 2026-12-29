@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from threading import Event
 from typing import Any
 
-from xcagi_core import approved_risk, read_retry_allowed, repair_limit
+from xcagi_core import approval_route, approved_risk, read_retry_allowed, repair_limit
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -405,6 +405,7 @@ class RunRepair:
         step: AgentStep,
         runtime_context: dict[str, Any] | None = None,
         *,
+        staged: bool = False,
         waiting_continuation: bool = False,
         preview: bool = False,
     ) -> dict[str, Any] | None:
@@ -413,18 +414,21 @@ class RunRepair:
         from app.domain.employee.trigger_binding import event_repair_limits
 
         context = runtime_context if isinstance(runtime_context, dict) else {}
+        mode = str(context.get("chat_approval_mode") or "").strip()
+        risk = str(step.risk or "").lower()
+        approval_mode = approval_route(
+            mode if mode.isascii() else "", risk if risk.isascii() else "",
+            bool(step.idempotent), staged, waiting_continuation,
+        )
         action = step.tool_id, step.action
-        if action == ("super_employee", "develop"):
+        if approval_mode is None or action == ("super_employee", "develop"):
             return None
         if action == ("employee", "execute") and (
             development_action(step.params)[1] in {"write_file", "run_pytest"} or event_repair_limits(context)[2]
         ):
             return None
-        if not waiting_continuation and str(step.risk or "").lower() == "low" and step.idempotent:
+        if approval_mode == "allow":
             return {"decision": "allow", "reason": "low-risk idempotent step", "risk": "low"}
-        approval_mode = str(context.get("chat_approval_mode") or "").strip()
-        if approval_mode not in {"auto", "full"}:
-            return None
         authority = _live_full_scope(context, step) if approval_mode == "full" else None
         if approval_mode == "full" and not authority:
             return None
@@ -441,12 +445,7 @@ class RunRepair:
             return None
         if waiting_continuation:
             spec = guard.get_action_spec(step.tool_id, step.action)
-            if (
-                approval_mode != "full"
-                or spec is None
-                or spec.get("approval") in {"always", "interactive"}
-                or str(step.risk).lower() not in {"low", "medium"}
-            ):
+            if spec is None or spec.get("approval") in {"always", "interactive"}:
                 return None
         scope = authority if authority in {"primary_admin", "desktop_session", "enterprise_owner"} else None
         evaluate = guard.preview if preview else guard.evaluate

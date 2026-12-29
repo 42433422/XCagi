@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, TypedDict
+
+from xcagi_core import approval_conditions
 
 from app.application.workflow.approval_persistence_writes import ApprovalRegistration
 from app.application.workflow.workflow_types import (
@@ -20,6 +22,20 @@ from resources.config.approval_config import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _Options(TypedDict, total=False):
+    registration: ApprovalRegistration
+    require_submission_audit: bool
+
+
+def approval_options(registration: ApprovalRegistration | None, audit: bool = False) -> _Options:
+    options: _Options = {}
+    if registration is not None:
+        options["registration"] = registration
+    if audit:
+        options["require_submission_audit"] = True
+    return options
 
 
 class ApprovalPersistenceError(RuntimeError):
@@ -85,46 +101,12 @@ class ApprovalService:
         return False
 
     def _evaluate_conditions(self, conditions: dict[str, Any], node: WorkflowNode) -> bool:
-        if not conditions:
-            return False
-
-        for key, expected in conditions.items():
-            actual = node.params.get(key)
-            if actual is None:
-                return False
-            if isinstance(expected, dict):
-                op = expected.get("op", "eq")
-                value = expected.get("value")
-                if (
-                    op == "gt"
-                    and not (actual > value)
-                    or op == "gte"
-                    and not (actual >= value)
-                    or op == "lt"
-                    and not (actual < value)
-                    or op == "lte"
-                    and not (actual <= value)
-                    or op == "neq"
-                    and actual == value
-                    or op == "eq"
-                    and actual != value
-                    or op == "contains"
-                    and str(value) not in str(actual)
-                ):
-                    return False
-            elif actual != expected:
-                return False
-        return True
+        return approval_conditions(conditions, node)
 
     def get_approval_required_nodes(self, plan: PlanGraph) -> list[WorkflowNode]:
         if not self._config.enabled:
             return []
-
-        required_nodes: list[WorkflowNode] = []
-        for node in plan.nodes:
-            if self.check_node_requires_approval(node):
-                required_nodes.append(node)
-        return required_nodes
+        return [node for node in plan.nodes if self.check_node_requires_approval(node)]
 
     def create_approval_request(
         self,
@@ -162,8 +144,7 @@ class ApprovalService:
             runtime_context=runtime_context,
             plan=plan,
             title=title,
-            **({"registration": registration} if registration is not None else {}),
-            **({"require_submission_audit": True} if require_submission_audit else {}),
+            **approval_options(registration, require_submission_audit),
         )
         if metadata is None and require_persistence:
             raise ApprovalPersistenceError("审批请求未能持久化，已阻止数据库写入")
@@ -202,8 +183,7 @@ class ApprovalService:
             flow_key=self._AI_WORKFLOW_FLOW_KEY,
             plan=plan,
             title=title,
-            **({"registration": registration} if registration is not None else {}),
-            **({"require_submission_audit": True} if require_submission_audit else {}),
+            **approval_options(registration, require_submission_audit),
         )
 
     def get_request_metadata(self, request_id: str) -> dict[str, Any] | None:
@@ -275,21 +255,12 @@ class ApprovalService:
         return [req for req in self._pending_requests.values() if req.plan_id == plan_id]
 
     def approve(self, request_id: str, comment: str = "") -> bool:
-        request = self._pending_requests.get(request_id)
-        if not request:
-            logger.warning("审批请求不存在: %s", request_id)
-            return False
-        if request.status != ApprovalStatus.PENDING:
-            logger.warning("审批请求状态不是pending: %s, status=%s", request_id, request.status)
-            return False
-
-        request.status = ApprovalStatus.APPROVED
-        request.approved_at = datetime.now()
-        request.approver_comment = comment
-        logger.info("审批通过: %s", request_id)
-        return True
+        return self._decide(request_id, comment, ApprovalStatus.APPROVED)
 
     def reject(self, request_id: str, comment: str = "") -> bool:
+        return self._decide(request_id, comment, ApprovalStatus.REJECTED)
+
+    def _decide(self, request_id: str, comment: str, status: ApprovalStatus) -> bool:
         request = self._pending_requests.get(request_id)
         if not request:
             logger.warning("审批请求不存在: %s", request_id)
@@ -297,11 +268,14 @@ class ApprovalService:
         if request.status != ApprovalStatus.PENDING:
             logger.warning("审批请求状态不是pending: %s, status=%s", request_id, request.status)
             return False
-
-        request.status = ApprovalStatus.REJECTED
-        request.rejected_at = datetime.now()
+        request.status = status
+        approved = status == ApprovalStatus.APPROVED
+        if approved:
+            request.approved_at = datetime.now()
+        else:
+            request.rejected_at = datetime.now()
         request.approver_comment = comment
-        logger.info("审批拒绝: %s", request_id)
+        logger.info("审批通过: %s" if approved else "审批拒绝: %s", request_id)
         return True
 
     def cancel(self, request_id: str) -> bool:
@@ -313,27 +287,10 @@ class ApprovalService:
         return True
 
     def is_approved(self, plan_id: str) -> bool:
-        # 不应只查 PENDING 请求：审批通过后状态变 APPROVED，此时仍应能判定为已批准。
-        approved = next(
-            (
-                req
-                for req in self.get_requests_by_plan(plan_id)
-                if req.status == ApprovalStatus.APPROVED
-            ),
-            None,
-        )
-        return approved is not None
+        return any(r.status == ApprovalStatus.APPROVED for r in self.get_requests_by_plan(plan_id))
 
     def is_rejected(self, plan_id: str) -> bool:
-        rejected = next(
-            (
-                req
-                for req in self.get_requests_by_plan(plan_id)
-                if req.status == ApprovalStatus.REJECTED
-            ),
-            None,
-        )
-        return rejected is not None
+        return any(r.status == ApprovalStatus.REJECTED for r in self.get_requests_by_plan(plan_id))
 
     def get_pending_approval_info(self, plan_id: str) -> dict[str, Any] | None:
         request = self.get_pending_request_by_plan(plan_id)

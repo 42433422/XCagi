@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 from xcagi_core import trace_additions, trace_fields, trace_sources
 
 from .run_models import AgentArtifact, AgentRun, MemoryReference, RetrievalCall
 from .trace_artifacts import (
     _append_artifacts_to_final_output,
+    _artifact_candidates,
     _artifact_signature,
-    _extract_artifacts,
     _refresh_artifact_metadata,
 )
 from .trace_model_usage import ModelUsageRecorder, _extract_llm_calls
@@ -184,12 +183,11 @@ class TraceRecorder:
     def __init__(self, model_usage: ModelUsageRecorder) -> None:
         self.model_usage = model_usage
 
-    def enrich(self, run: AgentRun, payload: dict[str, Any], *, query: str) -> None:
-        self.model_usage.append(run, _extract_llm_calls(payload))
-        rows = list(_iter_payload_dicts(payload))
+    def enrich(self, run: AgentRun, payload: dict, rows: list[dict], *, query: str) -> None:
+        self.model_usage.append(run, _extract_llm_calls(payload, rows=rows))
         _append_retrieval_calls_to_run(run, _observations(rows, query, False))
         _append_memory_references_to_run(run, _observations(rows, query, True))
-        self.append_artifacts(run, _extract_artifacts(payload))
+        self.append_artifacts(run, _artifact_candidates(rows))
 
     def finalize(self, run: AgentRun) -> None:
         self.model_usage.finalize(run)

@@ -337,8 +337,9 @@ pub fn reference_tokens(
     Ok(path)
 }
 
+pub mod resolve;
 #[cfg(feature = "python")]
-pub(crate) use python::register;
+pub(crate) use python::{normalize_field, numeric_bound_error, register, string_constraint_error};
 #[cfg(feature = "python")]
 mod python {
     use super::{Rule, CONTROL, IDENTITY};
@@ -429,8 +430,62 @@ mod python {
         Ok(hits)
     }
 
+    // A plan may defer an argument only when its source is a direct parent.
+    // Keep the host regex tables, but do not round-trip sites or parsed tokens.
+    #[pyfunction(signature=(value, sources, paths, split, tokenize, limit))]
+    fn plan_reference_error(
+        value: &Obj<'_>,
+        sources: &Obj<'_>,
+        paths: Option<&Bound<'_, pyo3::types::PySet>>,
+        split: &Obj<'_>,
+        tokenize: &Obj<'_>,
+        limit: usize,
+    ) -> PyResult<Option<String>> {
+        let sites = reference_sites(value, false, None)?;
+        if sites.is_empty() {
+            return Ok(None);
+        }
+        let py = value.py();
+        let allowed = pyo3::types::PySet::empty(py)?;
+        for key in sources.try_iter()? {
+            allowed.add(key?.str()?)?;
+        }
+        for (location, text) in sites {
+            if let Some(paths) = paths {
+                paths.add(location)?;
+            }
+            let parts = split.call1((text,))?.cast_into::<PyList>()?;
+            let mut residue = String::new();
+            for piece in parts.iter().step_by(2) {
+                residue.push_str(&piece.cast::<PyString>()?.to_string_lossy());
+            }
+            if parts.len() == 1 || residue.contains("{{") || residue.contains("}}") {
+                return Ok(Some("参数引用格式无效".into()));
+            }
+            for part in parts.iter().skip(1).step_by(2) {
+                let path = part.call_method0(intern!(py, "strip"))?;
+                let raw = tokenize.call1((path,))?;
+                let tokens = match raw.extract() {
+                    Ok(values) => super::reference_tokens(values, limit),
+                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) => Err(""),
+                    Err(e) => return Err(e),
+                };
+                let Ok(tokens) = tokens else {
+                    return Ok(Some("参数引用路径无效".into()));
+                };
+                let [Some(head), _, ..] = tokens.as_slice() else {
+                    return Ok(Some("参数引用必须包含前序节点和结果字段".into()));
+                };
+                if !allowed.contains(head)? {
+                    return Ok(Some(format!("参数引用的前序节点 {head} 未声明为直接依赖")));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[pyfunction]
-    fn numeric_bound_error(
+    pub(crate) fn numeric_bound_error(
         key: &Obj<'_>,
         value: &Obj<'_>,
         prop: &Bound<'_, PyDict>,
@@ -454,7 +509,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn string_constraint_error(
+    pub(crate) fn string_constraint_error(
         key: &Obj<'_>,
         value: &Obj<'_>,
         prop: &Bound<'_, PyDict>,
@@ -512,7 +567,7 @@ mod python {
     /// Only these two legacy conversions can affect the concrete execution
     /// payload. All other input acceptance belongs to the standard validator.
     #[pyfunction]
-    fn normalize_field<'py>(
+    pub(crate) fn normalize_field<'py>(
         value: &Obj<'py>,
         key: &Obj<'py>,
         prop: &Bound<'py, PyDict>,
@@ -679,15 +734,14 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         use pyo3::types::PyFrozenSet;
-        m.add_function(wrap_pyfunction!(coerce_schema_scalars, m)?)?;
+        super::resolve::register(m)?;
+        native_functions!(m; coerce_schema_scalars)?;
         m.add("TOOL_CONTROL_FIELDS", PyFrozenSet::new(m.py(), CONTROL)?)?;
         m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;
-        m.add_function(wrap_pyfunction!(bind_tool_arguments, m)?)?;
-        m.add_function(wrap_pyfunction!(reference_sites, m)?)?;
-        m.add_function(wrap_pyfunction!(reference_tokens, m)?)?;
-        m.add_function(wrap_pyfunction!(numeric_bound_error, m)?)?;
-        m.add_function(wrap_pyfunction!(string_constraint_error, m)?)?;
-        m.add_function(wrap_pyfunction!(normalize_field, m)?)
+        native_functions!(m;
+            bind_tool_arguments, reference_sites, reference_tokens, plan_reference_error, numeric_bound_error,
+            string_constraint_error, normalize_field,
+        )
     }
 }
 

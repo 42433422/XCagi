@@ -19,29 +19,15 @@ logger = logging.getLogger(__name__)
 @contextmanager
 def _notification_write():
     """Bound each recovery transaction separately. Never hold a lock over publish."""
+    from app.application.agent_orchestrator.task_execution_sql_repository import poll_write_budget
     from app.db.session import get_db
 
     with get_db() as db:
-        connection = db.connection()
-        if connection.dialect.name == "postgresql":
-            budget = int(
-                connection.exec_driver_sql(
-                    "SELECT setting FROM pg_settings WHERE name = 'lock_timeout'"
-                ).scalar_one()
-            )
-            if budget == 0 or budget > 50:
-                connection.exec_driver_sql("SET LOCAL lock_timeout = '50ms'")
-        elif connection.dialect.name == "sqlite":
-            budget = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
-            try:
-                if budget > 50:
-                    connection.exec_driver_sql("PRAGMA busy_timeout=50")
+        with poll_write_budget(db) as connection:
+            if connection.dialect.name == "sqlite":
                 # Acquire the writer even on drivers that already began a transaction.
                 table = PurchaseInboundEvent.__table__
                 db.execute(table.update().where(False).values(state=table.c.state))
-            finally:
-                if budget > 50:
-                    connection.exec_driver_sql(f"PRAGMA busy_timeout={budget}")
         yield db
 
 

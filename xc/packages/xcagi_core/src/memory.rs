@@ -9,6 +9,101 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+/// Check the newest delivery and its original intent in one reverse scan.
+/// Like Codex mark_stage1_job_succeeded, a later acknowledgement cannot
+/// grant write authority. Only legacy failures predate the intent record.
+pub fn delivery<V: crate::dimensions::RunData>(
+    run_id: &V,
+    receipt: &V,
+    newest: impl Iterator<Item = Result<V, V::Error>>,
+) -> Result<bool, V::Error> {
+    if !receipt.field("run_id")?.same(run_id)? {
+        return Ok(false);
+    }
+    let mut failed = false;
+    for event in newest {
+        let event = event?;
+        let queued = match event.attr("event_type")?.string() {
+            Some("runtime.memory_writeback.queued") => true,
+            Some("runtime.memory_writeback") if !failed => false,
+            _ => continue,
+        };
+        let data = event.attr("data")?;
+        if !data.is_object() || !event.attr("run_id")?.same(run_id)? {
+            return Ok(false);
+        }
+        let state: &[&str] = if failed {
+            &[]
+        } else {
+            &["memory_status", "conversation_status", "reason"]
+        };
+        let identity = [
+            "run_id",
+            "task_id",
+            "root_run_id",
+            "turn_id",
+            "tenant_id",
+            "feedback_id",
+            "delivery_source_sha256",
+            "delivery_scope_sha256",
+            "evidence_sha256",
+        ];
+        for key in identity.into_iter().chain(state.iter().copied()) {
+            if !data.field(key)?.same(&receipt.field(key)?)? {
+                return Ok(false);
+            }
+        }
+        if queued {
+            return Ok(data.field("memory_status")?.equals("queued")?
+                && data.field("reason")?.equals("terminal_delivery_queued")?
+                && data.marked("delivery_source_sha256")?);
+        }
+        if !receipt.field("memory_status")?.equals("unavailable")?
+            && !receipt
+                .field("conversation_status")?
+                .equals("unavailable")?
+        {
+            return Ok(false);
+        }
+        failed = true;
+    }
+    Ok(failed && receipt.get("delivery_source_sha256")?.is_none())
+}
+
+pub fn task_issue<V: crate::context::Meter>(
+    original: &V,
+    current: &V,
+) -> Result<&'static str, V::Error> {
+    let task = original.field("task_id")?;
+    let root = original.field("root_run_id")?;
+    Ok(if !task.nonblank()? || !root.nonblank()? {
+        "source_task_identity_unavailable"
+    } else if !current.field("task_id")?.same(&task)?
+        || !current.field("root_run_id")?.same(&root)?
+    {
+        "source_task_identity_changed"
+    } else {
+        ""
+    })
+}
+
+#[cfg(feature = "python")]
+type Obj<'py> = Bound<'py, PyAny>;
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn memory_delivery<'py>(
+    run_id: &Obj<'py>,
+    receipt: &Obj<'py>,
+    newest: &Obj<'py>,
+) -> PyResult<bool> {
+    delivery(run_id, receipt, newest.try_iter()?)
+}
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn memory_task_issue<'py>(original: &Obj<'py>, current: &Obj<'py>) -> PyResult<&'static str> {
+    task_issue(original, current)
+}
+
 pub enum Observation {
     Missing,
     Existing { corrected: bool },

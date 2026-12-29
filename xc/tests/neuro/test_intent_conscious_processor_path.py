@@ -9,43 +9,11 @@ from app.domain.neuro.processors.coordinator import ProcessorType
 from app.neuro_bus.integrations.intent_integration import NeuroIntentRecognizer
 
 
-def test_conscious_processor_path_used_when_handler_registered():
-    recognizer = NeuroIntentRecognizer(base_recognizer=MagicMock())
-    fake_processor = MagicMock()
-    fake_processor._handlers = {"intent.process": MagicMock()}
-    fake_processor.process = MagicMock()
-
-    report = SimpleNamespace(
-        success=True,
-        data={"intent": "query_order", "confidence": 0.91, "entities": {"k": "v"}},
-    )
-
-    with (
-        patch(
-            "app.domain.neuro.processors.conscious.get_conscious_processor",
-            return_value=fake_processor,
-        ),
-        patch(
-            "app.neuro_async_bridge.run_coroutine_on_neuro_loop",
-            return_value=report,
-        ),
-        patch(
-            "app.neuro_bus.integrations.intent_integration.get_intent_domain",
-        ) as mock_domain,
-    ):
-        mock_domain.return_value.emit_intent_recognized = MagicMock()
-        result = recognizer._build_conscious_result(
-            "查一下订单",
-            "u1",
-            None,
-            {},
-            0.0,
-            ProcessorType.CONSCIOUS,
-        )
-
-    assert result.source == "conscious_processor"
+def test_conscious_processor_path_used_when_handler_registered(conscious_intent):
+    result = conscious_intent("查一下订单", "u1", {}, intent="query_order", confidence=0.91, entities={"k": "v"})
     assert result.intent == "query_order"
-    recognizer._base.recognize.assert_not_called()
+    uncertain = conscious_intent("查一下订单", "u1", {}, intent="query_order", execution={"status": "interrupted"})
+    assert uncertain.execution_state == "unknown" and uncertain.requires_reconciliation
 
 
 def test_conscious_processor_fallback_to_unified():
@@ -326,3 +294,32 @@ def test_original_port_distinguishes_no_provider_from_submitted_or_denied(monkey
     assert base.recognize.call_count == 7 and domain.emit_intent_recognized.call_count == 9
     assert processor.get_stats()["sandbox_rejected"] == 1
     memory.remember.assert_not_called()
+
+
+def test_processor_selection_records_only_the_route_actually_used(monkeypatch):
+    from app.neuro_bus.routing import cognitive_router
+
+    router = MagicMock()
+    monkeypatch.setattr(cognitive_router, "get_cognitive_router", lambda: router)
+    recognizer = NeuroIntentRecognizer(reflex_arc=MagicMock(), base_recognizer=MagicMock())
+    reflex, background, conscious = ProcessorType
+    for policy, hit, score, expected in [
+        (None, True, 0.8, reflex), (None, True, 0.799, conscious),
+        (reflex, False, 1, conscious), (reflex, True, 0.1, reflex),
+        (background, True, 1, background), (conscious, True, 1, conscious),
+    ]:
+        decision = SimpleNamespace(processor_type=policy, metadata={"id": "original"}) if policy else None
+        router.route.return_value = decision, "trace"
+        recognizer._reflex.process.return_value = SimpleNamespace(triggered=hit, confidence=score)
+        output = SimpleNamespace(intent="query", confidence=0.9, routing_decision=None)
+        with (
+            patch.object(recognizer, "_build_conscious_result", return_value=output) as full,
+            patch.object(recognizer, "_build_reflex_result", return_value=output) as quick,
+        ):
+            result = recognizer.recognize("查询原任务")
+        assert quick.call_count == int(expected == reflex)
+        assert full.call_count == int(expected != reflex)
+        if full.called:
+            assert full.call_args.args[-1] == expected
+        assert router.record_outcome.call_args.kwargs["processor_type"] == expected
+        assert result.routing_decision == ({"id": "original"} if policy == expected else None)

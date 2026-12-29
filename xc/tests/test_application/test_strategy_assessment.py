@@ -22,6 +22,8 @@ from app.application.agent_orchestrator.strategy_assessment import (
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
+_READBACK = "app.application.agent_orchestrator.verification_readback.verify_independent_result"
+
 
 def _fixture():
     run = AgentRun("owner", "Keep the original goal", status="failed")
@@ -38,89 +40,68 @@ def _fixture():
         replacements={"old": ["read", "write"]},
         output_sources={"old": "write"},
         nodes=[
-            {"node_id": "read", "tool_id": "assessment_fixture", "action": "read"},
             {
-                "node_id": "write",
+                "node_id": action,
                 "tool_id": "assessment_fixture",
-                "action": "write",
-                "depends_on": ["read"],
-            },
+                "action": action,
+                "depends_on": deps,
+            }
+            for action, deps in (("read", []), ("write", ["read"]))
         ],
         contracts={"read": contract, "write": contract},
         estimated_cost_units=9,
         estimated_duration_ms=50,
     )
     specs = {
-        "read": ToolActionSpecV2(
+        action: ToolActionSpecV2(
             "assessment_fixture",
-            "read",
-            read_only=True,
-            risk="low",
-            cost_units=2,
-            timeout_seconds=4,
-            permission="inspect",
+            action,
+            read_only=action == "read",
+            risk=risk,
+            cost_units=cost,
+            timeout_seconds=timeout,
+            permission=permission,
             output_schema={"type": "object"},
-        ),
-        "write": ToolActionSpecV2(
-            "assessment_fixture",
-            "write",
-            risk="medium",
-            cost_units=3,
-            timeout_seconds=8,
-            permission="change",
-            output_schema={"type": "object"},
-        ),
+        )
+        for action, risk, cost, timeout, permission in (
+            ("read", "low", 2, 4, "inspect"),
+            ("write", "medium", 3, 8, "change"),
+        )
     }
     graph = PlanGraph("original", run.message, nodes=[node.to_node() for node in revision.nodes])
     return run, revision, graph, specs
 
 
 def _verified_call(monkeypatch, run, node, spec, duration=10):
-    step = AgentStep(
-        node.node_id,
-        node.tool_id,
-        node.action,
-        params=copy.deepcopy(node.params),
-        status="completed",
-        output={"success": True},
-        depends_on=list(node.depends_on),
-    )
+    action = (node.node_id, node.tool_id, node.action)
+    receipt = {
+        "params": copy.deepcopy(node.params),
+        "status": "completed",
+        "output": {"success": True},
+    }
+    step = AgentStep(*action, **receipt, depends_on=list(node.depends_on))
     call = ToolCall(
         step.step_id,
-        step.node_id,
-        step.tool_id,
-        step.action,
-        params=copy.deepcopy(step.params),
-        output=copy.deepcopy(step.output),
-        status="completed",
+        *action,
+        **copy.deepcopy(receipt),
         duration_ms=duration,
         finished_at="2026-11-30T00:00:01+00:00",
     )
     run.steps.append(step)
     run.tool_calls.append(call)
-    freeze_verification_contract(run, step, call, spec, run.metadata["runtime_context"])
+    context = run.metadata["runtime_context"]
+    freeze_verification_contract(run, step, call, spec, context)
     bind_execution_receipt(call)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
-        lambda **_: {
-            "status": "verified",
-            "code": "fixture_independent_readback",
-            "checks": [
-                {
-                    "check_id": "readback",
-                    "status": "passed",
-                    "source": "fixture",
-                    "evidence": {"original": call.call_id},
-                }
-            ],
-        },
-    )
-    assert (
-        verify_step_result(run=run, step=step, call=call, context=run.metadata["runtime_context"])[
-            "status"
-        ]
-        == "verified"
-    )
+    check = {
+        "check_id": "readback",
+        "status": "passed",
+        "source": "fixture",
+        "evidence": {"original": call.call_id},
+    }
+    result = {"status": "verified", "code": "fixture_independent_readback", "checks": [check]}
+    monkeypatch.setattr(_READBACK, lambda **_: copy.deepcopy(result))
+    report = verify_step_result(run=run, step=step, call=call, context=context)
+    assert report["status"] == "verified"
     return call
 
 
@@ -131,10 +112,7 @@ def test_contract_features_are_labelled_and_do_not_execute_or_mutate(monkeypatch
     def unexpected(*args, **kwargs):
         pytest.fail("Assessment must not execute a tool or independently re-read a business system")
 
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
-        unexpected,
-    )
+    monkeypatch.setattr(_READBACK, unexpected)
     result = assess_candidate(run, revision, graph, specs, [], 0.9)
     assert result["cost"]["admission_estimate_units"] == 9
     assert result["cost"]["catalog_lower_bound_units"] == 5
@@ -209,17 +187,14 @@ def test_independent_observation_measures_only_same_executed_graph(monkeypatch):
         _verified_call(monkeypatch, run, node, specs[node.node_id], duration)
         for node, duration in zip(graph.nodes, [10, 25], strict=True)
     ]
-    result = assess_candidate(run, revision, graph, specs, [call.call_id for call in calls])
+    ids = [call.call_id for call in calls]
+    result = assess_candidate(run, revision, graph, specs, ids)
     assert result["duration"]["observed_critical_path_ms"] == 35
     assert result["duration"]["predicts_future_duration"] is False
     assert all(not row["proves_candidate_execution"] for row in result["evidence"])
     graph.nodes[1].params = {"changed": True}
-    assert (
-        assess_candidate(run, revision, graph, specs, [call.call_id for call in calls])["duration"][
-            "observed_critical_path_ms"
-        ]
-        is None
-    )
+    changed = assess_candidate(run, revision, graph, specs, ids)
+    assert changed["duration"]["observed_critical_path_ms"] is None
 
 
 def test_contract_only_read_is_not_an_independent_preview(monkeypatch):
@@ -244,22 +219,18 @@ def _ledger(run, revision):
         "results": [{"candidate_id": "chosen", "status": "viable"}],
     }
     run.metadata["strategy_candidates"] = {"protocol": "strategy_candidates.v1", "batches": [batch]}
-    run.metadata["plan_revision"] = {
+    row = {
         "version": 1,
-        "history": [
-            {
-                "version": 1,
-                "base_version": 0,
-                "proposal": copy.deepcopy(candidate["revision"]),
-                "selected_strategy": {
-                    "batch_id": "batch",
-                    "candidate_id": "chosen",
-                    "candidate_digest": canonical_hash(candidate),
-                    "context_digest": batch["context_digest"],
-                },
-            }
-        ],
+        "base_version": 0,
+        "proposal": copy.deepcopy(candidate["revision"]),
+        "selected_strategy": {
+            "batch_id": "batch",
+            "candidate_id": "chosen",
+            "candidate_digest": canonical_hash(candidate),
+            "context_digest": batch["context_digest"],
+        },
     }
+    run.metadata["plan_revision"] = {"version": 1, "history": [row]}
     return batch
 
 
@@ -279,22 +250,48 @@ def test_quality_replay_and_real_outcome_link_without_learning_claims(monkeypatc
     assert candidate_quality(run) == result and run.to_dict() == before
 
 
-@pytest.mark.parametrize("defect", ["no_calls", "wrong_candidate", "wrong_proposal", "unknown"])
+@pytest.mark.parametrize(
+    "defect",
+    ["no_calls", "wrong_candidate", "context_digest", "wrong_proposal", "unknown", "historical"],
+)
 def test_quality_does_not_infer_success_from_completed_or_selection_flags(monkeypatch, defect):
     run, revision, graph, specs = _fixture()
     _ledger(run, revision)
+    state = run.metadata["plan_revision"]
+    row = state["history"][0]
     if defect != "no_calls":
         call = _verified_call(monkeypatch, run, graph.nodes[0], specs["read"])
-    if defect == "wrong_candidate":
-        run.metadata["plan_revision"]["history"][0]["selected_strategy"]["candidate_digest"] = (
-            "f" * 64
-        )
+    if defect in {"wrong_candidate", "context_digest"}:
+        key = "candidate_digest" if defect == "wrong_candidate" else defect
+        row["selected_strategy"][key] = "f" * 64
     elif defect == "wrong_proposal":
-        run.metadata["plan_revision"]["history"][0]["proposal"]["reason"] = "another method"
+        row["proposal"]["reason"] = "another method"
+    elif defect == "historical":
+        state["version"] += 1
     elif defect == "unknown":
         call.output["execution"] = {"outcome": "unknown"}
     run.status = "completed"
-    assert candidate_quality(run)["observed_outcome"] in {"unverified", "unknown"}
+    result = candidate_quality(run)
+    assert result["observed_outcome"] == ("unknown" if defect == "unknown" else "unverified")
+    if defect != "unknown":
+        assert not result["verified_replacement_call_ids"]
+    assert bool(result["revision_links"]) == (defect in {"no_calls", "historical", "unknown"})
+
+
+@pytest.mark.parametrize("corrupt", ["candidates", "results", "unbound", "status"])
+def test_quality_rejects_damaged_ledger(corrupt):
+    run, revision, _, _ = _fixture()
+    batch = _ledger(run, revision)
+    if corrupt == "unbound":
+        batch["results"][0]["candidate_id"] = "other"
+    elif corrupt == "status":
+        run.metadata["plan_revision"]["version"] = 0
+        batch["results"][0]["status"] = "unrecognized"
+    else:
+        batch[corrupt].append(batch[corrupt][0])
+    with pytest.raises(PlanRevisionError) as error:
+        candidate_quality(run)
+    assert error.value.code == "strategy_ledger_invalid"
 
 
 def test_quality_counts_preserve_rejections_and_stale_versions():
@@ -372,12 +369,6 @@ def test_host_evidence_projection_cannot_change_scope_or_strength(change):
         row["proves_candidate_execution"] = True
     elif change == "digest":
         row["input_sha256"] = "changed"
+    rows = [row, row] if change == "duplicate" else [row]
     with pytest.raises(PlanRevisionError, match="scope or digest"):
-        assess_candidate(
-            run,
-            revision,
-            graph,
-            specs,
-            [],
-            host_probe_evidence=[row, row] if change == "duplicate" else [row],
-        )
+        assess_candidate(run, revision, graph, specs, [], host_probe_evidence=rows)

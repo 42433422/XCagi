@@ -12,8 +12,8 @@ from pathlib import Path
 
 import psutil
 import pytest
+from xcagi_core import RuntimeRouter
 
-from app.infrastructure.xiaox.launcher import stop_owned_posix_group
 from app.infrastructure.xiaox.transport import _close_runtime_client, _RuntimeClient
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX session contract")
@@ -35,7 +35,7 @@ def _kill_fixture(process):
 
 
 @pytest.mark.parametrize("inherit_pipes", [True, False])
-@pytest.mark.parametrize("close_path", ["group", "native"])
+@pytest.mark.parametrize("close_path", ["group", "native", "leader_exit"])
 def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
     tmp_path: Path, inherit_pipes: bool, close_path: str
 ):
@@ -70,7 +70,7 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
     client = _RuntimeClient(plan, tmp_path / "launch.json")
     runtime = client._proc
     waiter = client._router.subscribe()
-    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    peer, unrelated = RuntimeRouter.start([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)
     owned = None
     try:
         deadline = time.monotonic() + 5
@@ -88,11 +88,14 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
         assert session == group == runtime.pid
         assert _alive(owned), "positive control: the descendant must actually be running"
         assert unrelated.poll() is None
-        assert not stop_owned_posix_group(unrelated), "never signal an unowned host group"
+        assert not unrelated.stop_group(), "never signal an unowned host group"
         assert unrelated.poll() is None
         assert not (tmp_path / "launch.json").exists()
-        if close_path == "group":
-            assert stop_owned_posix_group(runtime)
+        if close_path != "native":
+            if close_path == "leader_exit":
+                os.kill(runtime.pid, signal.SIGTERM)
+            else:
+                assert runtime.stop_group()
             # Closing inherited pipe writers must wake the real reader at EOF.
             deadline = time.monotonic() + 5
             while runtime.poll() is None:
@@ -110,16 +113,15 @@ def test_launcher_reclaims_owned_descendant_and_preserves_unrelated_process(
             time.sleep(0.01)
         assert not _alive(owned), "runtime group cleanup left a live descendant"
         assert unrelated.poll() is None, "cleanup killed an unrelated process"
-        assert not stop_owned_posix_group(runtime), "do not signal a reaped group ID"
+        assert not runtime.stop_group(), "do not signal a reaped group ID"
     finally:
         # Fixture cleanup is not the proof: all assertions occur before this.
         if owned is not None:
             _kill_fixture(owned)
         if client._proc is not None:
             _close_runtime_client(client)
-        if unrelated.poll() is None:
-            unrelated.kill()
-        unrelated.wait(timeout=5)
+        peer.close()
+        unrelated.finish()
 
 
 @pytest.mark.parametrize("orphan_writer", [False, True])

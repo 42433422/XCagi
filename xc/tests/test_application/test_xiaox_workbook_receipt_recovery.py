@@ -23,13 +23,7 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime
 
 
-@pytest.mark.parametrize(
-    "child_status, expected",
-    [
-        ("running", "running"),
-        ("blocked", "unknown"),
-    ],
-)
+@pytest.mark.parametrize("child_status, expected", [("running", "running"), ("blocked", "unknown")])
 def test_writer_receipt_waits_for_independent_qc_without_latching_unknown(
     workbook_runtime, child_status, expected
 ):
@@ -65,6 +59,8 @@ def test_writer_receipt_waits_for_independent_qc_without_latching_unknown(
 def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     workbook_runtime, replaced_attempt, interrupted_parent
 ):
+    from xcagi_core import recovered_writes
+
     from app.application.agent_orchestrator.trace_observation import ENVELOPE_KEY
     from app.db.models.agent import AgentTaskRecord
     from app.infrastructure.xiaox.receipt_projection import (
@@ -105,6 +101,17 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
             task.run_count = 2
 
     current = state.repository.get(parent.run_id)
+    assert recovered_writes(current, rows, lambda _: True) == rows
+    assert not recovered_writes(current, rows, lambda _: False)
+    assert not recovered_writes(current, [dict(rows[0], read_only=True)], lambda _: True)
+    for extra in (
+        {"runtime_requests": {"other": {"result": {"execution_state": "unknown"}}}},
+        {"recovery": {**current.metadata["recovery"], "reason": "uncertain"}},
+        {"non_retryable": 1},
+    ):
+        unsafe = copy.deepcopy(current)
+        unsafe.metadata.update(extra)
+        assert not recovered_writes(unsafe, rows, lambda _: True)
     if not replaced_attempt:
         projected = project_receipt_state(current, rows, verified_child_recovery=True)
         assert projected is not None

@@ -469,14 +469,10 @@ mod python {
             |row| hash.call1((row,)),
         )
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(surface_fresh, m)?)?;
-        m.add_function(wrap_pyfunction!(surface_assertion, m)?)?;
-        m.add_function(wrap_pyfunction!(surface_steps, m)?)?;
-        m.add_function(wrap_pyfunction!(surface_attachment, m)?)?;
-        m.add_function(wrap_pyfunction!(screen_checks_match, m)?)?;
-        m.add_function(wrap_pyfunction!(surface_snapshot, m)?)
-    }
+    native_functions!(pub(crate) register;
+        surface_fresh, surface_assertion, surface_steps, surface_attachment, screen_checks_match,
+        surface_snapshot,
+    );
 }
 
 #[test]

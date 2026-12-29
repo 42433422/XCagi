@@ -18,11 +18,16 @@ from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
     active_time_remaining,
+    fold_time_segments,
     parent_headroom,
     review_envelope,
     review_reserve,
+    validate_active_time,
     verification_time_seconds,
     verification_window,
+)
+from xcagi_core import (
+    preserve_time_budget as _preserve_time_budget,
 )
 
 from app.domain.task_lifecycle.budget import (  # noqa: F401
@@ -33,11 +38,7 @@ from app.domain.task_lifecycle.budget import (  # noqa: F401
     refresh_ai_budget_metadata,
 )
 from app.domain.task_lifecycle.goal_review_models import VERIFIER_VERSION as VERIFIER_VERSION
-from app.domain.task_lifecycle.queue_time_records import (
-    active_time_totals,
-    interval_union,
-    queue_time_calls,
-)
+from app.domain.task_lifecycle.queue_time_records import active_time_totals, queue_time_calls
 from app.domain.task_lifecycle.queue_time_records import time_seconds as _seconds
 
 JOB_KEY = "runtime_goal_verification_task"
@@ -314,12 +315,9 @@ def _time_totals(metadata, extra=()) -> None:
     metadata["active_reserved_seconds"] = reserved
 
 
-def validate_runtime_time_totals(runtime: dict[str, Any]) -> None:
-    if runtime.get("active_budget") is None:
-        return
-    _, elapsed, reserved = active_time_totals(_time_state(runtime))
-    if (runtime.get("active_seconds"), runtime.get("active_reserved_seconds")) != (elapsed, reserved):
-        raise ValueError("active time totals differ from original interval evidence")
+def validate_runtime_time_totals(runtime: dict[str, Any], previous=None) -> None:
+    if runtime.get("active_budget") is not None:
+        validate_active_time(runtime, _time_state(runtime), previous)
 
 
 def record_runtime_time(metadata, start: float, stop: float) -> None:
@@ -329,10 +327,8 @@ def record_runtime_time(metadata, start: float, stop: float) -> None:
 
 def runtime_time_remaining(run, metadata, *, now=None, verification=False) -> float:
     current = time.time() if now is None else _seconds(now)
-    extra = []
-    if metadata.get("active_started_at") is not None:
-        start = _seconds(metadata["active_started_at"])
-        extra.append((start, max(start, current)))
+    started = metadata.get("active_started_at")
+    extra = () if started is None else ((started, max(_seconds(started), current)),)
     return ledger_time_remaining(metadata, extra=extra, verification=verification)
 
 
@@ -407,12 +403,12 @@ def _owned_time_child(parent, child, call) -> bool:
     )
 
 
-def _queue_observation(repository, segment):
-    if not segment.get("lease_run_id"):
-        return None
+def _queue_observation(repository, run, segment, *, starting_at=None):
     from sqlalchemy import inspect
 
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
     from app.db.models.agent import AgentTaskExecutionRecord
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
 
     with repository.transaction(read_only=True) as db:
         if not inspect(db.connection()).has_table(AgentTaskExecutionRecord.__tablename__):
@@ -426,14 +422,17 @@ def _queue_observation(repository, segment):
             "state", "lease_owner", "execution_count", "heartbeat_at",
             "lease_expires_at", "updated_at", "user_id", "tenant_id",
         )
-        return {
-            "observed": _stamp(row.heartbeat_at),
-            "expires": _stamp(row.lease_expires_at),
-            "active": row.state in {"running", "claimed"},
-            "user_id": row.user_id,
-            "tenant_id": str(row.tenant_id or ""),
-            "fence": {key: getattr(row, key) for key in fields},
-        }
+        observed, expires = _stamp(row.heartbeat_at), _stamp(row.lease_expires_at)
+        active = row.state in {"running", "claimed"}
+        if starting_at is not None and (not active or expires <= starting_at):
+            return None
+        if row.user_id != run.user_id or str(row.tenant_id or "") != tenant_id_of_run(run):
+            if starting_at is not None:
+                return None
+            raise XiaoxBindingError("evidence_mismatch", "原租约时间归属已变化")
+        if reads := _time_reads(run.run_id):
+            reads["queues"][segment["lease_run_id"]] = {key: getattr(row, key) for key in fields}
+        return {"observed": observed, "expires": expires, "active": active}
 
 
 _TIME_FIELDS = ("active_budget", "active_seconds", "active_reserved_seconds")
@@ -471,27 +470,30 @@ def fold_runtime_time(repository, run, metadata, *, now=None, initialize=True) -
     """Fold original SQL child observations; model receipts never supply durations."""
     if "max_active_seconds" not in (metadata.get("runtime_config") or {}):
         return
+    current = time.time() if now is None else _seconds(now)
+    runtime = metadata if initialize or "active_budget" in metadata else metadata.copy()
+    state = _time_state(runtime)
+    children = _child_activity(repository, run, runtime.get("calls") or {}, state, _time_reads(run.run_id))
+    observe = partial(_queue_observation, repository, run)
+    fold_time_segments(runtime, state, current, children, observe, _time_totals)
+    if runtime is not metadata and any(
+        state.get(key) for key in ("measured", "unconfirmed", "legacy_unresolved")
+    ):
+        metadata.update((key, runtime[key]) for key in _TIME_FIELDS)
+
+
+def _child_activity(repository, run, calls, state, reads):
+    """Yield each owned child once. Missing historical timing has no billable timestamps."""
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
-    original = metadata
-    if not initialize and "active_budget" not in metadata:
-        metadata = dict(metadata)
-    current = time.time() if now is None else _seconds(now)
-    state = _time_state(metadata)
-    intervals = []
-    pending = state["unconfirmed"]
-    legacy_found = False
-    calls = metadata.get("calls") or {}
     first_calls = {}
     for call_id, call in calls.items():
         if child_id := call.get("child_run_id"):
             first_calls.setdefault(child_id, call_id)
-    reads = _time_reads(run.run_id)
+    if not first_calls:
+        return
     payloads = {}
-    if first_calls:
-        read_child = _child_reader(
-            repository, sorted(first_calls), budget_only=bool(reads), observed=payloads
-        )
+    read_child = _child_reader(repository, sorted(first_calls), budget_only=bool(reads), observed=payloads)
     for child_id, call_id in first_calls.items():
         child = read_child(child_id)
         if child is None or not _owned_time_child(run, child, calls[call_id]):
@@ -500,88 +502,25 @@ def fold_runtime_time(repository, run, metadata, *, now=None, initialize=True) -
             reads["children"][child_id] = payloads.get(child_id) or child.to_dict()
         execution = child.metadata.get("execution") or {}
         activity = execution.get("active_time")
-        if not activity:
+        if activity:
             if (
-                child.tool_calls
-                or execution.get("started_at")
-                or (child.metadata.get("dispatch") or {}).get("started_at")
-                or any(step.started_at or step.attempt_count for step in child.steps)
-                or child.status not in {
-                    "queued", "waiting_user", "waiting_approval", "waiting_input", "waiting_auth"
-                }
+                activity.get("version") != 1
+                or activity.get("parent_run_id") != run.run_id
+                or activity.get("parent_call_id") not in calls
+                or calls[activity["parent_call_id"]].get("child_run_id") != child_id
             ):
-                # Leave legacy timestamps in SQL: initial_seconds may already include them.
-                state.setdefault("legacy_unresolved", {}).setdefault(
-                    child_id, {"reason": "missing_execution_intervals", "parent_call_id": call_id}
-                )
-                legacy_found = True
-            continue
-        if (
-            activity.get("version") != 1
-            or activity.get("parent_run_id") != run.run_id
-            or activity.get("parent_call_id") not in calls
-            or calls[activity["parent_call_id"]].get("child_run_id") != child_id
+                raise XiaoxBindingError("evidence_mismatch", "原子任务活动记录身份无效")
+            yield child_id, activity["segments"]
+        elif (
+            child.tool_calls or execution.get("started_at")
+            or (child.metadata.get("dispatch") or {}).get("started_at")
+            or any(step.started_at or step.attempt_count for step in child.steps)
+            or child.status not in {"queued", "waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
         ):
-            raise XiaoxBindingError("evidence_mismatch", "原子任务活动记录身份无效")
-        for segment in activity["segments"]:
-            key = f"{child_id}:{segment['attempt']}"
-            start = _seconds(segment["started_at"])
-            observed = max(start, _seconds(segment["observed_at"]))
-            if segment.get("finished_at") is not None:
-                intervals.append((start, max(start, _seconds(segment["finished_at"]))))
-                # Validate pending evidence before replacing it, including legacy reserve overflow.
-                if key in pending or (pending and state.get("legacy_reserved_seconds")):
-                    _time_totals(metadata, intervals)
-                    intervals.clear()
-                    pending.pop(key, None)
-                continue
-            expires = _seconds(segment["lease_expires_at"])
-            live = False
-            if queue := _queue_observation(repository, segment):
-                from app.application.agent_orchestrator.task_models import tenant_id_of_run
-
-                if queue["user_id"] != run.user_id or queue["tenant_id"] != tenant_id_of_run(run):
-                    raise XiaoxBindingError("evidence_mismatch", "原租约时间归属已变化")
-                if reads:
-                    reads["queues"][segment["lease_run_id"]] = queue["fence"]
-                observed = max(observed, queue["observed"])
-                expires = max(expires, queue["expires"])
-                live = queue["active"] and expires > current
-            elif not segment.get("lease_run_id"):
-                live = (
-                    metadata.get("coordinator_active") is True
-                    and metadata.get("generation") == segment["parent_generation"]
-                    and expires > current
-                )
-            observed = min(max(start, observed), expires)
-            intervals.append((start, max(start, observed)))
-            _time_totals(metadata, intervals)
-            intervals.clear()
-            stop = max(
-                observed,
-                min(current, expires) if live else max(expires, _seconds(segment["deadline_at"])),
+            state.setdefault("legacy_unresolved", {}).setdefault(
+                child_id, {"reason": "missing_execution_intervals", "parent_call_id": call_id}
             )
-            pending[key] = {
-                "start": observed,
-                "end": stop,
-                "state": "live_unobserved" if live else "lease_tail_unknown",
-            }
-    _time_totals(metadata, intervals)
-    if legacy_found and not state.get("legacy_reserved_seconds"):
-        state["legacy_reserved_seconds"] = max(
-            0.0,
-            state["limit"]
-            - state["verification_seconds"]
-            - metadata["active_seconds"]
-            - metadata["active_reserved_seconds"],
-        )
-        _time_totals(metadata)
-
-    if metadata is not original and any(
-        state.get(key) for key in ("measured", "unconfirmed", "legacy_unresolved")
-    ):
-        for key in _TIME_FIELDS:
-            original[key] = metadata[key]
+            yield None, ()
 
 
 def prepare_child_time(repository, run):
@@ -610,13 +549,7 @@ def prepare_child_time(repository, run):
             "time_reconciliation_required", "原子任务缺少完整活动时间，原预算待对账"
         )
     activity = run.metadata.setdefault("execution", {}).setdefault(
-        "active_time",
-        {
-            "version": 1,
-            "parent_run_id": parent_id,
-            "parent_call_id": parent_call[0],
-            "segments": [],
-        },
+        "active_time", {"version": 1, "parent_run_id": parent_id, "parent_call_id": parent_call[0], "segments": []}
     )
     return durable, binding, activity
 
@@ -634,20 +567,14 @@ def start_child_time(repository, run, *, now=None) -> float | None:
     current = time.time() if now is None else _seconds(now)
     remaining = runtime_time_remaining(binding.run, metadata, now=current)
     if remaining <= 0:
-        raise XiaoxBindingError(
-            "runtime_budget_exhausted", "原任务执行时间预算已耗尽，核验预留仍保留"
-        )
+        raise XiaoxBindingError("runtime_budget_exhausted", "原任务执行时间预算已耗尽，核验预留仍保留")
     deadline = current + remaining
     segment = {
         "attempt": len(activity["segments"]) + 1,
-        "started_at": current,
-        "observed_at": current,
+        "started_at": current, "observed_at": current,
         "parent_generation": metadata["generation"],
-        "lease_run_id": "",
-        "lease_owner": "",
-        "execution_count": 0,
-        "lease_expires_at": deadline,
-        "deadline_at": deadline,
+        "lease_run_id": "", "lease_owner": "", "execution_count": 0,
+        "lease_expires_at": deadline, "deadline_at": deadline,
     }
     if claim := capture_worker_claim():
         from app.application.agent_orchestrator.execution_lease import owns_ancestor_lease
@@ -657,22 +584,13 @@ def start_child_time(repository, run, *, now=None) -> float | None:
         ):
             raise XiaoxBindingError("evidence_mismatch", "其它原任务租约不能承担当前子任务时间")
         segment.update(lease_run_id=claim[0], lease_owner=claim[1], execution_count=claim[2])
-        queue = _queue_observation(durable, segment)
-        from app.application.agent_orchestrator.task_models import tenant_id_of_run
-
-        if (
-            queue is None
-            or not queue["active"]
-            or queue["expires"] <= current
-            or queue["user_id"] != run.user_id
-            or queue["tenant_id"] != tenant_id_of_run(run)
-        ):
+        queue = _queue_observation(durable, run, segment, starting_at=current)
+        if queue is None:
             from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
             raise WorkerLeaseLost("original child time budget requires the current queue lease")
         segment["lease_expires_at"] = queue["expires"]
         if reads := _time_reads(run.run_id):
-            reads["queues"][claim[0]] = queue["fence"]
             reads["claims"].add(claim)
     activity["segments"].append(segment)
     return deadline
@@ -737,25 +655,6 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
     return ownership_mismatch
 
 
-_HOST_TIME_FIELDS = (
-    "active_budget", "active_reserved_seconds", "active_started_at", "deadline_at", "execution_deadline_at",
-)
-_ATTEMPT_FIELDS = (
-    "attempt", "started_at", "parent_generation", "lease_run_id", "lease_owner", "execution_count", "deadline_at",
-)
-
-
-def _runtime_ledger(metadata):
-    archived = metadata.get("codex_runtime")
-    if "xiaox_runtime" not in metadata and isinstance(archived, dict):
-        return archived
-    return metadata.get("xiaox_runtime") or {}
-
-
-def _differs(new, old, fields):
-    return any(new.get(key) != old.get(key) for key in fields)
-
-
 def preserve_time_budget(run, previous) -> None:
     old_metadata = previous.metadata if previous else {}
     if previous:
@@ -781,78 +680,4 @@ def preserve_time_budget(run, previous) -> None:
             retained = run.metadata.get("xiaox_runtime", run.metadata.get("codex_runtime"))
             if retained != old_metadata["xiaox_runtime"]:
                 raise ValueError("historical runtime archive must retain the complete original binding")
-    new_runtime, old_runtime = _runtime_ledger(run.metadata), _runtime_ledger(old_metadata)
-    new_child = (run.metadata.get("execution") or {}).get("active_time")
-    old_child = (old_metadata.get("execution") or {}).get("active_time")
-    changed = new_child != old_child or _differs(new_runtime, old_runtime, _HOST_TIME_FIELDS)
-    if changed and _time_reads(run.run_id) is None:
-        raise ValueError("active time accounting requires the original host transaction")
-    if previous:
-        if "active_seconds" in old_runtime and (
-            "active_seconds" not in new_runtime
-            or _seconds(new_runtime["active_seconds"]) < _seconds(old_runtime["active_seconds"])
-        ):
-            raise ValueError("original measured active time cannot decrease")
-        old_limit = (old_runtime.get("runtime_config") or {}).get("max_active_seconds")
-        new_limit = (new_runtime.get("runtime_config") or {}).get("max_active_seconds")
-        if old_limit is not None and (new_limit is None or _seconds(new_limit) > _seconds(old_limit)):
-            raise ValueError("original active time limit cannot increase or disappear")
-        old_reserve = (old_runtime.get("verification_budget") or {}).get("seconds")
-        new_reserve = (new_runtime.get("verification_budget") or {}).get("seconds")
-        if old_reserve is not None and (
-            new_reserve is None or _seconds(new_reserve) < _seconds(old_reserve)
-        ):
-            raise ValueError("original verification time reserve cannot decrease or disappear")
-    if new_runtime.get("active_budget") and not old_runtime.get("active_budget"):
-        if new_runtime["active_budget"]["initial_seconds"] != old_runtime.get("active_seconds", 0):
-            raise ValueError("time accounting must retain original pre-upgrade consumption")
-    if old_runtime.get("active_budget") or "max_active_seconds" in (
-        old_runtime.get("runtime_config") or {}
-    ):
-        current_calls = new_runtime.get("calls") or {}
-        for call_id, original in (old_runtime.get("calls") or {}).items():
-            current_call = current_calls.get(call_id)
-            identity = ("child_task_id", "child_run_id") if original.get("child_run_id") else ("child_task_id",)
-            if not isinstance(current_call, dict) or _differs(current_call, original, identity):
-                raise ValueError("original time budget child binding cannot change or disappear")
-    if old_runtime.get("active_budget"):
-        old, new = old_runtime["active_budget"], new_runtime.get("active_budget")
-        fields = ("version", "initial_seconds", "limit", "verification_seconds")
-        if not new or _differs(new, old, fields):
-            raise ValueError("original active time budget cannot be reset")
-        if any(
-            new.get("legacy_unresolved", {}).get(key) != value
-            for key, value in old.get("legacy_unresolved", {}).items()
-        ) or _seconds(new.get("legacy_reserved_seconds", 0)) < _seconds(
-            old.get("legacy_reserved_seconds", 0)
-        ):
-            raise ValueError("legacy time uncertainty cannot be erased or refunded")
-        if interval_union([*old["measured"], *new["measured"]]) != interval_union(new["measured"]):
-            raise ValueError("measured active time cannot decrease")
-        validate_runtime_time_totals(new_runtime)
-        config = new_runtime.get("runtime_config") or {}
-        if _seconds(config.get("max_active_seconds", 0)) > old["limit"]:
-            raise ValueError("original active time limit cannot increase")
-        review = new_runtime.get("verification_budget") or {}
-        reserve = old["verification_seconds"]
-        if _seconds(review.get("seconds", reserve)) < reserve:
-            raise ValueError("independent verification time reserve cannot decrease")
-    if old_child:
-        identity = ("version", "parent_run_id", "parent_call_id")
-        if not new_child or _differs(new_child, old_child, identity):
-            raise ValueError("child time budget identity cannot change")
-        old_segments, new_segments = old_child["segments"], new_child["segments"]
-        if len(new_segments) < len(old_segments):
-            raise ValueError("original child activity cannot be deleted")
-        for old, new in zip(old_segments, new_segments):
-            if _differs(new, old, _ATTEMPT_FIELDS) or new["observed_at"] < old["observed_at"]:
-                raise ValueError("original child activity cannot be rewritten")
-            if old.get("finished_at") is not None and new != old:
-                raise ValueError("finished child activity is immutable")
-    old_context = old_metadata.get("runtime_context") or {}
-    from_child = old_child or old_context.get("source") == "xiaox_runtime"
-    if previous and (old_runtime.get("active_budget") or from_child):
-        keys = ("parent_run_id", "parent_task_id", "root_run_id")
-        protected = (*keys, "source") if from_child else keys
-        if _differs(run.metadata.get("runtime_context") or {}, old_context, protected):
-            raise ValueError("original time budget source or ancestry cannot change")
+    _preserve_time_budget(run.metadata, old_metadata, _time_reads(run.run_id) is not None)

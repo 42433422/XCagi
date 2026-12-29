@@ -9,11 +9,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
-from xcagi_core import control_conflict
+from xcagi_core import attention_for_status as attention_for_status
+from xcagi_core import control_conflict, task_outcome_uncertain
 from xcagi_core import control_stops_execution as control_stops_execution
 
 from app.application.agent_orchestrator.run_audit_scope import _step_results
-from app.application.agent_orchestrator.run_model_support import read_result_history, record_layout
+from app.application.agent_orchestrator.run_model_support import record_layout
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import task_context_of, task_id_of_run
 from app.application.agent_orchestrator.task_progress import (
@@ -23,9 +24,7 @@ from app.application.agent_orchestrator.task_progress import (
 )
 from app.domain.task_lifecycle.results import (
     STATE_DIMENSION_PROTOCOL,
-    execution_result_error,
-    execution_result_outcome_unknown,
-    execution_result_requires_reconciliation,
+    StepOutputs,
 )
 
 TaskAttention = Literal[
@@ -33,24 +32,6 @@ TaskAttention = Literal[
 ]
 TaskControlAction = Literal["pause", "cancel", "resume"]
 TaskControlStatus = Literal["requested", "applied", "superseded", "rejected"]
-
-
-def attention_for_status(
-    status: str, *, approval_status: str = "", input_required: bool = False
-) -> TaskAttention:
-    if approval_status == "pending":
-        return "approval_required"
-    if status == "waiting_input" or status == "waiting_user" and input_required:
-        return "input_required"
-    return cast(
-        TaskAttention,
-        {
-            "unknown": "blocked",
-            "blocked": "blocked",
-            "failed": "failed",
-            "completed": "result_unread",
-        }.get(str(status or ""), ""),
-    )
 
 
 def mod_id_of_run(run: AgentRun) -> str:
@@ -176,46 +157,11 @@ class TaskControlCommand:
         return cls(task_id_of_run(run), str(run_id or ""), cast(TaskControlAction, str(action)), requested_by)
 
     def to_dict(self) -> dict[str, Any]:
-        return _TASKCONTROLCOMMAND.dump(self)
+        return cast(dict[str, Any], _TASKCONTROLCOMMAND.dump(self))
 
 
 def run_outcome_uncertain(run: AgentRun) -> bool:
-    recovery = run.metadata.get("recovery")
-    if (
-        run.status == "unknown"
-        or read_result_history(run) is None
-        or run.metadata.get("reconciliation_required") is True
-        or isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
-    ):
-        return True
-    goal_review = run.metadata.get("runtime_goal_verification")
-    goal_review = goal_review if isinstance(goal_review, dict) else {}
-    reply_result = run.final_output.get("xiaox_result")
-    reply_result = reply_result if isinstance(reply_result, dict) else {}
-    verified_reply = (
-        run.metadata.get("runtime_type") == "xiaox"
-        and run.status == "completed"
-        and (
-            (goal_review.get("status") == "verified" and goal_review.get("accepted") is True)
-            or (
-                goal_review.get("status") == "not_required"
-                and run.metadata.get("runtime_completion_basis") == "receipts"
-            )
-        )
-        and goal_review.get("mode") == "reply"
-        and reply_result.get("ok") is True
-        and reply_result.get("execution_state") == "completed"
-    )
-    # A verified reply has no business write to complete; its business summary
-    # must not turn a successful read-only answer into an unknown task outcome.
-    outcome = reply_result if verified_reply else _step_results(run)
-    return any(
-        execution_result_outcome_unknown(output)
-        or run.status == "completed" and (
-            execution_result_error(output) or execution_result_requires_reconciliation(output)
-        )
-        for output in [outcome, *(step.output for step in run.steps)]
-    )
+    return task_outcome_uncertain(run, _step_results, StepOutputs)
 
 
 def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentTask:

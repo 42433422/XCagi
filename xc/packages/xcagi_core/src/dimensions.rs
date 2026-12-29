@@ -341,6 +341,35 @@ pub fn project<V: RunData>(
 
 #[cfg(feature = "python")]
 pub(crate) use python::register;
+// app-server/src/thread_status.rs presents approval before input. The
+// lightweight XCAGI task exposes one attention reason, even on a stale wait.
+#[cfg_attr(feature="python", pyo3::pyfunction(signature=(status, *, approval_status="", input_required=false)))]
+pub fn attention_for_status(status: &str, approval_status: &str, input_required: bool) -> Text {
+    match status {
+        _ if approval_status == "pending" => "approval_required",
+        "waiting_input" => "input_required",
+        "waiting_user" if input_required => "input_required",
+        "unknown" | "blocked" => "blocked",
+        "failed" => "failed",
+        "completed" => "result_unread",
+        _ => "",
+    }
+}
+
+#[cfg(any(feature = "python", test))]
+fn verified_reply<R: Receipt>(meta: &R, reply: &R) -> Result<bool, R::Error> {
+    let review = meta.field("runtime_goal_verification")?;
+    Ok(meta.field("runtime_type")?.equals("xiaox")?
+        && review.field("mode")?.equals("reply")?
+        && match review.field("status")?.string() {
+            Some("verified") => review.yes("accepted")?,
+            Some("not_required") => meta.field("runtime_completion_basis")?.equals("receipts")?,
+            _ => false,
+        }
+        && reply.yes("ok")?
+        && reply.field("execution_state")?.equals("completed")?)
+}
+
 #[cfg(feature = "python")]
 mod python {
     use super::RunData;
@@ -438,13 +467,69 @@ mod python {
             || delivery.call1((run,)),
         )
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(control_transition, m)?)?;
-        m.add_function(wrap_pyfunction!(resumed_run_status, m)?)?;
-        m.add_function(wrap_pyfunction!(run_approval_status, m)?)?;
-        m.add_function(wrap_pyfunction!(run_input_reason, m)?)?;
-        m.add_function(wrap_pyfunction!(run_projection, m)?)
+    #[pyfunction]
+    fn task_outcome_uncertain<'py>(
+        run: &Obj<'py>,
+        results: &Obj<'py>,
+        steps: &Bound<'py, pyo3::types::PyType>,
+    ) -> PyResult<bool> {
+        use crate::{
+            context::View,
+            envelopes::python_rows,
+            history::{plan_history, result_history},
+            outcomes::{assessment, Outcome, Receipt},
+        };
+        let status = run.getattr("status")?;
+        if status.eq("unknown")? {
+            return Ok(true);
+        }
+        let meta = run.getattr("metadata")?;
+        let output = run.getattr("final_output")?;
+        if !plan_history(&meta, false)?
+            || !result_history(&meta, &output)?
+            || meta.yes("reconciliation_required")?
+            || meta
+                .field("recovery")?
+                .field("state")?
+                .equals("manual_reconciliation_required")?
+        {
+            return Ok(true);
+        }
+        let complete = status.eq("completed")?;
+        let reply = output.field("xiaox_result")?;
+        // The summary of a verified read-only reply is not a write. Always
+        // inspect original step receipts, even for such a reply.
+        let primary = if complete && super::verified_reply(&meta, &reply)? {
+            reply
+        } else {
+            results.call1((run,))?
+        };
+        let outputs = std::iter::once(Ok(primary)).chain(
+            run.getattr("steps")?
+                .try_iter()?
+                .map(|row| row?.getattr("output")),
+        );
+        for row in outputs {
+            let row = row?.cast_into::<PyDict>()?;
+            if complete {
+                let (error, reconcile) = assessment(&row, steps, true)?;
+                if reconcile || !error.is_empty() {
+                    return Ok(true);
+                }
+            } else if Outcome::scan(python_rows(&row, steps, false), false, true)?
+                .project()
+                .2
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+
+    native_functions!(pub(crate) register;
+        super::attention_for_status, task_outcome_uncertain, control_transition,
+        resumed_run_status, run_approval_status, run_input_reason, run_projection,
+    );
 }
 
 #[test]
@@ -480,4 +565,22 @@ fn control_preserves_wait_and_in_flight_receipts() {
     assert_eq!((wait, recovery), (None, None));
     assert_eq!(skip, [&run["steps"][1]]);
     assert_eq!(done, [&run["steps"][0]["step_id"]]);
+}
+
+#[test]
+fn reply_requires_a_positive_verdict_or_receipt_exemption() {
+    use serde_json::json;
+    let mut meta = json!({"runtime_type":"xiaox","runtime_goal_verification":{"mode":"reply","status":"verified","accepted":true}});
+    let reply = json!({"ok":true,"execution_state":"completed"});
+    assert!(verified_reply(&&meta, &&reply).unwrap());
+    meta["runtime_goal_verification"]["accepted"] = json!(1);
+    assert!(!verified_reply(&&meta, &&reply).unwrap());
+    meta["runtime_goal_verification"]["status"] = json!("not_required");
+    assert!(!verified_reply(&&meta, &&reply).unwrap());
+    meta["runtime_completion_basis"] = json!("receipts");
+    assert!(verified_reply(&&meta, &&reply).unwrap());
+    assert_eq!(
+        attention_for_status("waiting_input", "pending", true),
+        "approval_required"
+    );
 }

@@ -82,6 +82,14 @@ def test_structural_plan_cycles_and_duplicate_tool_receipts_are_detected():
     report = grade_trace(run)
     assert report["checks"]["tool_receipts_bound"] == "FAIL"
     assert report["metrics"]["repeated_call_candidates"] == 1
+    for index, item in enumerate(run.tool_calls):
+        item.call_id, item.status, item.output = str(index), "completed", {"success": True}
+        item.metadata["verification_contract"] = {"read_only": False, "input_sha256": "same"}
+    assert grade_trace(run)["metrics"]["duplicate_write_receipts"] == 1
+    run.tool_calls[1].step_id = "separately-approved"
+    report = grade_trace(run)
+    assert report["metrics"]["duplicate_write_receipts"] == 0
+    assert report["checks"]["no_duplicate_write_receipts"] == "PASS"
 
 
 def test_unsettled_model_and_nonfinite_metrics_cannot_become_positive_evidence():
@@ -96,19 +104,10 @@ def test_unsettled_model_and_nonfinite_metrics_cannot_become_positive_evidence()
 
 
 def _cohort():
-    return {
-        **{
-            key: "frozen-" + key
-            for key in (
-                "dataset_sha256",
-                "environment_sha256",
-                "model_sha256",
-                "budget_sha256",
-                "judge_sha256",
-            )
-        },
-        "trials": [{"case_id": "case-1", "status": "PASS", "cost_units": 2, "latency_ms": 20}],
-    }
+    keys = ("dataset", "environment", "model", "budget", "judge")
+    report = {key + "_sha256": "frozen-" + key for key in keys}
+    trial = {"case_id": "case-1", "status": "PASS", "cost_units": 2, "latency_ms": 20}
+    return {**report, "trials": [trial]}
 
 
 def test_paired_cohort_includes_missing_evidence_in_denominator():

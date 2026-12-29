@@ -37,7 +37,6 @@ def get_memory_v2_action_meta(action: str) -> dict[str, Any] | None:
 
 def _memory_source():
     from app.domain.shared_services import user_memory_service as memory
-    from app.domain.user_memory.policy import MemoryPolicy, PolicyPorts
     from app.infrastructure.user_memory.json_storage import JsonMemoryStorage
     from app.infrastructure.user_memory.persistence import MemoryRepository
 
@@ -55,16 +54,7 @@ def _memory_source():
     path = path.absolute()
     if path != path.resolve():
         raise ValueError("memory snapshot path changed")
-    policy = MemoryPolicy(
-        PolicyPorts(
-            types=lambda: memory.MEMORY_V2_TYPES,
-            statuses=lambda: memory.MEMORY_V2_STATUSES,
-            blocked_sources=lambda: memory.MEMORY_V2_BLOCKED_SOURCES,
-            trusted_sources=lambda: memory.MEMORY_V2_TRUSTED_SOURCES,
-            observed_sources=lambda: memory.MEMORY_V2_OBSERVED_SOURCES,
-        )
-    )
-    return policy, JsonMemoryStorage, path, canonical_hash(str(path))
+    return memory.configured_memory_policy(), JsonMemoryStorage, path, canonical_hash(str(path))
 
 
 def _memory_snapshot(backend, path):

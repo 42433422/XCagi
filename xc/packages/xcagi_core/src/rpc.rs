@@ -639,15 +639,33 @@ mod python {
         #[pyo3(get)]
         returncode: Option<i32>,
         child: Child,
+        #[cfg(unix)]
+        private: bool,
     }
     #[pymethods]
     impl Process {
+        #[cfg(unix)]
+        fn stop_group(&self) -> bool {
+            self.private
+                && self.returncode.is_none()
+                && crate::workspace::process::stop_session(&self.child)
+        }
         fn poll(&mut self) -> io::Result<Option<i32>> {
+            #[cfg(unix)]
+            if self.private && self.returncode.is_none() {
+                // A normal exit can leave pipe writers behind. Keep the pid reserved until cleanup.
+                if !crate::workspace::process::exited(&self.child)? {
+                    return Ok(None);
+                }
+                self.stop_group();
+            }
             self.returncode = self.child.try_wait()?.map(|s| s.code().unwrap_or(-1));
             Ok(self.returncode)
         }
         fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
             py.detach(|| {
+                #[cfg(unix)]
+                self.stop_group();
                 if self.poll()?.is_none() {
                     self.child.kill()?;
                     let start = Instant::now();
@@ -683,6 +701,8 @@ mod python {
             let (binary, args) = argv
                 .split_first()
                 .ok_or_else(|| PyValueError::new_err("Empty command"))?;
+            #[cfg(unix)]
+            let private = env.is_some();
             let (client, child) = py.detach(|| match env {
                 #[cfg(unix)]
                 Some(env) if args.is_empty() => Client::launch(binary.as_ref(), &cwd, env),
@@ -693,6 +713,8 @@ mod python {
                 Self(client),
                 Process {
                     pid: child.id(),
+                    #[cfg(unix)]
+                    private,
                     child,
                     returncode: None,
                 },

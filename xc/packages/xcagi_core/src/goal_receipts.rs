@@ -124,9 +124,9 @@ pub fn restored<V: View>(
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use crate::permission::execution_scope_matches;
     use crate::review_schedule::{review_recovery, ATTEMPT_LIMIT};
     use crate::verification::Row;
+    use crate::{context::View, outcomes::Receipt, permission::execution_scope_matches};
     use pyo3::{
         exceptions::{PyKeyError, PyTypeError, PyValueError},
         intern,
@@ -137,6 +137,90 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
     type Policy<'py> = (Value<'py>, Value<'py>, Value<'py>);
     type Checks<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
+
+    // Preserve the original unsourced key for legacy receipts. New undo steps
+    // bind exactly one source, including when the registry changes on resume.
+    #[pyfunction]
+    fn compensation_identity(
+        run_id: &str,
+        tool_id: &str,
+        action: &str,
+        params: &Row<'_>,
+        dependencies: &Value<'_>,
+        source_step_id: &str,
+        digest: &Value<'_>,
+    ) -> PyResult<Option<(String, String)>> {
+        let Some(mut sources) = dependencies.list() else {
+            return Ok(None);
+        };
+        let key = PyDict::new(params.py());
+        key.set_item("run_id", run_id)?;
+        key.set_item("tool_id", tool_id)?;
+        key.set_item("action", action)?;
+        key.set_item("params", params)?;
+        if let Some(source) = sources.next() {
+            if sources.next().is_some()
+                || !source.is_string()
+                || (!source_step_id.is_empty() && !source.eq(source_step_id)?)
+            {
+                return Ok(None);
+            }
+            key.set_item("source_step_id", source)?;
+        }
+        let id: String = digest.call1((key,))?.extract()?;
+        let node = format!("compensation_{id}");
+        let step = format!("step_{node}");
+        Ok(Some((node, step)))
+    }
+
+    // A missing receipt does not authorize replay. Only a proven unstarted
+    // attempt can be reconsidered under the current actor and approval policy.
+    #[pyfunction]
+    fn compensation_admission(
+        run: &Value<'_>,
+        step: &Value<'_>,
+        prior: &Value<'_>,
+        legacy: bool,
+        blocked: bool,
+        checks: Policy<'_>,
+    ) -> PyResult<&'static str> {
+        if !prior.is_truthy()? {
+            if legacy {
+                return Ok("unknown");
+            }
+        } else if !prior.field("outcome")?.equals("not_started")? {
+            let accepted = prior.yes("success")?;
+            return Ok(if accepted { "unknown" } else { "hold" });
+        }
+        let (verified, recovery, pending) = checks;
+        if blocked || !verified.call1((run, step))?.is_truthy()? {
+            return Ok("blocked");
+        }
+        let mut settled_failure = false;
+        for item in run.getattr("steps")?.try_iter()? {
+            let output = item?.getattr("output")?;
+            if output.is_truthy()? {
+                let decision = recovery.call1((&output,))?;
+                match decision.get_item("recovery_action")?.string() {
+                    Some("reconcile" | "resume") => return Ok("blocked"),
+                    Some("stop" | "repair" | "retry") => settled_failure |= output.no("success")?,
+                    _ => (),
+                }
+            }
+        }
+        let meta = run.getattr("metadata")?;
+        let state = dict_field!(meta.cast::<PyDict>()?, "recovery");
+        let blocked = matches!(
+            run.getattr("status")?.string(),
+            Some("unknown" | "cancelled" | "rejected" | "timed_out")
+        ) || pending.call1((run,))?.is_truthy()?
+            || (state.is_truthy()?
+                && state
+                    .call_method1("get", ("state",))?
+                    .eq("manual_reconciliation_required")?)
+            || (meta.marked("non_retryable")? && !settled_failure);
+        Ok(if blocked { "blocked" } else { "dispatch" })
+    }
 
     #[pyfunction]
     fn goal_report_intact(report: &Row<'_>, digest: &Value<'_>) -> PyResult<bool> {
@@ -270,12 +354,12 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        native_functions!(m; compensation_identity, compensation_admission)?;
         m.add("REVIEW_ATTEMPT_LIMIT", ATTEMPT_LIMIT)?;
-        m.add_function(wrap_pyfunction!(goal_report_intact, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_report_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(verified_goal_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_review_active, m)?)?;
-        m.add_function(wrap_pyfunction!(goal_recovery, m)?)
+        native_functions!(m;
+            goal_report_intact, goal_report_matches, verified_goal_receipt, goal_review_active,
+            goal_recovery,
+        )
     }
 }
 #[test]

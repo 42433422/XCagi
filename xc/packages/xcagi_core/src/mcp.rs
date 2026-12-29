@@ -405,8 +405,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WORD_DRAFT_HINT", WORD_DRAFT_HINT)?;
     m.add("EXCEL_EXPORT_HINT", EXCEL_EXPORT_HINT)?;
     m.add("EMPLOYEE_DISPATCH_HINT", EMPLOYEE_DISPATCH_HINT)?;
-    m.add_function(wrap_pyfunction!(project, m)?)?;
-    m.add_function(wrap_pyfunction!(inline_schema, m)?)?;
+    native_functions!(m; project, inline_schema)?;
     use pyo3::types::{PyFrozenSet, PyTuple};
     m.add(
         "XIAOX_TOOL_NAMES",
@@ -423,5 +422,5 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("AIOPEN_TOOLS", SCREEN.tools.as_str())?;
     m.add("SCREEN_READS", PyFrozenSet::new(m.py(), &SCREEN.reads)?)?;
     m.add("SCREEN_WRITES", PyFrozenSet::new(m.py(), &SCREEN.writes)?)?;
-    m.add_function(wrap_pyfunction!(mcp_schemas, m)?)
+    native_functions!(m; mcp_schemas)
 }

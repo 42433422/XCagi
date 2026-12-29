@@ -304,7 +304,7 @@ pub(super) mod python {
     use super::*;
     use pyo3::{
         prelude::*,
-        types::{PyBool, PyDict},
+        types::{PyBool, PyDict, PyList, PySet},
     };
     type Obj<'py> = Bound<'py, PyAny>;
     fn error(reject: &Obj<'_>, reason: Reason) -> PyErr {
@@ -423,12 +423,140 @@ pub(super) mod python {
         )?;
         Ok((result.reads, result.unknown, result.success, result.reason))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(selection_history_match, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_calibration, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_pairs, m)?)?;
-        m.add_function(wrap_pyfunction!(selection_effect, m)?)
+    type Dict<'py> = Bound<'py, PyDict>;
+    type Quality<'py> = (Dict<'py>, Vec<Dict<'py>>, Reason, Vec<String>);
+
+    /// Use the original composite keys and proposal objects, including Python's
+    /// exact equality and the host's canonical digest. Never join by node alone.
+    #[pyfunction]
+    fn strategy_quality<'py>(
+        ledger: &Obj<'py>,
+        state: &Obj<'py>,
+        status: &str,
+        digest: &Obj<'py>,
+        reject: &Obj<'py>,
+        observe: &Obj<'py>,
+    ) -> PyResult<Quality<'py>> {
+        use crate::goal_admission::CheckpointFields;
+        let py = ledger.py();
+        let empty = PyList::empty(py);
+        let batches = ledger.call_method1("get", ("batches", &empty))?;
+        let Some(batches) = batches.list() else {
+            return Err(error(reject, "Candidate batches must be a list"));
+        };
+        let rows = |value: Obj<'py>| {
+            if value.is_truthy()? {
+                value.try_iter()
+            } else {
+                empty.as_any().try_iter()
+            }
+        };
+        let candidates = PyDict::new(py);
+        let results = PyDict::new(py);
+        for batch in batches {
+            let key_for = |obj: &Obj<'py>| -> PyResult<_> {
+                Ok((batch.get_item("batch_id")?, obj.get_item("candidate_id")?))
+            };
+            let proposals = batch.call_method1("get", ("candidates", &empty))?;
+            for item in proposals.try_iter()? {
+                let candidate = item?;
+                let key = key_for(&candidate)?;
+                if candidates.contains(&key)? {
+                    return Err(error(reject, "Duplicate candidate identity"));
+                }
+                candidates.set_item(key, (&batch, candidate))?;
+            }
+            for item in rows(batch.read("results")?)? {
+                let result = item?;
+                let key = key_for(&result)?;
+                if !candidates.contains(&key)? || results.contains(&key)? {
+                    return Err(error(reject, "Unbound candidate assessment"));
+                }
+                results.set_item(key, result)?;
+            }
+        }
+        let version = state.call_method1("get", ("version", 0))?;
+        let mut links = Vec::new();
+        let committed = PySet::empty(py)?;
+        let nodes = PySet::empty(py)?;
+        let pending = "pending".into_pyobject(py)?.into_any();
+        let assessment = |key: &Obj<'py>| match results.get_item(key)? {
+            Some(r) => r.call_method1("get", ("status", &pending)),
+            None => Ok(pending.clone()),
+        };
+        for item in rows(state.read("history")?)? {
+            let row = item?;
+            let selected = row.read("selected_strategy")?;
+            let id = selected.optional("batch_id")?;
+            let cid = selected.optional("candidate_id")?;
+            let key = (&id, &cid).into_pyobject(py)?.into_any();
+            let Some(pair) = candidates.get_item(&key)? else {
+                continue;
+            };
+            let (batch, candidate): (Obj, Obj) = pair.extract()?;
+            if row.read("base_version")?.ne(batch.read("base_version")?)?
+                || row.read("proposal")?.ne(candidate.read("revision")?)?
+                || selected
+                    .optional("candidate_digest")?
+                    .ne(digest.call1((&candidate,))?)?
+                || selected
+                    .optional("context_digest")?
+                    .ne(batch.read("context_digest")?)?
+                || !assessment(&key)?.equals("viable")?
+            {
+                continue;
+            }
+            committed.add(key)?;
+            let revision = row.read("version")?;
+            if revision.eq(&version)? {
+                let plan = candidate.get_item("revision")?;
+                for node in plan.get_item("nodes")?.try_iter()? {
+                    nodes.add(node?.get_item("node_id")?)?;
+                }
+            }
+            let link = PyDict::new(py);
+            link.set_item("batch_id", id)?;
+            link.set_item("candidate_id", cid)?;
+            link.set_item("plan_version", revision)?;
+            links.push(link);
+        }
+        let mut totals = [0usize; 5];
+        for (key, pair) in candidates.iter() {
+            let label = assessment(&key)?;
+            let batch = pair.get_item(0)?;
+            let bucket = match label.string() {
+                _ if committed.contains(&key)? => 4,
+                Some("rejected") => 1,
+                _ if batch.read("base_version")?.ne(&version)? => 2,
+                Some("stale") => 2,
+                Some("viable") => 0,
+                Some("pending") => 3,
+                _ => return Err(error(reject, "Unknown candidate status")),
+            };
+            totals[bucket] += 1;
+        }
+        let counts = PyDict::new(py);
+        counts.set_item("total", candidates.len())?;
+        let names = ["viable", "rejected", "stale", "pending", "committed"];
+        for (key, count) in names.into_iter().zip(totals) {
+            counts.set_item(key, count)?;
+        }
+        let (unknown, accepted, mut calls): (bool, bool, Vec<String>) =
+            observe.call1((nodes,))?.extract()?;
+        calls.sort();
+        let outcome = match status {
+            _ if unknown => "unknown",
+            "completed" if accepted && !calls.is_empty() => "verified_local_effect",
+            "completed" => "unverified",
+            "failed" => "failed",
+            _ => "pending",
+        };
+        Ok((counts, links, outcome, calls))
     }
+    native_functions!(pub(crate) register;
+        strategy_quality, selection_history_match, selection_calibration, selection_pairs,
+        selection_effect,
+    );
 }
 
 #[cfg(test)]

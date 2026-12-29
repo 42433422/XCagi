@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -13,6 +13,7 @@ from xcagi_core import (
     employee_scope_matches,
     executor_deadline,
     executor_employee_call,
+    executor_failure,
     executor_receipt,
     executor_settlement,
     executor_unknown,
@@ -20,7 +21,6 @@ from xcagi_core import (
     reviewed_query_policy,
     tool_claim_route,
     tool_dispatch_route,
-    tool_failure_policy,
     tool_query_route,
     tool_write_policy,
 )
@@ -43,6 +43,7 @@ from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
     plan_admission_receipt,
 )
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.tool_execution_deadline import (
     invocation_deadline,
     invocation_requires_reconciliation,
@@ -88,8 +89,8 @@ def _guard_refusal(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return _pre_dispatch_refusal(_not_started(code, message, **extra))
 
 
-def _execution_failure(exc: Exception, failure: dict[str, Any]) -> dict[str, Any]:
-    return _tool_failure("tool_exception", error_type=type(exc).__name__, message="工具执行失败", **failure)
+def _execution_failure(exc: Exception, failure: dict[str, Any], category: str | None = None) -> dict[str, Any]:
+    return executor_failure(failure, type(exc).__name__, category)
 
 
 def _validation_failure(validation: Any, **extra: Any) -> dict[str, Any]:
@@ -104,7 +105,6 @@ def _validation_failure(validation: Any, **extra: Any) -> dict[str, Any]:
 
 def _unknown_receipt(result: dict[str, Any]) -> bool:
     return bool(executor_unknown(result, StepOutputs))
-
 
 
 def _query_failure(code: str) -> dict[str, Any]:
@@ -152,7 +152,6 @@ def _reviewed_query_tenant(
 
 
 def _dispatch_reviewed_query(tool_id: str, action: str, params: dict):
-    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.application.facades.tools_facade import execute_registered_workflow_tool
     from app.utils.json_safe import json_safe
     from app.utils.operational_errors import INFRA_TRANSIENT
@@ -185,7 +184,6 @@ def _execute_catalog(
     from app.application.agent_orchestrator import catalog_product_edit as edit
     from app.application.agent_orchestrator.business_action_ledger import BusinessActionLedger
     from app.application.agent_orchestrator.business_write_guard import recheck_worker_claim
-    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.application.dataset_rag.store_identity import StoreIdentityError
     from app.application.tool_execution_deadline import check_invocation_deadline
     from app.desktop_runtime.database_generation_registry import GenerationObservationError
@@ -282,6 +280,8 @@ def _employee_runtime_gate_denial(
             if parent is None or parent.metadata.get("runtime_type") != "xiaox" or not parent.metadata.get("runtime_gate_required"):
                 return denied if employee_bound else None
             allowed_actions = parent.metadata.get("runtime_allowed_actions")
+        if parent is None:
+            return denied
         original = parent.metadata.get("runtime_context") or {}
         if not employee_scope_matches(parent.status, context, original):
             return denied
@@ -548,11 +548,7 @@ class AgentToolExecutor:
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
         )
-        from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-        from app.infrastructure.auth.agent_mod_scope import (
-            AgentModAuthorizationError,
-            agent_mod_execution_scope,
-        )
+        from app.infrastructure.auth import agent_mod_scope
         from app.infrastructure.tenant_scope import owned_tenant_scope
 
         result: Any = None
@@ -564,7 +560,7 @@ class AgentToolExecutor:
             inventory_query = (tool, action) == ("inventory", "query_transactions")
             with (
                 without_request_active_mod() if inventory_query else nullcontext(),
-                agent_mod_execution_scope(runtime.get("_mod_authorization")),
+                agent_mod_scope.agent_mod_execution_scope(runtime.get("_mod_authorization")),
                 scope,
             ):
                 if tool == "document_template":
@@ -591,7 +587,7 @@ class AgentToolExecutor:
                     )
                     if replay is not None:
                         return replay
-                receipt_scope = nullcontext()
+                receipt_scope: AbstractContextManager[Any] = nullcontext()
                 if idem_key and claim == "customer":
                     from app.application.customer_creation_receipt import customer_creation_claim
 
@@ -654,35 +650,15 @@ class AgentToolExecutor:
                         read_only=call_read_only,
                         uncertain=invocation_requires_reconciliation(),
                     )
-                    if not isinstance(exc, RECOVERABLE_ERRORS):
-                        # Persist the same read/write failure before the task logs the error.
-                        result = _execution_failure(exc, failure)
-                        if idem_key:
-                            permits.finish_idempotent_replay(idem_key, result)
-                        raise
-                    category = operational_failure_category(exc)
-                    reconcile = failure["reconciliation_required"]
-                    code, strategy, suppress_retry = tool_failure_policy(
-                        category, failure["retryable"], reconcile
-                    )
-                    if suppress_retry:
-                        failure.update(retryable=False, recovery_action="stop")
-                    result = {
-                        "success": False,
-                        "error_code": code,
-                        "message": "工具执行失败",
-                        "exception_type": type(exc).__name__,
-                        "failure_category": "unknown_side_effects" if reconcile else category,
-                        "recovery_strategy": strategy,
-                        **failure,
-                    }
-                    if failure["retryable"]:
+                    category = operational_failure_category(exc) if isinstance(exc, RECOVERABLE_ERRORS) else None
+                    result = _execution_failure(exc, failure, category)
+                    if category is not None and result["retryable"]:
                         from app.utils.resilience.retry import retry_after_seconds
 
                         headers = getattr(getattr(exc, "response", None), "headers", {})
                         if (delay := retry_after_seconds(headers.get("retry-after"))) is not None:
                             result["retry_after_seconds"] = delay
-                    if isinstance(exc, PermissionError):
+                    if category is None or isinstance(exc, PermissionError):
                         if idem_key:
                             permits.finish_idempotent_replay(idem_key, result)
                         raise
@@ -692,7 +668,7 @@ class AgentToolExecutor:
                             idem_key,
                             {**_UNKNOWN, "error_code": "tool_execution_interrupted"},
                         )
-        except AgentModAuthorizationError as exc:
+        except agent_mod_scope.AgentModAuthorizationError as exc:
             return _tool_failure("mod_authorization_invalid", message=str(exc), tool_id=tool, action=action)
         if not isinstance(result, dict):
             return {
@@ -797,11 +773,7 @@ def execute_with_tool_deadline(
         )
     result: Any = None
     from app.application.agent_orchestrator.elt_checkpoint_recovery import EltCheckpointWorkerExited
-    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-    from app.infrastructure.auth.agent_mod_scope import (
-        AgentModAuthorizationError,
-        agent_mod_execution_scope,
-    )
+    from app.infrastructure.auth import agent_mod_scope
 
     completed_in_time = dispatched = returned = False
     invocation = None
@@ -815,9 +787,9 @@ def execute_with_tool_deadline(
     # reserving an execution slot, or spawning a worker. The child rechecks;
     # a later refusal cannot erase an effect opened by this attempt.
     try:
-        with agent_mod_execution_scope(context.get("_mod_authorization")):
+        with agent_mod_scope.agent_mod_execution_scope(context.get("_mod_authorization")):
             pass
-    except AgentModAuthorizationError as exc:
+    except agent_mod_scope.AgentModAuthorizationError as exc:
         return _not_started(
             "mod_authorization_invalid", str(exc), tool_id=step.tool_id, action=step.action
         )

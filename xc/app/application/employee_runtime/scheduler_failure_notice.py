@@ -1,4 +1,4 @@
-"""Project an opted-in original cron failure to its current owner's existing inbox."""
+"""Project cron and management dispatch receipts to the authorized inbox."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from xcagi_core import EMPLOYEE_NOTICE_STATES, employee_notice_grant, employee_notice_outcome
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_execution_models import same_execution_run
@@ -29,8 +30,9 @@ from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, 
 from app.utils.operational_errors import is_database_transaction_conflict
 from app.utils.time import utc_now_naive
 
-_MARKER = "cron_failure_notice_grant"
-_RESULT_MARKER = "cron_result_notice_grant"
+_COMPLETED, _REVIEW = EMPLOYEE_NOTICE_STATES
+_MANAGEMENT_STATES = _COMPLETED + _REVIEW
+_FAILED, _UNKNOWN = _REVIEW
 
 
 class _NoticeRevoked(ValueError):
@@ -47,32 +49,13 @@ def mark_result_notice_pending(db: Session, run: AgentRun) -> None:
 
 def _begin_notice_write(db: Session, enrollment: str | None = None) -> None:
     """Bound observer lock acquisition without changing foreground writes."""
-    connection = db.connection()
-    if connection.dialect.name == "postgresql":
-        # lock_timeout is per lock, in milliseconds. Zero means unlimited.
-        budget = int(
-            connection.exec_driver_sql(
-                "SELECT setting FROM pg_settings WHERE name = 'lock_timeout'"
-            ).scalar_one()
-        )
-        if budget == 0 or budget > 50:
-            connection.exec_driver_sql("SET LOCAL lock_timeout = '50ms'")
-    if connection.dialect.name != "sqlite":
+    from app.application.agent_orchestrator.task_execution_sql_repository import poll_write_budget
+
+    with poll_write_budget(db) as connection:
         if enrollment is not None:
             _lock_preference_write(db, enrollment, cron._REGISTRATION_KEY)
-        return
-
-    budget = int(connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
-    try:
-        if budget > 50:
-            connection.exec_driver_sql("PRAGMA busy_timeout=50")
-        if enrollment is None:
+        elif connection.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN IMMEDIATE")
-        else:
-            _lock_preference_write(db, enrollment, cron._REGISTRATION_KEY)
-    finally:
-        if budget > 50:
-            connection.exec_driver_sql(f"PRAGMA busy_timeout={budget}")
 
 
 def _forget_result_notice(repository, snapshot):
@@ -103,8 +86,11 @@ def _matches_occurrence(run, context):
         return False
 
 
-def _has_text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+def _notice_actor(db, context):
+    session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
+    if type(session_id) is int and db.get(UserSession, session_id, with_for_update=True) is not None:
+        return _bound_actor(context, session=db)
+    return None
 
 
 def _project(repository, snapshot, *, result_ready=False):
@@ -113,17 +99,11 @@ def _project(repository, snapshot, *, result_ready=False):
             raise _NoticeRevoked()
         return False
 
-    marker = _RESULT_MARKER if result_ready else _MARKER
+    kind = "result" if result_ready else "failure"
+    marker = f"cron_{kind}_notice_grant"
     occurrence = snapshot.metadata.get("cron_occurrence")
     grant = snapshot.metadata.get(marker)
-    if (
-        not isinstance(occurrence, dict)
-        or not isinstance(grant, dict)
-        or not _has_text(grant.get("grant"))
-        or not _has_text(grant.get("registration_generation"))
-    ):
-        # Damaged admission evidence proves neither eligibility nor withdrawal.
-        # Leave the existing marker for a later scan of this same occurrence.
+    if not isinstance(occurrence, dict) or not employee_notice_grant(grant, result_ready):
         return False
     original = snapshot.metadata.get("runtime_context")
     if not _matches_occurrence(snapshot, original):
@@ -138,24 +118,14 @@ def _project(repository, snapshot, *, result_ready=False):
         # predating this grant can never become eligible by a later enrollment.
         _begin_notice_write(db, cron._REGISTRATION_PREFIX + cron.task_id(job, original))
         registration = cron._registration_record(db, job, original, lock=True)
+        if registration is None:
+            return reject()
         saved = cron._registration_payload(registration)
-        if registration is not None and type(saved.get("enabled")) is not bool:
+        consent = employee_notice_grant(grant, result_ready, saved)
+        if consent is None:
             return False
-        grant_field = "result_notice_grant" if result_ready else "failure_notice_grant"
-        if not saved.get("enabled") or grant_field not in saved:
+        if not consent:
             return reject()
-        # Opting out removes the key. A present but unreadable value is not
-        # the same as an opt-out or a new enrollment.
-        if not _has_text(saved[grant_field]):
-            return False
-        if saved[grant_field] != grant["grant"]:
-            return reject()
-        registered = saved.get("context")
-        if not isinstance(registered, dict) or not isinstance(
-            registered.get("_actor_authorization"), dict
-        ):
-            # An unreadable enrollment is not a confirmed withdrawal.
-            return False
         # A damaged timestamp cannot prove revocation of the original grant.
         try:
             registered_at = datetime.fromisoformat(saved["registered_at"])
@@ -163,9 +133,9 @@ def _project(repository, snapshot, *, result_ready=False):
                 return False
         except (KeyError, TypeError, ValueError):
             return False
-        context = cron.renew_registered_context(registered)
-        cron._assert_registration_matches(
-            registration,
+        context = cron.renew_registered_context(saved["context"])
+        cron._assert_enrollment(
+            saved,
             context,
             datetime.fromisoformat(occurrence["scheduled_for"]),
             grant.get("registration_generation", ""),
@@ -173,13 +143,9 @@ def _project(repository, snapshot, *, result_ready=False):
             new_admission=not result_ready,
         )
         owner = db.get(User, int(snapshot.user_id), with_for_update=True)
-        session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
-        if (
-            type(session_id) is not int
-            or db.get(UserSession, session_id, with_for_update=True) is None
-        ):
+        actor = _notice_actor(db, context)
+        if actor is None:
             return reject()
-        actor = _bound_actor(context, session=db)
         scope = notification_recipient_scope(owner)
         if str(actor.id) != snapshot.user_id or scope != "tenant:" + str(original.get("tenant_id")):
             return reject()
@@ -254,9 +220,7 @@ def _project(repository, snapshot, *, result_ready=False):
                 created_at=utc_now_naive(),
                 domain="employee_cron_execution",
                 source="employee_scheduler",
-                event_type="cron.execution.result_notice_queued"
-                if result_ready
-                else "cron.execution.failure_notice_queued",
+                event_type=f"cron.execution.{kind}_notice_queued",
                 correlation_id=receipt,
                 audit_key=receipt,
                 side_effect="queued",
@@ -297,7 +261,7 @@ def _management_notice(repository, snapshot):
     with repository.transaction() as db:
         _begin_notice_write(db)
         queue = db.get(AgentTaskExecutionRecord, snapshot.run_id, with_for_update={"nowait": True})
-        if not queue or not queue.result_notice_pending or queue.state not in {"succeeded", "completed", "failed", "unknown"}:
+        if not queue or not queue.result_notice_pending or queue.state not in _MANAGEMENT_STATES:
             return False
         row = db.get(AgentRunRecord, snapshot.run_id, with_for_update={"nowait": True})
         run = repository._record_to_run(row) if row else None
@@ -310,18 +274,17 @@ def _management_notice(repository, snapshot):
                 or canonical_digest(params) != run.metadata.get("management_dispatch_sha256")
                 or (params.get("input") or {}).get("suppress_employee_im")):
             raise _NoticeRevoked()
-        session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
-        if type(session_id) is not int or not db.get(UserSession, session_id, with_for_update=True):
+        actor = _notice_actor(db, context)
+        if actor is None or str(actor.id) != run.user_id or not (
+            employee_admin(context, actor) or designated_operator(context)
+        ):
             raise _NoticeRevoked()
-        actor = _bound_actor(context, session=db)
-        if str(actor.id) != run.user_id or not (employee_admin(context, actor) or designated_operator(context)):
-            raise _NoticeRevoked()
-        status = "执行结果待核对"
-        if queue.state == "failed" and run.status == "failed":
-            status = "执行失败"
-        elif queue.state in {"succeeded", "completed"} and run.status == "completed":
-            if _verified_management_employee(run, context, db, datetime.now(UTC)) == employee:
-                status = "已完成并核验"
+        outcome = employee_notice_outcome(queue.state, run.status)
+        status = "执行失败" if outcome == _FAILED else "执行结果待核对"
+        if outcome == "completed" and _verified_management_employee(
+            run, context, db, datetime.now(UTC)
+        ) == employee:
+            status = "已完成并核验"
         report = ImApplicationService(db).stage_employee_notice(
             actor.id, employee, f"派工{status}，请在任务工作区查看原回执。\n运行编号 {run.run_id}"
         )
@@ -336,32 +299,27 @@ def _notice_page(db, after, result_ready):
         state = AgentTaskExecutionRecord.state
         page = select(run_id).outerjoin(AgentRunRecord, AgentRunRecord.run_id == run_id).where(
             AgentTaskExecutionRecord.result_notice_pending.is_(True),
-            state.in_(("completed", "succeeded"))
-            | (state.in_(("failed", "unknown")) & (AgentRunRecord.intent == "xiaox.runtime")),
+            state.in_(_COMPLETED)
+            | (state.in_(_REVIEW) & (AgentRunRecord.intent == "xiaox.runtime")),
         )
     else:
         run_id = AgentRunRecord.run_id
         page = select(run_id).where(
-            AgentRunRecord.status == "failed", AgentRunRecord.plan_id.startswith("employee-cron-")
+            AgentRunRecord.status == _FAILED, AgentRunRecord.plan_id.startswith("employee-cron-")
         )
     return list(db.scalars(page.where(run_id > after).order_by(run_id).limit(8)))
 
 
 def _queue_notice(repository, run, run_id, result_ready):
-    if not result_ready:
-        try:
-            return _project(repository, run)
-        except (AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-            return False
-
     try:
-        if run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
+        if result_ready and run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
             return _management_notice(repository, run)
-        return _project(repository, run, result_ready=True)
+        return _project(repository, run, result_ready=result_ready)
     except (_NoticeRevoked, AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-        _forget_result_notice(repository, run)
+        if result_ready:
+            _forget_result_notice(repository, run)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-        if not run.metadata.get("management_dispatch_sha256"):
+        if not result_ready or not run.metadata.get("management_dispatch_sha256"):
             raise
         import logging
 
@@ -383,7 +341,7 @@ def reconcile_cron_failure_notices(*, repository, stopped, cursor):
                 break
             cursor[key] = run_id
             run = repository.get(run_id)
-            if run is None or (not result_ready and run.status != "failed"):
+            if run is None or (not result_ready and run.status != _FAILED):
                 continue
             try:
                 queued += _queue_notice(repository, run, run_id, result_ready)

@@ -8,10 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.application.agent_orchestrator.run_knowledge import (
-    RunKnowledge,
-    reconcile_unavailable_terminal_memory,
-)
+from app.application.agent_orchestrator.run_knowledge import RunKnowledge
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_task_context import scoped_personal_memory_id
@@ -25,6 +22,7 @@ from tests.test_application.test_terminal_memory_recall import (
     _context,
     _goal,
     _open_memory_stores,
+    _scan_memory,
 )
 
 
@@ -158,15 +156,9 @@ def test_first_delivery_restarts_only_the_original_memory_observer(
         assert transitions[-1].data["reason_code"] == "run.completed"
     executions = (tmp_path / "executions").read_text().splitlines()
     assert executions == [committed.steps[0].step_id]
-    assert (
-        reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
-        == 1
-    )
+    assert _scan_memory(repo) == 1
     reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    assert (
-        reconcile_unavailable_terminal_memory(repository=reopened, cursor={}, stopped=lambda: False)
-        == 0
-    )
+    assert _scan_memory(reopened) == 0
     final = reopened.get(run_id)
     assert final.status == committed.status
     assert final.final_output == committed.final_output
@@ -228,18 +220,10 @@ def test_staged_memory_survives_repeated_recovery_and_cas_loss(
     assert not service.list_memories(owner)
     with monkeypatch.context() as lost:
         lost.setattr(repo, "save_if_unchanged", lambda *args: False)
-        assert (
-            reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
-            == 0
-        )
+        assert _scan_memory(repo) == 0
     (candidate,) = service.list_memories(owner)
     restarted = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
-    assert (
-        reconcile_unavailable_terminal_memory(
-            repository=restarted, cursor={}, stopped=lambda: False
-        )
-        == 1
-    )
+    assert _scan_memory(restarted) == 1
     feedback = restarted.get(run.run_id).metadata["memory_feedback"]
     assert feedback["memory_id"] == candidate["memory_id"]
     assert feedback["feedback_id"] == run.metadata["memory_feedback"]["feedback_id"]
@@ -299,17 +283,12 @@ def test_recovery_requires_the_original_authorized_source(
         monkeypatch.setenv("XCAGI_MEMORY_CAPTURE", "0")
 
     stopped = change in {"hooks_disabled", "capture_disabled", "revoked"}
-    assert reconcile_unavailable_terminal_memory(
-        repository=repo, cursor={}, stopped=lambda: False
-    ) == int(stopped)
+    assert _scan_memory(repo) == int(stopped)
     if stopped:
         assert repo.get(run.run_id).metadata["memory_feedback"]["memory_status"] == "skipped"
     monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
     monkeypatch.setenv("XCAGI_MEMORY_CAPTURE", "1")
-    assert (
-        reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
-        == 0
-    )
+    assert _scan_memory(repo) == 0
     assert not service.list_memories(scoped_personal_memory_id(ctx))
     with actor.factory() as db:
         assert db.query(AIConversation).count() == 0
@@ -330,12 +309,7 @@ def test_late_producer_preserves_a_stop_already_committed_by_the_dispatcher(
     def stop_delivery(*_):
         with monkeypatch.context() as stopped:
             stopped.setenv("XCAGI_MEMORY_CAPTURE", "0")
-            assert (
-                reconcile_unavailable_terminal_memory(
-                    repository=repo, cursor={}, stopped=lambda: False
-                )
-                == 1
-            )
+            assert _scan_memory(repo) == 1
 
     if timing == "before":
         stop_delivery()
@@ -370,10 +344,7 @@ def test_retry_rechecks_original_event_after_scan(monkeypatch, tmp_path, trusted
         return latest
 
     monkeypatch.setattr(repo, "get", read)
-    assert (
-        reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
-        == 0
-    )
+    assert _scan_memory(repo) == 0
     assert len(reads) >= 2
     assert not service.list_memories(scoped_personal_memory_id(run.metadata["runtime_context"]))
     with actor.factory() as db:
@@ -400,10 +371,7 @@ def test_corrupt_queued_history_does_not_block_the_next_memory(
         payload["metadata"]["plan_revision"] = {"superseded_step_ids": [{}]}
         row.payload_json = json.dumps(payload)
 
-    assert (
-        reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
-        == 1
-    )
+    assert _scan_memory(repo) == 1
     assert repo.get(bad.run_id).metadata["memory_feedback"] == bad.metadata["memory_feedback"]
     feedback = repo.get(good.run_id).metadata["memory_feedback"]
     assert feedback["memory_status"] == "pending"

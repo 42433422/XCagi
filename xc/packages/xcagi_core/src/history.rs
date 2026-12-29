@@ -1,6 +1,7 @@
 //! Reconcile by committed identity before considering local order, as in
 //! Codex history/reconciled_retained_context. XCAGI has separate evidence
 //! families and the locked SQL run is the only source of committed ordinals.
+pub mod commit;
 pub mod evidence;
 use indexmap::IndexMap;
 use std::hash::Hash;
@@ -403,7 +404,15 @@ mod python {
             previous.iter(),
             incoming.iter(),
             |e| e.getattr(intern!(py, "event_id")),
-            |e| deepcopy.call1((e,)),
+            // SQL just decoded a private snapshot. Move those rows directly.
+            // Shared stores still provide deepcopy to isolate caller mutations.
+            |e| {
+                if deepcopy.is_none() {
+                    Ok(e)
+                } else {
+                    deepcopy.call1((e,))
+                }
+            },
             |e| e.setattr(intern!(py, "sequence"), 0),
         )?;
         Ok(rows.values())
@@ -447,11 +456,11 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         evidence::register(m)?;
-        m.add_function(wrap_pyfunction!(check_plan, m)?)?;
-        m.add_function(wrap_pyfunction!(check_history, m)?)?;
-        m.add_function(wrap_pyfunction!(check_results, m)?)?;
-        m.add_function(wrap_pyfunction!(event_delta, m)?)?;
-        m.add_function(wrap_pyfunction!(merge_run_events, m)?)
+        m.add("OBSERVATION_PROTOCOL", commit::python::PROTOCOL)?;
+        m.add("OBSERVATION_ENVELOPE", commit::python::KEY)?;
+        native_functions!(m;
+            check_plan, check_history, check_results, event_delta, merge_run_events, commit::python::stamp_event, commit::python::commit_history,
+        )
     }
 }
 

@@ -1,9 +1,4 @@
-"""SDK recognition on the original goal/run ledger, with no extra model loop.
-
-Only the existing MCP bridge submits semantic claims. Discovery uses its live
-catalogue; CAS callbacks only change metadata. Strategy advice never changes a
-grant, a frozen model route, an execution identity, or the original budget.
-"""
+"""One assessment per original goal revision. Advice never grants a tool or changes the frozen route."""
 
 from __future__ import annotations
 
@@ -13,7 +8,7 @@ import os
 from typing import Any
 
 from xcagi_core import MAX_ASSESSMENTS as _MAX_ASSESSMENTS
-from xcagi_core import complexity_receipts
+from xcagi_core import complexity_receipts, complexity_write_advice, suggest_employee
 
 from app.application.desktop_consent import local_input_session
 from app.domain.autonomy.computer_use_policy import desktop_progress
@@ -37,21 +32,11 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 KEY = "task_complexity"
 CONFIG_KEY = "task_complexity_config"
 EVENT = "runtime.complexity.assessed"
-_HOST_BRIDGE_TOOLS = frozenset(
-    {
-        "execute_action",
-        "execute_read",
-        "capability_search",
-        "capability_describe",
-        "assess_task",
-        "task_plan_read",
-        "task_plan_revise",
-        "task_evidence",
-        "task_recovery_context",
-        "request_input",
-        "revise_task_plan",
-    }
-)
+_HOST_BRIDGE_TOOLS = frozenset({
+    "execute_action", "execute_read", "capability_search", "capability_describe", "assess_task",
+    "task_plan_read", "task_plan_revise", "task_evidence", "task_recovery_context", "request_input",
+    "revise_task_plan",
+})
 logger = logging.getLogger(__name__)
 
 
@@ -83,14 +68,10 @@ def recognition_active(run: Any) -> bool:
 def observation_identity(run: Any) -> str:
     """Exclude lease/usage counters: discovery itself is not new task complexity."""
     metadata = run.metadata.get("xiaox_runtime") or {}
-    return canonical_digest(
-        {
-            "goal": validate_runtime_goal(run),
-            "answers": goal_answers(run),
-            "calls": metadata.get("calls") or {},
-            "plan": run.metadata.get("plan"),
-        }
-    )
+    return canonical_digest({
+        "goal": validate_runtime_goal(run), "answers": goal_answers(run),
+        "calls": metadata.get("calls") or {}, "plan": run.metadata.get("plan"),
+    })
 
 
 def complexity_view(run: Any) -> dict[str, Any]:
@@ -251,15 +232,12 @@ def _attachment_metadata(bridge: Any, binding: Any) -> list[dict[str, Any]]:
 
 
 def _facts_view(facts: dict[str, Any]) -> dict[str, Any]:
-    # Capability search already owns paginated discovery. Do not duplicate the
-    # entire catalogue in every recognition result and spend the task budget.
-    private = {
-        "available_tools", "tool_risks", "irrevocable_tools",
-        "non_idempotent_tools", "unknown_reversibility_tools",
-    }
+    # Paginated capability discovery owns the full catalogue.
+    tools = facts["available_tools"]
+    private = {"available_tools", "tool_risks", "irrevocable_tools",
+               "non_idempotent_tools", "unknown_reversibility_tools"}
     return {k: v for k, v in facts.items() if k not in private} | {
-        "available_tool_count": len(facts["available_tools"]),
-        "available_tools_sample": sorted(facts["available_tools"])[:80],
+        "available_tool_count": len(tools), "available_tools_sample": sorted(tools)[:80],
         "required_tools_format": "企业能力 tool_id.action（如 employee.execute、dataset_rag.query）；不要填 execute_action 等宿主工具名",
     }
 
@@ -311,15 +289,10 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
     writes = {name: spec for name, spec in tools.items() if not spec.read_only}
     reversible = {name: spec.policy.get("reversible") for name, spec in writes.items()}
     return {
-        "available_tools": list(tools),
-        "catalogue_complete": True,
-        "plan_nodes": len(nodes),
-        "plan_edges": edges,
-        "critical_path": critical_path,
-        "observed_tool_calls": observed,
-        "completed_tool_calls": completed,
-        "unknown_effects": unknown,
-        "external_wait": waiting,
+        "available_tools": list(tools), "catalogue_complete": True,
+        "plan_nodes": len(nodes), "plan_edges": edges, "critical_path": critical_path,
+        "observed_tool_calls": observed, "completed_tool_calls": completed,
+        "unknown_effects": unknown, "external_wait": waiting,
         "can_delegate": "employee.execute" in tools
         and bool(available_employees(binding.context, include_execution_facts=False)),
         "can_plan_graph": error is None,  # Original validated PlanGraph lane.
@@ -329,9 +302,7 @@ def _host_facts(bridge: Any, binding: Any) -> dict[str, Any]:
         "max_context_tokens": capacities.get("context_window"),
         "max_output_tokens": capacities.get("max_output_tokens"),
         "remaining_active_seconds": remaining_seconds,
-        "data_bytes": sum(sizes),
-        "data_sources": len(attachments),
-        "data_formats": formats,
+        "data_bytes": sum(sizes), "data_sources": len(attachments), "data_formats": formats,
         "data_coverage_complete": len(sizes) == len(attachments),
         "tool_risks": {
             name: spec.risk if spec.risk in {"low", "medium", "high", "critical"} else "unknown"
@@ -358,24 +329,11 @@ def _persist_assessment(run: Any, assessed: dict[str, Any], *, source: str) -> N
     from app.application.agent_orchestrator.trace_observation import stamp_event
 
     event = RunEvent(
-        run_id=run.run_id,
-        event_type=EVENT,
-        message="原任务复杂度和执行策略已评估",
+        run_id=run.run_id, event_type=EVENT, message="原任务复杂度和执行策略已评估",
         data={**ensure_run_trace(run), "assessment": copy.deepcopy(assessed)},
     )
     stamp_event(run, event)
     run.events.append(event)
-
-
-def _employee_direct_ready(run: Any) -> bool:
-    """The original complexity fast path, not a business authorization."""
-    metadata = run.metadata
-    current = metadata.get(KEY) or {}
-    return (
-        not metadata.get("task_complexity_reassessment")
-        and not metadata.get("ai_cost_budget_exceeded")
-        and current.get("status") != "blocked"
-    )
 
 
 def _requires_explicit_named_plan(binding: Any) -> bool:
@@ -390,32 +348,12 @@ def _requires_explicit_named_plan(binding: Any) -> bool:
 
 def _available_direct_actions(binding: Any, facts: dict[str, Any]) -> list[dict[str, Any]]:
     """Advertise only live, already allowed paths; never grant authority or mark work done."""
-    from app.domain.task_lifecycle.execution_mode import (
-        CONTEXT_KEY,
-        METADATA_KEY,
-        ExecutionModeError,
-        normalize_mode,
-    )
+    from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, METADATA_KEY
 
-    try:
-        execution_mode = (
-            normalize_mode(binding.context.get(CONTEXT_KEY)) == "execute"
-            and normalize_mode(binding.run.metadata.get(METADATA_KEY)) == "execute"
-        )
-    except ExecutionModeError:
-        return []
-    if (
-        execution_mode
-        and not _requires_explicit_named_plan(binding)
-        and _employee_direct_ready(binding.run)
-        and facts.get("can_delegate") is True
-        and "employee.execute" in facts.get("available_tools", ())
-        and (facts.get("tool_risks") or {}).get("employee.execute") in {"low", "medium"}
-        and not facts.get("unknown_effects")
-        and not facts.get("external_wait")
-        and (facts.get("remaining_cost_units") is None or facts["remaining_cost_units"] > 0)
-        and (facts.get("remaining_active_seconds") is None or facts["remaining_active_seconds"] > 0)
-    ):
+    metadata = binding.run.metadata
+    if suggest_employee(
+        metadata, binding.context.get(CONTEXT_KEY), metadata.get(METADATA_KEY), facts
+    ) and not _requires_explicit_named_plan(binding):
         return [{
             "tool_id": "employee", "action": "execute",
             "requires_published_contract": True, "authorization_unchanged": True,
@@ -447,15 +385,11 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
         return {"success": success, "complexity": complexity_view(run), "host_facts": _facts_view(facts)}
 
     if not arguments:
-        # Successful read, not a successfully submitted assessment. Present the
-        # real revision and permitted existing fast path rather than forcing a
-        # second model loop or manufacturing a complexity level.
+        # Report the real revision without manufacturing a complexity level.
         result = response(binding.run, True)
         current = result["complexity"]
         return {
-            **result,
-            "assessment_operation": "read",
-            "assessment_submitted": False,
+            **result, "assessment_operation": "read", "assessment_submitted": False,
             "assessment_submission": {
                 "required_fields": list(_ASSESSMENT_FIELDS),
                 "expected_revision": current.get("revision", 0),
@@ -527,62 +461,42 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
 
 def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[str, Any] | None:
     """Unknown semantics may collect read-only facts, never silently become C1."""
-    if not recognition_active(binding.run):
+    run = binding.run
+    if not recognition_active(run) or spec.is_read_only_call(params):
         return None
-    current = binding.run.metadata.get(KEY) or {}
-    if spec.is_read_only_call(params):
-        return None
-    action = spec.tool_id, spec.action
-    metadata = binding.run.metadata
-    initial = current.get("status") == "unknown" and not current.get("revision")
-    reassess = metadata.get("task_complexity_reassessment")
-    ready = not reassess and not metadata.get("ai_cost_budget_exceeded")
-    # Keep the same explicit goal gate as the assessment's advertised fast path.
-    if (
-        _requires_explicit_named_plan(binding)
-        and action in {OFFICE_ACTION, ("employee", "execute"), ("excel_analysis", "export")}
-    ):
-        return {
-            "success": False, "verified": False, "status": "not_started",
-            "error_code": "complexity_plan_required",
-            "message": "原任务有多个明确文件交付物。先用 task_plan_read 和 task_plan_revise 保留所有目标与真实依赖，再执行就绪节点。",
-            "complexity": complexity_view(binding.run),
-        }
-    if action == OFFICE_ACTION or (action == ("employee", "execute") and _employee_direct_ready(binding.run)):
-        return None
-    if (action == ("excel_analysis", "export") and initial and ready
-            and not metadata.get("runtime_hierarchy") and not binding.context.get("parent_run_id")):
+
+    def valid_export() -> bool:
         from app.application.excel_export_limits import export_input_error
 
-        if not export_input_error(params):
+        return not export_input_error(params)
+
+    reason = complexity_write_advice(
+        run.metadata, (spec.tool_id, spec.action), OFFICE_ACTION, _requires_explicit_named_plan(binding),
+        binding.context, valid_export, lambda: canonical_digest(goal_answers(run)),
+    )
+    if reason is None:
+        return None
+    if reason == "desktop":
+        if observed_desktop_batch(binding, params):
             return None
-    required = (current.get("assessment") or {}).get("required_tools") or []
-    if (
-        current.get("status") in {"unknown", "blocked"} or current.get("reassessment_required") or reassess
-        or current.get("answers_digest") != canonical_digest(goal_answers(binding.run))
-        or current.get("strategy") == "direct_answer" or f"{spec.tool_id}.{spec.action}" not in required
-    ):
-        if action == ("desktop_automation", "computer_execute"):
-            if observed_desktop_batch(binding, params):
-                return None
-            if (
-                params.get("target") == "desktop" and not params.get("snapshot_id")
-                and initial and not reassess and local_input_session(binding.run)
-            ):
-                return {
-                    "success": False, "verified": False, "status": "not_started",
-                    "error_code": "desktop_observation_required",
-                    "message": "未输入。先用 execute_action 调 desktop_automation.computer_observe"
-                    "(include_controls=true)，确认窗口后把返回的 snapshot_id 传给 computer_execute。"
-                    "computer_status 不能代替观察，无需 assess_task。",
-                }
+        if params.get("target") == "desktop" and not params.get("snapshot_id") and local_input_session(run):
+            return {
+                "success": False, "verified": False, "status": "not_started",
+                "error_code": "desktop_observation_required",
+                "message": "未输入。先用 execute_action 调 desktop_automation.computer_observe"
+                "(include_controls=true)，确认窗口后把返回的 snapshot_id 传给 computer_execute。"
+                "computer_status 不能代替观察，无需 assess_task。",
+            }
+    if reason in {"named_plan", "plan"}:
+        error = "complexity_plan_required"
+        message = (
+            "原任务有多个明确文件交付物。先用 task_plan_read 和 task_plan_revise 保留所有目标与真实依赖，再执行就绪节点。"
+            if reason == "named_plan" else
+            "先用 task_plan_read 读取原目标和版本，再用 task_plan_revise 登记计划。按返回的拒绝原因修订，计划通过后才执行就绪节点。"
+        )
+    else:
         error = "complexity_assessment_required"
         message = "先沿原任务核对目标、能力和当前证据并提交评估；原审批和预算继续生效"
-    elif current.get("strategy") == "plan_graph" and not metadata.get("runtime_hierarchy"):
-        error = "complexity_plan_required"
-        message = "先用 task_plan_read 读取原目标和版本，再用 task_plan_revise 登记计划。按返回的拒绝原因修订，计划通过后才执行就绪节点。"
-    else:
-        return None
     return {
         "success": False, "verified": False, "status": "not_started",
         "error_code": error, "message": message, "complexity": complexity_view(binding.run),
@@ -658,12 +572,8 @@ def finish_reply_recognition(run: Any, metadata: dict[str, Any]) -> None:
         return
     assessed = evaluate_complexity(None, contract)
     assessed.update(
-        level="C0",
-        minimum_level="C0",
-        strategy="direct_answer",
-        preferred_strategy="direct_answer",
-        status="assessed",
-        confidence=0.0,
+        level="C0", minimum_level="C0", strategy="direct_answer", preferred_strategy="direct_answer",
+        status="assessed", confidence=0.0,
         confidence_provenance="independent_reply_review_not_probability",
         reasons=["independently_verified_reply_only"],
         reassessment_required=False,

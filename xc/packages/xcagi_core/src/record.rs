@@ -183,6 +183,21 @@ pub fn request_merge_allowed(
     .unwrap()
 }
 
+/// Legacy snapshots identify a planning revision by its latest resumed event.
+/// New writes must additionally match the question in the original graph.
+pub fn planning_event<R: Record>(event: &R) -> Result<Option<R>, R::Error> {
+    let Some(kind) = event.attribute("event_type")? else {
+        return Ok(None);
+    };
+    if !kind.equals("run.clarification_resumed")? {
+        return Ok(None);
+    }
+    let Some(data) = event.attribute("data")? else {
+        return Ok(None);
+    };
+    Ok((data.dictionary()? && data.field("kind")?.equals("planning_scope")?).then_some(data))
+}
+
 #[derive(Clone, Copy)]
 pub struct ActionGuard {
     pub step: bool,
@@ -731,12 +746,102 @@ mod python {
         Ok(refs)
     }
 
+    fn runtime_context<'py>(run: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let meta = run.getattr(intern!(run.py(), "metadata"))?;
+        let ctx = dict_field!(meta.cast::<PyDict>()?, "runtime_context");
+        if ctx.is_truthy()? {
+            Ok(ctx.cast_into()?)
+        } else {
+            Ok(PyDict::new(run.py()))
+        }
+    }
+
+    // As in Codex collect_resume_override_mismatches, compare authority against
+    // the original context. Concurrent tool observations never change ownership.
+    #[pyfunction]
+    fn same_run_generation<'py>(run: &Obj<'py>, previous: &Obj<'py>) -> PyResult<bool> {
+        for key in ["run_id", "user_id", "created_at"] {
+            if !run.getattr(key)?.eq(previous.getattr(key)?)? {
+                return Ok(false);
+            }
+        }
+        let context = |run: &Obj<'py>| {
+            let row = runtime_context(run)?.copy()?;
+            for key in [
+                "run_id",
+                "agent_run_id",
+                "untrusted_sources",
+                "context_summary",
+            ] {
+                if row.contains(key)? {
+                    row.del_item(key)?;
+                }
+            }
+            Ok::<_, PyErr>(row)
+        };
+        context(run)?.eq(context(previous)?)
+    }
+
+    fn generation<'py>(run: &Obj<'py>) -> PyResult<Obj<'py>> {
+        let snapshot = dict_field!(runtime_context(run)?, "_planning_clarification_snapshot");
+        if snapshot.is_truthy()? {
+            let text = snapshot.str()?;
+            if text.is_truthy()? {
+                return Ok(text.into_any());
+            }
+        }
+        let events = run.getattr(intern!(run.py(), "events"))?;
+        for i in (0..events.len()?).rev() {
+            let event = events.get_item(i)?;
+            if super::planning_event(&event)?.is_some() {
+                return event.getattr("event_id");
+            }
+        }
+        Ok(intern!(run.py(), "").clone().into_any())
+    }
+
+    #[pyfunction]
+    fn planning_replacement(
+        run: &Obj<'_>,
+        previous: &Obj<'_>,
+        cas: bool,
+        waiting: &Obj<'_>,
+        digest: &Obj<'_>,
+    ) -> PyResult<bool> {
+        let current = generation(run)?;
+        let prior = generation(previous)?;
+        if !(current.is_truthy()? || prior.is_truthy()?) || current.eq(prior)? {
+            return Ok(false);
+        }
+        let denied = || {
+            pyo3::exceptions::PyValueError::new_err(
+                "planning generation replacement requires the original snapshot CAS",
+            )
+        };
+        if !cas {
+            return Err(denied());
+        }
+        let step = waiting.call1((previous,))?;
+        let events = run.getattr("events")?;
+        if step.is_none()
+            || run.getattr("plan_id")?.ne(previous.getattr("plan_id")?)?
+            || run.getattr("tool_calls")?.is_truthy()?
+            || dict_field!(runtime_context(run)?, "_planning_clarification_snapshot")
+                .ne(digest.call1((previous.call_method0("to_dict")?,))?)?
+            || !events.is_truthy()?
+        {
+            return Err(denied());
+        }
+        let data = super::planning_event(&events.get_item(-1)?)?.ok_or_else(denied)?;
+        if dict_field!(data.cast::<PyDict>()?, "step_id").ne(step.getattr("step_id")?)? {
+            return Err(denied());
+        }
+        Ok(true)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(task_run_scopes, m)?)?;
-        m.add_function(wrap_pyfunction!(recent_run_refs, m)?)?;
+        native_functions!(m; task_run_scopes, recent_run_refs)?;
         m.add_class::<RecordLayout>()?;
-        m.add_function(wrap_pyfunction!(merge_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(request_merge_allowed, m)?)?;
-        m.add_function(wrap_pyfunction!(event_offset, m)?)
+        native_functions!(m; merge_actions, request_merge_allowed, event_offset, same_run_generation, planning_replacement)
     }
 }

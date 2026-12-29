@@ -29,8 +29,7 @@ from tests.test_application.test_xiaox_employee_entry import (
 from tests.test_application.test_xiaox_employee_entry import (
     runtime_boundary as runtime_boundary,
 )
-
-SCHEMA = "a" * 64
+from tests.test_application.test_xiaox_hierarchy_binding import SCHEMA, node, revise, revision
 
 
 @pytest.fixture
@@ -75,17 +74,7 @@ def test_original_sql_cron_identity_is_not_an_unversioned_chat(cron_ancestor):
 
 
 @pytest.mark.parametrize(
-    "damage",
-    [
-        "revision",
-        "chat_identity",
-        "source",
-        "fingerprint",
-        "node",
-        "occurrence",
-        "history",
-        "incoming_history",
-    ],
+    "damage", ["revision", "chat_identity", "source", "fingerprint", "node", "occurrence", "history", "incoming_history"]
 )
 def test_cron_identity_proof_cannot_disable_real_chat_or_changed_sql_checks(cron_ancestor, damage):
     state = cron_ancestor
@@ -125,6 +114,13 @@ def test_original_cron_still_requires_exact_incoming_identity(cron_ancestor, fie
             None,
             repository=cron_ancestor.case.repository,
         )
+
+
+def _select_repository(monkeypatch, state):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+        lambda: state.store.repository,
+    )
 
 
 def test_retired_continuity_rejection_does_not_open_parent_or_historical_data(
@@ -176,10 +172,7 @@ def test_active_continuity_and_reads_cannot_skip_hierarchy_authority(
     state = delegation(trusted_actor())
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: state.store.repository,
-    )
+    _select_repository(monkeypatch, state)
     checked = []
 
     def observe(*args, **kwargs):
@@ -202,97 +195,45 @@ def test_active_continuity_and_reads_cannot_skip_hierarchy_authority(
 
 
 def delegation(actor, *, context_keys=None, actions=None, unified_task=False, root_context=None):
-    store, root, grant = make_binding(
-        actor,
-        **{
-            "history": []
-            if unified_task
-            else [{"role": "user", "content": "excluded root history"}],
-            "attachments": [{"name": "excluded root attachment"}],
-            "task_facts": {"inventory": 7},
-            **(root_context or {}),
-        },
+    history = [] if unified_task else [{"role": "user", "content": "excluded root history"}]
+    data = {"history": history, "attachments": [{"name": "excluded root attachment"}]}
+    data.update(task_facts={"inventory": 7})
+    store, root, grant = make_binding(actor, **(data | (root_context or {})))
+    capability = {"tool_id": "employee", "action": "execute", "schema_digest": SCHEMA}
+    goal = node(
+        "delegated", goal="让员工查询当前库存", capability=capability, context_keys=context_keys,
+        allowed_actions=["employee.execute", "inventory.read"] if actions is None else actions,
     )
-    actions = ["employee.execute", "inventory.read"] if actions is None else actions
-    generation = grant.binding.metadata["generation"]
-    store.revise_hierarchy(
-        root.run_id,
-        {
-            "expected_version": 0,
-            "reason": "仅委派必要查询，逐层收窄权限和上下文",
-            "nodes": [
-                {
-                    "node_id": "delegated",
-                    "goal": "让员工查询当前库存",
-                    "kind": "atomic",
-                    "covers": ["original"],
-                    "capability": {
-                        "tool_id": "employee",
-                        "action": "execute",
-                        "schema_digest": SCHEMA,
-                    },
-                    "allowed_actions": actions,
-                    "context_keys": context_keys,
-                }
-            ],
-        },
-        generation=generation,
-    )
+    revise(store, root, grant, revision(goal, reason="仅委派必要查询，逐层收窄权限和上下文"))
     params = {"employee_id": "clerk", "task": "查询当前库存"}
     call, created = store.claim_call(
-        root.run_id,
-        "delegate",
-        tool_id="employee",
-        action="execute",
-        params=params,
-        read_only=False,
-        generation=generation,
-        goal_node_id="delegated",
-        schema_digest=SCHEMA,
+        root.run_id, "delegate", **capability, params=params, read_only=False,
+        generation=grant.binding.metadata["generation"], goal_node_id=goal["node_id"],
     )
     assert created
     orchestrator = AgentOrchestrator(repository=store.repository)
-    runtime_context = XiaoxToolBridge._child_context(store.get(root.run_id), call)
+    task_id = call["child_task_id"]
+    common = {
+        "user_id": root.user_id,
+        "message": "执行已登记能力 employee.execute",
+        "runtime_context": XiaoxToolBridge._child_context(store.get(root.run_id), call),
+    }
     if unified_task:
         from app.application.agent_orchestrator.unified_task import create_unified_task
 
         child = create_unified_task(
-            orchestrator=orchestrator,
-            user_id=root.user_id,
-            task_id=call["child_task_id"],
-            title="员工库存查询",
-            message="执行已登记能力 employee.execute",
-            tool_id="employee",
-            action="execute",
-            params=params,
-            runtime_context=runtime_context,
+            **common, orchestrator=orchestrator, task_id=task_id, title="员工库存查询",
+            tool_id="employee", action="execute", params=params,
         ).run
     else:
-        child = orchestrator.start_run_from_plan(
-            user_id=root.user_id,
-            message="执行已登记能力 employee.execute",
-            plan=PlanGraph(
-                plan_id=f"plan_{call['child_task_id']}",
-                intent="employee.execute",
-                nodes=[WorkflowNode("action", "employee", "execute", params=params)],
-            ),
-            runtime_context=runtime_context,
-            auto_execute=False,
-        )
+        step = WorkflowNode("action", "employee", "execute", params=params)
+        plan = PlanGraph(plan_id=f"plan_{task_id}", intent="employee.execute", nodes=[step])
+        child = orchestrator.start_run_from_plan(**common, plan=plan, auto_execute=False)
     assert len(child.steps) == 1
     store.record_call(root.run_id, "delegate", child_run_id=child.run_id)
-    context = _employee_runtime_context(
-        "clerk",
-        {
-            **child.metadata["runtime_context"],
-            "run_id": child.run_id,
-            "node_id": child.steps[0].node_id,
-        },
-        None,
-    )
-    return SimpleNamespace(
-        store=store, root=root, grant=grant, call=call, child=child, context=context
-    )
+    request = dict(child.metadata["runtime_context"], run_id=child.run_id, node_id=child.steps[0].node_id)
+    context = _employee_runtime_context("clerk", request, None)
+    return SimpleNamespace(store=store, root=root, grant=grant, call=call, child=child, context=context, request=request)
 
 
 def _narrow(state, *, context=None, actions=None, gate=None):
@@ -369,19 +310,10 @@ def test_generated_task_workspace_does_not_replace_real_conversation_authority(
 
 
 @pytest.mark.parametrize(
-    "fault, code",
-    [
-        ("source", "owner_changed"),
-        ("request", "owner_changed"),
-        ("fingerprint", "owner_changed"),
-        ("correlation", "owner_changed"),
-        ("incoming_workspace", "owner_changed"),
-        ("history", "conversation_changed"),
-        ("session", "conversation_changed"),
-        ("revision", "conversation_changed"),
-    ],
+    "fault", ["source", "request", "fingerprint", "correlation", "incoming_workspace", "history", "session", "revision"]
 )
-def test_task_workspace_projection_cannot_hide_changed_original_scope(trusted_actor, fault, code):
+def test_task_workspace_projection_cannot_hide_changed_original_scope(trusted_actor, fault):
+    code = "conversation_changed" if fault in {"history", "session", "revision"} else "owner_changed"
     import json
 
     from app.db.models.agent import AgentRunRecord
@@ -519,6 +451,18 @@ def test_changed_original_action_child_cannot_regain_pack_authority(trusted_acto
         _narrow(state)
 
 
+@pytest.mark.parametrize("field", ["action", "tool_id", "narrowed_allowed_actions", "context_keys"])
+def test_alias_cannot_replace_original_delegation(trusted_actor, field):
+    state = delegation(trusted_actor())
+    root = state.store.repository.get(state.root.run_id)
+    calls = root.metadata["xiaox_runtime"]["calls"]
+    calls["alias"] = {**calls["delegate"], field: "replaced"}
+    read = state.store.repository.get
+    repository = SimpleNamespace(get=lambda key: root if key == root.run_id else read(key))
+    with binding_error("hierarchy_authority_changed"):
+        narrow_hierarchy_actions(state.context, None, None, repository=repository)
+
+
 def test_direct_hierarchy_parent_without_registered_action_is_rejected(trusted_actor):
     state = delegation(trusted_actor())
     with binding_error("hierarchy_authority_changed"):
@@ -561,15 +505,15 @@ def test_gateway_new_and_resume_keep_narrowed_scope_and_optional_data(setup_gate
         "attachments": ["reinjected context attachment"],
     }
     gate = lambda *_args: {"ok": True}
-    first = asyncio.run(
-        boundary.invoke(
-            runtime_context=incoming,
-            completion_mode="auto",
-            allowed_actions=["inventory.read", "inventory.write"],
-            gate=gate,
-            history=[{"role": "user", "content": "reinjected history"}],
-            input_data={"attachments": ["reinjected input attachment"], "task_facts": {"n": 3}},
-        )
+    def invoke(context, history, **kwargs):
+        return asyncio.run(boundary.invoke(
+            runtime_context=context, completion_mode="auto", gate=gate,
+            history=[{"role": "user", "content": history}], **kwargs,
+        ))
+
+    first = invoke(
+        incoming, "reinjected history", allowed_actions=["inventory.read", "inventory.write"],
+        input_data={"attachments": ["reinjected input attachment"], "task_facts": {"n": 3}},
     )
     assert first["exit_status"] == "waiting_user", first
     submitted = boundary.calls[-1]
@@ -582,14 +526,9 @@ def test_gateway_new_and_resume_keep_narrowed_scope_and_optional_data(setup_gate
     assert saved.metadata["runtime_allowed_actions"] == ["inventory.read"]
     assert saved.metadata["_xiaox_history"] is None
     assert submitted["tool_bridge"].gate("inventory", "write", {})["ok"] is False
-    resumed = asyncio.run(
-        boundary.invoke(
-            run_id=first["run_id"],
-            runtime_context={**incoming, "turn_id": "resume-two", "parent_run_id": "fake"},
-            completion_mode="auto",
-            gate=gate,
-            history=[{"role": "user", "content": "resume reinjection"}],
-        )
+    resumed = invoke(
+        {**incoming, "turn_id": "resume-two", "parent_run_id": "fake"},
+        "resume reinjection", run_id=first["run_id"],
     )
     assert resumed["exit_status"] == "waiting_user", resumed
     restored = boundary.repository.get(first["run_id"]).metadata["runtime_context"]
@@ -607,10 +546,7 @@ def test_restored_employee_gate_uses_sql_scope_without_losing_workspace_rules(
     )
 
     state = delegation(trusted_actor(), actions=["employee.execute", "excel_analysis.read"])
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: state.store.repository,
-    )
+    _select_repository(monkeypatch, state)
     _, config = employee
     context = {
         **state.context,
@@ -629,13 +565,9 @@ def test_employee_cognition_does_not_reinject_excluded_memory_or_attachments(
 ):
     actor = trusted_actor()
     state = delegation(actor, context_keys=["task_facts"])
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: state.store.repository,
-    )
+    _select_repository(monkeypatch, state)
     worker, _ = employee
-    context = deepcopy(state.child.metadata["runtime_context"])
-    context.update(run_id=state.child.run_id, node_id="action")
+    context = deepcopy(state.request)
     result = worker.run(
         "查询当前库存",
         {"attachments": ["reinjected"], "history": ["reinjected"], "task_facts": {"n": 3}},
@@ -658,10 +590,7 @@ def test_explicit_employee_continuation_cannot_bypass_the_original_scope(
 
     actor = trusted_actor()
     state = delegation(actor, context_keys=[])
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: state.store.repository,
-    )
+    _select_repository(monkeypatch, state)
     observed = []
 
     def continue_original(_employee, _task, payload, **kwargs):
@@ -675,11 +604,7 @@ def test_explicit_employee_continuation_cannot_bypass_the_original_scope(
         {"continuity_action": "resume", "attachments": ["excluded"]},
         user_id=actor.user_id,
         workspace_root=str(tmp_path),
-        runtime_context={
-            **state.child.metadata["runtime_context"],
-            "run_id": state.child.run_id,
-            "node_id": "action",
-        },
+        runtime_context=state.request,
     )
     assert result["error_code"] == "original_task_waiting"
     payload, submitted = observed[0]

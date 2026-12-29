@@ -191,43 +191,28 @@ class TestCognitiveRouterRoute:
         assert isinstance(trace_id, str)
         assert len(trace_id) > 0
 
-    def test_route_returns_none_in_shadow_mode(self, clean_env, tmp_path):
-        """shadow 模式：记录决策到日志但不路由，返回 None。"""
-        pytest.importorskip("torch")  # MLP 策略需 torch；CI 未装 ml 依赖时跳过
+    @staticmethod
+    def _routed_order(env, tmp_path, mode):
+        pytest.importorskip("torch")
         pytest.importorskip("torch.nn", reason="Real PyTorch NN backend is required")
-        log_path = tmp_path / "log.jsonl"
-        clean_env.setenv("XCAGI_ROUTING_LOG_PATH", str(log_path))
-        clean_env.setenv("XCAGI_ROUTING_POLICY_ENABLED", "shadow")
+        path = tmp_path / "log.jsonl"
+        env.setenv("XCAGI_ROUTING_LOG_PATH", str(path))
+        env.setenv("XCAGI_ROUTING_POLICY_ENABLED", mode)
+        if mode == "full":
+            env.setenv("XCAGI_ROUTING_POLICY_CANARY_RATIO", "1.0")
+        with patch("app.neuro_bus.routing.policy_router.predict_with_confidence", return_value=(0, 0.8)):
+            decision, trace_id = CognitiveRouter().route("帮我查订单")
+        return decision, trace_id, _read_rows(path)
 
-        router = CognitiveRouter()
-        with patch(
-            "app.neuro_bus.routing.policy_router.predict_with_confidence",
-            return_value=(0, 0.8),
-        ):
-            decision, trace_id = router.route("帮我查订单")
-
+    def test_route_returns_none_in_shadow_mode(self, clean_env, tmp_path):
+        decision, trace_id, rows = self._routed_order(clean_env, tmp_path, "shadow")
         assert decision is None
-        rows = _read_rows(log_path)
         assert len(rows) == 1
         assert rows[0]["outcome"] == "policy_shadow"
         assert rows[0]["trace_id"] == trace_id
 
     def test_route_returns_decision_in_full_mode(self, clean_env, tmp_path):
-        """full 模式 + canary_ratio=1.0：返回 RoutingDecision，MLP 决策生效。"""
-        pytest.importorskip("torch")  # MLP 策略需 torch；CI 未装 ml 依赖时跳过
-        pytest.importorskip("torch.nn", reason="Real PyTorch NN backend is required")
-        log_path = tmp_path / "log.jsonl"
-        clean_env.setenv("XCAGI_ROUTING_LOG_PATH", str(log_path))
-        clean_env.setenv("XCAGI_ROUTING_POLICY_ENABLED", "full")
-        clean_env.setenv("XCAGI_ROUTING_POLICY_CANARY_RATIO", "1.0")
-
-        router = CognitiveRouter()
-        with patch(
-            "app.neuro_bus.routing.policy_router.predict_with_confidence",
-            return_value=(0, 0.8),
-        ):
-            decision, trace_id = router.route("帮我查订单")
-
+        decision, trace_id, rows = self._routed_order(clean_env, tmp_path, "full")
         # MLP v2 已加载，full 模式 + canary_ratio=1.0 应返回决策
         assert decision is not None
         assert isinstance(decision, RoutingDecision)
@@ -237,9 +222,9 @@ class TestCognitiveRouterRoute:
             ProcessorType.CONSCIOUS,
         )
         assert isinstance(decision.confidence, float)
-        rows = _read_rows(log_path)
         assert len(rows) >= 1
         assert rows[0]["outcome"] == "policy_selected"
+        assert rows[0]["trace_id"] == trace_id
 
     def test_route_with_explicit_trace_id(self, clean_env, tmp_path):
         """传入 trace_id 时使用它，不生成新的。"""

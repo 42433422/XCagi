@@ -89,18 +89,62 @@ fn estimate_tokens(text: &Bound<'_, PyAny>) -> PyResult<usize> {
     if !text.is_truthy()? {
         return Ok(0);
     }
-    let value = text.cast::<PyString>()?;
+    scan_text(text.cast::<PyString>()?, false).map(|(tokens, _)| tokens)
+}
+
+// Preserve the language estimate across slices without retaining a second
+// full UTF-8 buffer. Wire bodies, unlike display text, require valid UTF-8.
+#[cfg(feature = "python")]
+fn scan_text(value: &Bound<'_, PyString>, wire: bool) -> PyResult<(usize, usize)> {
     let n = value.len()?;
-    if n <= 2048 || value.call_method0("isascii")?.is_truthy()? {
-        return Ok(estimate(&value.to_string_lossy()));
-    }
-    // PyUnicode can permanently cache the complete UTF-8 conversion.
     let mut cost = Cost::default();
-    for start in (0..n as isize).step_by(2048) {
-        let part = value.get_item(PySlice::new(text.py(), start, start + 2048, 1))?;
-        cost.scan(&part.cast::<PyString>()?.to_string_lossy(), None);
+    let mut bytes = 0;
+    let mut scan = |part: &Bound<'_, PyString>| -> PyResult<()> {
+        let text = if wire {
+            part.to_str()?.into()
+        } else {
+            part.to_string_lossy()
+        };
+        bytes += text.len();
+        cost.scan(&text, None);
+        Ok(())
+    };
+    if n <= 2048 || value.call_method0("isascii")?.is_truthy()? {
+        scan(value)?;
+    } else {
+        for start in (0..n as isize).step_by(2048) {
+            let part = value.get_item(PySlice::new(value.py(), start, start + 2048, 1))?;
+            scan(part.cast::<PyString>()?)?;
+        }
     }
-    Ok(cost.tokens())
+    Ok((cost.tokens(), bytes))
+}
+
+// Adapted from Codex utils/string/src/truncate.rs. The byte floor applies
+// to the full request, including serialized arguments and framing.
+#[cfg(any(feature = "python", test))]
+fn wire_floor(bytes: usize) -> usize {
+    bytes.div_ceil(4)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(signature = (text, messages=None, approximate=0))]
+fn context_tokens(
+    text: &Bound<'_, PyString>,
+    messages: Option<&Bound<'_, PyAny>>,
+    approximate: usize,
+) -> PyResult<usize> {
+    if let Some(rows) = messages {
+        let bytes = text.to_str()?.len();
+        let content = estimate_messages_tokens(rows)?;
+        let framing = rows.len()?.saturating_mul(4).saturating_add(3);
+        return Ok(approximate
+            .max(content)
+            .max(wire_floor(bytes))
+            .saturating_add(framing));
+    }
+    let (content, bytes) = scan_text(text, true)?;
+    Ok(content.max(wire_floor(bytes)))
 }
 
 #[cfg(feature = "python")]
@@ -274,18 +318,14 @@ fn recall_memories<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(estimate_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(estimate_messages_tokens, m)?)?;
-    m.add_function(wrap_pyfunction!(attention_terms, m)?)?;
-    m.add_function(wrap_pyfunction!(attention_jaccard, m)?)?;
-    m.add_function(wrap_pyfunction!(select_attention, m)?)?;
-    m.add_function(wrap_pyfunction!(session_memory, m)?)?;
-    m.add_function(wrap_pyfunction!(recall_memories, m)?)
-}
+native_functions!(pub(crate) register;
+    context_tokens, estimate_tokens, estimate_messages_tokens, attention_terms,
+    attention_jaccard, select_attention, session_memory, recall_memories,
+);
 
 #[test]
 fn mixed_language_cost_and_terms() {
+    assert_eq!([0, 1, 4, 5].map(wire_floor), [0, 1, 1, 2]);
     assert_eq!(estimate("企A业abc123Th"), 6);
     assert_eq!(terms("A中go.Go!").len(), 2);
     assert_eq!(jaccard(&terms("同GO"), &terms("同go")), 1.0);

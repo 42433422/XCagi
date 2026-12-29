@@ -57,9 +57,25 @@ def test_empty_plan_is_rejected_without_creating_an_approval():
     service.create_approval_request.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — check_node_requires_approval
-# ---------------------------------------------------------------------------
+def test_denied_nodes_never_request_approval_and_missing_ids_never_count_as_pending():
+    from app.application.workflow.approval_policy import WorkflowApprovalPolicy
+    from app.domain.autonomy.risk_types import RiskDecision
+
+    gate, service = MagicMock(), MagicMock()
+    plan = _make_plan([_make_node(i) for i in ("allow", "deny", "missing", "pending")])
+    gate.evaluate.return_value = RiskDecision(
+        True, "review", ["deny", "missing", "pending"], denied_nodes=["deny"]
+    )
+    service.create_approval_request.side_effect = [MagicMock(request_id=""), MagicMock(request_id="r")]
+    decision = WorkflowApprovalPolicy(gate, service, require_persistence=True).evaluate_plan(plan)
+    calls = service.create_approval_request.call_args_list
+    assert [call.kwargs["node"].node_id for call in calls] == ["missing", "pending"]
+    assert all(call.kwargs["require_persistence"] for call in calls)
+    assert decision.pending_approval and decision.any_rejected and not decision.all_approved
+    assert decision.approval_request_ids == ["r"]
+    assert [row["rejected"] for row in decision.to_dict()["node_decisions"]] == [None, True, True, None]
+
+
 class TestCheckNodeRequiresApproval:
     def test_disabled_config(self):
         svc = ApprovalService()
@@ -67,14 +83,17 @@ class TestCheckNodeRequiresApproval:
         node = _make_node()
         assert svc.check_node_requires_approval(node) is False
 
-    def test_always_trigger(self):
+    @pytest.mark.parametrize(("trigger", "params", "expected"), [
+        ("always", {}, True), ("never", {}, False),
+        ("conditional", {"amount": 100}, True), ("conditional", {"amount": 50}, False),
+    ])
+    def test_configured_trigger(self, trigger, params, expected):
         svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        svc._config.rules = [
-            {"tool_id": "shipment_generate", "action": "execute", "trigger": "always"}
-        ]
-        node = _make_node()
-        assert svc.check_node_requires_approval(node) is True
+        rule = {"tool_id": "shipment_generate", "action": "execute", "trigger": trigger}
+        if trigger == "conditional":
+            rule["conditions"] = {"amount": 100}
+        svc._config = MagicMock(enabled=True, rules=[rule])
+        assert svc.check_node_requires_approval(_make_node(params=params)) is expected
 
     def test_business_db_interactive_write_requires_approval(self):
         svc = ApprovalService()
@@ -97,43 +116,6 @@ class TestCheckNodeRequiresApproval:
         assert svc.check_node_requires_approval(node) is True
         assert svc.get_approval_required_nodes(_make_plan([node])) == [node]
 
-    def test_never_trigger(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        svc._config.rules = [
-            {"tool_id": "shipment_generate", "action": "execute", "trigger": "never"}
-        ]
-        node = _make_node()
-        assert svc.check_node_requires_approval(node) is False
-
-    def test_conditional_trigger_match(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        svc._config.rules = [
-            {
-                "tool_id": "shipment_generate",
-                "action": "execute",
-                "trigger": "conditional",
-                "conditions": {"amount": 100},
-            }
-        ]
-        node = _make_node(params={"amount": 100})
-        assert svc.check_node_requires_approval(node) is True
-
-    def test_conditional_trigger_no_match(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        svc._config.rules = [
-            {
-                "tool_id": "shipment_generate",
-                "action": "execute",
-                "trigger": "conditional",
-                "conditions": {"amount": 100},
-            }
-        ]
-        node = _make_node(params={"amount": 50})
-        assert svc.check_node_requires_approval(node) is False
-
     def test_no_matching_rule(self):
         svc = ApprovalService()
         svc._config = MagicMock(enabled=True)
@@ -142,104 +124,39 @@ class TestCheckNodeRequiresApproval:
         assert svc.check_node_requires_approval(node) is False
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — _evaluate_conditions
-# ---------------------------------------------------------------------------
 class TestEvaluateConditions:
-    def test_empty_conditions(self):
-        svc = ApprovalService()
-        node = _make_node()
-        assert svc._evaluate_conditions({}, node) is False
+    @pytest.mark.parametrize(("conditions", "params", "expected"), [
+        ({}, {}, False),
+        ({"amount": 100}, {"amount": 100}, True),
+        ({"amount": 100}, {"amount": 50}, False),
+        ({"amount": 100}, {}, False),
+        ({"amount": 100}, {"amount": None}, False),
+        ({"name": {"op": "contains", "value": "world"}}, {"name": "hello world"}, True),
+        ({"name": {"op": "contains", "value": "world"}}, {"name": "hello"}, False),
+    ])
+    def test_fields(self, conditions, params, expected):
+        assert ApprovalService()._evaluate_conditions(conditions, _make_node(params=params)) is expected
 
-    def test_simple_equality(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 100})
-        assert svc._evaluate_conditions({"amount": 100}, node) is True
+    @pytest.mark.parametrize(("op", "outcomes"), [
+        ("gt", (False, False, True)), ("gte", (False, True, True)),
+        ("lt", (True, False, False)), ("lte", (True, True, False)),
+        ("neq", (True, False, True)), ("eq", (False, True, False)),
+    ])
+    @pytest.mark.parametrize(("index", "amount"), list(enumerate([50, 100, 150])))
+    def test_comparison(self, op, outcomes, index, amount):
+        conditions = {"amount": {"op": op, "value": 100}}
+        node = _make_node(params={"amount": amount})
+        assert ApprovalService()._evaluate_conditions(conditions, node) is outcomes[index]
 
-    def test_simple_inequality(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 50})
-        assert svc._evaluate_conditions({"amount": 100}, node) is False
-
-    def test_missing_param(self):
-        svc = ApprovalService()
-        node = _make_node(params={})
-        assert svc._evaluate_conditions({"amount": 100}, node) is False
-
-    def test_op_gt(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 150})
-        assert svc._evaluate_conditions({"amount": {"op": "gt", "value": 100}}, node) is True
-
-    def test_op_gt_fail(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 50})
-        assert svc._evaluate_conditions({"amount": {"op": "gt", "value": 100}}, node) is False
-
-    def test_op_gte(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 100})
-        assert svc._evaluate_conditions({"amount": {"op": "gte", "value": 100}}, node) is True
-
-    def test_op_lt(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 50})
-        assert svc._evaluate_conditions({"amount": {"op": "lt", "value": 100}}, node) is True
-
-    def test_op_lte(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 100})
-        assert svc._evaluate_conditions({"amount": {"op": "lte", "value": 100}}, node) is True
-
-    def test_op_neq(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 50})
-        assert svc._evaluate_conditions({"amount": {"op": "neq", "value": 100}}, node) is True
-
-    def test_op_neq_fail(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 100})
-        assert svc._evaluate_conditions({"amount": {"op": "neq", "value": 100}}, node) is False
-
-    def test_op_eq(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 100})
-        assert svc._evaluate_conditions({"amount": {"op": "eq", "value": 100}}, node) is True
-
-    def test_op_contains(self):
-        svc = ApprovalService()
-        node = _make_node(params={"name": "hello world"})
-        assert (
-            svc._evaluate_conditions({"name": {"op": "contains", "value": "world"}}, node) is True
-        )
-
-    def test_op_contains_fail(self):
-        svc = ApprovalService()
-        node = _make_node(params={"name": "hello"})
-        assert (
-            svc._evaluate_conditions({"name": {"op": "contains", "value": "world"}}, node) is False
-        )
-
-    def test_multiple_conditions_all_match(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 150, "type": "urgent"})
-        assert (
-            svc._evaluate_conditions({"amount": {"op": "gt", "value": 100}, "type": "urgent"}, node)
-            is True
-        )
-
-    def test_multiple_conditions_one_fails(self):
-        svc = ApprovalService()
-        node = _make_node(params={"amount": 50, "type": "urgent"})
-        assert (
-            svc._evaluate_conditions({"amount": {"op": "gt", "value": 100}, "type": "urgent"}, node)
-            is False
-        )
+    @pytest.mark.parametrize(("amount", "kind", "expected"), [
+        (150, "urgent", True), (50, "urgent", False), (150, "normal", False),
+    ])
+    def test_multiple_conditions(self, amount, kind, expected):
+        conditions = {"amount": {"op": "gt", "value": 100}, "type": "urgent"}
+        node = _make_node(params={"amount": amount, "type": kind})
+        assert ApprovalService()._evaluate_conditions(conditions, node) is expected
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — get_approval_required_nodes
-# ---------------------------------------------------------------------------
 class TestGetApprovalRequiredNodes:
     def test_disabled(self):
         svc = ApprovalService()
@@ -264,9 +181,6 @@ class TestGetApprovalRequiredNodes:
         assert result[0].tool_id == "shipment_generate"
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — create / approve / reject / cancel
-# ---------------------------------------------------------------------------
 class TestApprovalRequestLifecycle:
     def test_create_request(self):
         svc = ApprovalService()
@@ -286,122 +200,81 @@ class TestApprovalRequestLifecycle:
             req = svc.create_approval_request("plan-1", node, plan=plan)
         assert svc.get_pending_workflow(req.request_id) is not None
 
-    def test_approve_request(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
-        assert svc.approve(req.request_id) is True
-        assert req.status == ApprovalStatus.APPROVED
-        assert req.approved_at is not None
+    @pytest.mark.parametrize("action", ["approve", "reject", "cancel"])
+    def test_nonexistent_request(self, action):
+        assert getattr(ApprovalService(), action)("nonexistent") is False
 
-    def test_approve_nonexistent_request(self):
-        svc = ApprovalService()
-        assert svc.approve("nonexistent") is False
+    @pytest.mark.parametrize(("action", "status"), [
+        ("approve", ApprovalStatus.APPROVED),
+        ("reject", ApprovalStatus.REJECTED),
+        ("cancel", ApprovalStatus.CANCELLED),
+    ])
+    def test_decision(self, pending, action, status):
+        svc, req = pending
+        args = ["bad"] if action == "reject" else []
+        assert getattr(svc, action)(req.request_id, *args) is True
+        assert req.status == status
+        if action == "reject":
+            assert req.approver_comment == "bad" and req.rejected_at is not None
+        if action == "approve":
+            assert req.approved_at is not None
 
-    def test_approve_already_approved(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
-        svc.approve(req.request_id)
-        assert svc.approve(req.request_id) is False
-
-    def test_reject_request(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
-        assert svc.reject(req.request_id, "bad") is True
-        assert req.status == ApprovalStatus.REJECTED
-        assert req.approver_comment == "bad"
-
-    def test_reject_nonexistent_request(self):
-        svc = ApprovalService()
-        assert svc.reject("nonexistent") is False
-
-    def test_cancel_request(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
-        assert svc.cancel(req.request_id) is True
-        assert req.status == ApprovalStatus.CANCELLED
-
-    def test_cancel_nonexistent_request(self):
-        svc = ApprovalService()
-        assert svc.cancel("nonexistent") is False
+    @pytest.mark.parametrize("action", ["approve", "reject", "cancel"])
+    @pytest.mark.parametrize("repeat", ["approve", "reject"])
+    def test_repeat_decision(self, pending, action, repeat):
+        svc, req = pending
+        getattr(svc, action)(req.request_id)
+        before = vars(req).copy()
+        assert getattr(svc, repeat)(req.request_id) is False
+        assert vars(req) == before
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — query methods
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def pending():
+    svc = ApprovalService()
+    svc._config = MagicMock(enabled=True)
+    with patch.object(svc, "_persist_request_to_db"):
+        return svc, svc.create_approval_request("plan-1", _make_node())
+
+
 class TestApprovalQueryMethods:
-    def test_get_pending_request(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_get_pending_request(self, pending):
+        svc, req = pending
         assert svc.get_pending_request(req.request_id) is req
 
     def test_get_pending_request_not_found(self):
         svc = ApprovalService()
         assert svc.get_pending_request("nonexistent") is None
 
-    def test_get_pending_request_by_plan(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_get_pending_request_by_plan(self, pending):
+        svc, req = pending
         assert svc.get_pending_request_by_plan("plan-1") is req
 
     def test_get_pending_request_by_plan_not_found(self):
         svc = ApprovalService()
         assert svc.get_pending_request_by_plan("nonexistent") is None
 
-    def test_is_approved(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_is_approved(self, pending):
+        svc, req = pending
         assert svc.is_approved("plan-1") is False
         svc.approve(req.request_id)
         # fail-closed：审批通过（status=APPROVED）后，is_approved 应返回 True。
         assert svc.is_approved("plan-1") is True
 
-    def test_is_approved_wrong_plan(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_is_approved_wrong_plan(self, pending):
+        svc, req = pending
         svc.approve(req.request_id)
         # 属于 plan-1 的请求不应导致 plan-2 被判定为已批准。
         assert svc.is_approved("plan-2") is False
 
-    def test_is_rejected(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_is_rejected(self, pending):
+        svc, req = pending
         svc.reject(req.request_id)
         # fail-closed：审批拒绝（status=REJECTED）后，is_rejected 应返回 True。
         assert svc.is_rejected("plan-1") is True
 
-    def test_get_pending_approval_info(self):
-        svc = ApprovalService()
-        svc._config = MagicMock(enabled=True)
-        node = _make_node()
-        with patch.object(svc, "_persist_request_to_db"):
-            req = svc.create_approval_request("plan-1", node)
+    def test_get_pending_approval_info(self, pending):
+        svc, req = pending
         info = svc.get_pending_approval_info("plan-1")
         assert info is not None
         assert info["request_id"] == req.request_id
@@ -412,9 +285,6 @@ class TestApprovalQueryMethods:
         assert svc.get_pending_approval_info("nonexistent") is None
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — workflow management
-# ---------------------------------------------------------------------------
 class TestApprovalWorkflowManagement:
     def test_remove_pending_workflow(self):
         svc = ApprovalService()
@@ -549,9 +419,6 @@ def test_ai_workflow_approval_persists_valid_actor_flow_and_audit(monkeypatch, t
         db_mod.dispose_and_recreate_engine()
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — reload_config
-# ---------------------------------------------------------------------------
 class TestApprovalServiceReloadConfig:
     @patch("app.application.workflow.approval_service.reload_approval_config")
     def test_reload_config(self, mock_reload):
@@ -612,9 +479,6 @@ class TestModuleLevelFunctions:
         assert result is mock_svc
 
 
-# ---------------------------------------------------------------------------
-# ApprovalService — is_approval_enabled
-# ---------------------------------------------------------------------------
 class TestIsApprovalEnabled:
     def test_enabled(self):
         svc = ApprovalService()

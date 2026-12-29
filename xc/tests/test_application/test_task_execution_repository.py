@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import pytest
@@ -130,13 +131,20 @@ def test_same_state_finish_still_requires_current_unexpired_owner(queue, monkeyp
     assert queue.lifecycle(run.run_id) == history
 
 
-def test_repeated_approval_request_keeps_original_approver_and_deadline(queue):
+@pytest.mark.parametrize("initial", [False, True])
+def test_repeated_approval_request_keeps_original_approver_and_deadline(queue, initial):
     run = AgentRun(user_id="owner", message="one approval request", status="queued")
-    queue.enqueue(run)
-    assert queue.request_approval(run.run_id, "original-approver") is not None
+    if initial:
+        assert queue.enqueue_waiting_approval(run, approver="original-approver").state == "waiting_approval"
+        assert [e["code"] for e in queue.lifecycle(run.run_id)["history"]] == ["task_enqueued", "approval_required"]
+    else:
+        queue.enqueue(run)
+        assert queue.request_approval(run.run_id, "original-approver") is not None
     before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
     repeated = queue.request_approval(run.run_id, "replacement-approver")
     assert repeated is not None and repeated.to_dict() == before
+    replay = queue.enqueue_waiting_approval(run, approver="replacement-approver", priority=1)
+    assert replay.to_dict() == before
     assert queue.lifecycle(run.run_id) == history
 
 
@@ -146,6 +154,7 @@ def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(queue, s
     waiting = _finish(queue, run, claimed, "worker", state)
     assert waiting is not None and waiting.state == state
     assert not waiting.finished_at
+    assert queue.enqueue_waiting_approval(run, approver="replacement") == waiting
     assert queue.resolve_approval(run.run_id, "approve", "owner") is None
     future = (datetime.fromisoformat(waiting.updated_at) + timedelta(days=2)).isoformat()
     assert queue.claim("another-worker", lease_seconds=30, now=future) is None
@@ -368,25 +377,13 @@ def test_sql_queue_claim_is_atomic_renewable_and_recoverable(sqlite_sessions) ->
     assert claimed.lease_owner == "worker-1"
     assert claimed.execution_count == 1
     assert second.claim("worker-2", lease_seconds=10, now=claim_time.isoformat()) is None
-    assert (
-        second.heartbeat(
-            run.run_id, "wrong-worker", lease_seconds=10, execution_count=claimed.execution_count
-        )
-        is False
-    )
-    assert (
-        first.heartbeat(
-            run.run_id, "worker-1", lease_seconds=10, execution_count=claimed.execution_count
-        )
-        is True
-    )
+    lease = {"lease_seconds": 10, "execution_count": claimed.execution_count}
+    assert second.heartbeat(run.run_id, "wrong-worker", **lease) is False
+    assert first.heartbeat(run.run_id, "worker-1", **lease) is True
     assert _finish(second, run, claimed, "wrong-worker", "completed") is None
 
-    recovered = second.claim(
-        "worker-2",
-        lease_seconds=10,
-        now=(claim_time + timedelta(seconds=30)).isoformat(),
-    )
+    expiry = (claim_time + timedelta(seconds=30)).isoformat()
+    recovered = second.claim("worker-2", lease_seconds=10, now=expiry)
     assert recovered is not None
     assert recovered.lease_owner == "worker-2"
     assert recovered.execution_count == 2
@@ -433,6 +430,27 @@ def _claim_in_process(url, owner, ready, start, results, busy):
         engine.dispose()
 
 
+@contextmanager
+def _race(processes, engine=None):
+    try:
+        for process in processes:
+            process.start()
+        yield
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+        if engine is not None:
+            engine.dispose()
+
+
+def _joined(processes):
+    for process in processes:
+        process.join(timeout=15)
+        assert process.exitcode == 0
+
+
 @pytest.mark.parametrize("hold_writer", [False, True])
 def test_independent_processes_cannot_claim_the_same_run(tmp_path, hold_writer):
     import multiprocessing
@@ -450,9 +468,7 @@ def test_independent_processes_cannot_claim_the_same_run(tmp_path, hold_writer):
         ctx.Process(target=_claim_in_process, args=(url, owner, ready, start, results, busy))
         for owner in ("one", "two")
     ]
-    try:
-        for process in processes:
-            process.start()
+    with _race(processes, engine):
         assert {ready.get(timeout=15), ready.get(timeout=15)} == {"one", "two"}
         if busy is None:
             start.set()
@@ -468,19 +484,11 @@ def test_independent_processes_cannot_claim_the_same_run(tmp_path, hold_writer):
         claims = dict(results.get(timeout=15) for _ in processes)
         assert set(claims) == {"one", "two"}
         assert sum(claim is not None for claim in claims.values()) == 1
-        for process in processes:
-            process.join(timeout=15)
-            assert process.exitcode == 0
+        _joined(processes)
         stored = repository.get(run.run_id)
         assert stored.execution_count == 1
         assert stored.lease_owner in claims
         assert claims[stored.lease_owner] == stored.lease_owner
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
-        engine.dispose()
 
 
 def _enqueue_in_process(url, connect_args, run_id, fingerprint, barrier, results):
@@ -538,13 +546,9 @@ def test_processes_share_idempotent_admission_or_report_conflicting_body(
         )
         for run_id, body in (("first", "same-body"), ("second", fingerprint))
     ]
-    try:
-        for process in processes:
-            process.start()
+    with _race(processes):
         outcomes = [results.get(timeout=20), results.get(timeout=20)]
-        for process in processes:
-            process.join(timeout=15)
-            assert process.exitcode == 0
+        _joined(processes)
         expected = (
             ["queued", "queued"] if fingerprint == "same-body" else ["TaskLifecycleError", "queued"]
         )
@@ -573,11 +577,6 @@ def test_processes_share_idempotent_admission_or_report_conflicting_body(
         assert (retained.run_id, retained.state) == (queued[0], "unknown")
         assert reopened.get(retry.run_id) is None
         assert reopened.claim("replay-worker", lease_seconds=60) is None
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
 
 
 def test_failed_queue_insert_rolls_back_idempotency_claim(admission_sessions, monkeypatch):
@@ -808,7 +807,8 @@ def test_duplicate_enqueue_preserves_live_claim(queue, requested_by, priority):
     assert _mark_effect(queue, run, claim, "worker", "original-effect")
     before = queue.get(run.run_id).to_dict()
     history = queue.lifecycle(run.run_id)
-    assert queue.enqueue(run, requested_by=requested_by, priority=priority).to_dict() == before
+    for submit in (queue.enqueue, queue.enqueue_waiting_approval):
+        assert submit(run, requested_by=requested_by, priority=priority).to_dict() == before
     assert queue.lifecycle(run.run_id) == history
 
 

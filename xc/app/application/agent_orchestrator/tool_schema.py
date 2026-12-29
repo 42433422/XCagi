@@ -4,22 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from copy import deepcopy
 from functools import cache, lru_cache
 from typing import Any
 
-from xcagi_core import allows_empty_value, normalize_field
-from xcagi_core import numeric_bound_error as _numeric_bound_error
-from xcagi_core import string_constraint_error as _string_constraint_error
-from xcagi_core import type_matches as _type_matches
+from xcagi_core import allows_empty_value as allows_empty_value
+from xcagi_core import plain_contract_json, schema_payload_error
+from xcagi_core import type_matches as _type_matches  # noqa: F401 — existing predicate export
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
-
-
-def _is_empty(value: Any) -> bool:
-    if isinstance(value, str):
-        value = value.strip()
-    return value is None or (isinstance(value, (str, list, tuple, dict)) and not value)
 
 
 def _validate_schema_payload(
@@ -31,130 +23,11 @@ def _validate_schema_payload(
     allow_missing_fields: set[str] | frozenset[str] | None = None,
     path_prefix: str = "",
 ) -> tuple[bool, str]:
-    def nested(contract, data, suffix=None):
-        path = path_prefix
-        if suffix is not None:
-            path = f"{path}.{suffix}" if path else suffix
-        return _validate_schema_payload(
-            contract, data, subject=subject if suffix is None else f"{subject}.{suffix}",
-            allow_references_from=allow_references_from, allow_missing_fields=allow_missing_fields,
-            path_prefix=path,
-        )
-
-    def deferred(value):
-        return allow_references_from is not None and isinstance(value, str) and (
-            "{{" in value or "}}" in value
-        )
-
-    expected_root_type = str(schema.get("type") or "object").strip()
-    if expected_root_type == "object" and not isinstance(payload, dict):
-        return False, f"{subject} 必须是 object"
-    raw_properties = schema.get("properties")
-    properties = raw_properties if isinstance(raw_properties, dict) else {}
-    required = schema.get("required") if isinstance(schema.get("required"), list) else []
-    if subject == "工具输出" and payload.get("success") is False:
-        required = [key for key in (required or []) if str(key) == "success"]
-    for key in required or []:
-        name = str(key)
-        full_name = f"{path_prefix}.{name}" if path_prefix else name
-        normalized_name = re.sub(r"\[(\d+)\]", r".\1", full_name)
-        if any(
-            candidate in (allow_missing_fields or ())
-            for candidate in (name, full_name, normalized_name)
-        ):
-            continue
-        present = isinstance(payload, dict) and name in payload
-        value = payload.get(name) if present else None
-        explicitly_empty = allows_empty_value(value, properties.get(name))
-        # A present array or object is the field, including an empty list.
-        # Explicit JSON Schema null/empty-string contracts also require presence,
-        # not truthiness. Undeclared legacy scalar requirements keep their rules.
-        if not present or (
-            _is_empty(value) and not isinstance(value, (list, dict)) and not explicitly_empty
-        ):
-            return False, f"{subject} 缺少字段：{name}"
-
-    if schema.get("additionalProperties") is False:
-        unknown = [key for key in payload if key not in properties]
-        if unknown:
-            return False, f"{subject} 存在未定义字段：{unknown[0]}"
-    dependencies = schema.get("dependentRequired")
-    if isinstance(dependencies, dict):
-        for key, needed in dependencies.items():
-            if _is_empty(payload.get(str(key))) or not isinstance(needed, list):
-                continue
-            for item in needed:
-                if _is_empty(payload.get(str(item))):
-                    return False, f"{subject} 字段 {key} 需要同时提供 {item}"
-    for key, prop in (properties or {}).items():
-        if key not in payload or payload.get(key) is None:
-            continue
-        if not isinstance(prop, dict):
-            continue
-        value = payload.get(key)
-        if deferred(value):
-            reference_error = validate_plan_references(value, allow_references_from)
-            if reference_error:
-                return False, f"{subject} 字段 {key}：{reference_error}"
-            # The concrete value is checked again after its declared predecessor
-            # has completed and the reference has been resolved.
-            continue
-        raw_type = prop.get("type")
-        expected_type = raw_type if isinstance(raw_type, (str, list)) else ""
-        normalized = normalize_field(value, key, prop)
-        if normalized is not value:
-            value = payload[key] = normalized
-        if expected_type and not _type_matches(value, expected_type):
-            return False, f"{subject} 字段 {key} 类型错误，应为 {expected_type}"
-        enum_values = prop.get("enum")
-        if isinstance(enum_values, list) and enum_values and value not in enum_values:
-            return False, f"{subject} 字段 {key} 不在允许范围内"
-        bound = _numeric_bound_error(key, value, prop) or _string_constraint_error(key, value, prop)
-        if bound:
-            return False, f"{subject} {bound}"
-        if expected_type == "object" and isinstance(value, dict) and prop.get("properties"):
-            ok, message = nested(prop, value, str(key))
-            if not ok:
-                return False, message
-        if expected_type == "array" and isinstance(value, list):
-            if "minItems" in prop and len(value) < int(prop["minItems"]):
-                return False, f"{subject} 字段 {key} 数量不足"
-            if "maxItems" in prop and len(value) > int(prop["maxItems"]):
-                return False, f"{subject} 字段 {key} 数量超限，请按契约拆分批次；原参数未截断"
-            raw_items = prop.get("items")
-            item_schema = raw_items if isinstance(raw_items, dict) else {}
-            item_type = str(item_schema.get("type") or "")
-            for index, item in enumerate(value):
-                if deferred(item):
-                    reference_error = validate_plan_references(item, allow_references_from)
-                    if reference_error:
-                        return False, f"{subject} 字段 {key}[{index}]：{reference_error}"
-                    continue
-                if item_type and not _type_matches(item, item_type):
-                    return False, f"{subject} 字段 {key}[{index}] 类型错误，应为 {item_type}"
-                if item_type == "object" and isinstance(item, dict):
-                    ok, message = nested(item_schema, item, f"{key}[{index}]")
-                    if not ok:
-                        return False, message
-    options = schema.get("anyOf")
-    if isinstance(options, list) and options:
-        last = ""
-        for option in options:
-            if isinstance(option, dict):
-                ok, last = nested(option, payload)
-                if ok:
-                    break
-        else:
-            return False, last or f"{subject} 未满足任一必填组合"
-    exclusive_options = schema.get("oneOf")
-    if isinstance(exclusive_options, list) and exclusive_options:
-        matches = sum(
-            nested(option, deepcopy(payload))[0]
-            for option in exclusive_options if isinstance(option, dict)
-        )
-        if matches != 1:
-            return False, f"{subject} 必须且只能满足一个字段组合"
-    return True, ""
+    error = schema_payload_error(
+        schema, payload, subject, path_prefix, validate_plan_references,
+        allow_references_from, allow_missing_fields,
+    )
+    return not error, error
 
 
 def validate_schema_object(schema: dict[str, Any], payload: dict[str, Any]) -> tuple[bool, str]:
@@ -164,9 +37,9 @@ def validate_schema_object(schema: dict[str, Any], payload: dict[str, Any]) -> t
 
 def _deferred_input_error(error: Any, references: set[tuple], missing: set[str]) -> bool:
     """Filter validator errors, never skip unrelated known fields in a pending plan."""
-    path = tuple(error.absolute_path)
-    if error.validator == "format_unavailable":
+    if error.validator == "format_unavailable" or not (references or missing):
         return False
+    path = tuple(error.absolute_path)
 
     def allowed_missing(candidate: tuple) -> bool:
         return bool(candidate) and (
@@ -199,27 +72,20 @@ def _deferred_input_error(error: Any, references: set[tuple], missing: set[str])
     return False
 
 
-def _schema_allows_blank_string(field_schema, value):
-    if not isinstance(field_schema, dict) or not isinstance(value, str):
-        return False
-    if "const" in field_schema and field_schema["const"] == value:
-        return True
-    if "enum" in field_schema and value in field_schema["enum"]:
-        return True
-    return field_schema.get("minLength") == 0
-
-
 def _nonempty_required(validator, required, instance, schema):
     from jsonschema import Draft202012Validator, ValidationError
 
     yield from Draft202012Validator.VALIDATORS["required"](validator, required, instance, schema)
-    if isinstance(instance, dict):
-        properties = schema.get("properties") if isinstance(schema, dict) else {}
-        for name in required:
-            value = instance.get(name)
-            if not isinstance(value, str) or value.strip():
-                continue
-            if _schema_allows_blank_string((properties or {}).get(name) or {}, value):
+    if not isinstance(instance, dict):
+        return
+    properties = schema.get("properties") or {}
+    for name in required:
+        value = instance.get(name)
+        if isinstance(value, str) and not value.strip():
+            prop = properties.get(name)
+            if isinstance(prop, dict) and (
+                prop.get("const") == value or value in prop.get("enum", ()) or prop.get("minLength") == 0
+            ):
                 continue
             yield ValidationError(f"必填字段 {name} 不能为空")
 
@@ -259,7 +125,11 @@ def _input_validator(source: str, formats: tuple):
     checker.checks("phone")(
         lambda value: not isinstance(value, str) or re.fullmatch(r"1\d{10}", value) is not None
     )
-    return _validator_class()(schema, registry=Registry(), format_checker=checker)
+    validator = _validator_class()(schema, registry=Registry(), format_checker=checker)
+    return validator, '"array"' in source or '"reference_id"' in source
+
+
+_encode_schema = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
 
 
 def _validate_input_payload(
@@ -275,10 +145,9 @@ def _validate_input_payload(
     if not isinstance(payload, dict):
         return False, "参数必须是 object"
     try:
-        # JSON numeric values must be finite; Python's NaN evades numeric bounds.
-        json.dumps(payload, allow_nan=False)
-        source = json.dumps(schema, ensure_ascii=False, allow_nan=False)
-        validator = _input_validator(source, tuple(FormatChecker.checkers.items()))
+        if not plain_contract_json(payload):
+            json.dumps(payload, allow_nan=False)
+        validator, normalize = _input_validator(_encode_schema(schema), tuple(FormatChecker.checkers.items()))
     except (SchemaError, TypeError, ValueError, RecursionError, Unresolvable):
         return False, "工具契约或参数不是有效的 JSON Schema/JSON 对象"
     references: set[tuple] = set()
@@ -286,38 +155,26 @@ def _validate_input_payload(
         reference_error = validate_plan_references(payload, allow_references_from, paths=references)
         if reference_error:
             return False, reference_error
-    # The JSON we just encoded must contain one of these literals for a
-    # legacy coercion to be possible. Draft 2020-12 decides acceptance.
-    if '"array"' in source or '"reference_id"' in source:
+    # Legacy conversion only. Draft 2020-12 decides acceptance.
+    if normalize:
         _validate_schema_payload(
-            validator.schema,
-            payload,
-            subject="参数",
-            allow_references_from=allow_references_from,
-            allow_missing_fields=allow_missing_fields,
+            validator.schema, payload, subject="参数",
+            allow_references_from=allow_references_from, allow_missing_fields=allow_missing_fields,
         )
     try:
         missing = {re.sub(r"\[(\d+)\]", r".\1", key) for key in allow_missing_fields or ()}
-        error = next(
-            (
-                item
-                for item in validator.iter_errors(payload)
-                if not _deferred_input_error(item, references, missing)
-            ),
-            None,
-        )
+        for error in validator.iter_errors(payload):
+            if not _deferred_input_error(error, references, missing):
+                break
+        else:
+            return True, ""
     except (SchemaError, Unresolvable, RecursionError):
         return False, "工具契约无法解析；外部 Schema 引用不得触发网络请求"
-    if error is not None:
-        location = ".".join(str(part) for part in error.absolute_path) or "$"
-        if error.validator == "required":
-            return (
-                False,
-                f"参数 {location} 缺少或为空的必填字段：{', '.join(error.validator_value)}",
-            )
-        if error.validator == "format_unavailable":
-            return False, f"工具契约格式 {error.validator_value} 的校验器未安装或不受支持"
-        if error.validator == "maxItems":
-            return False, f"参数 {location} 数量超限，请按契约拆分批次；原参数未截断"
-        return False, f"参数 {location} 不符合工具契约（{error.validator}）"
-    return True, ""
+    location = ".".join(str(part) for part in error.absolute_path) or "$"
+    if error.validator == "required":
+        return False, f"参数 {location} 缺少或为空的必填字段：{', '.join(error.validator_value)}"
+    if error.validator == "format_unavailable":
+        return False, error.message
+    if error.validator == "maxItems":
+        return False, f"参数 {location} 数量超限，请按契约拆分批次；原参数未截断"
+    return False, f"参数 {location} 不符合工具契约（{error.validator}）"

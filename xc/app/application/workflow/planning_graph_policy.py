@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import bind_plan_questions, deferred_plan_fields, plan_question_index
+
 from app.application import desktop_consent
-from app.application.workflow.clarification_inputs import action_input_metadata
 from app.application.workflow.clarification_node import build_clarify_node, needs_clarification
 from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
 from app.application.workflow.workflow_types import (
     PlanGraph,
     RiskLevel,
-    WorkflowNode,
     normalize_workflow_risk,
     validate_plan_graph,
 )
@@ -78,53 +78,18 @@ def apply_clarification(
     from .clarification_node import detect_erp_clarification
 
     items = list(items) + detect_erp_clarification(plan, user_message=user_message, context=context)
-    existing_clarifications: dict[str, list[WorkflowNode]] = {}
-    for node in plan.nodes:
-        target_id = str((node.params or {}).get("target_node_id") or "")
-        if node.tool_id == "clarify" and node.action == "ask" and target_id:
-            existing_clarifications.setdefault(target_id, []).append(node)
-    used_existing: set[str] = set()
-    remaining: list[dict[str, Any]] = []
-    for item in items:
-        target_id = str(item.get("node_id") or "")
-        existing = next(
-            (
-                node
-                for node in existing_clarifications.get(target_id, [])
-                if node.node_id not in used_existing
-                and (
-                    not isinstance(node.params.get("clarification"), dict)
-                    or (node.params.get("clarification") or {}).get("reason")
-                    in (None, "", item.get("reason"))
-                )
-            ),
-            None,
-        )
-        if existing is None:
-            remaining.append(item)
-            continue
-        used_existing.add(existing.node_id)
-        params = dict(existing.params or {})
-        detail = dict(item)
-        detail["question"] = str(item.get("question") or params.get("question") or "")
-        params["question"] = detail["question"]
-        params["clarification"] = detail
-        existing.params = params
-    items = remaining
     if not items:
         return plan
-    inserted: list[WorkflowNode] = []
-    for item in items:
-        clarify = build_clarify_node(
-            item["question"],
-            ambient={"target_node_id": item["node_id"], "clarification": item},
+    inserted = [
+        build_clarify_node(
+            item["question"], ambient={"target_node_id": item["node_id"], "clarification": item}
         )
-        plan.nodes.insert(0, clarify)
-        inserted.append(clarify)
-    if validate_plan_graph(plan) is not None:
-        for clarify in inserted:
-            if clarify in plan.nodes:
-                plan.nodes.remove(clarify)
+        for item in bind_plan_questions(plan.nodes, items)
+    ]
+    if inserted:
+        plan.nodes[:0] = reversed(inserted)
+        if validate_plan_graph(plan) is not None:
+            del plan.nodes[:len(inserted)]
     return plan
 
 
@@ -159,25 +124,9 @@ def validate_required_params(
     plan: PlanGraph, tool_registry: dict[str, Any], *, unavailable_action: str = ""
 ) -> str | None:
     """Preflight every node against the current registry before graph execution."""
-    clarification_by_target: dict[str, list[dict[str, Any]]] = {}
-    node_by_id = {node.node_id: node for node in plan.nodes or []}
-    for candidate in plan.nodes or []:
-        if candidate.tool_id != "clarify" or candidate.action != "ask":
-            continue
-        params = candidate.params or {}
-        target_id = str(params.get("target_node_id") or "")
-        detail = params.get("clarification")
-        if target_id:
-            target = node_by_id.get(target_id)
-            if target is None or not any(
-                branch.target == target_id
-                and (branch.condition or {}).get("key") == "answer_confirmed"
-                and (branch.condition or {}).get("equals") is True
-                for branch in candidate.branches or []
-            ):
-                return f"澄清节点 {candidate.node_id} 未安全绑定到目标节点 {target_id}"
-        if target_id and isinstance(detail, dict):
-            clarification_by_target.setdefault(target_id, []).append(detail)
+    error, deferred = plan_question_index(plan.nodes or [])
+    if error:
+        return error
     for node in plan.nodes or []:
         if node.tool_id in RETIRED_PLANNER_TOOLS:
             return f"节点 {node.node_id} 使用已停用工具 {node.tool_id}，请通过 ELT 预演与执行导入"
@@ -206,27 +155,20 @@ def validate_required_params(
             approval_required=node.node_id
             in (plan.metadata.get("approval_required_node_ids") or []),
         )
-        required_params = action_meta.get("required_params") or []
-        if not isinstance(required_params, list):
-            required_params = []
-        params = node.params or {}
-        allowed_missing: set[str] = set()
-        for clarification in clarification_by_target.get(node.node_id, []):
-            if clarification.get("reason") == "missing_required":
-                missing_fields = clarification.get("missing_fields")
-                if isinstance(missing_fields, list):
-                    allowed_missing.update(
-                        str(value)
-                        for value in missing_fields
-                        if isinstance(value, (str, int)) and str(value).strip()
-                    )
-            if clarification.get("reason") == "ambiguous_target":
-                field = clarification.get("field")
-                if isinstance(field, (str, int)) and str(field).strip():
-                    allowed_missing.add(str(field))
-        schema = (
-            action_input_metadata(node.tool_id, node.action, action_meta).get("input_schema") or {}
+        from app.application.agent_orchestrator.tool_spec import (
+            get_tool_action_spec,
+            validate_tool_call,
         )
+
+        required_params = action_meta.get("required_params")
+        params = node.params or {}
+        details = deferred.get(node.node_id)
+        allowed_missing = deferred_plan_fields(details) if details else set()
+        # Reuse one native contract only within this node. Recheck dynamic providers
+        # and actions that can be redirected by the payload at validation time.
+        dynamic = str(node.tool_id).startswith(("mcp__", "mod__"))
+        spec = get_tool_action_spec(node.tool_id, node.action) if dynamic or "input_schema" not in action_meta else None
+        schema = action_meta.get("input_schema", spec.input_schema if spec else None) or {}
         allowed_missing.update(
             key
             for key in ("user_id", "tenant_id")
@@ -237,23 +179,23 @@ def validate_required_params(
             validate_plan_references,
         )
 
+        sources = set(node.depends_on or [])
         reference_error = validate_plan_references(
-            host_reference_params(node.tool_id, node.action, params)[0], set(node.depends_on or [])
+            host_reference_params(node.tool_id, node.action, params)[0], sources
         )
         if reference_error:
             return f"节点 {node.node_id} 参数预检失败：{reference_error}"
-        for key in required_params:
+        for key in required_params if isinstance(required_params, list) else ():
             if key not in params or params.get(key) is None or str(params.get(key)).strip() == "":
                 if str(key) in allowed_missing:
                     continue
                 return f"节点 {node.node_id} 缺少 required_params: {key}"
-        from app.application.agent_orchestrator.tool_spec import validate_tool_call
-
         validation = validate_tool_call(
             node.tool_id,
             node.action,
             params,
-            allow_references_from=set(node.depends_on or []),
+            resolved_spec=None if dynamic or not isinstance(params, dict) or "action" in params else spec,
+            allow_references_from=sources,
             allow_missing_fields=allowed_missing,
         )
         if not validation.ok:

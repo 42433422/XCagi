@@ -894,12 +894,13 @@ def test_ips_diagnostics_report_actual_effective_support():
             parameter.zero_()
     data = [observation(i, behavior_probabilities=[0.1, 0.2, 0.7]) for i in range(25)]
     data[0]["action"] = "reflex"
-    report = consumer._ips_diagnostics(model, data)
+    rewards, report = consumer._policy_evidence(model, data)
+    assert rewards == [10.0] + [0.0] * 24
     assert report["matched"] == report["effective_sample_size"] == 1
     assert report["max_weight"] == 10
     with torch.no_grad():
         next(model.parameters()).fill_(float("nan"))
-    assert consumer._metric(model, data) is None
+    assert consumer._policy_evidence(model, data)[0] is None
 
 
 @pytest.mark.parametrize(

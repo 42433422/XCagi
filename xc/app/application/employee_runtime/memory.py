@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from langchain_core.messages import trim_messages
@@ -139,9 +140,7 @@ class EmployeeMemoryManager:
                 if str(row[2]) != str(user_id) or not row[4]:
                     continue
                 meta = json.loads(row[6]) if isinstance(row[6], str) else row[6]
-                if not isinstance(meta, dict) or not self._meta_matches_employee(
-                    meta, user_id=user_id
-                ):
+                if not isinstance(meta, dict) or not self._meta_matches_employee(meta, user_id=user_id):
                     continue
                 source = str(meta.get("provenance_status") or "unlinked")
                 role = str(row[3] or "user")
@@ -207,9 +206,7 @@ class EmployeeMemoryManager:
             )
 
             rag = UserMemoryRagApplicationService(
-                recall_validator=lambda candidates: self._filter_long_term_hits(
-                    candidates, user_id=user_id
-                )
+                recall_validator=partial(self._filter_long_term_hits, user_id=user_id)
             )
             res = rag.query(index_ns, query_text, top_k=top_k)
             if not res.get("success"):
@@ -255,10 +252,10 @@ class EmployeeMemoryManager:
                 clear_runtime_issue("employee_memory.short_write")
             except RECOVERABLE_ERRORS as exc:
                 _unavailable("short_write", exc)
-        if not self.scope.long_term_enabled:
+        if not self.scope.long_term_enabled or meta["provenance_status"] != "linked_run":
             return
         index_ns = self.scope.long_term_index(user_id)
-        if not index_ns or not has_employee_run_source(self.provenance):
+        if not index_ns:
             return
         preview = str(task or "").strip()[:200]
         content = (

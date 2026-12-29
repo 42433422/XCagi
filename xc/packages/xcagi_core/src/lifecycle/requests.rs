@@ -51,7 +51,7 @@ pub(super) mod host {
     /// Shared by admission, claim, recovery and publication, including
     /// continuation jobs whose outer key need not be a user turn digest.
     #[pyfunction]
-    fn bound_queue_turn(run: &Obj<'_>, key: &Obj<'_>) -> PyResult<Option<String>> {
+    pub(crate) fn bound_queue_turn(run: &Obj<'_>, key: &Obj<'_>) -> PyResult<Option<String>> {
         let Some(id) = key.string() else {
             return Ok(None);
         };
@@ -73,7 +73,7 @@ pub(super) mod host {
     }
 
     #[pyfunction]
-    fn interrupted_queue_receipt<'py>(
+    pub(crate) fn interrupted_queue_receipt<'py>(
         run: &Obj<'py>,
         key: &Obj<'py>,
     ) -> PyResult<Option<Obj<'py>>> {
@@ -111,10 +111,7 @@ pub(super) mod host {
             && result.field("ok")?.is(no))
         .then_some(result))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(queue_worker_turn, m)?)?;
-        m.add_function(wrap_pyfunction!(runtime_request_key, m)?)?;
-        m.add_function(wrap_pyfunction!(bound_queue_turn, m)?)?;
-        m.add_function(wrap_pyfunction!(interrupted_queue_receipt, m)?)
-    }
+    native_functions!(pub(crate) register;
+        queue_worker_turn, runtime_request_key, bound_queue_turn, interrupted_queue_receipt,
+    );
 }

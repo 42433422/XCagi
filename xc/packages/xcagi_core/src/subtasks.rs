@@ -535,14 +535,164 @@ pub fn subtask_actions(
     Some((allowed.into_iter().collect(), required, forbidden))
 }
 
+/// Codex TurnState consumes one pending input. SQL replay must also preserve
+/// its event prefix, owner, field scope and the adjacent observation identity.
+pub fn answer_valid<R: crate::surface::Source + crate::dimensions::RunData>(
+    run: &R,
+    previous: &R,
+    dump: impl Fn(&R) -> Result<R, R::Error>,
+    exact_text: impl Fn(&R) -> bool,
+) -> Result<bool, R::Error> {
+    const ANSWER: &str = "step.clarification_answered";
+    let status = run.attr("status")?;
+    if !previous.attr("status")?.equals("waiting_user")?
+        || !(status.equals("queued")? || status.equals("waiting_user")?)
+    {
+        return Ok(false);
+    }
+    let (events, prior) = (run.attr("events")?, previous.attr("events")?);
+    let (Some(mut tail), Some(prefix)) = (events.list(), prior.list()) else {
+        return Ok(false);
+    };
+    let offset = prefix.len();
+    for old in prefix {
+        let Some(new) = tail.next() else {
+            return Ok(false);
+        };
+        if dump(&new)?.different(&dump(&old)?)? {
+            return Ok(false);
+        }
+    }
+    let (Some(event), Some(observation)) = (tail.next(), tail.next()) else {
+        return Ok(false);
+    };
+    for (pos, row) in [(offset + 1, &event), (offset + 2, &observation)] {
+        let seq = row.attr("sequence")?;
+        if !seq.index(0)? && !seq.index(pos)? {
+            return Ok(false);
+        }
+    }
+    let observation_id = observation.attr("event_id")?;
+    if !event.attr("event_type")?.equals(ANSWER)?
+        || event.attr("event_id")?.same(&observation_id)?
+        || event.attr("run_id")?.different(&previous.attr("run_id")?)?
+    {
+        return Ok(false);
+    }
+    if !observation
+        .attr("event_type")?
+        .equals("observation.recorded")?
+    {
+        return Ok(false);
+    }
+    for row in tail {
+        if row.attr("event_id")?.same(&observation_id)? || row.attr("event_type")?.equals(ANSWER)? {
+            return Ok(false);
+        }
+    }
+    let data = event.attr("data")?;
+    let answer = data.field("answer")?;
+    if data
+        .field("answered_by")?
+        .different(&previous.attr("user_id")?)?
+        || !answer.is_object()
+        || answer.size()? != 3
+        || !answer.field("parameters")?.is_object()
+        || !(answer.yes("confirmed")? || answer.no("confirmed")?)
+    {
+        return Ok(false);
+    }
+    let Some(step) = crate::plan::clarification::question(previous, &data.field("step_id")?)?
+    else {
+        return Ok(false);
+    };
+    let allowed = answer.field("allowed_fields")?;
+    let Some(mut names) = allowed.list() else {
+        return Ok(false);
+    };
+    let mut declared = std::collections::HashSet::new();
+    for row in step
+        .attr("output")?
+        .field("fields")?
+        .list()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(key) = row.field("key")?.string() {
+            declared.insert(key.to_owned());
+        }
+    }
+    Ok(names.all(|name| exact_text(&name) && name.string().is_some_and(|s| declared.contains(s))))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
+#[cfg(feature = "python")]
+mod authority;
 #[cfg(feature = "python")]
 mod python {
     use crate::context::View;
     use crate::verification::Row;
-    use pyo3::{prelude::*, types::PyList};
+    use pyo3::{
+        prelude::*,
+        types::{PyDict, PyList},
+    };
     type Value<'py> = Bound<'py, PyAny>;
+
+    type Changes<'p> = Option<Vec<(Row<'p>, Value<'p>)>>;
+
+    // Codex resume validates the saved child before reactivation. Only host
+    // policy annotations may drift here. Parameter changes need receipt readback.
+    #[pyfunction]
+    fn subtask_input_changes<'p>(current: &Row<'p>, frozen: &Value<'p>) -> PyResult<Changes<'p>> {
+        let mut changes = Vec::new();
+        if current.as_any().eq(frozen)? {
+            return Ok(Some(changes));
+        }
+        let now = current.as_any().field("nodes")?;
+        let prior = frozen.field("nodes")?;
+        let (Some(nodes), Some(original)) = (now.list(), prior.list()) else {
+            return Ok(None);
+        };
+        let envelope = current.copy()?;
+        envelope.set_item("nodes", &prior)?;
+        if nodes.len() != original.len() || envelope.as_any().ne(frozen)? {
+            return Ok(None);
+        }
+        for (actual, expected) in nodes.zip(original) {
+            if actual.eq(&expected)? {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (actual.cast::<PyDict>(), expected.cast::<PyDict>()) else {
+                return Ok(None);
+            };
+            let (left, right) = (a.copy()?, b.copy()?);
+            for key in ["risk", "idempotent"] {
+                left.set_item(key, actual.py().None())?;
+                right.set_item(key, actual.py().None())?;
+            }
+            if let (Some(new), Some(old)) = (a.get_item("params")?, b.get_item("params")?) {
+                if new.ne(&old)? {
+                    left.set_item("params", old)?;
+                    changes.push((b.clone(), new));
+                }
+            }
+            if left.as_any().ne(&right)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(changes))
+    }
+
+    #[pyfunction]
+    fn subtask_answer_valid<'p>(run: &Value<'p>, previous: &Value<'p>) -> PyResult<bool> {
+        super::answer_valid(
+            run,
+            previous,
+            |row| row.call_method0("to_dict"),
+            |name| name.is_exact_instance_of::<pyo3::types::PyString>(),
+        )
+    }
 
     #[pyfunction]
     fn subtask_contract_link<'p>(
@@ -663,6 +813,145 @@ mod python {
     }
 
     #[pyfunction]
+    fn employee_runtime_events<'p>(run: &Value<'p>) -> PyResult<Bound<'p, PyList>> {
+        let events = PyList::empty(run.py());
+        for entry in run.getattr("events")?.try_iter()? {
+            let event = entry?;
+            let kind = event.getattr("event_type")?;
+            if kind
+                .call_method1("startswith", ("runtime.",))?
+                .is_truthy()?
+            {
+                events.append(event.call_method0("to_dict")?)?;
+            }
+        }
+        Ok(events)
+    }
+
+    /// A Codex wait wakeup is not completion. Only the original SQL proof
+    /// can promote a retained admission to a verified employee delivery.
+    #[pyfunction]
+    fn native_employee_receipt<'p>(
+        output: &Row<'p>,
+        child: &Value<'p>,
+        proof: &Row<'p>,
+        steps: &Bound<'p, pyo3::types::PyType>,
+        public: &Value<'p>,
+    ) -> PyResult<(&'static str, Option<Row<'p>>)> {
+        use crate::envelopes::python_rows;
+        use crate::outcomes::{Outcome, Receipt};
+        let changed = ("changed", None);
+        let mut original = None;
+        for item in python_rows(output, steps, false) {
+            let row = item?;
+            if row.field("runtime")?.eq("xiaox")?
+                && row.field("handler")?.eq("agent")?
+                && original.replace(row).is_some()
+            {
+                return Ok(changed);
+            }
+        }
+        let Some(row) = original else {
+            return Ok(changed);
+        };
+        let result = child.getattr("final_output")?.field("xiaox_result")?;
+        if row.field("run_id")?.ne(child.getattr("run_id")?)? || !result.is_truthy()? {
+            return Ok(changed);
+        }
+        let expected = public.call1((result,))?;
+        if !expected.is_truthy()? {
+            return Ok(changed);
+        }
+        let actual = row.cast::<PyDict>()?.copy()?;
+        actual.call_method1("pop", ("deduplicated", output.py().None()))?;
+        let events = row.field("run_events")?;
+        let saved = expected.field("run_events")?;
+        if events.ne(&saved)? {
+            // Lease release may append events after the host's display snapshot.
+            let Ok(prefix) = events.cast::<PyList>() else {
+                return Ok(changed);
+            };
+            let projected = public.call1((employee_runtime_events(child)?,))?;
+            if prefix.ne(projected.cast::<PyList>()?.get_slice(0, prefix.len()))? {
+                return Ok(changed);
+            }
+            actual.set_item("run_events", saved)?;
+        }
+        let pending = |s: &str| {
+            matches!(
+                s,
+                "queued" | "running" | "waiting_approval" | "waiting_input"
+            )
+        };
+        let retained = if row.no("business_completed")? {
+            let nested = python_rows(row.cast()?, steps, false);
+            pending(Outcome::scan(nested, true, true)?.project().1)
+        } else {
+            false
+        };
+        if actual.as_any().ne(&expected)? && !retained {
+            return Ok(changed);
+        }
+        let proof = proof.as_any();
+        if proof.yes("success")? && child.getattr("status")?.eq("completed")? {
+            Ok(("completed", Some(expected.cast_into::<PyDict>()?)))
+        } else if proof.field("status")?.string().is_some_and(pending) {
+            Ok(("pending", None))
+        } else {
+            Ok(("unverified", None))
+        }
+    }
+
+    /// Like Codex list_agents, observe one snapshot by identity. A later attempt
+    /// supersedes earlier evidence even when denied. Never reuse the index across reads.
+    #[pyfunction]
+    fn employee_step_evidence<'p>(
+        child: &Value<'p>,
+        planned: &Value<'p>,
+        read: &Value<'p>,
+        canonical: bool,
+    ) -> PyResult<(&'static str, Bound<'p, PyList>)> {
+        use crate::{reverify::by_step, runtime_receipts::attr, verification::business_completion};
+        use pyo3::intern;
+        let latest = by_step(&attr!(child, "tool_calls"))?;
+        let checks = PyList::empty(child.py());
+        let mut business = canonical;
+        for item in planned.try_iter()? {
+            let step = item?;
+            let Some(call) = latest.get_item(attr!(step, "step_id"))? else {
+                return Ok(("denied", PyList::empty(child.py())));
+            };
+            let report = read.call1((step, call))?;
+            if report.is_none() {
+                return Ok(("denied", PyList::empty(child.py())));
+            }
+            if !report.field("accepted")?.is_true() {
+                return Ok(("unverified", PyList::empty(child.py())));
+            }
+            business = business && business_completion(&report)?;
+            checks.call_method1("extend", (report.get_item("checks")?,))?;
+        }
+        let status = if !canonical {
+            "accepted"
+        } else if checks.is_empty() {
+            "unverified"
+        } else if business {
+            "business"
+        } else if checks.as_any().any(|check| {
+            Ok(check.field("source")?.eq("super_employee_outbox")?
+                || check
+                    .field("evidence")?
+                    .field("completion_scope")?
+                    .eq("external_tool_receipt")?)
+        })? {
+            "external"
+        } else {
+            "incomplete"
+        };
+        Ok((status, checks))
+    }
+
+    #[pyfunction]
     fn employee_call_matches<'py>(
         saved_step: &Value<'py>,
         saved_call: &Value<'py>,
@@ -721,22 +1010,13 @@ mod python {
         super::plan(raw.iter(), nodes.iter(), steps.iter())
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;
-        m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
-        m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
-        m.add_function(wrap_pyfunction!(super::subtask_stopped, m)?)?;
-        m.add_function(wrap_pyfunction!(subtask_execution, m)?)?;
-        m.add_function(wrap_pyfunction!(child_commitment, m)?)?;
-        m.add_function(wrap_pyfunction!(native_employee_child, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_call_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_authority_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_projection_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_plan_matches, m)?)
-    }
+    native_functions!(pub(crate) register;
+        super::authority::hierarchy_authority, subtask_input_changes, subtask_answer_valid,
+        subtask_contract_link, subtask_context_matches, independent_handoff_read,
+        hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
+        subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
+        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence,
+    );
 }
 #[test]
 fn alias_credits_do_not_overflow_or_release_unsettled_work() {

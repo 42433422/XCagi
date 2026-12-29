@@ -39,6 +39,8 @@ def test_native_completion_cannot_hide_unfinished_workflow_receipt(pending):
     "receipt, expected",
     [
         ({"execution_state": "completed", "ok": True, "output": "text"}, ("succeeded", "")),
+        ({"execution_state": "completed", "ok": True, "execution": {"status": "running"}}, ("succeeded", "")),
+        ({"execution_state": "completed", "ok": 1}, ("unknown", "needs_verification")),
         ({"execution_state": "running"}, ("waiting_approval", "")),
         ({"execution_state": "waiting_user", "requires_token": True}, ("waiting_auth", "")),
         ({"execution_state": "waiting_user", "needs_user_input": True}, ("waiting_input", "")),
@@ -90,3 +92,14 @@ def test_cross_module_queue_outcome_preserves_original_settlement(
     run = AgentRun(user_id="owner", message="original import", status=status)
     run.metadata["runtime_context"] = {"cross_module_checkpoint": {}} if checkpoint else {}
     assert cross_module_queue_outcome(run, {"workflow_executed": True, **receipt}) == expected
+
+
+def test_shared_receipt_is_checked_in_both_roles_without_following_cycles():
+    output = {"pending_approval": True}
+    receipt = {"ok": True, "execution_state": "completed", "execution": output, "outputs": [output]}
+    output["output"] = receipt
+    assert xiaox_queue_outcome(receipt) == ("unknown", "needs_verification")
+    del receipt["outputs"]
+    assert xiaox_queue_outcome(receipt) == ("succeeded", "")
+    output["requires_reconciliation"] = True
+    assert xiaox_queue_outcome(receipt) == ("unknown", "needs_verification")

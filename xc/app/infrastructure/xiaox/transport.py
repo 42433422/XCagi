@@ -42,7 +42,6 @@ from app.infrastructure.xiaox.launcher import (
     WindowsRuntimeJob,
     launch_arguments,
     runtime_environment,
-    stop_owned_posix_group,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
@@ -194,9 +193,6 @@ def _close_runtime_client(client, job: WindowsRuntimeJob | None = None) -> None:
     try:
         if job is not None:
             job.close()
-        elif process is not None:
-            # Signal only the owned private session, before reaping its leader.
-            stop_owned_posix_group(process)
     finally:
         if process is not None:
             process.finish()
@@ -257,16 +253,11 @@ class XiaoxTransport:
                 self._sampling_open = True
                 return self
             binary = self.config.codex_bin
-            if binary is None:
-                bundled = importlib.import_module("codex_cli_bin")
-                installed_path = bundled.bundled_codex_path()
-                if not isinstance(installed_path, Path):
-                    raise XiaoxTransportError(
-                        "xiaox_runtime_unavailable", "Pinned Xiaox runtime is unavailable"
-                    )
-                binary = str(installed_path)
-            binary_path = Path(binary)
-            if not binary_path.is_absolute() or not binary_path.is_file():
+            binary_path = (
+                Path(binary) if binary is not None
+                else importlib.import_module("codex_cli_bin").bundled_codex_path()
+            )
+            if not isinstance(binary_path, Path) or not binary_path.is_absolute() or not binary_path.is_file():
                 raise XiaoxTransportError(
                     "xiaox_runtime_unavailable", "Pinned Xiaox runtime is unavailable"
                 )

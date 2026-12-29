@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::PyKeyError,
     intern,
     prelude::*,
-    types::{PyList, PyTuple},
+    types::{PyDict, PyList, PyTuple},
 };
 
 const LEVELS: [&str; 4] = ["low", "medium", "high", "blocked"];
@@ -170,8 +170,114 @@ fn aggregate_risk<'py>(
 }
 
 #[cfg(feature = "python")]
-pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(autonomy_requirement, m)?)?;
-    m.add_function(wrap_pyfunction!(employee_risk, m)?)?;
-    m.add_function(wrap_pyfunction!(aggregate_risk, m)?)
+type Obj<'p> = Bound<'p, PyAny>;
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn approval_conditions(conditions: &Obj<'_>, node: &Obj<'_>) -> PyResult<bool> {
+    if !conditions.is_truthy()? {
+        return Ok(false);
+    }
+    let py = node.py();
+    for entry in conditions.call_method0(intern!(py, "items"))?.try_iter()? {
+        let (key, expected): (Obj<'_>, Obj<'_>) = entry?.extract()?;
+        let actual = node
+            .getattr(intern!(py, "params"))?
+            .call_method1(intern!(py, "get"), (key,))?;
+        if actual.is_none() {
+            return Ok(false);
+        }
+        let reject = if expected.is_instance_of::<PyDict>() {
+            let get = intern!(py, "get");
+            let op = expected.call_method1(get, ("op", "eq"))?;
+            let value = expected.call_method1(get, ("value",))?;
+            match op.extract::<&str>().unwrap_or("") {
+                "gt" => !actual.gt(value)?,
+                "gte" => !actual.ge(value)?,
+                "lt" => !actual.lt(value)?,
+                "lte" => !actual.le(value)?,
+                "neq" => actual.eq(value)?,
+                "eq" => actual.ne(value)?,
+                "contains" => !actual.str()?.as_any().contains(value.str()?)?,
+                _ => false,
+            }
+        } else {
+            actual.ne(expected)?
+        };
+        if reject {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
+
+// Codex sandboxing::default_exec_approval_requirement distinguishes denial,
+// review and skip. XCAGI requires a durable host ID before reporting pending.
+#[cfg(feature = "python")]
+type Review<'p> = (Bound<'p, PyList>, Bound<'p, PyList>, bool, bool, bool);
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn workflow_review<'p>(
+    nodes: &Obj<'p>,
+    denied: &Obj<'p>,
+    blocking: &Obj<'p>,
+    force: bool,
+    item: &Obj<'p>,
+    request: &Obj<'p>,
+) -> PyResult<Review<'p>> {
+    let py = nodes.py();
+    let rows = PyList::empty(py);
+    let ids = PyList::empty(py);
+    let mut rejected = false;
+    for node in nodes.try_iter()? {
+        let node = node?;
+        let id = node.getattr(intern!(py, "node_id"))?;
+        let tool = node.getattr(intern!(py, "tool_id"))?;
+        let action = node.getattr(intern!(py, "action"))?;
+        let risk = node.getattr(intern!(py, "risk"))?;
+        let required = force || blocking.contains(&id)?;
+        let empty = intern!(py, "").as_any();
+        let (receipt, reason): (Obj<'_>, Obj<'_>) = if denied.contains(&id)? {
+            (
+                empty.clone(),
+                intern!(py, "denied by autonomy_guard").as_any().clone(),
+            )
+        } else if required {
+            request.call1((node,))?.extract()?
+        } else {
+            (empty.clone(), empty.clone())
+        };
+        let refused = reason.is_truthy()?;
+        let allowed = !refused && !required;
+        let failed = refused || required && !receipt.is_truthy()?;
+        rejected |= failed;
+        let message = if refused {
+            &reason
+        } else if allowed {
+            intern!(py, "deterministic policy allows execution").as_any()
+        } else if failed {
+            intern!(py, "approval request was not persisted").as_any()
+        } else {
+            ids.append(&receipt)?;
+            intern!(py, "pending human approval").as_any()
+        };
+        rows.append(item.call1((
+            id,
+            tool,
+            action,
+            risk,
+            required,
+            receipt,
+            allowed.then_some(true),
+            failed.then_some(true),
+            message,
+        ))?)?;
+    }
+    let pending = !ids.is_empty();
+    let all = !rows.is_empty() && !rejected && !pending;
+    Ok((rows, ids, all, rejected, pending))
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub(crate) register; autonomy_requirement, employee_risk, aggregate_risk, approval_conditions, workflow_review);

@@ -377,14 +377,11 @@ mod python {
             "OBSERVED_CONTEXT_KEYS",
             PyTuple::new(m.py(), super::OBSERVED_CONTEXT_KEYS)?,
         )?;
-        m.add_function(wrap_pyfunction!(super::transition_reason, m)?)?;
-        m.add_function(wrap_pyfunction!(employee_event_recipient, m)?)?;
-        m.add_function(wrap_pyfunction!(event_model_budget_remaining, m)?)?;
-        m.add_function(wrap_pyfunction!(trigger_limits, m)?)?;
-        m.add_function(wrap_pyfunction!(resolve_application_domain, m)?)?;
-        m.add_function(wrap_pyfunction!(bus_health, m)?)?;
-        m.add_function(wrap_pyfunction!(feedback_health_reasons, m)?)?;
-        m.add_function(wrap_pyfunction!(validate_event_payload, m)?)
+        native_functions!(m;
+            super::transition_reason, employee_event_recipient, event_model_budget_remaining,
+            trigger_limits, resolve_application_domain, bus_health, feedback_health_reasons,
+            validate_event_payload,
+        )
     }
 }
 

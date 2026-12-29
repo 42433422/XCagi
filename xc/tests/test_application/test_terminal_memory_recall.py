@@ -32,6 +32,14 @@ from tests.fixtures.backend_ci_isolation import (
 )
 
 
+def _scan_memory(repository):
+    from app.application.agent_orchestrator.run_knowledge import (
+        reconcile_unavailable_terminal_memory,
+    )
+
+    return reconcile_unavailable_terminal_memory(repository=repository, cursor={}, stopped=lambda: False)
+
+
 def _open_memory_stores(monkeypatch, directory):
     monkeypatch.setattr(memories, "_user_memory_service", None)
     monkeypatch.setattr(memories.UserMemoryStore, "_instance", None)
@@ -241,9 +249,6 @@ def test_replanned_success_remembers_only_verified_actions(
         bind_execution_receipt,
         freeze_verification_contract,
     )
-    from app.application.agent_orchestrator.run_knowledge import (
-        reconcile_unavailable_terminal_memory,
-    )
     from app.application.agent_orchestrator.run_models import ToolCall
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
@@ -293,9 +298,7 @@ def test_replanned_success_remembers_only_verified_actions(
     repo.save(saved)
     restarted = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     service = _open_memory_stores(monkeypatch, tmp_path)
-    assert reconcile_unavailable_terminal_memory(
-        repository=restarted, cursor={}, stopped=lambda: False
-    ) == int(interrupt)
+    assert _scan_memory(restarted) == int(interrupt)
     recovered = restarted.get(run.run_id)
     assert recovered.metadata["memory_feedback"]["feedback_id"] == receipt["feedback_id"]
     assert recovered.metadata["memory_feedback"]["memory_status"] == "pending"

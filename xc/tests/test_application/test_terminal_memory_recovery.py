@@ -2,10 +2,7 @@
 
 import pytest
 
-from app.application.agent_orchestrator.run_knowledge import (
-    RunKnowledge,
-    reconcile_unavailable_terminal_memory,
-)
+from app.application.agent_orchestrator.run_knowledge import RunKnowledge
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
@@ -20,7 +17,11 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
-from tests.test_application.test_terminal_memory_recall import _context, _open_memory_stores
+from tests.test_application.test_terminal_memory_recall import (
+    _context,
+    _open_memory_stores,
+    _scan_memory,
+)
 
 
 def _assert_host_messages(actor, public_id, expected):
@@ -157,7 +158,7 @@ def _assert_restart_redelivery(
     elif unavailable == "legacy_conversation":
         with monkeypatch.context() as unavailable_store:
             unavailable_store.setattr(ConversationService, "save_turn", outage)
-            reconcile_unavailable_terminal_memory(repository=repo, cursor={}, stopped=lambda: False)
+            _scan_memory(repo)
         deferred = repo.get(run.run_id).metadata["memory_feedback"]
         assert deferred["conversation_status"] == "unavailable"
         assert deferred["memory_status"] == "pending"
@@ -202,12 +203,7 @@ def _assert_restart_redelivery(
     # Even re-enabling capture later must not resurrect a delivery stopped by opt-out.
     monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
     monkeypatch.setenv("XCAGI_MEMORY_CAPTURE", "1")
-    assert (
-        reconcile_unavailable_terminal_memory(
-            repository=restarted, cursor={}, stopped=lambda: False
-        )
-        == 0
-    )
+    assert _scan_memory(restarted) == 0
     final = restarted.get(run.run_id).metadata["memory_feedback"]
     assert final["feedback_id"] == receipt["feedback_id"]
     memories = service.list_memories(scoped_personal_memory_id(context))
@@ -289,20 +285,10 @@ def test_terminal_memory_honors_conversation_revision(
         )
     if outage:
         restarted = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-        assert (
-            reconcile_unavailable_terminal_memory(
-                repository=restarted, cursor={}, stopped=lambda: False
-            )
-            == 1
-        )
+        assert _scan_memory(restarted) == 1
         saved = restarted.get(run.run_id)
         assert saved.metadata["memory_feedback"]["feedback_id"] == original["feedback_id"]
-        assert (
-            reconcile_unavailable_terminal_memory(
-                repository=restarted, cursor={}, stopped=lambda: False
-            )
-            == 0
-        )
+        assert _scan_memory(restarted) == 0
     else:
         RunKnowledge(repo).remember_run_outcome_for(saved)
     receipt = saved.metadata["memory_feedback"]

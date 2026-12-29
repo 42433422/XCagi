@@ -79,6 +79,59 @@ fn attachment_chunks<'py>(windows: &Dict<'py>, limit: usize) -> PyResult<Option<
     attachment_segments(rows, limit, PyAnyMethods::len)
 }
 
+/// Consume each key once, like Codex request_metadata::pending_outputs.
+/// A customer ID must resolve to an active record, never an absent name.
+pub fn contact_claims<R: Receipt>(
+    data: &R,
+    missing: &R,
+    by_id: bool,
+    mut take: impl FnMut(R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let (Some(rows), Some(absent)) = (data.list(), missing.list()) else {
+        return Ok(false);
+    };
+    if by_id && absent.len() != 0 {
+        return Ok(false);
+    }
+    let field = if by_id { "id" } else { "customer_name" };
+    for row in rows {
+        if !row.is_object() || by_id && !row.yes("is_active")? || !take(row.field(field)?)? {
+            return Ok(false);
+        }
+    }
+    for name in absent {
+        if !take(name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn contact_coverage<'py>(
+    keys: &Value<'py>,
+    data: &Value<'py>,
+    missing: &Value<'py>,
+    by_id: bool,
+) -> PyResult<bool> {
+    let Ok(keys) = keys.cast::<PyList>() else {
+        return Ok(false);
+    };
+    let pending = PySet::empty(keys.py())?;
+    let valid =
+        |v: &Value<'_>| v.is_exact_instance_of::<PyString>() || v.is_exact_instance_of::<PyInt>();
+    for item in keys {
+        if !valid(&item) {
+            return Ok(false);
+        }
+        pending.add(item)?;
+    }
+    Ok(contact_claims(data, missing, by_id, |id| {
+        Ok(valid(&id) && pending.discard(id)?)
+    })? && pending.is_empty())
+}
+
 fn failure(state: &str) -> bool {
     matches!(
         state,
@@ -260,8 +313,6 @@ pub(crate) fn read_failure_batch(
 }
 
 #[cfg(feature = "python")]
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(attachment_chunks, m)?)?;
-    m.add_function(wrap_pyfunction!(matching_read_failure, m)?)?;
-    m.add_function(wrap_pyfunction!(read_failure_batch, m)?)
-}
+native_functions!(pub(super) register;
+    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch,
+);

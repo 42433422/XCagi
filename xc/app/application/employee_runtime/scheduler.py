@@ -25,6 +25,8 @@ from xcagi_core import (
     RecordLayout,
     employee_cron_dates,
     employee_cron_deadline,
+    employee_cron_enrollment,
+    employee_cron_rule_change,
     employee_cron_state,
     employee_cron_window,
     employee_flag,
@@ -100,7 +102,7 @@ def _calendar_slot(
     raise ValueError("employee cron has no enabled calendar slot")
 
 
-_initial_scheduled_run = partial(_calendar_slot, direction=0)
+_initial_daily_run = _initial_scheduled_run = partial(_calendar_slot, direction=0)
 _next_daily_run = partial(_calendar_slot, direction=1)
 _latest_daily_run = partial(_calendar_slot, direction=-1)
 
@@ -109,10 +111,6 @@ def _daily_instant(now: datetime, hour: int, minute: int) -> datetime:
     """Use the first occurrence of an ambiguous time and shift gaps forward."""
     local = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
     return local.astimezone(UTC)
-
-
-def _initial_daily_run(now: datetime, hour: int, minute: int) -> datetime:
-    return _daily_instant(now, hour, minute).astimezone(now.tzinfo)
 
 
 def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
@@ -129,15 +127,10 @@ def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
 
 def _is_non_retryable_configuration_error(error: str) -> bool:
     text = str(error or "").casefold()
-    if not text:
-        return False
-    return (
-        "employee_llm_not_configured" in text
-        or "未配置 llm" in text
-        or "未配置 openai_api_key" in text
-        or "online 模式下无法调用云端大模型" in text
-        or "宿主未配置" in text
-    )
+    return any(marker in text for marker in (
+        "employee_llm_not_configured", "未配置 llm", "未配置 openai_api_key",
+        "online 模式下无法调用云端大模型", "宿主未配置",
+    ))
 
 
 # Public scalar fields only. Never publish the transient timer cache or future private fields.
@@ -207,7 +200,7 @@ class EmployeeCronJob:
         return bool(self.monthdays) or self.weekdays != DAILY_WEEKDAYS
 
     def calendar_fields(self) -> dict[str, Any]:
-        fields = {"schedule_rule": self.schedule_rule, "weekdays": list(self.weekdays)}
+        fields: dict[str, Any] = {"schedule_rule": self.schedule_rule, "weekdays": list(self.weekdays)}
         if self.monthdays:
             fields.update(monthdays=list(self.monthdays), monthly_rule=self.monthly_rule)
         return fields
@@ -357,13 +350,12 @@ def get_employee_cron_jobs(
         original = read_occurrence(job, runtime_context, repository)
         registration = registration_details(job, runtime_context, repository)
         registered = registration.get("registration_enabled")
-        restricted = bool(job.monthdays)
-        if original is not None:
-            restricted |= bool(original.pop("requires_explicit_registration", False))
-        if registered is None and restricted:
-            registered = False
-            if original is not None:
-                registration["registration_status"] = "confirmation_required"
+        prior = None if original is None else bool(original.pop("requires_explicit_registration", False))
+        displayed, required, confirm = employee_cron_enrollment(
+            job.enabled, bool(job.monthdays), prior, registered
+        )
+        if confirm:
+            registration["registration_status"] = "confirmation_required"
         if original is not None:
             stats = occurrence_stats(job, runtime_context, repository)
             job.runs_total = stats["runs_total"]
@@ -372,37 +364,26 @@ def get_employee_cron_jobs(
             if stats["last_run_at"]:
                 job.last_run_at = datetime.fromisoformat(stats["last_run_at"])
             job.last_status = "success" if original["success"] else original["execution_state"]
-            pending = execution_result_pending_state(original)
-            job.pending_execution = (
-                {
+            job.pending_execution = {}
+            if execution_result_pending_state(original):
+                job.pending_execution = {
                     key: str(original[key])
                     for key in ("execution_state", "run_id", "agent_run_id", "task_id")
                 }
-                if pending
-                else {}
-            )
-            if pending:
                 job.next_run_at = None
-        result.append(
-            {
-                **job.to_dict(),
-                **registration,
-                "registration_required": registered is not True
-                and (original is None or restricted)
-                and job.enabled,
-                "registration_enabled": registered
-                if registered is not None
-                else original is not None,
-                **({"result": original} if original is not None else {}),
-            }
-        )
+        row = {**job.to_dict(), **registration}
+        row.update(registration_required=required, registration_enabled=displayed)
+        if original is not None:
+            row["result"] = original
+        # A legacy occurrence can affect the display, never access to scoped history.
         if registered:
             try:
                 incident = scoped_status(job, runtime_context, repository, include_history=True)
             except BOUNDARY_ERRORS:
                 incident = {"status": "unknown"}
             if incident:
-                result[-1]["admission_observation"] = incident
+                row["admission_observation"] = incident
+        result.append(row)
     return result
 
 
@@ -429,20 +410,12 @@ def set_employee_cron_registration(
         job = _jobs.get(job_id)
         if job is None:
             return {"success": False, "error_code": "unknown_employee_cron_job"}
-        if enabled and monthly_rule != job.monthly_rule:
+        if enabled and (changed := employee_cron_rule_change(job, monthly_rule, schedule_rule)):
             return {
                 "success": False,
                 "error_code": "employee_cron_rule_changed",
-                "message": "定时规则已变化，请刷新并确认最新日期和时刻",
-            }
-        if enabled and (
-            (schedule_rule is not None and schedule_rule != job.schedule_rule)
-            or (job.timezone_explicit and schedule_rule is None)
-        ):
-            return {
-                "success": False,
-                "error_code": "employee_cron_rule_changed",
-                "message": "定时规则已变化，请刷新并确认最新日期、时刻和时区",
+                "message": "定时规则已变化，请刷新并确认最新日期和时刻"
+                if changed == "monthly" else "定时规则已变化，请刷新并确认最新日期、时刻和时区",
             }
         repository = get_agent_run_repository()
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
@@ -459,18 +432,12 @@ def set_employee_cron_registration(
         )
     except UnifiedTaskConflictError:
         logger.warning("employee cron registration refused job_id=%s", job_id, exc_info=True)
-        return {
-            "success": False,
-            "error_code": "employee_cron_scope_conflict",
-            "message": "当前授权无法变更此定时登记",
-        }
+        code, message = "employee_cron_scope_conflict", "当前授权无法变更此定时登记"
     except InvalidRegistrationWindow:
-        return {
-            "success": False,
-            "error_code": "invalid_cron_window",
-            "message": "有效期须为含时区的起止时间，结束须晚于开始",
-        }
-    return {"success": True, "job_id": job_id, "registration_enabled": enabled}
+        code, message = "invalid_cron_window", "有效期须为含时区的起止时间，结束须晚于开始"
+    else:
+        return {"success": True, "job_id": job_id, "registration_enabled": enabled}
+    return {"success": False, "error_code": code, "message": message}
 
 
 def get_employee_scheduler_status() -> dict[str, Any]:
@@ -539,12 +506,8 @@ def _scheduler_loop() -> None:
             if _stop_event.is_set():
                 break
             try:
-                if job_id in candidates:
-                    run_employee_cron_job(
-                        job_id, source="cron", _discovery_candidates=candidates[job_id]
-                    )
-                else:
-                    run_employee_cron_job(job_id, source="cron")
+                options: dict[str, Any] = {"_discovery_candidates": candidates[job_id]} if job_id in candidates else {}
+                run_employee_cron_job(job_id, source="cron", **options)
             except RECOVERABLE_ERRORS as exc:
                 _last_error = f"employee cron admission unavailable: {type(exc).__name__}"
                 with _lock:

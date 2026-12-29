@@ -369,6 +369,23 @@ pub fn interruption<V: Receipt + Record>(
     ))
 }
 
+/// A Codex wait outcome is only a wake-up. Only an exact provisional parent
+/// with settled model requests may release its original verified writes.
+pub fn provisional<V: crate::surface::Source>(
+    meta: &V,
+    status: &V,
+    exit: &V,
+    unsettled: impl FnOnce(V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    Ok(crate::manifest::manual(meta)?
+        && meta.field("recovery")?.size()? == 1
+        && meta.yes("non_retryable")?
+        && one_of(status, &["running", "waiting_user", "unknown"])?
+        && !meta.marked("stream_interruption")?
+        && !unsettled(meta.field("xiaox_runtime")?)?
+        && one_of(exit, &["waiting_user", "running"])?)
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -376,6 +393,137 @@ mod python {
     use crate::verification::{child, Row};
     use pyo3::prelude::*;
     type Value<'py> = Bound<'py, PyAny>;
+    use crate::{context::View, goal_admission::CheckpointFields};
+    const PROJECTION_STATES: &[&str] = &["waiting_user", "running", "unknown", "blocked"];
+
+    #[pyfunction]
+    fn receipt_projection_allowed(run: &Value<'_>, readable: &Value<'_>) -> PyResult<bool> {
+        let meta = run.getattr("metadata")?;
+        let runtime = meta.read("xiaox_runtime")?;
+        let queued = meta.read("_xiaox_queued_request")?;
+        Ok(meta.read("runtime_type")?.eq("xiaox")?
+            && super::one_of(&run.getattr("status")?, PROJECTION_STATES)?
+            && meta.read("runtime_goal_contract")?.is_truthy()?
+            && readable.call1((run,))?.is_truthy()?
+            && runtime.optional("calls")?.is_truthy()?
+            && !runtime.read("coordinator_active")?.is_truthy()?
+            && runtime.read("revoked")?.is_true()
+            && !super::one_of(&runtime.read("close_reason")?, &["cancelled", "paused"])?
+            && !crate::request::model_unsettled(runtime.cast()?, false)?
+            && queued.optional("state")?.ne("queued")?)
+    }
+
+    fn prior_receipts<'py>(result: &Value<'py>) -> PyResult<Row<'py>> {
+        let prior = pyo3::types::PyDict::new(result.py());
+        let originals = result.optional("business_receipts")?;
+        if originals.is_truthy()? {
+            for row in originals.try_iter()? {
+                let row = row?;
+                prior.set_item(row.read("call_id")?.str()?, &row)?;
+            }
+        }
+        Ok(prior)
+    }
+
+    // As in Codex wait_agent, a wake-up alone does not prove completion.
+    // Re-check every receipt, then require a pending parent or a changed original call.
+    #[pyfunction]
+    fn receipt_continuation<'py>(
+        run: &Value<'py>,
+        rows: &Bound<'py, pyo3::types::PyList>,
+        verified: &Value<'py>,
+        steps: &Value<'py>,
+        rejected: &Value<'py>,
+    ) -> PyResult<bool> {
+        use crate::{
+            agent_turn::{ACTIVE, WAITING},
+            runtime_receipts::{receipt_agreement, settled_receipt},
+        };
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        for row in rows.iter() {
+            if !verified.call1((&row,))?.is_truthy()?
+                && !settled_receipt(row.cast()?, steps, rejected, true)?
+            {
+                return Ok(false);
+            }
+        }
+        let result = run.getattr("final_output")?.read("xiaox_result")?;
+        if result.optional("exit_status")?.eq("continuation_pending")? {
+            return Ok(true);
+        }
+        let prior = prior_receipts(&result)?;
+        for row in rows.iter() {
+            if let Some(old) = prior.get_item(row.read("call_id")?.str()?)? {
+                let old = old.cast()?;
+                if let Some(receipt) = child(old, "receipt")? {
+                    let state = receipt_agreement(old, &receipt, false, Some(steps))?;
+                    if state
+                        .as_ref()
+                        .and_then(View::string)
+                        .is_some_and(|s| ACTIVE.contains(&s) || WAITING.contains(&s))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[pyfunction]
+    fn recovered_writes<'py>(
+        run: &Value<'py>,
+        rows: &Bound<'py, pyo3::types::PyList>,
+        verified: &Value<'py>,
+    ) -> PyResult<Vec<Value<'py>>> {
+        let meta = run.getattr("metadata")?;
+        let result = run.getattr("final_output")?.field("xiaox_result")?;
+        let prior = prior_receipts(&result)?;
+        let mut writes = Vec::new();
+        for row in rows.iter() {
+            if row.field("read_only")?.is_true() {
+                continue;
+            }
+            if let Some(old) = prior.get_item(row.get_item("call_id")?.str()?)? {
+                if super::one_of(
+                    &old.optional("state")?,
+                    &["waiting_user", "waiting_approval", "running"],
+                )? {
+                    writes.push(row);
+                }
+            }
+        }
+        if !super::provisional(
+            &meta,
+            &run.getattr("status")?,
+            &result.optional("exit_status")?,
+            |runtime| crate::request::model_unsettled(runtime.cast()?, false),
+        )? {
+            return Ok(vec![]);
+        }
+        let requests = meta.field("runtime_requests")?;
+        if requests.is_truthy()? {
+            for request in requests.call_method0("values")?.try_iter()? {
+                if request?
+                    .read("result")?
+                    .optional("execution_state")?
+                    .eq("unknown")?
+                {
+                    return Ok(vec![]);
+                }
+            }
+        }
+        if !writes.is_empty() {
+            for row in rows.iter() {
+                if !verified.call1((row,))?.is_truthy()? {
+                    return Ok(vec![]);
+                }
+            }
+        }
+        Ok(writes)
+    }
     #[pyfunction]
     fn stale_delivery(payload: &Value<'_>, now: &Value<'_>, parse: &Value<'_>) -> PyResult<bool> {
         super::delivery(payload, |raw| {
@@ -498,13 +646,15 @@ mod python {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(stale_delivery, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_parked, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_checkpoint, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_handoff, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_ownership, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_approval, m)?)?;
-        m.add_function(wrap_pyfunction!(stale_interruption, m)?)
+        m.add(
+            "PROJECTION_STATES",
+            pyo3::types::PyFrozenSet::new(m.py(), PROJECTION_STATES)?,
+        )?;
+        native_functions!(m;
+            receipt_projection_allowed, receipt_continuation, recovered_writes, stale_delivery,
+            stale_parked, stale_checkpoint, stale_handoff, stale_ownership, stale_approval,
+            stale_interruption,
+        )
     }
 }
 

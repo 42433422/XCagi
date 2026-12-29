@@ -103,15 +103,12 @@ class UnifiedTaskPlanMixin:
         if run.status != "queued":
             return
         step = next((item for item in run.steps if item.status == "pending"), None)
-        if step is None:
-            return
         from app.application.agent_orchestrator.run_repair import RunRepair
+        from app.application.agent_orchestrator.step_execution import step_identity
 
-        approval_mode = str((runtime_context or {}).get("chat_approval_mode") or "").strip()
-        if approval_mode in {"auto", "full"} and RunRepair.can_auto_execute(step, runtime_context):
+        if step is None or RunRepair.auto_execution_decision(step, runtime_context, staged=True) is not None:
             return
-        step.status = "waiting_user"
-        run.status = "waiting_user"
+        step.status = run.status = "waiting_user"
         run.metadata["task_model"] = {
             "version": 1,
             "execution": "agent_run",
@@ -119,16 +116,7 @@ class UnifiedTaskPlanMixin:
             "evidence": "steps_tool_calls_events_artifacts",
         }
         run.metadata["provided_plan"] = plan_to_dict(plan)
-        run.add_event(
-            "task.approval_required",
-            f"任务 {step.node_id} 等待审批",
-            {
-                "step_id": step.step_id,
-                "node_id": step.node_id,
-                "tool_id": step.tool_id,
-                "action": step.action,
-            },
-        )
+        run.add_event("task.approval_required", f"任务 {step.node_id} 等待审批", step_identity(step))
 
 
 __all__ = ["UnifiedTaskPlanMixin"]

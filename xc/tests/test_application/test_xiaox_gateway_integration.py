@@ -27,6 +27,10 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 
 
+def _diagnostic_fields(row, *keys):
+    return {key: row.get(key) for key in keys}
+
+
 @pytest.mark.parametrize("native,opaque_id", [(True, False), (False, False), (True, True)], ids=["rust", "cli", "rust-provider-id-429"])
 def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     trusted_actor, tmp_path, monkeypatch, pre_receipt, native, opaque_id
@@ -110,9 +114,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         )
         assert first.get("needs_user_input") is True, json.dumps(
             {
-                "result": {
-                    key: first.get(key) for key in ("ok", "exit_status", "error", "error_code")
-                },
+                "result": _diagnostic_fields(first, "ok", "exit_status", "error", "error_code"),
                 "errors": [
                     event
                     for event in events
@@ -133,6 +135,11 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             parent.status == "waiting_user"
             and parent.metadata["xiaox_runtime"]["waiting_input"]["question"] == "请确认月份"
         )
+        denied = gateway.run_runtime_task(
+            task=parent.message, run_id=first["run_id"], runtime_context=context,
+            allowed_actions=["employee.execute"], **options,
+        )
+        assert denied["error_code"] == "owner_changed"
         second = gateway.run_runtime_task(
             task="五月",
             run_id=first["run_id"],
@@ -149,41 +156,30 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     # abbreviates the error fields. Never dump credentials or the full context.
     resume_diagnostic = json.dumps(
         {
-            "second": {
-                key: second.get(key)
-                for key in ("ok", "error", "error_code", "exit_status", "failure_stage")
-            },
+            "second": _diagnostic_fields(
+                second, "ok", "error", "error_code", "exit_status", "failure_stage"
+            ),
             "sql_run": {
                 key: getattr(saved, key, None)
                 for key in ("run_id", "status", "created_at", "updated_at")
             },
-            "runtime": {
-                key: runtime.get(key)
-                for key in (
-                    "generation",
-                    "runtime_status",
-                    "active_seconds",
-                    "active_started_at",
-                    "deadline_at",
-                    "model_reconciliation_required",
-                )
-            },
+            "runtime": _diagnostic_fields(
+                runtime, "generation", "runtime_status", "active_seconds",
+                "active_started_at", "deadline_at", "model_reconciliation_required",
+            ),
             "model_requests": {
                 request_id: {
-                    **{
-                        key: call.get(key)
-                        for key in ("state", "attempt", "started_at", "finished_at", "duration_ms")
-                    },
-                    "diagnostic": {
-                        key: (call.get("diagnostic") or {}).get(key)
-                        for key in ("failure_kind", "stage", "request_phase", "outcome")
-                    },
+                    **_diagnostic_fields(
+                        call, "state", "attempt", "started_at", "finished_at", "duration_ms"
+                    ),
+                    "diagnostic": _diagnostic_fields(
+                        call.get("diagnostic") or {}, "failure_kind", "stage",
+                        "request_phase", "outcome",
+                    ),
                 }
                 for request_id, call in (runtime.get("model_requests") or {}).items()
             },
-            "verification": {
-                key: verification.get(key) for key in ("status", "error_code", "accepted")
-            },
+            "verification": _diagnostic_fields(verification, "status", "error_code", "accepted"),
             "timeline": [[event.event_type, event.created_at] for event in saved.events]
             if saved is not None
             else [],

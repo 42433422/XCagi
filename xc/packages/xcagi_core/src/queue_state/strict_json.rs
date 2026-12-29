@@ -106,9 +106,7 @@ fn strict_receipt_json_safe(payload: &Bound<'_, PyAny>) -> bool {
         .is_some_and(qualifies)
 }
 
-pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(strict_receipt_json_safe, m)?)
-}
+native_functions!(pub(super) register; strict_receipt_json_safe);
 
 #[test]
 fn rejects_ambiguous_and_unsupported_values() {

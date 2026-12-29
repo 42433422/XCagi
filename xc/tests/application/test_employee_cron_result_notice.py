@@ -3,8 +3,8 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 
-import pytest
-from sqlalchemy import event
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -16,51 +16,32 @@ from app.db.models.im import ImMessage
 from app.db.models.mobile_notification import MobileNotificationOutbox
 from app.db.models.user import Session as UserSession
 from app.domain.task_lifecycle.control import SessionBook
-from tests.application.test_employee_cron_failure_notice import check_busy_notice, notice_scenarios
+from tests.application.test_employee_cron_failure_notice import (
+    RECOVERY,
+    check_busy_notice,
+    check_delivery,
+    check_notice_history,
+    check_rollback,
+    notice_scenarios,
+)
 from tests.application.test_employee_cron_failure_notice import trusted_actor as trusted_actor
 from tests.application.test_employee_cron_scoped_admission import enrolled
 from tests.application.test_employee_runtime_scheduler import _reset_scheduler as _reset_scheduler
 from tests.application.test_employee_runtime_scheduler import canonical_cron as canonical_cron
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
 
-
-@notice_scenarios(
-    [
-        "ready",
-        "default_off",
-        "late_opt_in",
-        "withdraw_reopen",
-        "disabled",
-        "expired_session",
-        "unknown_effect",
-        "unverified",
-        "broken_receipts",
-        "active_lease",
-        "busy_enrollment",
-        "busy_owner",
-        "busy_session",
-        "busy_queue",
-        "busy_history",
-        "rollback",
-        "restart",
-        "tenant_changed",
-        "inactive_owner",
-        "tampered_grant",
-        "settlement_later",
-        "large_history",
-        "damaged_neighbors",
-        "history_recovery",
-        "registration_recovery",
-        "snapshot_occurrence",
-        "snapshot_grant",
-        "snapshot_generation",
-        "snapshot_missing",
-        "snapshot_concurrent",
-        "snapshot_withdrawn",
-        "next_slot",
-        "mod_revoked",
-    ],
+RESULT_NOTICES = (
+    "ready", *RECOVERY, "restart", "settlement_later", "large_history", "damaged_neighbors",
+    "registration_recovery", "snapshot_occurrence", "snapshot_grant", "snapshot_generation",
+    "snapshot_missing", "snapshot_concurrent", "next_slot",
 )
+
+
+@notice_scenarios([
+    *RESULT_NOTICES, "default_off", "late_opt_in", "withdraw_reopen", "disabled", "expired_session",
+    "unknown_effect", "unverified", "broken_receipts", "active_lease", "tenant_changed",
+    "inactive_owner", "tampered_grant", "snapshot_withdrawn", "mod_revoked",
+])
 def test_only_new_opted_in_verified_original_result_notifies(
     canonical_cron,
     monkeypatch,
@@ -227,8 +208,9 @@ def test_only_new_opted_in_verified_original_result_notifies(
 
         with actor.factory() as db:
             saved = cron._registration_record(db, job, actor.context).preference_value
-        variants = ["{", "[]", "{}", json.dumps({**json.loads(saved), "enabled": "invalid"})]
-        for invalid in (None, ["invalid"], {}):
+        variants = ["{", "[]", "{}"]
+        variants.extend(json.dumps({**json.loads(saved), "enabled": flag}) for flag in ("invalid", 0, 1))
+        for invalid in (None, ["invalid"], {}, "  ", 1):
             variants.append(json.dumps({**json.loads(saved), "result_notice_grant": invalid}))
             enrollment = json.loads(saved)
             if invalid is None:
@@ -251,8 +233,6 @@ def test_only_new_opted_in_verified_original_result_notifies(
                 assert db.get(AgentTaskExecutionRecord, run_id).result_notice_pending
                 row.preference_value = saved
     if scenario == "history_recovery":
-        from tests.application.test_employee_cron_failure_notice import check_notice_history
-
         check_notice_history(case, run_id, scan, result_ready=True)
     if scenario == "settlement_later":
         assert scan() == 0
@@ -267,22 +247,8 @@ def test_only_new_opted_in_verified_original_result_notifies(
     if scenario.startswith("busy_"):
         check_busy_notice(case, job, run_id, scenario)
     if scenario == "rollback":
-
-        def reject(mapper, connection, target):
-            if target.event_type == "cron.execution.result_notice_queued":
-                raise RuntimeError("original notice transaction interrupted")
-
-        event.listen(NeuroEventLog, "before_insert", reject)
-        try:
-            with pytest.raises(RuntimeError, match="transaction interrupted"):
-                scan()
-        finally:
-            event.remove(NeuroEventLog, "before_insert", reject)
+        check_rollback(actor, scan, "result")
         with actor.factory() as db:
-            assert (
-                db.query(MobileNotificationOutbox).filter_by(title="定时任务结果已就绪").count()
-                == 0
-            )
             assert db.get(AgentTaskExecutionRecord, run_id).result_notice_pending
     restarted = 0
     if scenario == "damaged_neighbors":
@@ -410,27 +376,7 @@ assert count == int(os.environ["EXPECTED_NOTICE_COUNT"]), count
             )
     with ThreadPoolExecutor(max_workers=2) as workers:
         counts = list(workers.map(lambda _: scan(), range(2)))
-    ready = scenario in {
-        "ready",
-        "busy_enrollment",
-        "busy_owner",
-        "busy_session",
-        "busy_queue",
-        "busy_history",
-        "rollback",
-        "restart",
-        "settlement_later",
-        "large_history",
-        "damaged_neighbors",
-        "history_recovery",
-        "registration_recovery",
-        "snapshot_occurrence",
-        "snapshot_grant",
-        "snapshot_generation",
-        "snapshot_missing",
-        "snapshot_concurrent",
-        "next_slot",
-    }
+    ready = scenario in RESULT_NOTICES
     assert sum(counts) + restarted == int(ready)
     assert scan() == 0
     with actor.factory() as db:
@@ -453,47 +399,10 @@ assert count == int(os.environ["EXPECTED_NOTICE_COUNT"]), count
             }
             assert not db.get(AgentTaskExecutionRecord, run_id).result_notice_pending
     if ready:
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from app.fastapi_routes.mobile_extensions.routes_devices import (
-            DeviceRoutes,
-            DeviceRoutesPorts,
-        )
-        from app.infrastructure.auth.dependencies import resolve_session_user
-        from app.utils.time import utc_now_naive
-
-        app = FastAPI()
-        app.include_router(
-            DeviceRoutes(
-                DeviceRoutesPorts(
-                    database=actor.factory.begin,
-                    warning=lambda *_: None,
-                    ensure_outbox_table=lambda: None,
-                    ensure_mobile_device_table=lambda: None,
-                    now=utc_now_naive,
-                ),
-                resolve_session_user,
-            ).router
-        )
-        notice_id = notice.id
-        with TestClient(app) as client:
-            pending = "/notifications/pending/ack-required"
-            ack = f"/notifications/{notice_id}/delivered"
-            for foreign in (
-                case.create_actor(tenant_id=99),
-                case.create_actor(tenant_id=actor.tenant_id),
-            ):
-                rows = client.get(pending, headers=foreign.headers).json()["data"]["notifications"]
-                assert notice_id not in {row["id"] for row in rows}
-                assert client.post(ack, headers=foreign.headers).status_code == 404
-            rows = client.get(pending, headers=actor.headers).json()["data"]["notifications"]
-            assert notice_id in {row["id"] for row in rows}
-            for _ in range(2):
-                assert client.post(ack, headers=actor.headers).json()["data"]["delivered"] is True
+        check_delivery(case, run_id, notice.id)
         assert scan() == 0
         with actor.factory() as db:
-            saved = db.get(MobileNotificationOutbox, notice_id)
+            saved = db.get(MobileNotificationOutbox, notice.id)
             assert saved.delivered and saved.read_at is None
     assert case.repository.get(run_id).to_dict() == original
     assert executions == [run_id]

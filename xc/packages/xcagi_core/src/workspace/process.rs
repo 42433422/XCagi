@@ -372,32 +372,45 @@ fn kill_group(pgid: libc::pid_t) -> bool {
     false
 }
 
-impl Group {
-    fn exited(&mut self) -> io::Result<bool> {
-        // SAFETY: a zeroed siginfo_t detects the no-change case for WNOHANG.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            if libc::waitid(
-                libc::P_PID,
-                self.child.id() as _,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            ) < 0
-            {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ECHILD) {
-                    self.reaped = true;
-                }
-                return if e.kind() == ErrorKind::Interrupted {
-                    Ok(false)
-                } else {
-                    Err(e)
-                };
-            }
-            Ok(info.si_pid() != 0)
+pub(crate) fn exited(child: &Child) -> io::Result<bool> {
+    // SAFETY: a zeroed siginfo_t detects the no-change case for WNOHANG.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            child.id() as _,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) < 0
+        {
+            let e = io::Error::last_os_error();
+            return if e.kind() == ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(e)
+            };
         }
+        Ok(info.si_pid() != 0)
     }
+}
 
+#[cfg(feature = "python")]
+pub(crate) fn stop_session(child: &Child) -> bool {
+    let pid = child.id() as libc::pid_t;
+    // macOS hides a zombie's session. WNOWAIT proves the setsid leader
+    // is still our child and reserves its pid until we reap it.
+    pid > 1
+        && match exited(child) {
+            Ok(true) => kill_group(pid),
+            Ok(false) => {
+                (unsafe { libc::getsid(pid) == pid && libc::getpgid(pid) == pid })
+                    && kill_group(pid)
+            }
+            Err(_) => false,
+        }
+}
+
+impl Group {
     fn finish(&mut self) -> io::Result<ExitStatus> {
         let pid = self.child.id() as libc::pid_t;
         // SAFETY: the leader is still owned and unreaped. A terminal may put
@@ -448,7 +461,9 @@ impl Group {
     fn monitor(&mut self, shared: &Shared, deadline: Instant) -> io::Result<(ExitStatus, bool)> {
         loop {
             let more = self.drain(shared)?;
-            let exited = self.exited()?;
+            let exited = exited(&self.child).inspect_err(|e| {
+                self.reaped = e.raw_os_error() == Some(libc::ECHILD);
+            })?;
             let mut state = shared.state.lock().unwrap();
             let now = Instant::now();
             if exited || state.stop || now >= deadline {

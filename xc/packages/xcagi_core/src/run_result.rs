@@ -5,11 +5,13 @@ use crate::{
     outcomes::Receipt,
 };
 #[cfg(feature = "python")]
+mod imports;
+#[cfg(feature = "python")]
 mod publication;
 #[cfg(feature = "python")]
 use crate::verification::Row;
 #[cfg(feature = "python")]
-pub(crate) use publication::runtime_budget_stop_reason;
+pub(crate) use publication::{budget_message, runtime_budget_stop_reason};
 #[cfg(feature = "python")]
 use pyo3::{
     prelude::*,
@@ -277,12 +279,12 @@ fn runtime_goal_status(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    imports::register(m)?;
     publication::register(m)?;
-    m.add_function(wrap_pyfunction!(business_result_receipts, m)?)?;
+    native_functions!(m; business_result_receipts)?;
     m.add("WAITING_STATES", PyFrozenSet::new(m.py(), WAITING)?)?;
     m.add("ACTIVE_STATES", PyFrozenSet::new(m.py(), ACTIVE)?)?;
-    m.add_function(wrap_pyfunction!(runtime_receipt_status, m)?)?;
-    m.add_function(wrap_pyfunction!(runtime_goal_status, m)?)
+    native_functions!(m; runtime_receipt_status, runtime_goal_status)
 }
 
 #[test]

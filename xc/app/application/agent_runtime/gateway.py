@@ -14,8 +14,8 @@ import sys
 from collections.abc import Callable
 from typing import Any, Literal
 
+import xcagi_core
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import runtime_request_key, thread_identity, thread_owner_patch, wire_workspace
 
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -94,7 +94,7 @@ def _workspace_authorized(context: dict, *, eligible: bool = True, previous: boo
     """Use the revalidated host session, never a client-supplied workspace flag."""
     from app.application.agent_runtime.chat import xiaox_admin
 
-    grant = wire_workspace(context, sys.platform, eligible, xiaox_admin, previous)
+    grant = xcagi_core.wire_workspace(context, sys.platform, eligible, xiaox_admin, previous)
     if grant is None:
         raise XiaoxBindingError("owner_changed", "原任务的本地执行权限已变化")
     return bool(grant)
@@ -121,7 +121,7 @@ def _same_owner(
     original = run.metadata.get("runtime_context") or {}
     if run.user_id != owner:
         raise XiaoxBindingError("owner_changed", "原任务不属于当前登录账号")
-    patch = thread_owner_patch(original, incoming, ancestor)
+    patch = xcagi_core.thread_owner_patch(original, incoming, ancestor)
     if patch is None:
         raise XiaoxBindingError("owner_changed", "原任务的身份、会话或员工范围已变化")
     merge_runtime_context(run, patch)
@@ -174,7 +174,7 @@ def _duplicate_result(
 ) -> dict[str, Any]:
     publish_admitted_chat_run(run.run_id, str(request.get("turn_id") or ""))
     if request.get("state") == "queued":
-        key = runtime_request_key(request.get("turn_id"), run.user_id)
+        key = xcagi_core.runtime_request_key(request.get("turn_id"), run.user_id)
         if result := queued_runtime.recover_interrupted_queue_request(repository, run, key):
             return {**public_runtime_result(result), "deduplicated": True}
     if isinstance(request.get("result"), dict):
@@ -285,11 +285,11 @@ async def run_runtime_task_async(
             scoped_hierarchy_data,
         )
 
-        authority_context = (
-            (parent.metadata.get("runtime_context") or {}) if run_id and parent else context
-        )
-        if run_id and parent is not None and actions is None:
-            actions = copy.deepcopy(parent.metadata.get("runtime_allowed_actions"))
+        authority_context = context
+        if parent is not None:
+            authority_context = parent.metadata.get("runtime_context") or {}
+            if actions is None:
+                actions = copy.deepcopy(parent.metadata.get("runtime_allowed_actions"))
         actions, gate, context_keys = narrow_hierarchy_actions(
             authority_context, actions, gate, repository=repository
         )
@@ -303,50 +303,21 @@ async def run_runtime_task_async(
             "history": history,
             "answer_to_waiting_input": answer_to_waiting_input,
         }
-        request_key = runtime_request_key(context["turn_id"], owner)
+        request_key = xcagi_core.runtime_request_key(context["turn_id"], owner)
         instruction_digest = canonical_digest(system_prompt)
-        requested = {
-            "task": task,
-            "input": input_data,
-            "completion_mode": completion_mode,
-            "instructions": instruction_digest,
-            "allowed_actions": actions,
-            "start_paused": start_paused,
-            "start_queued": start_queued,
-            "answer_to_waiting_input": answer_to_waiting_input,
-            "history": canonical_digest(history),
-            "task_id": _task_id,
-        }
-        if _management_dispatch or (
-            parent is not None and parent.metadata.get("management_dispatch_sha256")
-        ):
-            requested["management_dispatch"] = True
-        is_resume = bool(run_id)
-        if is_resume:
-            assert parent is not None  # Resolved and owner-checked before loading credentials.
-            stored_task_id = parent.metadata.get("runtime_task_id")
-            if _task_id is not None and _task_id != stored_task_id:
-                raise XiaoxBindingError("request_conflict", "原运行任务的宿主任务标识不能改变")
-            if stored_task_id is not None and (
-                (parent.metadata.get("task_context") or {}).get("task_id") != stored_task_id
-            ):
-                raise XiaoxBindingError("request_conflict", "原运行任务的任务绑定已改变")
-            requested["task_id"] = stored_task_id
-            if parent.metadata.get("runtime_gate_required") and gate is None:
-                raise XiaoxBindingError("gate_required", "原任务的员工工具检查不可省略")
-            if parent.metadata.get("runtime_instruction_digest") != instruction_digest:
-                raise XiaoxBindingError("runtime_changed", "原任务的运行指令不能改变")
-            if parent.metadata.get("runtime_completion_mode") != completion_mode:
-                raise XiaoxBindingError("runtime_changed", "原任务的完成判定不能改变")
-            if parent.metadata.get(execution_mode.METADATA_KEY, "execute") != mode:
-                raise XiaoxBindingError("runtime_changed", "原任务的执行模式不能改变")
-            if actions != parent.metadata.get("runtime_allowed_actions"):
-                raise XiaoxBindingError("owner_changed", "原任务的工具授权范围不能改变")
+        requested = xcagi_core.runtime_request_contract(
+            task_payload, parent.metadata if parent is not None else None, _task_id,
+            instruction_digest, completion_mode, mode, actions,
+            (start_paused, start_queued, bool(_management_dispatch), gate is not None),
+            canonical_digest, XiaoxBindingError,
+        )
+        is_resume = parent is not None
+        if parent is not None:
             store._validate_goal(parent, parent.metadata.get("xiaox_runtime") or {})
         else:
             # Authorization revisions and mutable tool configuration must not
             # turn a repeated client request into a new executable task.
-            seed = thread_identity(context, owner, request=True)
+            seed = xcagi_core.thread_identity(context, owner, request=True)
             if _task_id is not None:
                 seed["task_id"] = _task_id
             resolved_id = _request_run_id(repository, canonical_digest(seed)[:48])
@@ -422,11 +393,15 @@ async def run_runtime_task_async(
                 ),
                 **options,
             )
+        previous_workspace = None
+        if is_resume:
+            assert parent is not None
+            previous_workspace = parent.metadata.get("runtime_native_workspace") is True
         native_workspace = _workspace_authorized(
             context,
             eligible=completion_mode == "auto" and mode == "execute" and gate is None
             and actions is None and (_interactive_chat or is_resume),
-            previous=parent.metadata.get("runtime_native_workspace") is True if is_resume else None,
+            previous=previous_workspace,
         )
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
@@ -490,7 +465,7 @@ async def run_runtime_task_async(
             if _management_dispatch:
                 # This is issued only by host admission. The tool bridge checks the
                 # original operation again after a queue handoff or an explicit resume.
-                if not isinstance((input_data or {}).get("employee_call"), dict) or actions != [
+                if input_data is None or not isinstance(input_data.get("employee_call"), dict) or actions != [
                     "employee.execute"
                 ]:
                     raise XiaoxBindingError("invalid_request", "缺少管理端原始派工参数")

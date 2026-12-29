@@ -122,7 +122,7 @@ fn elt_footer_note(cells: Vec<String>) -> (bool, String) {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EltRowRoles>()?;
-    m.add_function(wrap_pyfunction!(elt_footer_note, m)?)
+    native_functions!(m; elt_footer_note)
 }
 
 #[cfg(test)]

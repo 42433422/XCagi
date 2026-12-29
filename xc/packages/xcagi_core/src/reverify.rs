@@ -449,12 +449,10 @@ mod python {
             "REVERIFICATION_STATES",
             pyo3::types::PyTuple::new(m.py(), super::OBSERVABLE)?,
         )?;
-        m.add_function(wrap_pyfunction!(reverification_eligible, m)?)?;
-        m.add_function(wrap_pyfunction!(enterprise_outcome_due, m)?)?;
-        m.add_function(wrap_pyfunction!(receipts_observed, m)?)?;
-        m.add_function(wrap_pyfunction!(super::verification_delay, m)?)?;
-        m.add_function(wrap_pyfunction!(reverification_targets, m)?)?;
-        m.add_function(wrap_pyfunction!(stopped_queue_matches, m)?)?;
-        m.add_function(wrap_pyfunction!(original_receipts_match, m)?)
+        native_functions!(m;
+            reverification_eligible, enterprise_outcome_due, receipts_observed,
+            super::verification_delay, reverification_targets, stopped_queue_matches,
+            original_receipts_match,
+        )
     }
 }

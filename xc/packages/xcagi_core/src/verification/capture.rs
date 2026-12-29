@@ -138,10 +138,7 @@ mod host {
         };
         Ok((baseline(raw), semantics))
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(verification_contract_scope, m)?)?;
-        m.add_function(wrap_pyfunction!(verification_capture, m)?)
-    }
+    native_functions!(pub(crate) register; verification_contract_scope, verification_capture);
 }
 #[test]
 fn declaration_and_effective_target_are_distinct() {

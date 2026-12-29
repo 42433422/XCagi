@@ -179,8 +179,5 @@ mod python {
         Ok(rank.ranked())
     }
 
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(persy_projection, m)?)?;
-        m.add_function(wrap_pyfunction!(rank_knowledge, m)?)
-    }
+    native_functions!(pub(crate) register; persy_projection, rank_knowledge);
 }

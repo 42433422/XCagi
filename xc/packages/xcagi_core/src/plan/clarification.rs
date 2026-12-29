@@ -86,10 +86,189 @@ pub fn event<V: RunData>(
     Ok(None)
 }
 
+// Codex TurnState keys pending input by request. Here a question can only
+// defer fields on the original node via an explicit confirmation edge.
+pub fn confirmed<V: RunData>(question: &V, target: &str) -> Result<bool, V::Error> {
+    let edges = question.attr("branches")?;
+    if edges.truthy()? {
+        for edge in edges.entries()? {
+            let edge = edge?;
+            if edge.attr("target")?.string() == Some(target) {
+                let rule = edge.attr("condition")?;
+                if rule.field("key")?.equals("answer_confirmed")? && rule.field("equals")?.is_true()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+#[test]
+fn field_deferral_requires_the_original_positive_edge() {
+    for value in [
+        serde_json::json!(true),
+        serde_json::json!(1),
+        serde_json::json!(false),
+    ] {
+        let node = serde_json::json!({"branches":[{"target":"a","condition":{"key":"answer_confirmed","equals":value}}]});
+        assert_eq!(confirmed(&&node, "a").unwrap(), value == true);
+        assert!(!confirmed(&&node, "b").unwrap());
+    }
+}
+
 #[cfg(feature = "python")]
 pub(super) mod python {
     use pyo3::prelude::*;
     type Obj<'a> = Bound<'a, PyAny>;
+    use crate::context::View;
+    use crate::dimensions::RunData;
+    use pyo3::intern;
+    use pyo3::types::{PyDict, PyInt, PyList, PySet, PyString};
+
+    type Row<'a> = Bound<'a, PyDict>;
+    fn append<'a>(index: &Row<'a>, key: &Obj<'a>, item: &Obj<'a>) -> PyResult<()> {
+        match index.get_item(key)? {
+            Some(group) => group.cast::<PyList>()?.append(item),
+            None => index.set_item(key, PyList::new(index.py(), [item])?),
+        }
+    }
+
+    // Keep native strings in their original representation across both passes.
+    fn target_key<'a>(node: &Obj<'a>) -> PyResult<Option<Bound<'a, PyString>>> {
+        if node.attr("tool_id")?.equals("clarify")? && node.attr("action")?.equals("ask")? {
+            let value = node.attr("params")?.field("target_node_id")?;
+            if value.is_truthy()? {
+                return Ok(Some(value.str()?));
+            }
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
+    fn plan_question_index<'a>(nodes: &Obj<'a>) -> PyResult<(Option<String>, Row<'a>)> {
+        let py = nodes.py();
+        let index = PyDict::new(py);
+        let mut ids = None;
+        for entry in nodes.try_iter()? {
+            let node = entry?;
+            let Some(target) = target_key(&node)? else {
+                continue;
+            };
+            let known = match &ids {
+                Some(v) => v,
+                None => {
+                    let keys = PySet::empty(py)?;
+                    for candidate in nodes.try_iter()? {
+                        keys.add(candidate?.attr("node_id")?)?;
+                    }
+                    ids.insert(keys)
+                }
+            };
+            if !known.contains(&target)? || !super::confirmed(&node, &target.to_cow()?)? {
+                let id = node.attr("node_id")?.str()?;
+                return Ok((
+                    Some(format!("澄清节点 {id} 未安全绑定到目标节点 {target}")),
+                    PyDict::new(py),
+                ));
+            }
+            let detail = node.attr("params")?.field("clarification")?;
+            if detail.is_object() {
+                append(&index, target.as_any(), &detail)?;
+            }
+        }
+        Ok((None, index))
+    }
+
+    // Materialize exceptions only for an admitted action. Later nodes may
+    // never reach that point, and two nodes must never share a mutable set.
+    #[pyfunction]
+    fn deferred_plan_fields<'a>(details: &Bound<'a, PyList>) -> PyResult<Bound<'a, PySet>> {
+        let py = details.py();
+        let fields = PySet::empty(py)?;
+        let add = |item: Obj<'a>| -> PyResult<()> {
+            if item.is_string() || item.is_instance_of::<PyInt>() {
+                let key = item.str()?;
+                if key.call_method0(intern!(py, "strip"))?.is_truthy()? {
+                    fields.add(key)?;
+                }
+            }
+            Ok(())
+        };
+        for detail in details.iter() {
+            match detail.field("reason")?.string() {
+                Some("ambiguous_target") => add(detail.field("field")?)?,
+                Some("missing_required") => {
+                    if let Some(keys) = detail.field("missing_fields")?.list() {
+                        for key in keys {
+                            add(key)?;
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(fields)
+    }
+
+    #[pyfunction]
+    fn bind_plan_questions<'a>(nodes: &Obj<'a>, requests: &Obj<'a>) -> PyResult<Vec<Obj<'a>>> {
+        let py = nodes.py();
+        let pending = PyDict::new(py);
+        for entry in nodes.try_iter()? {
+            let node = entry?;
+            if let Some(key) = target_key(&node)? {
+                append(&pending, key.as_any(), &node)?;
+            }
+        }
+        let used = PySet::empty(py)?;
+        let mut remaining = Vec::new();
+        'request: for entry in requests.try_iter()? {
+            let item = entry?;
+            let key = item.field("node_id")?;
+            if !key.is_truthy()? {
+                remaining.push(item);
+                continue;
+            }
+            if let Some(group) = pending.get_item(key.str()?)? {
+                for node in group.cast::<PyList>()?.iter() {
+                    let id = node.attr("node_id")?;
+                    if used.contains(&id)? {
+                        continue;
+                    }
+                    let params = node.attr("params")?.cast_into::<PyDict>()?;
+                    let reason = params.as_any().field("clarification")?.field("reason")?;
+                    if !reason.is_none()
+                        && !reason.eq(intern!(py, ""))?
+                        && !reason.eq(item.field("reason")?)?
+                    {
+                        continue;
+                    }
+                    used.add(id)?;
+                    let params = params.copy()?;
+                    let detail = item.cast::<PyDict>()?.copy()?;
+                    let mut q = item.field("question")?;
+                    if !q.is_truthy()? {
+                        q = params.as_any().field("question")?;
+                    }
+                    let text = if q.is_truthy()? {
+                        q.str()?
+                    } else {
+                        intern!(py, "").clone()
+                    };
+                    detail.set_item(intern!(py, "question"), &text)?;
+                    params.set_item(intern!(py, "question"), text)?;
+                    params.set_item(intern!(py, "clarification"), detail)?;
+                    node.setattr(intern!(py, "params"), params)?;
+                    continue 'request;
+                }
+            }
+            remaining.push(item);
+        }
+        Ok(remaining)
+    }
     #[pyfunction]
     fn clarification_event_step_id<'a>(event: &Obj<'a>) -> PyResult<Obj<'a>> {
         super::event_step(event)
@@ -121,11 +300,8 @@ pub(super) mod python {
     ) -> PyResult<Option<Obj<'a>>> {
         super::event(events, id, run, receipt)
     }
-    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        m.add_function(wrap_pyfunction!(clarification_event_step_id, m)?)?;
-        m.add_function(wrap_pyfunction!(question_target, m)?)?;
-        m.add_function(wrap_pyfunction!(waiting_question, m)?)?;
-        m.add_function(wrap_pyfunction!(unexecuted_target, m)?)?;
-        m.add_function(wrap_pyfunction!(clarification_event, m)?)
-    }
+    native_functions!(pub(crate) register;
+        clarification_event_step_id, question_target, waiting_question, unexecuted_target,
+        clarification_event, plan_question_index, deferred_plan_fields, bind_plan_questions,
+    );
 }

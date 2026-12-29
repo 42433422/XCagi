@@ -619,3 +619,17 @@ def test_contract_clone_preserves_only_internal_aliases_and_mod_copy_hooks():
             return {"copied": True}
 
     assert clone_contract({"mod": [Custom()]}) == {"mod": [{"copied": True}]}
+
+
+def test_nested_contract_resumes_each_array_and_branch_after_deep_validation():
+    from app.application.agent_orchestrator.tool_schema import _validate_schema_payload
+
+    schema = {"type": "object", "oneOf": [{"required": ["id"]}, {"required": ["sku"]}]}
+    leaf = data = {"sku": "a"}
+    for _ in range(128):
+        schema = {"type": "object", "properties": {"rows": {"type": "array", "items": schema}}}
+        data = {"rows": [data]}
+    assert _validate_schema_payload(schema, data, subject="参数") == (True, "")
+    leaf["id"] = 7
+    ok, error = _validate_schema_payload(schema, data, subject="参数")
+    assert not ok and error == "参数" + ".rows[0]" * 128 + " 必须且只能满足一个字段组合"

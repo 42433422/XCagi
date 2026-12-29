@@ -146,7 +146,7 @@ impl View for Obj<'_> {
             document_id doc_name created updated deleted deleted_documents deleted_chunks
             deleted_templates deleted_memories skipped_templates total row_count numeric_summary total_amount
             sum
-            key previous enterprise_outcome_recovery enterprise_cognition
+            target_node_id clarification question equals missing_fields field key previous enterprise_outcome_recovery enterprise_cognition
             fingerprint hierarchy_parent_node_id narrowed_allowed_actions draft_scope context_keys committed
             compensation_pending_node_ids plan plan_revision history base_version version
             attempts attempt_id progress_digest proposal_digest limits max_attempts max_without_progress base_fingerprint
@@ -240,7 +240,7 @@ impl View for Obj<'_> {
             return self.eq(intern!(self.py(), crate::lifecycle::PROTOCOL));
         }
         cached!(self, eq, text;
-            specialized reserved
+            clarify ask answer_confirmed specialized reserved
             errors description goal_coverage
             waiting_user rejected expired unknown pending running
             cancelled failed needs_work not_required verified delivered
@@ -667,6 +667,73 @@ mod python {
         ))
     }
     #[pyfunction]
+    fn valid_model_usage(row: &Obj<'_>) -> PyResult<bool> {
+        Ok(super::usage(row, false)?.is_some())
+    }
+
+    // Codex ResponseEvent::Completed binds usage to one response. Our market
+    // also attests the route and original request before recording a charge.
+    #[pyfunction]
+    fn platform_receipt_error(
+        proof: &Obj<'_>,
+        expected: &Bound<'_, PyDict>,
+        usage: &Obj<'_>,
+        probe: bool,
+    ) -> PyResult<Option<&'static str>> {
+        use crate::verification::{child, flag, nonempty, text};
+        use pyo3::types::PyInt;
+        const MISMATCH: &str = "Platform settlement does not match the authorized request";
+        const COUNT: &str = "Platform settlement usage does not match the response";
+        let Ok(row) = proof.cast::<PyDict>() else {
+            return Ok(Some(MISMATCH));
+        };
+        for (key, value) in expected.iter() {
+            if row.get_item(key)?.map_or(Ok(true), |v| v.ne(value))? {
+                return Ok(Some(MISMATCH));
+            }
+        }
+        if probe {
+            if dict_field!(row, "usage").ne(usage)? {
+                return Ok(Some(COUNT));
+            }
+        } else {
+            let Some(raw) = child(row, "usage")? else {
+                return Ok(Some(COUNT));
+            };
+            for (name, field) in [
+                ("input_tokens", "prompt_tokens"),
+                ("output_tokens", "completion_tokens"),
+                ("total_tokens", "total_tokens"),
+            ] {
+                let Some(n) = raw.get_item(name)? else {
+                    return Ok(Some(COUNT));
+                };
+                if !n.is_exact_instance_of::<PyInt>() || n.ne(usage.get_item(field)?)? {
+                    return Ok(Some(COUNT));
+                }
+            }
+        }
+        let byok = matches!(
+            dict_field!(row, "key_source").extract::<&str>(),
+            Ok("byok" | "user" | "user_override")
+        );
+        let billed = flag(row, "billed", true)?;
+        let complete = text(row, "billing_status", if byok { "byok" } else { "settled" })?
+            && (if billed {
+                !byok
+            } else {
+                flag(row, "billed", false)?
+            })
+            && nonempty(row, &["request_id"])?
+            && if probe {
+                byok || nonempty(row, &["hold_no"])?
+            } else {
+                !billed || dict_field!(row, "hold_no").is_truthy()?
+            };
+        Ok((!complete).then_some("Platform billing has not completed"))
+    }
+
+    #[pyfunction]
     fn response_usage<'py>(response: Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let py = response.py();
         let Some(result) = super::response_usage(response)? else {
@@ -746,12 +813,11 @@ mod python {
         m.add("SPECIAL_INTENTS", PyFrozenSet::new(m.py(), SPECIAL)?)?;
         m.add("LOW_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), LOW)?)?;
         m.add("HIGH_PRIORITY_INTENTS", PyFrozenSet::new(m.py(), HIGH)?)?;
-        m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
-        m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
-        m.add_function(wrap_pyfunction!(intent_question, m)?)?;
-        m.add_function(wrap_pyfunction!(response_usage, m)?)?;
-        m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
-        m.add_function(wrap_pyfunction!(request_context_capacity, m)?)
+        native_functions!(m;
+            pending_adoption, intent_slots, intent_question, valid_model_usage,
+            platform_receipt_error, response_usage, frozen_context_fields,
+            request_context_capacity,
+        )
     }
 }
 #[cfg(test)]

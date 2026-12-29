@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, bindparam, or_, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
-from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval, queue_release
+from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
@@ -47,22 +48,19 @@ from app.application.agent_orchestrator.task_execution_models import (
     remember_approval_timeout,
     require_execution_identity,
     same_execution_run,
+    stage_enqueue,
     valid_claim,
 )
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
     WAITING_STATES,
-    execution_requeue_allowed,
-    execution_transition_allowed,
 )
 from app.domain.task_lifecycle.control import (
     SessionBook,
     TaskLifecycleError,
     approval_actor_allowed,
-    claim_target,
     record_queue_event,
-    remember,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -165,19 +163,35 @@ def _begin_queue_write(db: Session) -> None:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
 
 
-def _begin_poll_write(db: Session) -> None:
-    """Keep a polling writer from spending other workers' leases in SQLite."""
+@contextmanager
+def poll_write_budget(db: Session, *, sqlite_only: bool = False) -> Iterator[Connection]:
+    """Limit observer lock waits without relaxing a shorter caller timeout."""
     connection = db.connection()
+    sql = connection.exec_driver_sql
+    if connection.dialect.name == "postgresql" and not sqlite_only:
+        # PostgreSQL zero is unlimited. SET LOCAL ends at commit or rollback.
+        timeout = int(sql("SELECT setting FROM pg_settings WHERE name = 'lock_timeout'").scalar_one())
+        if timeout == 0 or timeout > 50:
+            sql("SET LOCAL lock_timeout = '50ms'")
     if connection.dialect.name != "sqlite":
+        yield connection
         return
-    budget = int(connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+    budget = int(sql("PRAGMA busy_timeout").scalar_one())
     try:
         if budget > 50:
-            connection.exec_driver_sql("PRAGMA busy_timeout=50")
-        _begin_queue_write(db)
+            sql("PRAGMA busy_timeout=50")
+        yield connection
     finally:
+        # SQLite stores the timeout on the pooled connection. Restore it
+        # as soon as the writer is acquired, including a failed attempt.
         if budget > 50:
-            connection.exec_driver_sql(f"PRAGMA busy_timeout={budget}")
+            sql(f"PRAGMA busy_timeout={budget}")
+
+
+def _begin_poll_write(db: Session) -> None:
+    with poll_write_budget(db, sqlite_only=True) as connection:
+        if connection.dialect.name == "sqlite":
+            _begin_queue_write(db)
 
 
 def _queue_history(db: Session, *columns: Any) -> Any:
@@ -422,6 +436,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         priority: int = 100,
         retryable: bool = False,
         require_new: bool = False,
+        _approver: str | None = None,
     ) -> None:
         """Stage queue state in the caller's transaction; never publish it early."""
         now = utc_now_iso()
@@ -435,47 +450,30 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
             raise TaskLifecycleError("原任务已存在执行队列，不能作为首次入队")
         require_execution_identity(run, record)
         previous = str(record.state) if record is not None else "created"
+        if record is not None and record.last_error_code == "input_expired":
+            raise TaskLifecycleError("原补答已到期，请重新发起或核对原任务")
+        values = enqueue_fields(now, priority, requested_by, previous, retryable, _approver is not None)
+        if values is None:
+            return
         if record is None:
-            record = AgentTaskExecutionRecord(
-                **execution_identity(run),
-                created_at=now,
-                **enqueue_fields(now, priority, requested_by),
-            )
+            record = AgentTaskExecutionRecord(**execution_identity(run), created_at=now, **values)
             db.add(record)
         else:
-            if record.last_error_code == "input_expired":
-                raise TaskLifecycleError("原补答已到期，请重新发起或核对原任务")
-            if record.state in LEASED_STATES or not execution_requeue_allowed(
-                str(record.state), retryable=retryable
-            ):
-                return
             # The caller may already have staged an authorized restart. Flush it
             # before fencing the enqueue against a concurrent worker claim.
             db.flush()
-            changed = (
-                queue_snapshot(db, record)
-                .update(enqueue_fields(now, priority, requested_by), synchronize_session=False)
-            )
+            changed = queue_snapshot(db, record).update(values, synchronize_session=False)
             if changed != 1:
                 raise TaskLifecycleError("执行队列已变化，不能覆盖当前认领")
             db.refresh(record)
         if (run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256")
                 and not (run.metadata.get("runtime_context") or {}).get("parent_run_id")):
             record.result_notice_pending = True
-        if previous != record.state:
-            record_queue_event(
-                SessionBook(db),
-                record,
-                now,
-                previous,
-                str(record.state),
-                "task_enqueued",
-                str(requested_by or ""),
-            )
-        if require_new:
-            # Arbitrate the absent row before the caller locks the parent run.
-            # A concurrent insert must fail this transaction, never become a requeue.
+        if require_new or _approver is not None:
+            # Arbitrate the absent row before publishing approval or locking the parent.
             db.flush()
+        for field, value in stage_enqueue(SessionBook(db), record, previous, now, _approver).items():
+            setattr(record, field, value)
 
     def get(self, run_id: str) -> AgentTaskExecution | None:
         with self.transaction(read_only=True) as db:
@@ -551,33 +549,10 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         require_new: bool = False,
     ) -> None:
         """Park the original run in the caller's admission transaction."""
-        now = utc_now_iso()
         self.enqueue_in_session(
-            db, run, requested_by=requested_by, priority=priority, require_new=require_new
+            db, run, requested_by=requested_by, priority=priority,
+            require_new=require_new, _approver=str(approver or ""),
         )
-        db.flush()
-        from app.db.models.agent import AgentTaskExecutionRecord
-
-        record = db.get(AgentTaskExecutionRecord, run.run_id)
-        if record is not None and str(record.state) == "queued":
-            if not execution_transition_allowed("queued", "waiting_approval"):
-                raise RuntimeError("队列不能从 queued 进入 waiting_approval")
-            book = SessionBook(db)
-            tenant = str(record.tenant_id or "")
-            body = book.get("agent", tenant, run.run_id)
-            body["approver"] = str(approver or record.user_id or "")
-            body["approval_requested_at"] = now
-            remember(
-                body,
-                at=now,
-                source="queued",
-                target="waiting_approval",
-                code="approval_required",
-                actor=str(approver or ""),
-            )
-            book.put("agent", tenant, run.run_id, body)
-            for field, value in queue_release("waiting_approval", "", now).items():
-                setattr(record, field, value)
 
     def claim(
         self,
@@ -727,33 +702,26 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
                                 # Let only the exact native router reconcile. The
                                 # stored effect remains open until a final receipt.
                                 effects = []
-                target, code = claim_target(
-                    recovered, bool(effects) or ownership_mismatch, candidate.execution_count
+                values, code = claim_fields(
+                    AgentTaskExecutionRecord, candidate.execution_count, recovered,
+                    bool(effects) or ownership_mismatch, current, owner_id, lease_seconds,
+                    lambda: str(now or utc_now_iso()),
                 )
-                if target != "running":
-                    if claim.update(queue_release(target, code, current), synchronize_session=False) != 1:
+                if claim.update(values, synchronize_session=False) != 1:
+                    continue
+                target = values["state"]
+                record = candidate
+                if target == "running":
+                    db.flush()
+                    claimed = db.get(AgentTaskExecutionRecord, candidate.run_id)
+                    if claimed is None:
                         continue
-                    record_queue_event(
-                        book, candidate, current, previous, target, code, str(owner_id or "")
-                    )
-                    continue
-                # Eligibility and takeover stay fenced by the original scan
-                # time. A slow preflight, approval sweep or receipt read must
-                # not spend the new worker's lease before it has been claimed.
-                claimed_at = str(now or utc_now_iso())
-                updated = claim.update(
-                    claim_fields(AgentTaskExecutionRecord, owner_id, claimed_at, lease_seconds, recovered),
-                    synchronize_session=False,
+                    db.refresh(claimed)
+                    record = claimed
+                record_queue_event(
+                    book, record, values["updated_at"], previous, target, code, str(owner_id or "")
                 )
-                if updated != 1:
-                    continue
-                db.flush()
-                record = db.get(AgentTaskExecutionRecord, candidate.run_id)
-                if record is not None:
-                    db.refresh(record)
-                    record_queue_event(
-                        book, record, claimed_at, previous, target, code, str(owner_id or "")
-                    )
+                if target == "running":
                     return self._to_model(record)
         return None
 
@@ -790,7 +758,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
                 lease_fields(current, lease_seconds),
                 synchronize_session=False,
             )
-            return updated == 1
+            return bool(updated == 1)
 
     def finish(
         self,

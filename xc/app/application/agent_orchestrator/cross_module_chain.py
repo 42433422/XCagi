@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any
 from openpyxl import Workbook, load_workbook
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from xcagi_core import execution_scope_matches, product_import_verdict, product_preview_error
+from xcagi_core import (
+    approved_products,
+    execution_scope_matches,
+    product_import_verdict,
+    product_preview_error,
+)
 
 from app.application.agent_orchestrator import task_execution_repository
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -339,40 +344,11 @@ def _approved_products(
     workflow: dict[str, Any], run: AgentRun, checkpoint: dict[str, Any], request_id: str
 ) -> list[dict[str, Any]]:
     """Bind the write to the persisted approval, authenticated task and exact input."""
-    context = workflow.get("runtime_context") or {}
-    stored_context = run.metadata.get("runtime_context") or {}
-    plan = workflow.get("plan")
-    products = checkpoint.get("qualifying")
-    if (
-        not isinstance(plan, PlanGraph)
-        or len(plan.nodes) != 1
-        or not isinstance(products, list)
-        or not products
-        or any(not isinstance(item, dict) for item in products)
-        or checkpoint != stored_context.get("cross_module_checkpoint")
-        or str(run.user_id) != str(checkpoint.get("user_id"))
-        or run.run_id != checkpoint.get("run_id")
-        or run.metadata.get("approval_request_id") != request_id
-        or str(current_tenant_id()) != checkpoint.get("tenant_id")
-        or any(
-            not checkpoint.get(key)
-            or str(context.get(key)) != str(checkpoint[key])
-            or str(stored_context.get(key)) != str(checkpoint[key])
-            for key in ("tenant_id", "user_id", "task_id")
-        )
-    ):
+    if not isinstance(workflow.get("plan"), PlanGraph):
         raise ValueError("审批与任务身份不一致，已阻止写入")
-    node = plan.nodes[0]
-    params = checkpoint.get("elt_params")
-    if (
-        node.tool_id != "elt_import"
-        or node.action != "execute"
-        or not isinstance(params, dict)
-        or node.params != params
-        or checkpoint.get("approval_fingerprint") != _approval_fingerprint(checkpoint, params)
-    ):
-        raise ValueError("审批参数与上传快照不一致，已阻止写入")
-    return products
+    return approved_products(
+        workflow, run, checkpoint, request_id, str(current_tenant_id()), _approval_fingerprint
+    )
 
 
 if TYPE_CHECKING:

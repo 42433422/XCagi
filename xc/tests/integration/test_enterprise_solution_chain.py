@@ -518,7 +518,18 @@ def test_one_original_order_from_contact_to_desktop(
             fixture_goal_review(prompt, kind="read"), prompt["source_batch"]
         )
         state.reply = "已核对当前企业的样品 LEAD-X17，数量为 17。"
-        with TestClient(desktop_app, headers={"X-Session-ID": session_id}) as desktop:
+        # The desktop chat classifier uses a separate model adapter before XiaoX.
+        # Supply only its model response, leaving routing and the real queue intact.
+        from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
+
+        def classify(_client, messages):
+            assert messages[-1]["role"] == "user" and order in messages[-1]["content"]
+            return {"choices": [{"message": {"content": '{"action":"enterprise"}'}}]}
+
+        with monkeypatch.context() as models_patch, TestClient(
+            desktop_app, headers={"X-Session-ID": session_id}
+        ) as desktop:
+            models_patch.setattr(PersonaLlmClient, "_call_sync", classify)
             queued = _ok(desktop.post("/api/ai/chat", json={
                 "message": message,
                 "context": {"session_id": uuid4().hex, "turn_id": uuid4().hex},

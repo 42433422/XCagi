@@ -156,21 +156,6 @@ _DIAGNOSTIC_SCAN_TIME = Gauge(
     "最近一次完整扫描完成的Unix时间；未完成扫描不更新",
     registry=_REGISTRY,
 )
-_RECOVERY_KINDS = frozenset(
-    {
-        "cancel_propagation",
-        "goal_verification",
-        "owner_reply",
-        "handoff",
-        "verification",
-        "outcome",
-        "continuation",
-        "delivery",
-        "feedback",
-        "terminal_memory",
-        "telemetry",
-    }
-)
 _RECOVERY_SCANS = Counter(
     "xcagi_agent_recovery_scans_total",
     "原回执恢复扫描结果，不代表业务恢复成功",
@@ -296,11 +281,18 @@ def observe_diagnostic_scan(*, outcome: str) -> None:
         _DIAGNOSTIC_SCANS.labels(outcome="ok" if outcome == "ok" else "error").inc()
 
 
+@lru_cache(maxsize=1)
+def _recovery_kinds() -> frozenset[str]:
+    from xcagi_core import recovery_plan
+
+    return frozenset(kind for kind, *_ in recovery_plan(True, True)[0])
+
+
 def observe_recovery_scan(*, kind: str, outcome: str, duration_ms: float) -> None:
     """Measure observer health only; business outcomes require independent evidence."""
     if not _guard():
         return
-    label = kind if kind in _RECOVERY_KINDS else "unknown"
+    label = kind if kind in _recovery_kinds() else "unknown"
     _RECOVERY_SCANS.labels(
         label, outcome if outcome in {"ok", "stopped", "error"} else "error"
     ).inc()

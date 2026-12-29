@@ -179,6 +179,20 @@ fn dispatch_candidates<'py>(
     Ok((approvals, selected))
 }
 
+type Report<'a> = (&'a str, &'a str);
+
+/// Like Codex completion watchers, prefer the final report after a failure.
+/// XCAGI also fences unverified runs and keeps the original failure code.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn worker_outcome(receipt: Option<Report<'_>>, failed: bool, unverified: bool) -> Report<'_> {
+    match (failed, receipt) {
+        _ if unverified => crate::queue::VERIFY,
+        (false, None) => ("failed", "worker_run_unavailable"),
+        (true, None | Some(("failed", ""))) => ("failed", "worker_execution_failed"),
+        (_, Some(result)) => result,
+    }
+}
+
 /// A renewal must come no later than halfway through the shortest lease.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn dispatch_intervals(
@@ -213,16 +227,89 @@ pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
     }
 }
 
+// As in Codex reclamation, only registered observers can own a scan. Preserve
+// order and cursor/readback contracts across SQL availability and restart.
+type Name = &'static str;
+type Scan = (Name, Option<Name>, Name, Name);
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
+    let rows: Vec<(Name, Name, Option<Name>, Name, Name)> =
+        serde_json::from_str(include_str!("dispatcher/observers.json")).expect("observer catalog");
+    let (mut scans, mut consumers) = (Vec::new(), Vec::new());
+    for (scope, kind, module, callback, mode) in rows {
+        let row = (kind, module, callback, mode);
+        match scope {
+            "sql" if !durable => continue,
+            "pending" if !pending => continue,
+            "always" | "sql" | "pending" => scans.push(row),
+            "consumer" => consumers.push(row),
+            _ => panic!("unknown observer scope {scope}"),
+        }
+    }
+    (scans, consumers)
+}
+
+// Codex ModelsRefreshWorker rechecks its original cancellation token. Imports
+// may block: never start an observer after the dispatcher has been replaced.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn feedback_cycle<'py>(
+    stopped: &Value<'py>,
+    load: &Value<'py>,
+    repository: &Value<'py>,
+    recoverable: &Value<'py>,
+    warning: &Value<'py>,
+    snapshot: &Value<'py>,
+) -> PyResult<(bool, Option<Row<'py>>)> {
+    use pyo3::types::{IntoPyDict, PyDict};
+    use std::sync::LazyLock;
+    static CONSUMERS: LazyLock<Vec<Scan>> = LazyLock::new(|| recovery_plan(false, false).1);
+    let py = stopped.py();
+    let status = PyDict::new(py);
+    let cancelled = || stopped.call0()?.is_truthy();
+    for &(name, module, function, mode) in CONSUMERS.iter() {
+        let consume = || -> PyResult<_> {
+            let callback = load.call1((module, function))?;
+            if cancelled()? {
+                return Ok(None);
+            }
+            let value = match mode {
+                "repository" => {
+                    let kw = [("repository", repository), ("stopped", stopped)].into_py_dict(py)?;
+                    callback.call((), Some(&kw))?
+                }
+                "snapshot" => snapshot.call1((callback.call0()?,))?,
+                _ => callback.call0()?,
+            };
+            Ok(Some(value))
+        };
+        match consume() {
+            Ok(Some(row)) => status.set_item(name, row)?,
+            Ok(None) => return Ok((false, (mode == "checkpoint").then_some(status))),
+            Err(exc) if exc.is_instance(py, recoverable) => {
+                let code = exc.get_type(py).name()?;
+                let row = [("status", intern!(py, "error")), ("error", &code)].into_py_dict(py)?;
+                status.set_item(name, row)?;
+                warning.call1(("agent %s feedback remains pending (%s)", name, code))?;
+            }
+            Err(exc) => return Err(exc),
+        }
+        if matches!(mode, "checkpoint" | "repository") && cancelled()? {
+            return Ok((false, Some(status)));
+        }
+    }
+    Ok((true, Some(status)))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    native_functions!(m; recovery_plan)?;
     m.add_class::<workers::WorkerSlots>()?;
     m.add_class::<workers::DeferredHandoffs>()?;
-    m.add_function(wrap_pyfunction!(worker_receipt, m)?)?;
-    m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
-    m.add_function(wrap_pyfunction!(valid_claim, m)?)?;
-    m.add_function(wrap_pyfunction!(owns_lease, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch_candidates, m)?)?;
-    m.add_function(wrap_pyfunction!(dispatch_intervals, m)?)
+    native_functions!(m;
+        worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
+        dispatch_intervals, worker_outcome, feedback_cycle,
+    )
 }
 
 #[test]
