@@ -44,9 +44,9 @@
     ],
     "legacy_records": "History without deliveries is evolution provenance, not proof of publication; reconcile original manifests, never infer missing identities."
   },
-  "version_lock": "1.0.2.5",
-  "marketing_version": "1.0.2.5",
-  "download_version": "1.0.2.5",
+  "version_lock": "1.0.2.6",
+  "marketing_version": "1.0.2.6",
+  "download_version": "1.0.2.6",
   "android_version": "1.0.0.0",
   "android_git_sha": "a6af956c70e5c4ced49859240455fc9ba8e42e5c",
   "release_ready": false,
@@ -67,9 +67,9 @@
   },
   "artifacts": {
     "enterprise": {
-      "win": "XCAGI-Enterprise-Setup-1.0.2.5-x64.exe",
-      "mac_arm64": "XCAGI-Enterprise-1.0.2.5-mac-arm64.dmg",
-      "mac_x64": "XCAGI-Enterprise-1.0.2.5-mac-x64.dmg",
+      "win": "XCAGI-Enterprise-Setup-1.0.2.6-x64.exe",
+      "mac_arm64": "XCAGI-Enterprise-1.0.2.6-mac-arm64.dmg",
+      "mac_x64": "XCAGI-Enterprise-1.0.2.6-mac-x64.dmg",
       "android": "XCAGI-Enterprise-Android-1.0.0.0.apk"
     }
   },
@@ -116,6 +116,48 @@
     ]
   },
   "release_history": [
+    {
+      "kind": "release",
+      "publication_state": "candidate",
+      "publication_scope": "para-nightly",
+      "version": "1.0.2.6",
+      "date": "2026-12-30",
+      "title": "每日候选 1.0.2.6",
+      "channel": "候选构建",
+      "notes": [
+        "新增：已授权的自有模型额度管理模块可展示已核实的额度信息，未知或过期数据明确提示。",
+        "优化：企业及通用桌面版提供应用内邮箱注册和账号开通引导。",
+        "优化：管理端员工私聊集中展示已授权的主动汇报、定时结果和派工回执。",
+        "优化：聊天任务进度更简洁，支持查看实际员工任务详情及相关交付文件。",
+        "优化：明确且已授权的项目事实可在后续会话中继续使用。",
+        "优化：定制员工的授权交付状态与入职展示更加清晰。",
+        "修复：知识库改善长表格单元格处理，并提示未索引内容。",
+        "修复：不同长问题的知识缺口不再因相同前缀被错误合并。",
+        "修复：知识缺口登记异常时保留检索结果并提示未确认状态。",
+        "修复：改善业务资料封面变更后的状态识别。",
+        "修复：改善客服跨渠道并发会话及转接记录的保全。",
+        "修复：仅有视频文案时，不再将其误作真实画面证据。",
+        "修复：移动端网关暂态异常时保留当前授权账号的离线员工目录。",
+        "修复：改善模型流式响应身份及合法可选字段的兼容性。",
+        "修复：明确禁止修改数据的只读任务不再被误判为要求写入。",
+        "修复：改善多员工协作的计划、真实执行回执和附件交付。",
+        "架构：统一部分任务执行、模型网关、计划、员工交接和故障恢复的核心判断。",
+        "架构：部分表格解析、业务数据处理及队列记录使用统一原生内核。",
+        "安全：任务恢复及业务核验保留原身份、授权范围与真实执行结果。",
+        "待全端候选构建、签名回执和渠道读回。"
+      ],
+      "platforms": [
+        "Windows x64",
+        "macOS arm64/x64",
+        "Android",
+        "iOS",
+        "HarmonyOS"
+      ],
+      "provenance": {
+        "repository": "42433422/XCagi",
+        "integrated_main": "72f415be3c5d109172dc8e0e91e948a5fddb3c25"
+      }
+    },
     {
       "kind": "release",
       "publication_state": "candidate",
