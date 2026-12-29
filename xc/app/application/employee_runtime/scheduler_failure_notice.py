@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from xcagi_core import employee_notice_grant
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_execution_models import same_execution_run
@@ -84,8 +85,11 @@ def _matches_occurrence(run, context):
         return False
 
 
-def _has_text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+def _notice_actor(db, context):
+    session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
+    if type(session_id) is int and db.get(UserSession, session_id, with_for_update=True) is not None:
+        return _bound_actor(context, session=db)
+    return None
 
 
 def _project(repository, snapshot, *, result_ready=False):
@@ -97,14 +101,7 @@ def _project(repository, snapshot, *, result_ready=False):
     marker = _RESULT_MARKER if result_ready else _MARKER
     occurrence = snapshot.metadata.get("cron_occurrence")
     grant = snapshot.metadata.get(marker)
-    if (
-        not isinstance(occurrence, dict)
-        or not isinstance(grant, dict)
-        or not _has_text(grant.get("grant"))
-        or not _has_text(grant.get("registration_generation"))
-    ):
-        # Damaged admission evidence proves neither eligibility nor withdrawal.
-        # Leave the existing marker for a later scan of this same occurrence.
+    if not isinstance(occurrence, dict) or not employee_notice_grant(grant, result_ready):
         return False
     original = snapshot.metadata.get("runtime_context")
     if not _matches_occurrence(snapshot, original):
@@ -119,24 +116,14 @@ def _project(repository, snapshot, *, result_ready=False):
         # predating this grant can never become eligible by a later enrollment.
         _begin_notice_write(db, cron._REGISTRATION_PREFIX + cron.task_id(job, original))
         registration = cron._registration_record(db, job, original, lock=True)
+        if registration is None:
+            return reject()
         saved = cron._registration_payload(registration)
-        if registration is not None and type(saved.get("enabled")) is not bool:
+        consent = employee_notice_grant(grant, result_ready, saved)
+        if consent is None:
             return False
-        grant_field = "result_notice_grant" if result_ready else "failure_notice_grant"
-        if not saved.get("enabled") or grant_field not in saved:
+        if not consent:
             return reject()
-        # Opting out removes the key. A present but unreadable value is not
-        # the same as an opt-out or a new enrollment.
-        if not _has_text(saved[grant_field]):
-            return False
-        if saved[grant_field] != grant["grant"]:
-            return reject()
-        registered = saved.get("context")
-        if not isinstance(registered, dict) or not isinstance(
-            registered.get("_actor_authorization"), dict
-        ):
-            # An unreadable enrollment is not a confirmed withdrawal.
-            return False
         # A damaged timestamp cannot prove revocation of the original grant.
         try:
             registered_at = datetime.fromisoformat(saved["registered_at"])
@@ -144,7 +131,7 @@ def _project(repository, snapshot, *, result_ready=False):
                 return False
         except (KeyError, TypeError, ValueError):
             return False
-        context = cron.renew_registered_context(registered)
+        context = cron.renew_registered_context(saved["context"])
         cron._assert_registration_matches(
             registration,
             context,
@@ -154,13 +141,9 @@ def _project(repository, snapshot, *, result_ready=False):
             new_admission=not result_ready,
         )
         owner = db.get(User, int(snapshot.user_id), with_for_update=True)
-        session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
-        if (
-            type(session_id) is not int
-            or db.get(UserSession, session_id, with_for_update=True) is None
-        ):
+        actor = _notice_actor(db, context)
+        if actor is None:
             return reject()
-        actor = _bound_actor(context, session=db)
         scope = notification_recipient_scope(owner)
         if str(actor.id) != snapshot.user_id or scope != "tenant:" + str(original.get("tenant_id")):
             return reject()
@@ -291,11 +274,10 @@ def _management_notice(repository, snapshot):
                 or canonical_digest(params) != run.metadata.get("management_dispatch_sha256")
                 or (params.get("input") or {}).get("suppress_employee_im")):
             raise _NoticeRevoked()
-        session_id = (context.get("_actor_authorization") or {}).get("session_row_id")
-        if type(session_id) is not int or not db.get(UserSession, session_id, with_for_update=True):
-            raise _NoticeRevoked()
-        actor = _bound_actor(context, session=db)
-        if str(actor.id) != run.user_id or not (employee_admin(context, actor) or designated_operator(context)):
+        actor = _notice_actor(db, context)
+        if actor is None or str(actor.id) != run.user_id or not (
+            employee_admin(context, actor) or designated_operator(context)
+        ):
             raise _NoticeRevoked()
         status = "执行结果待核对"
         if queue.state == "failed" and run.status == "failed":
@@ -329,20 +311,15 @@ def _notice_page(db, after, result_ready):
 
 
 def _queue_notice(repository, run, run_id, result_ready):
-    if not result_ready:
-        try:
-            return _project(repository, run)
-        except (AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-            return False
-
     try:
-        if run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
+        if result_ready and run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
             return _management_notice(repository, run)
-        return _project(repository, run, result_ready=True)
+        return _project(repository, run, result_ready=result_ready)
     except (_NoticeRevoked, AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-        _forget_result_notice(repository, run)
+        if result_ready:
+            _forget_result_notice(repository, run)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-        if not run.metadata.get("management_dispatch_sha256"):
+        if not result_ready or not run.metadata.get("management_dispatch_sha256"):
             raise
         import logging
 

@@ -5,83 +5,45 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from xcagi_core import memory_delivery, memory_task_issue
 
 from app.application.agent_orchestrator.run_model_support import read_result_history
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.path_io.json_records import canonical_digest
 
 logger = logging.getLogger(__name__)
+_WRITEBACK = "runtime.memory_writeback"
 _DELIVERY_ERRORS: tuple[type[Exception], ...] = (SQLAlchemyTimeoutError, *RECOVERABLE_ERRORS)
 _INTENT_ERRORS: tuple[type[Exception], ...] = (*_DELIVERY_ERRORS, TypeError, KeyError)
 
 
 def _matches_delivery_event(run: AgentRun, receipt: dict[str, Any]) -> bool:
-    event = next(
-        (
-            e
-            for e in reversed(run.events)
-            if e.event_type in {"runtime.memory_writeback", "runtime.memory_writeback.queued"}
-        ),
-        None,
+    # Avoid passing unrelated tool events across the native boundary.
+    newest = (
+        event for event in reversed(run.events)
+        if event.event_type in {"runtime.memory_writeback", "runtime.memory_writeback.queued"}
     )
-    if (
-        event is None
-        or not isinstance(event.data, dict)
-        or event.run_id != run.run_id
-        or receipt.get("run_id") != run.run_id
-    ):
-        return False
-    if event.event_type == "runtime.memory_writeback.queued":
-        if (
-            receipt.get("memory_status") != "queued"
-            or receipt.get("reason") != "terminal_delivery_queued"
-            or not receipt.get("delivery_source_sha256")
-        ):
-            return False
-    elif not any(
-        receipt.get(key) == "unavailable" for key in ("memory_status", "conversation_status")
-    ):
-        return False
-    identity = (
-        "run_id",
-        "task_id",
-        "root_run_id",
-        "turn_id",
-        "tenant_id",
-        "feedback_id",
-        "delivery_source_sha256",
-        "delivery_scope_sha256",
-        "evidence_sha256",
-    )
-    if any(
-        event.data.get(key) != receipt.get(key)
-        for key in (*identity, "memory_status", "conversation_status", "reason")
-    ):
-        return False
-    intent = next(
-        (e for e in reversed(run.events) if e.event_type == "runtime.memory_writeback.queued"),
-        None,
-    )
-    # A failed delivery is an acknowledgement, not new authorization. Retain
-    # the source staged by this terminal attempt even after an earlier outage.
-    # A safe task retry stages a newer intent without deleting prior evidence.
-    if intent is not None or "delivery_source_sha256" in receipt:
-        return bool(
-            intent is not None
-            and intent.run_id == run.run_id
-            and isinstance(intent.data, dict)
-            and intent.data.get("memory_status") == "queued"
-            and intent.data.get("reason") == "terminal_delivery_queued"
-            and intent.data.get("delivery_source_sha256")
-            and all(intent.data.get(key) == receipt.get(key) for key in identity)
-        )
-    # Legacy failed receipts predate queued intents and keep their existing path.
-    return True
+    return memory_delivery(run.run_id, receipt, newest)
+
+
+def _skip_memory(run: AgentRun, message: str, reason: str, *, event=_WRITEBACK) -> None:
+    run.add_event(event, message, {"remembered": False, "status": str(run.status), "reason": reason})
+
+
+def _pending_channels(ctx: dict, state: str, reason: str) -> dict:
+    conversation = bool(ctx.get("session_id") or ctx.get("conversation_id"))
+    return {
+        "memory_status": state,
+        "conversation_status": state if conversation else "skipped",
+        "remembered": False,
+        "reason": reason,
+    }
 
 
 def pending_feedback_runs(repository, cursor, stopped, limit, statuses, matches):
@@ -167,7 +129,6 @@ def complexity_outcome_projection(run: AgentRun) -> dict[str, Any]:
     from app.application.agent_runtime.goal_verification_task import _identity
     from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
     from app.domain.task_lifecycle.agent_runtime_contract import (
-        canonical_digest,
         goal_answers,
         goal_report_coverage,
         validate_runtime_goal,
@@ -326,18 +287,14 @@ class RunKnowledge:
     def _memory_identity(
         run: AgentRun, report: dict[str, Any], ctx: dict[str, Any], task: dict[str, Any]
     ) -> tuple[str, dict[str, Any]]:
-        from app.domain.task_lifecycle.agent_runtime_contract import (
-            canonical_digest as canonical_hash,
-        )
-
         summary = (
             RunKnowledge.run_outcome_summary(run)
             if run.status in SUCCEEDED_STATES
             else str(run.error or run.status)[:600]
         )
         keys = ("call_id", "status", "contract_sha256", "output_sha256", "evidence_sha256")
-        evidence = canonical_hash([{key: row.get(key) for key in keys} for row in report["steps"]])
-        feedback_id = canonical_hash([run.run_id, run.status, summary, evidence])
+        evidence = canonical_digest([{key: row.get(key) for key in keys} for row in report["steps"]])
+        feedback_id = canonical_digest([run.run_id, run.status, summary, evidence])
         metadata = {
             "run_id": run.run_id,
             "task_id": str(task["task_id"]),
@@ -349,7 +306,7 @@ class RunKnowledge:
             "verification_status": report["status"],
             "evidence_sha256": evidence,
             "feedback_id": feedback_id,
-            "delivery_scope_sha256": canonical_hash(
+            "delivery_scope_sha256": canonical_digest(
                 [
                     run.user_id,
                     ctx.get("_actor_authorization"),
@@ -365,8 +322,6 @@ class RunKnowledge:
     @staticmethod
     def _delivery_source(run: AgentRun, ctx: dict[str, Any]) -> str:
         """Bind the original message and action names without copying them into the intent."""
-        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
         scope = (
             "user_id",
             "actor_id",
@@ -414,26 +369,17 @@ class RunKnowledge:
                 or not isinstance(ctx.get("_actor_authorization"), dict)
                 or not agent_runtime_hooks_enabled()
                 or not memory_capture_enabled(ctx)
-                or not isinstance(task, dict)
-                or not all(
-                    isinstance(task.get(key), str) and task[key].strip()
-                    for key in ("task_id", "root_run_id")
-                )
+                or memory_task_issue(task, task)
             ):
                 return
             report = summarize_verification(run)
             if self._memory_exclusion(run, report):
                 return
-            _, metadata = self._memory_identity(run, report, ctx, task)
+            _, metadata = self._memory_identity(run, report, ctx, cast(dict, task))
             feedback = {
                 **metadata,
                 "delivery_source_sha256": self._delivery_source(run, ctx),
-                "memory_status": "queued",
-                "conversation_status": "queued"
-                if ctx.get("session_id") or ctx.get("conversation_id")
-                else "skipped",
-                "remembered": False,
-                "reason": "terminal_delivery_queued",
+                **_pending_channels(ctx, "queued", "terminal_delivery_queued"),
             }
         except _INTENT_ERRORS:
             logger.warning("terminal memory intent unavailable", exc_info=True)
@@ -455,9 +401,6 @@ class RunKnowledge:
                 memory_capture_enabled,
                 record_run_outcome,
             )
-            from app.domain.task_lifecycle.agent_runtime_contract import (
-                canonical_digest as canonical_hash,
-            )
 
             if read_result_history(run) is None:
                 return
@@ -465,11 +408,7 @@ class RunKnowledge:
             completed = run.status in SUCCEEDED_STATES
             reason = self._memory_exclusion(run, report)
             if reason:
-                run.add_event(
-                    "runtime.memory_writeback",
-                    "结果未完成或未通过核验，未写入成功记忆",
-                    {"remembered": False, "status": str(run.status), "reason": reason},
-                )
+                _skip_memory(run, "结果未完成或未通过核验，未写入成功记忆", reason)
                 return
             committed = self.repository.get(run.run_id)
             if committed is not None and read_result_history(committed) is None:
@@ -481,20 +420,12 @@ class RunKnowledge:
                 or committed.run_id != run.run_id
                 or committed.user_id != run.user_id
                 or committed.status != run.status
-                or canonical_hash(committed.final_output) != canonical_hash(run.final_output)
-                or canonical_hash(committed.metadata.get("plan_revision"))
-                != canonical_hash(run.metadata.get("plan_revision"))
-                or (completed and canonical_hash(committed_report) != canonical_hash(report))
+                or canonical_digest(committed.final_output) != canonical_digest(run.final_output)
+                or canonical_digest(committed.metadata.get("plan_revision"))
+                != canonical_digest(run.metadata.get("plan_revision"))
+                or (completed and canonical_digest(committed_report) != canonical_digest(report))
             ):
-                run.add_event(
-                    "runtime.memory_writeback",
-                    "终态回执尚未持久化，未写入结果记忆",
-                    {
-                        "remembered": False,
-                        "status": str(run.status),
-                        "reason": "terminal_receipt_not_committed",
-                    },
-                )
+                _skip_memory(run, "终态回执尚未持久化，未写入结果记忆", "terminal_receipt_not_committed")
                 return
             from app.application.agent_orchestrator.plan_selection_feedback import (
                 propose_selection_learning,
@@ -543,39 +474,16 @@ class RunKnowledge:
                         if feedback.get(key) in ("unavailable", "queued"):
                             feedback[key] = "skipped"
                     run.metadata["memory_feedback"] = feedback
-                    run.add_event("runtime.memory_writeback", "终态记忆投递已停用", feedback)
+                    run.add_event(_WRITEBACK, "终态记忆投递已停用", feedback)
                 else:
-                    run.add_event(
-                        "runtime.memory_writeback",
-                        "记忆采集已停用，未写入结果记忆" if enabled else "终态记忆回写未启用",
-                        {"remembered": False, "status": str(run.status), "reason": reason},
-                    )
+                    message = "记忆采集已停用，未写入结果记忆" if enabled else "终态记忆回写未启用"
+                    _skip_memory(run, message, reason)
                 return
             task = committed.metadata.get("task_context")
-            identity_fields = ("task_id", "root_run_id")
-            task_valid = isinstance(task, dict) and all(
-                isinstance(task.get(key), str) and task[key].strip() for key in identity_fields
-            )
-            current_task = run.metadata.get("task_context")
-            if (
-                not isinstance(task, dict)
-                or not task_valid
-                or not isinstance(current_task, dict)
-                or any(current_task.get(key) != task[key] for key in identity_fields)
-            ):
-                run.add_event(
-                    "runtime.memory_writeback",
-                    "原任务身份未核对通过，未写入结果记忆",
-                    {
-                        "remembered": False,
-                        "status": str(run.status),
-                        "reason": "source_task_identity_unavailable"
-                        if not task_valid
-                        else "source_task_identity_changed",
-                    },
-                )
+            if reason := memory_task_issue(task, run.metadata.get("task_context")):
+                _skip_memory(run, "原任务身份未核对通过，未写入结果记忆", reason)
                 return
-            summary, metadata = self._memory_identity(committed, committed_report, ctx, task)
+            summary, metadata = self._memory_identity(committed, committed_report, ctx, cast(dict, task))
             if queued or "delivery_source_sha256" in previous:
                 metadata["delivery_source_sha256"] = self._delivery_source(committed, ctx)
             if (retry or queued) and (
@@ -616,14 +524,7 @@ class RunKnowledge:
                 # The acknowledgement can be lost after either store committed.
                 # Reconcile these original idempotency keys under fresh authority.
                 logger.warning("terminal memory acknowledgement unavailable", exc_info=True)
-                receipt = {
-                    "memory_status": "unavailable",
-                    "conversation_status": "unavailable"
-                    if ctx.get("session_id") or ctx.get("conversation_id")
-                    else "skipped",
-                    "remembered": False,
-                    "reason": "terminal_delivery_unconfirmed",
-                }
+                receipt = _pending_channels(ctx, "unavailable", "terminal_delivery_unconfirmed")
             feedback = {**metadata, **receipt}
             if (
                 retry
@@ -645,7 +546,7 @@ class RunKnowledge:
                 return
             run.metadata["memory_feedback"] = feedback
             run.add_event(
-                "runtime.memory_writeback",
+                _WRITEBACK,
                 "已记录终态记忆处理结果",
                 feedback,
             )
@@ -654,14 +555,9 @@ class RunKnowledge:
             if not retry:
                 # Without a verified source and delivery scope, this is diagnostic
                 # only. Never give the sweeper authority to backfill this run.
-                run.add_event(
-                    "runtime.memory_writeback.source_unavailable",
-                    "原始终态证据暂不可核对，未投递记忆",
-                    {
-                        "remembered": False,
-                        "status": str(run.status),
-                        "reason": "terminal_memory_source_unavailable",
-                    },
+                _skip_memory(
+                    run, "原始终态证据暂不可核对，未投递记忆", "terminal_memory_source_unavailable",
+                    event="runtime.memory_writeback.source_unavailable",
                 )
 
     def observe_complexity_outcome_for(self, run: AgentRun) -> dict[str, Any]:
@@ -671,8 +567,6 @@ class RunKnowledge:
         lost export acknowledgement may repeat this observational log row; its
         stable sample_id permits deduplication and no training reward is emitted.
         """
-        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
         if not run.metadata.get("task_complexity"):
             return {"status": "not_applicable"}
         try:

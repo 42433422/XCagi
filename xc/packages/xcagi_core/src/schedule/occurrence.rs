@@ -137,11 +137,110 @@ pub fn correlated<V: Source>(
             .matches_id(&digest)?)
 }
 
+/// None means unreadable evidence. Only a confirmed withdrawal may clear
+/// a pending result. Without a locked registration this checks admission only.
+pub fn notice_grant<V: crate::context::Meter + crate::outcomes::Receipt>(
+    grant: &V,
+    result_ready: bool,
+    saved: Option<&V>,
+) -> Result<Option<bool>, V::Error> {
+    let token = grant.field("grant")?;
+    if !token.nonblank()? || !grant.field("registration_generation")?.nonblank()? {
+        return Ok(None);
+    }
+    let Some(row) = saved else {
+        return Ok(Some(true));
+    };
+    let enabled = row.field("enabled")?;
+    if !enabled.is_true() {
+        return Ok(enabled.is_false().then_some(false));
+    }
+    let key = if result_ready {
+        "result_notice_grant"
+    } else {
+        "failure_notice_grant"
+    };
+    let Some(current) = row.get(key)? else {
+        return Ok(Some(false));
+    };
+    if !current.nonblank()? {
+        return Ok(None);
+    }
+    if !current.same(&token)? {
+        return Ok(Some(false));
+    }
+    Ok(row
+        .field("context")?
+        .field("_actor_authorization")?
+        .is_object()
+        .then_some(true))
+}
+
+/// Codex notify_parent_of_terminal_turn additionally needs XCAGI's settled
+/// execution lease, effects and independent verification before delivery.
+pub fn notice_event<V: crate::dimensions::RunData + crate::context::Meter>(
+    queue: &V,
+    status: &V,
+    result_state: &V,
+    result_ready: bool,
+    verification: &V,
+    effects: &V,
+) -> Result<Option<&'static str>, V::Error> {
+    let expected = if result_ready { "completed" } else { "failed" };
+    if !status.equals(expected)?
+        || !result_state.equals(expected)?
+        || (result_ready && !verification.equals("passed")?)
+    {
+        return Ok(None);
+    }
+    let state = queue.attr("state")?;
+    if !(state.equals(expected)? || result_ready && state.equals("succeeded")?)
+        || queue.attr("execution_count")?.count(1)?.is_none()
+        || !queue.attr("finished_at")?.truthy()?
+        || queue.attr("lease_owner")?.truthy()?
+        || queue.attr("lease_expires_at")?.truthy()?
+        || effects.truthy()?
+    {
+        return Ok(None);
+    }
+    Ok(Some(if result_ready {
+        "employee_cron.result_ready"
+    } else {
+        "employee_cron.execution_failed"
+    }))
+}
+
 #[cfg(feature = "python")]
 mod host {
     use pyo3::prelude::*;
     type Obj<'p> = Bound<'p, PyAny>;
 
+    #[pyfunction(signature=(grant,result_ready,saved=None))]
+    fn employee_notice_grant<'p>(
+        grant: &Obj<'p>,
+        result_ready: bool,
+        saved: Option<&Obj<'p>>,
+    ) -> PyResult<Option<bool>> {
+        super::notice_grant(grant, result_ready, saved)
+    }
+    #[pyfunction]
+    fn employee_notice_event<'p>(
+        queue: &Obj<'p>,
+        status: &Obj<'p>,
+        result_state: &Obj<'p>,
+        result_ready: bool,
+        verification: &Obj<'p>,
+        effects: &Obj<'p>,
+    ) -> PyResult<Option<&'static str>> {
+        super::notice_event(
+            queue,
+            status,
+            result_state,
+            result_ready,
+            verification,
+            effects,
+        )
+    }
     #[pyfunction]
     fn employee_cron_correlation<'p>(
         run: &Obj<'p>,
@@ -160,6 +259,8 @@ mod host {
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(super::employee_cron_dates, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_notice_grant, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_notice_event, m)?)?;
         m.add_function(wrap_pyfunction!(employee_cron_correlation, m)?)
     }
 }

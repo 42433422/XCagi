@@ -6,10 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.application.agent_orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_knowledge import (
-    RunKnowledge,
-    reconcile_unavailable_terminal_memory,
-)
+from app.application.agent_orchestrator.run_knowledge import RunKnowledge
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_task_context import scoped_personal_memory_id
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
@@ -18,7 +15,19 @@ from app.db.models.agent import AgentRunRecord
 from app.domain.shared_services.conversation_service import lock_conversation_session
 from tests.fixtures.backend_ci_isolation import trusted_actors_on_engine
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
-from tests.test_application.test_terminal_memory_recall import _context, _open_memory_stores
+from tests.test_application.test_terminal_memory_recall import (
+    _context,
+    _open_memory_stores,
+    _scan_memory,
+)
+
+
+def _scan_restarted(actor):
+    return _scan_memory(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+
+
+def _offline(**kwargs):
+    raise TimeoutError("delivery interrupted")
 
 
 @pytest.fixture
@@ -65,20 +74,10 @@ def test_recorded_intent_survives_a_failed_recovery(actors, monkeypatch, tmp_pat
     digest = run.metadata["memory_feedback"]["delivery_source_sha256"]
     repo.save(run)
 
-    def scan():
-        return reconcile_unavailable_terminal_memory(
-            repository=SQLAlchemyAgentRunRepository(session_factory=actor.factory),
-            cursor={},
-            stopped=lambda: False,
-        )
-
-    def offline(**kwargs):
-        raise TimeoutError("delivery interrupted")
-
     with monkeypatch.context() as outage:
-        outage.setattr("app.application.agent_runtime.pipeline.record_run_outcome", offline)
-        assert scan() == 1
-        assert scan() == 0
+        outage.setattr("app.application.agent_runtime.pipeline.record_run_outcome", _offline)
+        assert _scan_restarted(actor) == 1
+        assert _scan_restarted(actor) == 0
     deferred = repo.get(run.run_id)
     receipt = deferred.metadata["memory_feedback"]
     assert receipt["memory_status"] == "unavailable"
@@ -115,8 +114,8 @@ def test_recorded_intent_survives_a_failed_recovery(actors, monkeypatch, tmp_pat
                     events[-1]["data"].pop("delivery_source_sha256", None)
             row.payload_json = json.dumps(payload)
     delivered = change == "unchanged"
-    assert scan() == int(delivered)
-    assert scan() == 0
+    assert _scan_restarted(actor) == int(delivered)
+    assert _scan_restarted(actor) == 0
     assert len(service.list_memories(scoped_personal_memory_id(context))) == int(delivered)
     with actor.factory() as db:
         assert db.query(AIConversation).count() == 2 * int(delivered)
@@ -173,23 +172,13 @@ def test_safe_retry_stages_a_new_terminal_delivery(actors, monkeypatch, tmp_path
         e.to_dict() for e in original.events if e.event_type == "runtime.memory_writeback.queued"
     )
 
-    def scan():
-        return reconcile_unavailable_terminal_memory(
-            repository=SQLAlchemyAgentRunRepository(session_factory=actor.factory),
-            cursor={},
-            stopped=lambda: False,
-        )
-
-    def offline(**kwargs):
-        raise TimeoutError("delivery interrupted")
-
     if first_delivery == "unavailable":
         with monkeypatch.context() as outage:
-            outage.setattr("app.application.agent_runtime.pipeline.record_run_outcome", offline)
-            assert scan() == 1
+            outage.setattr("app.application.agent_runtime.pipeline.record_run_outcome", _offline)
+            assert _scan_restarted(actor) == 1
         assert repo.get(failed.run_id).metadata["memory_feedback"]["memory_status"] == "unavailable"
     elif first_delivery == "acknowledged":
-        assert scan() == 1
+        assert _scan_restarted(actor) == 1
         assert repo.get(failed.run_id).metadata["memory_feedback"]["memory_status"] == "pending"
     queued = service.retry_run(
         failed.run_id,
@@ -207,8 +196,8 @@ def test_safe_retry_stages_a_new_terminal_delivery(actors, monkeypatch, tmp_path
     assert len(intents) == 2
     assert intents[0].to_dict() == original_intent
     assert {key: intents[1].data[key] for key in feedback} == feedback
-    assert scan() == 1
-    assert scan() == 0
+    assert _scan_restarted(actor) == 1
+    assert _scan_restarted(actor) == 0
     delivered = repo.get(failed.run_id)
     assert delivered.metadata["memory_feedback"]["feedback_id"] == feedback["feedback_id"]
     assert delivered.metadata["memory_feedback"]["memory_status"] == "pending"
@@ -221,3 +210,15 @@ def test_safe_retry_stages_a_new_terminal_delivery(actors, monkeypatch, tmp_path
     assert len(successes) == 1
     with actor.factory() as db:
         assert db.query(AIConversation).count() == 2 * len(memories)
+
+
+def test_legacy_failure_cannot_replace_a_recorded_intent():
+    from app.application.agent_orchestrator.run_knowledge import _matches_delivery_event
+
+    failed = {"run_id": "r", "memory_status": "unavailable"}
+    event = SimpleNamespace(event_type="runtime.memory_writeback", run_id="r", data=failed)
+    run = SimpleNamespace(run_id="r", events=[event])
+    assert _matches_delivery_event(run, failed)
+    queued = dict(failed, memory_status="queued", reason="terminal_delivery_queued", delivery_source_sha256="new")
+    run.events.insert(0, SimpleNamespace(event_type="runtime.memory_writeback.queued", run_id="r", data=queued))
+    assert not _matches_delivery_event(run, failed)

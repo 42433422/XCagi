@@ -12,7 +12,7 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.employee_runtime import scheduler
 from app.application.employee_runtime.scheduler_failure_notice import reconcile_cron_failure_notices
 from app.db.models import NeuroEventLog
-from app.db.models.agent import AgentRunRecord
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.db.models.im import ImMessage
 from app.db.models.mobile_notification import MobileNotificationOutbox
 from app.db.models.user import Session as UserSession
@@ -37,7 +37,6 @@ def trusted_actor(monkeypatch, admission_sessions):
 def check_busy_notice(case, job, run_id, scenario):
     """Hold each real fence until the observer has returned without a write."""
     from app.application.employee_runtime import scheduler_canonical as cron
-    from app.db.models.agent import AgentTaskExecutionRecord
     from app.db.models.user import User
     from app.domain.shared_services.user_preference_service import _lock_preference_write
 
@@ -78,7 +77,6 @@ def check_busy_notice(case, job, run_id, scenario):
 
 
 def check_notice_history(case, run_id, scan, *, result_ready):
-    from app.db.models.agent import AgentTaskExecutionRecord
     from app.db.models.task_lifecycle import TaskLifecycleRecord
 
     key = ("agent", str(case.actor.tenant_id), run_id)
@@ -118,44 +116,82 @@ def check_notice_history(case, run_id, scan, *, result_ready):
         )
 
 
+def check_rollback(actor, scan, kind):
+    # A completed run can already own a separate task notification.
+    with actor.factory() as db:
+        before = set(db.query(MobileNotificationOutbox.id, MobileNotificationOutbox.title))
+        assert not before if kind == "failure" else all(title != "定时任务结果已就绪" for _, title in before)
+
+    def reject(mapper, connection, target):
+        if target.event_type == f"cron.execution.{kind}_notice_queued":
+            raise RuntimeError("notice transaction interrupted")
+
+    event.listen(NeuroEventLog, "before_insert", reject)
+    try:
+        with pytest.raises(RuntimeError, match="notice transaction interrupted"):
+            scan()
+    finally:
+        event.remove(NeuroEventLog, "before_insert", reject)
+    with actor.factory() as db:
+        assert set(db.query(MobileNotificationOutbox.id, MobileNotificationOutbox.title)) == before
+        assert db.query(ImMessage).count() == 0
+
+
+def check_delivery(case, run_id, notice_id=None):
+    actor = case.actor
+    app = FastAPI()
+    ports = DeviceRoutesPorts(
+        database=actor.factory.begin, warning=lambda *_: None, ensure_outbox_table=lambda: None,
+        ensure_mobile_device_table=lambda: None, now=utc_now_naive,
+    )
+    app.include_router(DeviceRoutes(ports, resolve_session_user).router)
+    with TestClient(app) as client:
+        def pending(user):
+            response = client.get("/notifications/pending/ack-required", headers=user.headers)
+            assert response.status_code == 200
+            return response.json()["data"]["notifications"]
+
+        rows = pending(actor)
+        if notice_id is None:
+            assert len(rows) == 1 and rows[0]["title"] == "定时任务执行失败"
+            assert "temporary private task details" not in str(rows) and run_id in str(rows)
+            notice_id = rows[0]["id"]
+        assert notice_id in {row["id"] for row in rows}
+        ack = f"/notifications/{notice_id}/delivered"
+        for tenant in (99, actor.tenant_id):
+            foreign = case.create_actor(tenant_id=tenant)
+            assert pending(foreign) == []
+            assert client.post(ack, headers=foreign.headers).status_code == 404
+        for _ in range(2):
+            response = client.post(ack, headers=actor.headers)
+            assert response.status_code == 200 and response.json()["data"]["delivered"] is True
+    with actor.factory() as db:
+        saved = db.get(MobileNotificationOutbox, notice_id)
+        assert saved.delivered and saved.read_at is None
+
+
+ROW_LOCKS = ("busy_owner", "busy_session", "busy_queue", "busy_history")
+RECOVERY = ("history_recovery", "busy_enrollment", *ROW_LOCKS, "rollback")
+
+
 def notice_scenarios(scenarios):
     """Both databases cover enrollment contention. Only PostgreSQL has row locks."""
-    row_locks = {"busy_owner", "busy_session", "busy_queue", "busy_history"}
     return pytest.mark.parametrize(
         ("admission_sessions", "scenario"),
         [
             (backend, scenario)
             for backend in ("sqlite", "postgres")
             for scenario in scenarios
-            if backend == "postgres" or scenario not in row_locks
+            if backend == "postgres" or scenario not in ROW_LOCKS
         ],
         indirect=["admission_sessions"],
     )
 
 
-@notice_scenarios(
-    [
-        "queued",
-        "history_recovery",
-        "negative_execution_count",
-        "late_opt_in",
-        "renewed",
-        "revoked",
-        "unknown",
-        "waiting",
-        "success",
-        "dependency",
-        "cancelled",
-        "busy_enrollment",
-        "busy_owner",
-        "busy_session",
-        "busy_queue",
-        "busy_history",
-        "rollback",
-        "disabled",
-        "tenant_changed",
-    ],
-)
+@notice_scenarios([
+    "queued", *RECOVERY, "negative_execution_count", "late_opt_in", "renewed", "revoked",
+    "unknown", "waiting", "success", "dependency", "cancelled", "disabled", "tenant_changed",
+])
 def test_original_failure_notice_requires_same_current_enrollment(
     canonical_cron, monkeypatch, scenario
 ):
@@ -258,8 +294,6 @@ def test_original_failure_notice_requires_same_current_enrollment(
         return reconcile_cron_failure_notices(repository=opened, stopped=lambda: False, cursor={})
 
     if scenario == "negative_execution_count":
-        from app.db.models.agent import AgentTaskExecutionRecord
-
         with actor.factory.begin() as db:
             db.get(AgentTaskExecutionRecord, run_id).execution_count = -1
     if scenario == "history_recovery":
@@ -267,25 +301,10 @@ def test_original_failure_notice_requires_same_current_enrollment(
     if scenario.startswith("busy_"):
         check_busy_notice(case, job, run_id, scenario)
     if scenario == "rollback":
-
-        def reject(mapper, connection, target):
-            if target.event_type == "cron.execution.failure_notice_queued":
-                raise RuntimeError("interrupted before audit")
-
-        event.listen(NeuroEventLog, "before_insert", reject)
-        try:
-            with pytest.raises(RuntimeError, match="interrupted before audit"):
-                scan()
-        finally:
-            event.remove(NeuroEventLog, "before_insert", reject)
-        with actor.factory() as db:
-            assert db.query(MobileNotificationOutbox).count() == db.query(ImMessage).count() == 0
-
+        check_rollback(actor, scan, "failure")
     with ThreadPoolExecutor(max_workers=2) as workers:
         counts = list(workers.map(lambda _: scan(), range(2)))
-    if scenario not in {"queued", "rollback", "history_recovery"} and not scenario.startswith(
-        "busy_"
-    ):
+    if scenario not in ("queued", *RECOVERY):
         assert sum(counts) == 0
         with actor.factory() as db:
             assert db.query(MobileNotificationOutbox).count() == db.query(ImMessage).count() == 0
@@ -300,36 +319,7 @@ def test_original_failure_notice_requires_same_current_enrollment(
         assert "定时任务执行失败" in db.query(ImMessage).one().body
     assert listed["last_status"] == "failed" and listed["result"]["run_id"] == run_id
     assert scan() == 0
-    app = FastAPI()
-    app.include_router(
-        DeviceRoutes(
-            DeviceRoutesPorts(
-                database=actor.factory.begin,
-                warning=lambda *_: None,
-                ensure_outbox_table=lambda: None,
-                ensure_mobile_device_table=lambda: None,
-                now=utc_now_naive,
-            ),
-            resolve_session_user,
-        ).router
-    )
-    with TestClient(app) as client:
-        read = "/notifications/pending/ack-required"
-        for foreign in (
-            case.create_actor(tenant_id=99),
-            case.create_actor(tenant_id=actor.tenant_id),
-        ):
-            assert client.get(read, headers=foreign.headers).json()["data"]["notifications"] == []
-        notices = client.get(read, headers=actor.headers).json()["data"]["notifications"]
-        assert len(notices) == 1 and notices[0]["title"] == "定时任务执行失败"
-        assert "temporary private task details" not in str(notices)
-        assert run_id in str(notices)
-        assert (
-            client.post(
-                f"/notifications/{notices[0]['id']}/delivered", headers=actor.headers
-            ).status_code
-            == 200
-        )
+    check_delivery(case, run_id)
     assert case.repository.get(run_id).status == "failed"
     assert case.queue.get(run_id).execution_count == 1
 

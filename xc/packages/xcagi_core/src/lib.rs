@@ -391,6 +391,8 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memory::memory_best_pattern, m)?)?;
     m.add_function(wrap_pyfunction!(memory::memory_pattern_key, m)?)?;
     m.add_function(wrap_pyfunction!(memory::prior_observation, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::memory_delivery, m)?)?;
+    m.add_function(wrap_pyfunction!(memory::memory_task_issue, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;

@@ -369,6 +369,23 @@ pub fn interruption<V: Receipt + Record>(
     ))
 }
 
+/// A Codex wait outcome is only a wake-up. Only an exact provisional parent
+/// with settled model requests may release its original verified writes.
+pub fn provisional<V: crate::surface::Source>(
+    meta: &V,
+    status: &V,
+    exit: &V,
+    unsettled: impl FnOnce(V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    Ok(crate::manifest::manual(meta)?
+        && meta.field("recovery")?.size()? == 1
+        && meta.yes("non_retryable")?
+        && one_of(status, &["running", "waiting_user", "unknown"])?
+        && !meta.marked("stream_interruption")?
+        && !unsettled(meta.field("xiaox_runtime")?)?
+        && one_of(exit, &["waiting_user", "running"])?)
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -376,6 +393,66 @@ mod python {
     use crate::verification::{child, Row};
     use pyo3::prelude::*;
     type Value<'py> = Bound<'py, PyAny>;
+    #[pyfunction]
+    fn recovered_writes<'py>(
+        run: &Value<'py>,
+        rows: &Bound<'py, pyo3::types::PyList>,
+        verified: &Value<'py>,
+    ) -> PyResult<Vec<Value<'py>>> {
+        use crate::{context::View, goal_admission::CheckpointFields};
+        let meta = run.getattr("metadata")?;
+        let result = run.getattr("final_output")?.field("xiaox_result")?;
+        let prior = pyo3::types::PyDict::new(run.py());
+        let originals = result.optional("business_receipts")?;
+        if originals.is_truthy()? {
+            for row in originals.try_iter()? {
+                let row = row?;
+                prior.set_item(row.read("call_id")?.str()?, &row)?;
+            }
+        }
+        let mut writes = Vec::new();
+        for row in rows.iter() {
+            if row.field("read_only")?.is_true() {
+                continue;
+            }
+            if let Some(old) = prior.get_item(row.get_item("call_id")?.str()?)? {
+                if super::one_of(
+                    &old.optional("state")?,
+                    &["waiting_user", "waiting_approval", "running"],
+                )? {
+                    writes.push(row);
+                }
+            }
+        }
+        if !super::provisional(
+            &meta,
+            &run.getattr("status")?,
+            &result.optional("exit_status")?,
+            |runtime| crate::request::model_unsettled(runtime.cast()?, false),
+        )? {
+            return Ok(vec![]);
+        }
+        let requests = meta.field("runtime_requests")?;
+        if requests.is_truthy()? {
+            for request in requests.call_method0("values")?.try_iter()? {
+                if request?
+                    .read("result")?
+                    .optional("execution_state")?
+                    .eq("unknown")?
+                {
+                    return Ok(vec![]);
+                }
+            }
+        }
+        if !writes.is_empty() {
+            for row in rows.iter() {
+                if !verified.call1((row,))?.is_truthy()? {
+                    return Ok(vec![]);
+                }
+            }
+        }
+        Ok(writes)
+    }
     #[pyfunction]
     fn stale_delivery(payload: &Value<'_>, now: &Value<'_>, parse: &Value<'_>) -> PyResult<bool> {
         super::delivery(payload, |raw| {
@@ -498,6 +575,7 @@ mod python {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(recovered_writes, m)?)?;
         m.add_function(wrap_pyfunction!(stale_delivery, m)?)?;
         m.add_function(wrap_pyfunction!(stale_parked, m)?)?;
         m.add_function(wrap_pyfunction!(stale_checkpoint, m)?)?;

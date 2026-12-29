@@ -4,6 +4,8 @@ import json
 import time
 from typing import Any
 
+from xcagi_core import recovered_writes
+
 from app.application.agent_orchestrator.approval_grant import (
     ApprovalGrantError,
     ApprovalGrantStorageError,
@@ -41,7 +43,7 @@ class VerificationLeaseExpired(ApprovalGrantError):
 def _verified_xiaox_child_effects(db: Any, run: AgentRun, effects: list[str]) -> set[str]:
     """Settle only an exact delegated step from its current independent SQL receipt."""
     from app.application.agent_orchestrator.result_verification import verified_effect_receipt
-    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_orchestrator.task_models import mod_id_of_run
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 
@@ -65,7 +67,7 @@ def _verified_xiaox_child_effects(db: Any, run: AgentRun, effects: list[str]) ->
         ]
         if not calls:
             continue
-        record = db.query(AgentRunRecord).filter_by(run_id=child_id).with_for_update().one_or_none()
+        record = _locked_row(db, AgentRunRecord, child_id)
         child = agent_run_from_dict(json.loads(record.payload_json)) if record is not None else None
         if (
             child is None
@@ -154,6 +156,16 @@ def _remaining_effects(
     return remaining
 
 
+def _compare_status(db, run_id, payload, status) -> bool:
+    """Fence exactly the observed run before updating its projection, even on SQLite."""
+    row = db.query(AgentRunRecord).filter_by(run_id=run_id, payload_json=payload)
+    return row.update({AgentRunRecord.status: status}, synchronize_session=False) == 1
+
+
+def _locked_row(db, model, run_id):
+    return db.query(model).filter_by(run_id=run_id).with_for_update().one_or_none()
+
+
 def reconcile_xiaox_receipts(
     queue: SQLAlchemyTaskExecutionRepository, run_repository: Any, previous: AgentRun
 ) -> AgentRun | None:
@@ -164,20 +176,10 @@ def reconcile_xiaox_receipts(
     checked, then its run, Task view and unleased waiting queue row commit
     together. Callers cannot supply a desired state or replacement result.
     """
-    from app.application.agent_orchestrator.run_sql_repository import (
-        SQLAlchemyAgentRunRepository,
-    )
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
-    from app.domain.task_lifecycle.agent_runtime_results import (
-        model_unsettled,
-        receipt_verified,
-    )
+    from app.db.models.agent import AgentTaskRecord
+    from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
     from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError, remember
-    from app.infrastructure.xiaox.binding import (
-        XiaoxBinding,
-        XiaoxBindingError,
-        XiaoxBindingStore,
-    )
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.receipt_projection import (
         project_receipt_state,
         projection_allowed,
@@ -190,9 +192,10 @@ def reconcile_xiaox_receipts(
         return None
     store = XiaoxBindingStore(run_repository)
     binding = XiaoxBinding(previous)
-    store._validate_goal(previous, binding.metadata)
+    snapshot = binding.metadata
+    store._validate_goal(previous, snapshot)
     rows, children = [], {}
-    for call_id, call in binding.metadata["calls"].items():
+    for call_id, call in snapshot["calls"].items():
         receipt = read_call_receipt(store, binding, call)
         if receipt != call.get("receipt"):
             return None  # A child changed since the caller's receipt snapshot.
@@ -202,32 +205,8 @@ def reconcile_xiaox_receipts(
             if child is None or child.updated_at != receipt.get("child_updated_at"):
                 return None
             children[child_id] = child
-    previous_result = previous.final_output.get("xiaox_result") or {}
-    prior = {str(row.get("call_id")): row for row in previous_result.get("business_receipts") or []}
-    recovered_writes = [
-        row
-        for row in rows
-        if row.get("read_only") is not True
-        and (prior.get(str(row["call_id"])) or {}).get("state")
-        in {"waiting_user", "waiting_approval", "running"}
-    ]
-    verified_child_recovery = bool(
-        (previous.metadata.get("recovery") or {}) == {"state": "manual_reconciliation_required"}
-        and previous.metadata.get("non_retryable") is True
-        and previous.status in {"running", "waiting_user", "unknown"}
-        and not previous.metadata.get("stream_interruption")
-        and not model_unsettled(binding.metadata)
-        and previous_result.get("exit_status") in {"waiting_user", "running"}
-        and not any(
-            (request.get("result") or {}).get("execution_state") == "unknown"
-            for request in (previous.metadata.get("runtime_requests") or {}).values()
-        )
-        and recovered_writes
-        and all(receipt_verified(row) for row in rows)
-    )
-    projected = project_receipt_state(
-        previous, rows, verified_child_recovery=verified_child_recovery
-    )
+    writes = recovered_writes(previous, rows, receipt_verified)
+    projected = project_receipt_state(previous, rows, verified_child_recovery=bool(writes))
     if projected is None:
         return None
     result = projected.final_output["xiaox_result"]
@@ -245,11 +224,7 @@ def reconcile_xiaox_receipts(
             raise XiaoxBindingError("durable_storage_required", "父任务与队列不属于同一数据库")
         execution = db.get(AgentTaskExecutionRecord, previous.run_id)
         if execution is not None:
-            if (
-                execution.state not in WAITING_STATES
-                or execution.lease_owner
-                or execution.lease_expires_at
-            ):
+            if execution.state not in WAITING_STATES or execution.lease_owner or execution.lease_expires_at:
                 return None
             if not lock_queue_snapshot(db, previous.run_id, execution):
                 return None
@@ -264,45 +239,30 @@ def reconcile_xiaox_receipts(
                 return None
         for child_id, child in children.items():
             record = db.get(AgentRunRecord, child_id)
-            current = run_repository._record_to_run(record) if record is not None else None
+            if record is None:
+                return None
+            current = run_repository._record_to_run(record)
             if current is None or current.to_dict() != child.to_dict():
                 return None
-            assert record is not None
+            if not _compare_status(db, child_id, record.payload_json, record.status):
+                return None
+        for row in writes:
+            child_id = row["child_run_id"]
+            child = children[child_id]
+            tasks = db.query(AgentTaskRecord).filter_by(
+                task_id=row["child_task_id"], user_id=previous.user_id, tenant_id=tenant_id_of_run(previous)
+            ).limit(2).all()
             if (
-                db.query(AgentRunRecord)
-                .filter(
-                    AgentRunRecord.run_id == child_id,
-                    AgentRunRecord.payload_json == record.payload_json,
-                )
-                .update({AgentRunRecord.status: record.status}, synchronize_session=False)
-                != 1
+                len(tasks) != 1
+                or tasks[0].active_run_id != child_id
+                or tasks[0].root_run_id != previous.run_id
+                or tasks[0].attempt != 1
+                or tasks[0].run_count != 1
+                or child.status != "completed"
+                or child.metadata.get("non_retryable")
+                or child.metadata.get("recovery")
             ):
                 return None
-        if verified_child_recovery:
-            for row in recovered_writes:
-                child_id, task_id = row["child_run_id"], row["child_task_id"]
-                child = children[child_id]
-                tasks = (
-                    db.query(AgentTaskRecord)
-                    .filter(
-                        AgentTaskRecord.task_id == task_id,
-                        AgentTaskRecord.user_id == previous.user_id,
-                        AgentTaskRecord.tenant_id == tenant_id_of_run(previous),
-                    )
-                    .limit(2)
-                    .all()
-                )
-                if (
-                    len(tasks) != 1
-                    or tasks[0].active_run_id != child_id
-                    or tasks[0].root_run_id != previous.run_id
-                    or tasks[0].attempt != 1
-                    or tasks[0].run_count != 1
-                    or child.status != "completed"
-                    or child.metadata.get("non_retryable")
-                    or child.metadata.get("recovery")
-                ):
-                    return None
         if not run_repository.save_if_unchanged_in_session(
             db,
             projected,
@@ -348,12 +308,7 @@ def retry_and_enqueue(
     queue._ensure_schema()
     reason = "verified_completed_receipts" if verification_lease_token else "explicit_retry"
     with runs.transaction() as db:
-        execution = (
-            db.query(AgentTaskExecutionRecord)
-            .filter_by(run_id=run_id)
-            .with_for_update()
-            .one_or_none()
-        )
+        execution = _locked_row(db, AgentTaskExecutionRecord, run_id)
         if verification_lease_token and (
             execution is None
             or expected_execution is None
@@ -394,7 +349,7 @@ def retry_and_enqueue(
                 != 1
             ):
                 raise ApprovalGrantError("任务执行权已变化，请刷新后重试")
-        record = db.query(AgentRunRecord).filter_by(run_id=run_id).with_for_update().one_or_none()
+        record = _locked_row(db, AgentRunRecord, run_id)
         if record is None:
             return None
         old_payload = record.payload_json
@@ -460,15 +415,7 @@ def retry_and_enqueue(
                 operation="retry",
             )
             run.metadata["runtime_context"] = merge_runtime_context(run, runtime_context)
-        if (
-            db.query(AgentRunRecord)
-            .filter(
-                AgentRunRecord.run_id == run_id,
-                AgentRunRecord.payload_json == old_payload,
-            )
-            .update({AgentRunRecord.status: record.status}, synchronize_session=False)
-            != 1
-        ):
+        if not _compare_status(db, run_id, old_payload, record.status):
             raise ApprovalGrantError("任务状态已变化，请刷新后重试")
         prepare_safe_continuation(
             run,
@@ -494,24 +441,15 @@ def resume_and_enqueue(
         with queue.transaction(read_only=True) as queue_db:
             if db.get_bind() is not queue_db.get_bind():
                 raise ApprovalGrantStorageError("恢复任务和队列必须使用同一数据库")
-        execution = (
-            db.query(AgentTaskExecutionRecord)
-            .filter_by(run_id=run_id)
-            .with_for_update()
-            .one_or_none()
-        )
-        if execution is not None and (
-            execution.state in {"running", "claimed"}
-            or execution.lease_owner
-            or execution.lease_expires_at
-        ):
-            raise ApprovalGrantError("任务执行器仍持有执行权，请等待结果核对")
+        execution = _locked_row(db, AgentTaskExecutionRecord, run_id)
         if execution is not None:
+            if execution.state in {"running", "claimed"} or execution.lease_owner or execution.lease_expires_at:
+                raise ApprovalGrantError("任务执行器仍持有执行权，请等待结果核对")
             # SQLite ignores FOR UPDATE. A conditional write both rechecks the
             # observation and holds the queue row through run/command updates.
             if not lock_queue_snapshot(db, run_id, execution):
                 raise ApprovalGrantError("任务执行权已变化，请刷新后重试")
-        record = db.query(AgentRunRecord).filter_by(run_id=run_id).with_for_update().one_or_none()
+        record = _locked_row(db, AgentRunRecord, run_id)
         if record is None:
             return None
         old_payload = record.payload_json
@@ -539,18 +477,7 @@ def resume_and_enqueue(
             str(execution.state), queue_state
         ):
             raise ApprovalGrantError("现有执行回执不允许恢复，请核对原任务")
-        changed = (
-            db.query(AgentRunRecord)
-            .filter(
-                AgentRunRecord.run_id == run_id,
-                AgentRunRecord.payload_json == old_payload,
-            )
-            .update(
-                {AgentRunRecord.status: next_status},
-                synchronize_session=False,
-            )
-        )
-        if changed != 1:
+        if not _compare_status(db, run_id, old_payload, next_status):
             raise ApprovalGrantError("任务状态已变化，请刷新后重试")
         now = utc_now_iso()
         task = run.metadata.get("task_context") or {}
@@ -564,28 +491,16 @@ def resume_and_enqueue(
             AgentTaskCommandRecord.run_id == run_id, AgentTaskCommandRecord.status == "requested"
         )
         # Control writers take the same run-row fence before publishing their intent.
-        if (
-            pending.filter(AgentTaskCommandRecord.action.in_(("pause", "cancel"))).first()
-            is not None
-        ):
+        if pending.filter(AgentTaskCommandRecord.action.in_(("pause", "cancel"))).first() is not None:
             raise ApprovalGrantError("原任务有待生效的暂停或取消指令")
         pending.update(
             {AgentTaskCommandRecord.status: "superseded", AgentTaskCommandRecord.applied_at: now},
             synchronize_session=False,
         )
-        db.add(
-            AgentTaskCommandRecord(
-                command_id=command.command_id,
-                task_id=command.task_id,
-                run_id=run_id,
-                action="resume",
-                status="applied",
-                requested_by=principal_id,
-                metadata_json="{}",
-                created_at=command.created_at,
-                applied_at=now,
-            )
-        )
+        values = command.to_dict()
+        values["metadata_json"] = json.dumps(values.pop("metadata"))
+        values.update(status="applied", applied_at=now)
+        db.add(AgentTaskCommandRecord(**values))
         project_resume(run, command, context, queued=True, now=now)
         runs.save_in_session(db, run)
         if next_status == "queued":
@@ -597,14 +512,7 @@ def resume_and_enqueue(
             book = SessionBook(db)
             tenant = tenant_id_of_run(run)
             body = book.get("agent", tenant, run_id, strict=True)
-            remember(
-                body,
-                at=now,
-                source=execution.state,
-                target=queue_state,
-                code="",
-                actor=principal_id,
-            )
+            remember(body, at=now, source=execution.state, target=queue_state, code="", actor=principal_id)
             book.put("agent", tenant, run_id, body)
             execution.state = queue_state
             execution.updated_at = now
