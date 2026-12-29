@@ -5,6 +5,7 @@ use std::path::{Component, Path};
 
 #[cfg(unix)]
 pub mod process;
+pub mod snapshot;
 
 pub fn tools() -> Vec<Value> {
     [("exec_command","Run a non-login /bin/sh command inside the private task directory. Use a standalone apply_patch heredoc to edit files. Set tty for interactive input.",
@@ -232,9 +233,12 @@ pub mod host {
 
 #[cfg(feature = "python")]
 pub fn register(_m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::{types::PyModuleMethods, wrap_pyfunction};
+    _m.add_function(wrap_pyfunction!(snapshot::snapshot_record_valid, _m)?)?;
+    _m.add_function(wrap_pyfunction!(snapshot::patch_git_args, _m)?)?;
+    _m.add_function(wrap_pyfunction!(snapshot::patch_changes_mode, _m)?)?;
     #[cfg(unix)]
     {
-        use pyo3::types::PyModuleMethods;
         _m.add_class::<host::WorkspaceSession>()?;
     }
     Ok(())

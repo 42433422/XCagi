@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import time
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -11,6 +12,7 @@ from xcagi_core import (
     bind_tool_arguments,
     employee_scope_matches,
     executor_deadline,
+    executor_employee_call,
     executor_receipt,
     executor_settlement,
     executor_unknown,
@@ -101,7 +103,8 @@ def _validation_failure(validation: Any, **extra: Any) -> dict[str, Any]:
 
 
 def _unknown_receipt(result: dict[str, Any]) -> bool:
-    return executor_unknown(result, StepOutputs)
+    return bool(executor_unknown(result, StepOutputs))
+
 
 
 def _query_failure(code: str) -> dict[str, Any]:
@@ -166,8 +169,6 @@ def _dispatch_reviewed_query(tool_id: str, action: str, params: dict):
         return _query_failure("tool_exception")
 
 
-from contextvars import ContextVar
-
 _catalog_context: ContextVar[tuple[str, str, dict[str, Any]] | None] = ContextVar(
     "controlled_catalog_dispatch", default=None
 )
@@ -181,24 +182,15 @@ def controlled_tool_context(tool_id, action):
 def _execute_catalog(
     step: AgentStep, params: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
+    from app.application.agent_orchestrator import catalog_product_edit as edit
     from app.application.agent_orchestrator.business_action_ledger import BusinessActionLedger
     from app.application.agent_orchestrator.business_write_guard import recheck_worker_claim
-    from app.application.agent_orchestrator.catalog_product_edit import (
-        existing_action,
-        repository,
-        source_claim_admission,
-        trusted_original,
-    )
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.application.dataset_rag.store_identity import StoreIdentityError
     from app.application.tool_execution_deadline import check_invocation_deadline
     from app.desktop_runtime.database_generation_registry import GenerationObservationError
     from app.infrastructure.tenant_scope import tenant_scope
-    from app.mod_sdk.catalog_product_store import (
-        execute_catalog_price,
-        factory_for,
-        verify_catalog_action,
-    )
+    from app.mod_sdk import catalog_product_store as store
 
     if not _QUERY_IDENTITY_FIELDS.isdisjoint(step.params) or any(
         k.startswith("_catalog") for k in context
@@ -206,23 +198,23 @@ def _execute_catalog(
         return _query_failure("catalog_identity_override")
     claim = None
     factory = None
-    ledger = BusinessActionLedger(session_factory=repository()._session_factory)
+    ledger = BusinessActionLedger(session_factory=edit.repository()._session_factory)
     try:
-        if existing_action(params, context):
+        if edit.existing_action(params, context):
             # Historical evidence does not require a new worker or permit HOST
             # reconciliation writes. UNKNOWN remains non-replayable.
-            return verify_catalog_action(params, context)
-        principal, _, _ = trusted_original(params, context, writing=True)
+            return store.verify_catalog_action(params, context)
+        principal, _, _ = edit.trusted_original(params, context, writing=True)
         check_invocation_deadline()
         # Source -> HOST is the effect path's existing lock order. Obtain the
         # source before claiming, so a concurrent reader cannot strand a fresh
         # ledger owner between claim and effect. Only this server write waits.
-        factory = factory_for(principal, lock_timeout=5)
+        factory = store.factory_for(principal, lock_timeout=5)
         with tenant_scope(int(principal.tenant_id)), factory.guard():
             check_invocation_deadline()
             recheck_worker_claim()
-            trusted_original(params, context, writing=True)
-            with source_claim_admission(factory, params, context):
+            edit.trusted_original(params, context, writing=True)
+            with edit.source_claim_admission(factory, params, context):
                 claim, existing = ledger.claim(step.tool_id, step.action, params, context)
             if existing is None:
                 held = {
@@ -232,12 +224,12 @@ def _execute_catalog(
                 }
                 token = _catalog_context.set((step.tool_id, step.action, held))
                 try:
-                    execute_catalog_price(params, step.action, source_factory=factory)
+                    store.execute_catalog_price(params, step.action, source_factory=factory)
                 finally:
                     _catalog_context.reset(token)
         # Existing claims still never dispatch; source-independent readback runs
         # after releasing the physical effect lock, not under a recursive lock.
-        return verify_catalog_action(params, context, release=existing is None)
+        return store.verify_catalog_action(params, context, release=existing is None)
     except (WorkerLeaseLost, TimeoutError, PermissionError):
         raise
     except RECOVERABLE_ERRORS + (GenerationObservationError, StoreIdentityError):
@@ -273,32 +265,15 @@ def _employee_runtime_gate_denial(
             # Explicit employee plans have no model parent. The persisted
             # canonical run binds the same employee gate for initial dispatch,
             # approval, and recovery; caller context alone cannot opt into it.
-            from app.application.employee_runtime.task_continuity import (
-                CANONICAL_PROTOCOL,
-                SOURCE,
-            )
+            from app.application.employee_runtime import task_continuity as continuity
 
             current = repository.get(str(context.get("run_id") or ""))
             plan = (current.metadata.get("plan") or {}) if current else {}
             binding = plan.get("metadata") or {}
-            if binding.get("employee_continuity_protocol") == CANONICAL_PROTOCOL:
-                original_step = next((
-                    item for item in current.steps
-                    if item.step_id == context.get("step_id") and item.node_id == context.get("node_id")
-                ), None)
-                if original_step is None:
-                    return denied
-                original_call = validate_tool_call(
-                    original_step.tool_id, original_step.action, original_step.params
-                )
-                if (
-                    binding.get("source") != SOURCE
-                    or current.metadata.get("plan_sha256") != canonical_digest(plan)
-                    or binding.get("employee_id") != context.get("employee_id")
-                    or binding.get("employee_gate_contract") != context.get("_employee_gate_contract")
-                    or not original_call.ok
-                    or (original_call.tool_id, original_call.action, original_call.normalized_params or original_step.params)
-                    != (tool_id, action, params)
+            if binding.get("employee_continuity_protocol") == continuity.CANONICAL_PROTOCOL:
+                if not executor_employee_call(
+                    current, context, continuity.SOURCE, (tool_id, action, params),
+                    validate_tool_call, canonical_digest,
                 ):
                     return denied
                 parent = current
@@ -355,10 +330,7 @@ def _validate_local_mutation_input(
 
 def _pre_dispatch_refusal(result: dict[str, Any]) -> dict[str, Any]:
     """Only host guards before claims/dispatch may attest this original no-effect result."""
-    return {
-        **result,
-        "execution": {"outcome": "not_executed", "committed": False},
-    }
+    return {**result, "execution": {"outcome": "not_executed", "committed": False}}
 
 
 def _confirmed_no_effect(step: AgentStep, output: dict, context: dict) -> dict | None:
@@ -391,29 +363,18 @@ class AgentToolExecutor:
 
             config = browser_server_config(step.tool_id)
             if config is not None:
-                from app.application.agent_orchestrator.browser_tool_process import (
-                    execute_browser_isolated,
-                )
+                from app.application.agent_orchestrator import browser_tool_process
 
-                return execute_browser_isolated(
+                return browser_tool_process.execute_browser_isolated(
                     self, step, runtime_context, deadline_monotonic, config
                 )
-        if (
-            step.tool_id == "dataset_rag"
-            and step.action == "rebuild_index"
-            and step.params.get("background", True)
-        ):
+        if (step.tool_id, step.action) == ("dataset_rag", "rebuild_index") and step.params.get("background", True):
             from app.domain.app_pure.dataset_rag_queue import ensure_host_worker
 
             ensure_host_worker()
         return execute_isolated(self, step, runtime_context, deadline_monotonic)
 
-    def execute(
-        self,
-        step: AgentStep,
-        *,
-        runtime_context: dict[str, Any],
-    ) -> dict[str, Any]:
+    def execute(self, step: AgentStep, *, runtime_context: dict[str, Any]) -> dict[str, Any]:
         from app.utils.resilience.rate_limiter import (
             RateLimitBackendError,
             check_rate_limit,
@@ -465,10 +426,7 @@ class AgentToolExecutor:
             )
         if (runtime_context or {}).get("cancel_requested") is True:
             return _tool_failure(
-                "tool_cancelled",
-                retryable=False,
-                execution_status="cancelled",
-                message="工具调用已取消",
+                "tool_cancelled", retryable=False, execution_status="cancelled", message="工具调用已取消"
             )
         spec = get_tool_action_spec(step.tool_id, step.action)
         context = dict(runtime_context or {})
@@ -497,9 +455,7 @@ class AgentToolExecutor:
             action_key = (tool, validation.action)
             authorized_spec = (
                 authorized_tool_specs(
-                    context,
-                    include_aiopen=True,
-                    specs={action_key: spec} if spec is not None else {},
+                    context, include_aiopen=True, specs={action_key: spec} if spec is not None else {}
                 ).get(action_key)
                 if "_actor_authorization" in context
                 else spec
@@ -520,42 +476,29 @@ class AgentToolExecutor:
             # Only the bound screen bridge exists in this worker. Other AIOPEN
             # catalog actions still require their separate authorized entry.
             if tool != "aiopen" or not supports_aiopen_step(validation.action):
-                return _not_started(
-                    "tool_entry_unsupported", "此工具需通过已授权的 AIOPEN 入口执行"
-                )
+                return _not_started("tool_entry_unsupported", "此工具需通过已授权的 AIOPEN 入口执行")
         guard_policy = str((runtime_context or {}).get("mutation_policy") or "")
         action = validation.action or step.action
         call_read_only = bool(spec and spec.is_read_only_call(params))
         blocked, guarded_batch = tool_write_policy(guard_policy, tool, action)
         if not call_read_only and blocked:
             return _tool_failure("mutation_blocked", message="当前轮次未授权该写入。")
-        from app.application.agent_orchestrator.tool_permission import (
-            _fingerprint,
-            actor_tool_denial,
-            approval_execution_denial,
-            begin_idempotent_replay,
-            classify_http_status,
-            finish_idempotent_replay,
-            reject_empty_business_result,
-        )
+        from app.application.agent_orchestrator import tool_permission as permits
 
-        denied = actor_tool_denial(
+        denied = permits.actor_tool_denial(
             tool, action, runtime_context, params, resolved_spec=authorized_spec or spec
         )
         if denied is not None:
             return denied
-        approval_denied = approval_execution_denial(
+        approval_denied = permits.approval_execution_denial(
             tool, action, runtime_context, managed_write=not call_read_only
         )
         if approval_denied is not None:
             return approval_denied
-        from app.application.agent_orchestrator.verification_development import (
-            development_action,
-            development_preflight,
-        )
+        from app.application.agent_orchestrator import verification_development as dev
 
-        if (tool, validation.action) == ("employee", "execute") and development_action(params)[1]:
-            runtime_context, development_denied = development_preflight(
+        if (tool, validation.action) == ("employee", "execute") and dev.development_action(params)[1]:
+            runtime_context, development_denied = dev.development_preflight(
                 step, dict(runtime_context or {})
             )
             if development_denied is not None:
@@ -593,15 +536,13 @@ class AgentToolExecutor:
             try:
                 if isinstance(runtime_tenant_raw, bool) or not str(runtime_tenant_raw).isdigit():
                     raise ValueError
-                runtime_tenant_id = int(runtime_tenant_raw)
-                if runtime_tenant_id <= 0:
+                if (runtime_tenant_id := int(runtime_tenant_raw)) <= 0:
                     raise ValueError
             except (TypeError, ValueError):
                 return _tool_failure(
                     "invalid_tenant_context",
                     message="任务租户上下文无效，已拒绝执行工具",
-                    tool_id=tool,
-                    action=action,
+                    tool_id=tool, action=action,
                 )
 
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
@@ -619,34 +560,24 @@ class AgentToolExecutor:
         try:
             # Restore authenticated SQL tenant scope outside HTTP; dataset tools
             # retain their opaque tenant keys without integer coercion.
-            scope = (
-                owned_tenant_scope(runtime_tenant_id)
-                if runtime_tenant_id is not None
-                else nullcontext()
-            )
+            scope = owned_tenant_scope(runtime_tenant_id) if runtime_tenant_id is not None else nullcontext()
+            inventory_query = (tool, action) == ("inventory", "query_transactions")
             with (
-                (
-                    without_request_active_mod()
-                    if (tool, action) == ("inventory", "query_transactions")
-                    else nullcontext()
-                ),
-                agent_mod_execution_scope(params["_runtime_context"].get("_mod_authorization")),
+                without_request_active_mod() if inventory_query else nullcontext(),
+                agent_mod_execution_scope(runtime.get("_mod_authorization")),
                 scope,
             ):
                 if tool == "document_template":
                     from app.application.template_mutation_receipt import template_execution_denial
 
-                    denied_template = template_execution_denial(step, params["_runtime_context"])
+                    denied_template = template_execution_denial(step, runtime)
                     if denied_template is not None:
                         return denied_template
 
-                context_key = str(params["_runtime_context"].get("idempotency_key") or "").strip()
+                context_key = str(runtime.get("idempotency_key") or "").strip()
                 client_key = str(params.get("idempotency_key") or "").strip()
                 claim = tool_claim_route(
-                    tool,
-                    action,
-                    bool(context_key or client_key),
-                    call_read_only,
+                    tool, action, bool(context_key or client_key), call_read_only,
                     bool(spec.idempotent) if spec is not None else None,
                 )
                 if claim == "reject":
@@ -654,11 +585,8 @@ class AgentToolExecutor:
                         "task_identity_required", "写操作缺少稳定的业务调用标识，本次未执行。"
                     )
                 if claim != "skip":
-                    idem_key, replay = begin_idempotent_replay(
-                        params["_runtime_context"],
-                        tool,
-                        action,
-                        params,
+                    idem_key, replay = permits.begin_idempotent_replay(
+                        runtime, tool, action, params,
                         validated_read_only=call_read_only if spec is not None else None,
                     )
                     if replay is not None:
@@ -668,13 +596,13 @@ class AgentToolExecutor:
                     from app.application.customer_creation_receipt import customer_creation_claim
 
                     receipt_scope = customer_creation_claim(
-                        idem_key, _fingerprint(params), str(runtime_tenant_id or "")
+                        idem_key, permits._fingerprint(params), str(runtime_tenant_id or "")
                     )
                 elif idem_key and claim == "template":
                     from app.application.template_mutation_receipt import template_mutation_claim
 
                     receipt_scope = template_mutation_claim(
-                        idem_key, _fingerprint(params), params["_runtime_context"], action
+                        idem_key, permits._fingerprint(params), runtime, action
                     )
                 try:
                     from app.application.tools.surface_authority import surface_invocation_scope
@@ -682,39 +610,31 @@ class AgentToolExecutor:
 
                     with (
                         receipt_scope,
-                        model_rate_limit_scope(params["_runtime_context"]),
+                        model_rate_limit_scope(runtime),
                         surface_invocation_scope(
                             tool, action, {k: v for k, v in params.items() if k != "_runtime_context"},
-                            params["_runtime_context"],
+                            runtime,
                         ),
                     ):
                         route, opens_effect = tool_dispatch_route(
-                            step.tool_id,
-                            reviewed_query,
-                            call_read_only,
-                            guarded_batch
-                            and params["_runtime_context"].get("mutation_policy") == "allow_once",
+                            step.tool_id, reviewed_query, call_read_only,
+                            guarded_batch and runtime.get("mutation_policy") == "allow_once",
                         )
                         if route == "guarded":
                             from app.application.workflow.guarded_batch_delete import (
                                 execute_guarded_batch_delete,
                             )
 
-                            scopes = params["_runtime_context"].get("_bulk_preview_scopes")
+                            scopes = runtime.get("_bulk_preview_scopes")
                             digest = scopes.get(tool) if isinstance(scopes, dict) else None
                             if not isinstance(digest, str) or not digest:
                                 return _tool_failure("preview_required", message="删除范围未确认，请重新预览。")
-                            params["_runtime_context"]["_bulk_preview_scope"] = {
-                                "tool": tool,
-                                "digest": digest,
-                            }
+                            runtime["_bulk_preview_scope"] = {"tool": tool, "digest": digest}
                         if opens_effect:
-                            from app.application.agent_orchestrator.task_dispatcher import (
-                                note_open_effect,
-                            )
+                            from app.application.agent_orchestrator import task_dispatcher
 
                             # Idempotency does not prove another worker can see a local receipt.
-                            note_open_effect(str(context.get("run_id") or ""), step.step_id)
+                            task_dispatcher.note_open_effect(str(context.get("run_id") or ""), step.step_id)
                         if route == "guarded":
                             result = execute_guarded_batch_delete(
                                 tool_id=tool, action=action, params=params
@@ -738,7 +658,7 @@ class AgentToolExecutor:
                         # Persist the same read/write failure before the task logs the error.
                         result = _execution_failure(exc, failure)
                         if idem_key:
-                            finish_idempotent_replay(idem_key, result)
+                            permits.finish_idempotent_replay(idem_key, result)
                         raise
                     category = operational_failure_category(exc)
                     reconcile = failure["reconciliation_required"]
@@ -764,11 +684,11 @@ class AgentToolExecutor:
                             result["retry_after_seconds"] = delay
                     if isinstance(exc, PermissionError):
                         if idem_key:
-                            finish_idempotent_replay(idem_key, result)
+                            permits.finish_idempotent_replay(idem_key, result)
                         raise
                 finally:
                     if idem_key and not isinstance(result, dict):
-                        finish_idempotent_replay(
+                        permits.finish_idempotent_replay(
                             idem_key,
                             {**_UNKNOWN, "error_code": "tool_execution_interrupted"},
                         )
@@ -791,11 +711,11 @@ class AgentToolExecutor:
             status_value = 0
         if status_value >= 400:
             refused_retry = result.get("retryable") is False
-            result = {**result, **classify_http_status(status_value)}
+            result = {**result, **permits.classify_http_status(status_value)}
             if refused_retry:
                 result["retryable"] = False
             result.update(recovery_decision(result))
-        empty = reject_empty_business_result(result, action="read" if call_read_only else action)
+        empty = permits.reject_empty_business_result(result, action="read" if call_read_only else action)
         if empty is not None:
             result = {**empty, "outcome": "unknown", "reconciliation_required": True}
 
@@ -822,18 +742,13 @@ class AgentToolExecutor:
         # Verify host admissions before settling the original durable claim.
         result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))
         result = executor_settlement(
-            step,
-            action,
-            result,
-            call_read_only,
-            StepOutputs,
-            _UNKNOWN,
+            step, action, result, call_read_only, StepOutputs, _UNKNOWN,
             (invocation_requires_reconciliation, _confirmed_no_effect, runtime_context),
         )
         if "recovery_action" in result:
             result.update(recovery_decision(result))
         if idem_key:
-            finish_idempotent_replay(idem_key, result)
+            permits.finish_idempotent_replay(idem_key, result)
         return cast("dict[str, Any]", result)
 
 
@@ -847,7 +762,7 @@ def execute_with_tool_deadline(
     """Propagate deadlines; workers restore scopes, strict custom adapters must be bounded."""
     timeout = float(timeout_seconds)
     if not math.isfinite(timeout) or timeout <= 0:
-        return {"success": False, "error_code": "invalid_tool_timeout", "retryable": False}
+        return _tool_failure("invalid_tool_timeout", retryable=False)
     from app.application.tool_execution_deadline import remaining_invocation_seconds
 
     started = time.monotonic()
@@ -982,10 +897,7 @@ def execute_with_tool_deadline(
         return refusal
     # Ordinary receipts are already normalized. Recheck live host admissions.
     identity = step.tool_id, step.action
-    if identity in {
-        ("employee", "execute"),
-        ("enterprise_cognition", "plan"),
-    } or plan_admission_receipt(result):
+    if identity in {("employee", "execute"), ("enterprise_cognition", "plan")} or plan_admission_receipt(result):
         normalized = normalize_tool_execution_result(step, result, context)
     if identity == ("business_db", "write") and normalized.get("success") is True:
         if isinstance(step.params.get("payload"), dict):

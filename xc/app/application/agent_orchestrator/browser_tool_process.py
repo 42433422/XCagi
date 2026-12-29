@@ -16,32 +16,30 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from contextvars import copy_context
 from dataclasses import asdict
-from multiprocessing.connection import wait
 from pathlib import Path
 from typing import Any
 
 import psutil
+from xcagi_core import worker_session_id
 
 from app.application.agent_orchestrator import tool_process as boundary
+from app.application.agent_orchestrator.worker_process_lifecycle import _close_all
 from app.infrastructure.mcp.config import McpServerConfig
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 _LOCK = threading.Lock()
 _WORKERS: dict[tuple[str, str], _BrowserWorker | _StartingWorker] = {}
-_PAYLOAD_LIMIT = 8 * 1024 * 1024
+_PAYLOAD_LIMIT = boundary._PAYLOAD_LIMIT
 
 
 def _failure(code: str, *, unknown: bool = True, session_id: str = "") -> dict[str, Any]:
-    return {
-        "success": False,
-        "error_code": code,
-        "retryable": False,
-        "outcome": "unknown" if unknown else "not_started",
-        "reconciliation_required": unknown,
+    return boundary._worker_failure(
+        code,
+        outcome="unknown" if unknown else "not_started",
+        reconciliation_required=unknown,
         **({"session_id": session_id} if session_id else {}),
-    }
+    )
 
 
 def _worker_loop(executor_type, folder, commands, control, start, stream, scope, tool_id):
@@ -176,24 +174,12 @@ class _BrowserWorker:
                 observed=observed,
                 receipt_timeout=max(3.0, min(15.0, float(self.config.timeout_seconds))),
             )
-            for connection in (self.commands, self.control, self.stream):
-                try:
-                    connection.close()
-                except OSError:
-                    # Retain unresolved capacity, but still release the other resources.
-                    clean = False
+            clean = _close_all((self.commands, self.control, self.stream)) and clean
             if self.sender is not None and self.sender.ident is not None:
                 self.sender.join(timeout=1)
                 clean = clean and not self.sender.is_alive()
-            if clean:
-                try:
-                    shutil.rmtree(self.folder, onerror=boundary._ignore_missing_cleanup_entry)
-                except OSError:
-                    clean = False
-            self.clean = clean
-            if not clean:
-                self.executor._tool_cleanup_failed = True
-            return clean
+            self.clean = boundary._finish_cleanup(self.executor, self.folder, clean)
+            return self.clean
 
     def _watchdog(self) -> None:
         while not self.stopped.wait(0.2):
@@ -235,20 +221,11 @@ class _BrowserWorker:
             raise MemoryError("browser worker memory limit")
 
     def _wait(self, marker: bytes, deadline: float) -> None:
-        while not self.lost and time.monotonic() < deadline:
-            ready = wait(
-                (self.control, self._owned.sentinel),
-                timeout=max(0, min(0.2, deadline - time.monotonic())),
-            )
-            if not self._memory_ok():
-                raise MemoryError("browser worker memory limit")
-            if self.control in ready:
-                if self.control.recv_bytes(1) == marker:
-                    return
-                raise RuntimeError("browser worker receipt invalid")
-            if self._owned.sentinel in ready:
-                break
-        raise TimeoutError("browser worker deadline or lifetime ended")
+        received, _ = boundary._worker_acknowledged(
+            self.control, self._owned, marker, deadline, retained=self
+        )
+        if not received:
+            raise RuntimeError("browser worker receipt missing or invalid")
 
     def _send_request(self, payload: bytes, deadline: float) -> None:
         """Bound pipe backpressure by the action deadline; never spool credentials."""
@@ -289,7 +266,6 @@ class _BrowserWorker:
         if not self.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             return _failure("mcp_session_busy", unknown=False)
         stopped, drained, failed = (threading.Event() for _ in range(3))
-        relay = None
         try:
             if self.lost:
                 clean = self.close()  # A watchdog may still be reaping the owned tree.
@@ -297,60 +273,32 @@ class _BrowserWorker:
             if not self._owned.wait_ready(deadline, check=self._check_memory):
                 raise TimeoutError("browser worker startup deadline or lifetime ended")
             llm_scope = capture_worker_llm_scope(context)
-            payload = json.dumps(
-                {
-                    "step": step.to_dict(),
-                    "context": context,
-                    "business_db_url": business_url,
-                },
-                allow_nan=False,
-            )
-            request = json.dumps(
-                {
-                    "payload": payload,
-                    "deadline": deadline,
-                    "llm_scope": llm_scope,
-                    "readback": readback,
-                },
-                allow_nan=False,
-            ).encode("utf-8")
+            payload = boundary._payload(step, context, business_url)
+            frame = {
+                "payload": payload,
+                "deadline": deadline,
+                "llm_scope": llm_scope,
+                "readback": readback,
+            }
+            request = json.dumps(frame, allow_nan=False).encode("utf-8")
             if len(request) > _PAYLOAD_LIMIT:
                 return _failure("tool_context_not_serializable", unknown=False)
             Path(self.folder, "result").unlink(missing_ok=True)
             lifetime = current_lifetime.get() or StreamLifetime()
-            lifetime.worker_started()
-            relay = threading.Thread(
-                target=copy_context().run,
-                args=(boundary._relay_stream, self.stream, lifetime, drained, failed, stopped),
-                kwargs={"keep_connection": True},
-                daemon=True,
-                name="browser-tool-stream",
-            )
-            try:
-                relay.start()
-            except RuntimeError:
-                lifetime.worker_finished()
-                raise
+            boundary._start_relay(self.stream, lifetime, drained, failed, stopped, keep_connection=True)
             self.start.clear()
             self._send_request(request, deadline)
             self._wait(b"r", deadline)
             self.start.set()
             self._wait(b"d", deadline)
-            raw = Path(self.folder, "result").read_bytes()
-            if len(raw) > _PAYLOAD_LIMIT:
-                raise ValueError("browser worker result exceeds transport limit")
-            result = json.loads(raw)
+            result = boundary._read_result(self.folder)
             while not drained.wait(max(0, min(0.2, deadline - time.monotonic()))):
                 if time.monotonic() >= deadline or not self._memory_ok():
                     raise TimeoutError("browser worker stream deadline")
             if failed.is_set():
                 raise RuntimeError("browser worker stream receipt failed")
             record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
-            from app.application.tool_execution_deadline import invocation_deadline
-
-            with invocation_deadline(deadline) as budget:
-                budget.uncertain.extend(result["uncertain"])
-            output = result["output"]
+            output = boundary._accept_result(result, deadline)
             if not isinstance(output, dict):
                 raise ValueError("invalid browser tool result")
             # A failed receipt-file cleanup must use the existing worker failure boundary.
@@ -411,17 +359,9 @@ def execute_browser_isolated(
         outputs = browser_session_outputs(context, step.tool_id)
     except (PermissionError, ValueError):
         return _failure("mcp_session_scope_required", unknown=False)
-    generations = {
-        value["session_id"]
-        for value in outputs
-        if isinstance(value, dict)
-        and value.get("server") == config.name
-        and isinstance(value.get("session_id"), str)
-        and value["session_id"]
-    }
-    if len(generations) > 1:
+    original_session = worker_session_id(outputs, config.name)
+    if original_session is None:
         return _failure("mcp_session_lost")
-    original_session = next(iter(generations), "")
     key = (config.name, scope)
     retire = False
     reservation = None

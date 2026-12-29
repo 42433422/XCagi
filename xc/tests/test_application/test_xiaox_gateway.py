@@ -827,7 +827,12 @@ def test_interactive_workspace_bound_at_admission_and_resume(setup_gateway, trus
     ))
     assert resumed["exit_status"] == "waiting_user", resumed
     assert state.calls[-1]["config"].native_workspace
-    for key in ("employee_id", "parent_run_id", "mod_id", "active_mod_id", "_credential_authorization"):
+    assert not gateway._workspace_authorized(context, previous=False)
+    with pytest.raises(gateway.XiaoxBindingError, match="原任务的本地执行权限已变化"):
+        gateway._workspace_authorized(context, eligible=False, previous=True)
+    for key in ("_credential_authorization", "_mod_authorization", "_employee_gate_contract"):
+        assert not gateway._workspace_authorized({**context, key: None})
+    for key in ("employee_id", "parent_run_id", "mod_id", "active_mod_id"):
         assert not gateway._workspace_authorized({**context, key: "other"})
     for ctx in (dict(context, turn_id="plan", _runtime_execution_mode="plan"),
                 dict(state.context, native_workspace=True, runtime_native_workspace=True)):

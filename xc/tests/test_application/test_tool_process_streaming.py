@@ -240,11 +240,15 @@ def test_oversized_terminal_receipt_does_not_lose_committed_result_evidence(tmp_
     assert (tmp_path / "effect").read_text() == "committed once"
 
 
-def test_eof_without_completion_marker_is_not_a_confirmed_receipt():
+@pytest.mark.parametrize("frame", [None, b'{"kind":"end","value":0}', b'{"kind":"tool","value":[]}'])
+def test_eof_without_completion_marker_is_not_a_confirmed_receipt(frame):
     receiver, sender = multiprocessing.get_context("spawn").Pipe(duplex=False)
     lifetime = StreamLifetime()
     drained, failed, stopped = (threading.Event() for _ in range(3))
     lifetime.worker_started()
+    if frame is not None:
+        sender.send_bytes(frame)
+        sender.send_bytes(b'{"kind":"end","value":false}')
     sender.close()
     tool_process._relay_stream(receiver, lifetime, drained, failed, stopped)
     assert drained.is_set() and failed.is_set()

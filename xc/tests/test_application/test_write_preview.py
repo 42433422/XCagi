@@ -15,6 +15,14 @@ from app.mod_sdk.employee_tools.employee_tool_ports import WorkspacePorts
 from app.mod_sdk.employee_tools.workspace import patch_file, write_file
 
 
+def _git(args, cwd, timeout, env):
+    result = subprocess.run(
+        args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        env={**os.environ, **(env or {})},
+    )
+    return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -183,15 +191,7 @@ def test_real_git_patch_is_snapshotted_before_write_and_can_be_undone(tmp_path, 
             snapshots = list(preview.snapshot_root(target, ctx).glob("*.bak"))
             assert len(snapshots) == 1
             assert snapshots[0].read_bytes() == original
-        result = subprocess.run(
-            [args[0], "-c", "core.autocrlf=true", *args[1:]],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return _git([args[0], "-c", "core.autocrlf=true", *args[1:]], cwd, timeout, env)
 
     patch = (
         "--- a/notes.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
@@ -299,15 +299,7 @@ def test_prepared_real_patch_blocks_a_concurrent_undo(tmp_path, monkeypatch):
                 ctx,
             )
             assert not attempt["ok"] and attempt["snapshot_reason"] == "snapshot_busy"
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return _git(args, cwd, timeout, env)
 
     result = run(
         patch_file(
@@ -395,15 +387,7 @@ def test_removed_file_mode_is_verified_before_reporting_undo(tmp_path, legacy):
     ctx = {"workspace_root": str(tmp_path)}
 
     async def git_run(args, *, cwd, timeout, env=None):
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return _git(args, cwd, timeout, env)
 
     params = {"confirm": True, "path": target.name}
     patch = "--- a/private.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
@@ -440,19 +424,12 @@ def test_content_patch_preserves_mode_through_git_and_undo(tmp_path, mode):
     ctx = {"workspace_root": str(root)}
 
     async def git_run(args, *, cwd, timeout, env=None):
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
+        result = _git(args, cwd, timeout, env)
         if "--check" not in args:
             assert cwd != root and cwd.stat().st_mode & 0o777 == 0o700
             assert target.read_bytes() == b"old\n" and target.stat().st_mode & 0o777 == mode
             assert (cwd / path).read_bytes() == b"new\n"
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return result
 
     ports = WorkspacePorts(root=root, run=git_run)
     result = run(patch_file(ports, {"confirm": True, "path": path, "patch": patch}, ctx))
@@ -478,17 +455,10 @@ def test_private_patch_rechecks_external_mode_before_publishing(tmp_path):
     ctx = {"workspace_root": str(tmp_path)}
 
     async def git_run(args, *, cwd, timeout, env=None):
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
+        result = _git(args, cwd, timeout, env)
         if "--check" not in args:
             target.chmod(0o600)
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return result
 
     result = run(
         patch_file(
@@ -687,17 +657,10 @@ def test_link_added_during_private_patch_is_refused(tmp_path):
     target.write_bytes(b"old\n")
 
     async def git_run(args, *, cwd, timeout, env=None):
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
+        result = _git(args, cwd, timeout, env)
         if "--check" not in args:
             os.link(target, alias)
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return result
 
     result = run(
         patch_file(
@@ -779,15 +742,7 @@ def test_mixed_newline_patch_preflight_matches_private_apply(tmp_path, body, aft
 
     async def git_run(args, *, cwd, timeout, env=None):
         calls.append(args)
-        result = subprocess.run(
-            [args[0], "-c", "core.autocrlf=true", *args[1:]],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return _git([args[0], "-c", "core.autocrlf=true", *args[1:]], cwd, timeout, env)
 
     ports = WorkspacePorts(root=tmp_path, run=git_run)
     params = {"confirm": True, "path": target.name}
@@ -830,15 +785,7 @@ def test_patch_preflight_uses_same_private_copy_as_apply(tmp_path, original, bod
 
     async def git_run(args, *, cwd, timeout, env=None):
         calls.append(cwd)
-        result = subprocess.run(
-            [args[0], "-c", "core.autocrlf=false", *args[1:]],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env={**os.environ, **(env or {})},
-        )
-        return {"ok": result.returncode == 0, "stdout": result.stdout, "stderr": result.stderr}
+        return _git([args[0], "-c", "core.autocrlf=false", *args[1:]], cwd, timeout, env)
 
     params = {"confirm": True, "path": target.name}
     ports = WorkspacePorts(root=tmp_path, run=git_run)
@@ -884,8 +831,7 @@ def test_patch_rejects_noncanonical_target_before_staging(tmp_path):
     assert not list(root.glob(".xc-patch-*"))
 
 
-@pytest.mark.parametrize("location", ["scope", "parent", "locks"])
-def test_write_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location):
+def _linked_snapshot_dir(tmp_path, monkeypatch, location):
     monkeypatch.delenv("XCAGI_WRITE_SNAPSHOT_LIMITS", raising=False)
     target = tmp_path / "original.txt"
     target.write_bytes(b"original")
@@ -893,8 +839,6 @@ def test_write_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location
     root = preview.snapshot_root(target, ctx)
     external = tmp_path / "external"
     external.mkdir()
-    sentinel = external / "sentinel"
-    sentinel.write_bytes(b"unchanged")
     link = {"scope": root, "parent": root.parent, "locks": root.parent / "locks"}[location]
     link.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -903,6 +847,14 @@ def test_write_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location
         if os.name == "nt":
             pytest.skip("directory symlinks are unavailable")
         raise
+    return target, ctx, external
+
+
+@pytest.mark.parametrize("location", ["scope", "parent", "locks"])
+def test_write_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location):
+    target, ctx, external = _linked_snapshot_dir(tmp_path, monkeypatch, location)
+    sentinel = external / "sentinel"
+    sentinel.write_bytes(b"unchanged")
 
     result = run(
         write_file(None, {"confirm": True, "path": target.name, "content": "changed"}, ctx)
@@ -916,22 +868,7 @@ def test_write_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location
 
 @pytest.mark.parametrize("location", ["scope", "parent"])
 def test_direct_save_refuses_linked_snapshot_directory(tmp_path, monkeypatch, location):
-    monkeypatch.delenv("XCAGI_WRITE_SNAPSHOT_LIMITS", raising=False)
-    target = tmp_path / "original.txt"
-    target.write_bytes(b"original")
-    ctx = {"workspace_root": str(tmp_path)}
-    root = preview.snapshot_root(target, ctx)
-    external = tmp_path / "external"
-    external.mkdir()
-    link = root if location == "scope" else root.parent
-    link.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        link.symlink_to(external, target_is_directory=True)
-    except OSError:
-        if os.name == "nt":
-            pytest.skip("directory symlinks are unavailable")
-        raise
-
+    target, ctx, external = _linked_snapshot_dir(tmp_path, monkeypatch, location)
     with pytest.raises(preview.SnapshotBudgetBlocked) as exc:
         preview.save_snapshot(
             target.name, b"original", None, target=target, context=ctx, pending=True

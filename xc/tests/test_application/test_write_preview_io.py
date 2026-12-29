@@ -327,6 +327,7 @@ def test_ambiguous_snapshot_budget_is_rejected(tmp_path, monkeypatch, config):
         r'"pend\u0069ng":true,',
         '"extra":NaN,',
         '"extra":1e999,',
+        None,
     ],
 )
 def test_ambiguous_snapshot_metadata_is_rejected(tmp_path, monkeypatch, prefix):
@@ -348,7 +349,12 @@ def test_ambiguous_snapshot_metadata_is_rejected(tmp_path, monkeypatch, prefix):
     metadata = root / f"{snapshot_id}.json"
     original = metadata.read_text(encoding="utf-8")
     assert original.startswith("{")
-    damaged = "{" + prefix + original[1:]
+    if prefix is None:
+        import json
+
+        damaged = json.dumps(dict(json.loads(original), mode_policy="posix_rwx", before_mode=True))
+    else:
+        damaged = "{" + prefix + original[1:]
     metadata.write_text(damaged, encoding="utf-8")
 
     assert preview.read_snapshot(snapshot_id, target=target, context=ctx) is None
