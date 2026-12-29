@@ -1,5 +1,5 @@
 {
-  "lines": 3159504,
+  "lines": 3159498,
   "updated": "2026-12-29",
-  "note": "Unify employee configuration and original-run recovery, and retire repeated verification code"
+  "note": "Share native employee input, gateway and catalog identity checks"
 }
