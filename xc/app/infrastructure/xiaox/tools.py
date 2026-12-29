@@ -331,6 +331,60 @@ def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Return one canonical copy of an already delivered employee batch to the model.
+
+    The host's SQL receipt, verification evidence and result manifest are never
+    changed. Failures, approvals, and non-assignment operations stay intact.
+    """
+    group = receipt.get("receipts")
+    if isinstance(group, list):
+        return {**receipt, "receipts": [_assignment_model_view(item) if isinstance(item, dict) else item for item in group]}
+    calls = receipt.get("tool_calls") or []
+    manifest = receipt.get("result_manifest") or {}
+    verification = receipt.get("verification") or {}
+    if (
+        receipt.get("status") != "completed" or receipt.get("success") is not True
+        or receipt.get("verified") is not True or receipt.get("contract_checked") is not True
+        or receipt.get("pending_approval") or receipt.get("needs_user_input") or receipt.get("reconciliation_required")
+        or not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict)
+        or not isinstance(manifest, dict) or manifest.get("complete") is not True
+        or not isinstance(verification, dict) or verification.get("accepted") is not True
+    ):
+        return receipt
+    call = calls[0]
+    if (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "execute", "completed"):
+        return receipt
+    proof = (call.get("metadata") or {}).get("verification") or {}
+    if not isinstance(proof, dict) or proof.get("accepted") is not True:
+        return receipt
+    delivery = next((check.get("evidence", {}).get("verified_delivery")
+                     for check in proof.get("checks", []) if isinstance(check, dict)
+                     and check.get("source") == "employee_assignment_run" and check.get("status") == "passed"
+                     and isinstance(check.get("evidence"), dict)
+                     and check["evidence"].get("business_effect_verified") is True), None)
+    if not isinstance(delivery, dict) or not isinstance(delivery.get("assignment_outputs"), dict):
+        return receipt
+    # assignment_outputs and node_outputs are two names for the same original
+    # results. Retain all actual fields under local task IDs; omit audit copies.
+    data = {key: value for key, value in delivery.items() if key != "node_outputs"}
+    refs = [artifact for source in manifest.get("sources", []) if isinstance(source, dict)
+            for artifact in source.get("artifacts", []) if isinstance(artifact, dict)]
+    view = {key: receipt[key] for key in (
+        "call_id", "run_id", "task_id", "status", "success", "verified", "contract_checked",
+        "ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required",
+        "state_dimensions", "message", "feedback",
+    ) if key in receipt}
+    view["verification"] = {key: verification[key] for key in (
+        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
+    ) if key in verification}
+    public_call = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
+    return {**view, "tool_calls": [{**public_call, "output": {"success": True, "data": data}}],
+            "original_artifact_refs": refs,
+            "model_view": "assignment_outputs_once",
+            "result_manifest_digest": manifest.get("digest")}
+
+
 class XiaoxToolBridge:
     def __init__(
         self,
@@ -942,6 +996,8 @@ class XiaoxToolBridge:
                 return {**observed, "call_id": arguments["call_id"]}
             if model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):
                 return _catalog_view(binding, arguments, observed)
+            if model_view and name in {"execute_action", "task_evidence"}:
+                return _assignment_model_view(observed)
             return observed
 
     def _employee_list_contract(self, binding: XiaoxBinding, receipt: dict[str, Any]) -> dict[str, Any]:

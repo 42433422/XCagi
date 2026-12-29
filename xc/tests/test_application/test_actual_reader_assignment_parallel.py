@@ -278,6 +278,97 @@ def test_two_real_signed_reader_instances_overlap(
         batch["result_manifest"]["complete"],
     )
     assert batch["status"] == "completed" and batch["verified"]
+    from app.infrastructure.xiaox.model_gateway import native_context_budget
+    from app.infrastructure.xiaox.policy import ModelRoute
+
+    route = ModelRoute(
+        base_url="http://127.0.0.1:9876/v1",
+        model="fixture-model",
+        provider_id="fixture",
+        upstream_vendor="fixture",
+        context_window=262144,
+        max_output_tokens=4000,
+    )
+    fits = native_context_budget(route)
+
+    def request_body(receipt):
+        return json.dumps(
+            {
+                "model": "fixture-model",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": "Synthetic classroom receipt" + ("x" * 197716),
+                            }
+                        ],
+                    },
+                    {
+                        "type": "function_call",
+                        "name": "task_evidence",
+                        "arguments": "{}",
+                        "call_id": "receipt_call",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "receipt_call",
+                        "output": json.dumps(receipt, ensure_ascii=False),
+                    },
+                ],
+                "max_output_tokens": 4000,
+            },
+            ensure_ascii=False,
+        )
+
+    assert not fits(request_body(batch))
+    from types import SimpleNamespace
+
+    from tests.test_application.test_xiaox_mcp_tools import _mcp_client, _tool_call
+
+    setup = SimpleNamespace(store=store, bridge=bridge, run=parent, grant=grant)
+    with _mcp_client(setup) as (client, headers):
+        model_receipt = _tool_call(
+            client, headers, 1, "task_evidence", call_id="reader-batch"
+        )["structuredContent"]
+    assert model_receipt["status"] == "completed" and model_receipt["verified"]
+    raw_data = batch["tool_calls"][0]["output"]["data"]
+    public_data = model_receipt["tool_calls"][0]["output"]["data"]
+    assert public_data["assignment_outputs"] == raw_data["assignment_outputs"]
+    assert "node_outputs" not in public_data
+    assert model_receipt["original_artifact_refs"] == [
+        reference
+        for source in batch["result_manifest"]["sources"]
+        for reference in source["artifacts"]
+    ]
+    from app.infrastructure.xiaox.tools import _assignment_model_view
+
+    for change in (
+        {"verified": False},
+        {"status": "failed", "success": False},
+        {"reconciliation_required": True},
+        {"pending_approval": True},
+    ):
+        failure = {**batch, **change}
+        assert _assignment_model_view(failure) is failure
+    frozen = store.get(parent.run_id).metadata["calls"]["reader-batch"]["receipt"]
+    assert frozen["tool_calls"][0]["output"]["data"]["node_outputs"] == raw_data["node_outputs"]
+    assert (
+        frozen["tool_calls"][0]["output"]["data"]["assignment_outputs"]
+        == raw_data["assignment_outputs"]
+    )
+    assert fits(request_body(model_receipt)), len(request_body(model_receipt).encode())
+    assert (
+        len(json.dumps(model_receipt, ensure_ascii=False).encode())
+        < len(json.dumps(batch, ensure_ascii=False).encode()) // 2
+    )
+    print(
+        "MODEL_RECEIPT_BYTES",
+        len(json.dumps(batch, ensure_ascii=False).encode()),
+        len(json.dumps(model_receipt, ensure_ascii=False).encode()),
+    )
     root = store.get(parent.run_id).run
     facts = classification_metadata(root)
     result = base_runtime_result(parent.run_id)
