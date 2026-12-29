@@ -86,6 +86,8 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 队列首次领取、反馈和待结算判断参考同版本 core/src/session/inject.rs 与 core/src/agent/control/execution.rs。定时任务参考 state/src/runtime/reclamation.rs，Rust 按原顺序检查到期时间，唤醒后重新读取岗位权限与任务。
 
+核验恢复参考 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `state/src/runtime/memories.rs` 租约复查和 `codex-client/src/retry.rs` 指数退避。XCAGI 在 Rust 内按原回执判定可否重读，按业务规则保留 60 秒和 300 秒两种上限。宿主复用 SQLAlchemy 2.0.51（MIT）在分页之前排除损坏记录，提交时重新核对租户、队列和租约。
+
 定时员工复用 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)（Apache-2.0）锁定的 [Chrono 0.4.43](https://github.com/chronotope/chrono/tree/v0.4.43)（MIT / Apache-2.0）。Codex 的 `ScheduledTaskSchedule` 支持按星期排班，XCAGI 另需按月内日期排班和原账号登记。Rust 筛选日期，宿主用现有 ZoneInfo 处理当地时钟跳变。任务锁参考同版 `core/src/thread_manager/shared_instructions.rs` 的身份弱引用，沿用 Python 标准库可重入锁，暂停与取消由同一仓储命令控制。
 
 数据库记录沿用上述 Codex 0.171.0（Apache-2.0）`protocol/src/protocol.rs` 显式声明输出字段的做法。XCAGI 的 `RecordLayout` 通过 [PyO3 0.27.2](https://github.com/PyO3/pyo3/tree/v0.27.2)（MIT / Apache-2.0）读取 SQLAlchemy 2.0.51（MIT）对象，保留产品字段别名、关联访问和 Python JSON 解析异常。新增列须明确登记才能对外返回。

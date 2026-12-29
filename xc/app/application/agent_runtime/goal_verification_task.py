@@ -19,6 +19,7 @@ from xcagi_core import (
     goal_review_active,
     response_terminal_status,
     review_outcome,
+    verification_delay,
     verified_goal_receipt,
 )
 
@@ -584,7 +585,7 @@ def finish_verification(
             error_code=code,
             report_digest=review.get("report_digest"),
             finished_at=time.time(),
-            next_attempt_at=time.time() + min(60, 5 * 2 ** int(job["attempts"])),
+            next_attempt_at=time.time() + verification_delay(int(job["attempts"]), goal=True),
             completed_goals=[
                 goal["goal_id"]
                 for goal in goals
@@ -658,7 +659,7 @@ def enqueue_pending_goal_verifications(
     cursor: dict[str, str] | None = None,
 ) -> int:
     """Use the existing durable queue; this scan never calls a model or tool."""
-    from sqlalchemy import and_, or_
+    from sqlalchemy import tuple_
 
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -679,13 +680,8 @@ def enqueue_pending_goal_verifications(
         )
         if cursor:
             query = query.filter(
-                or_(
-                    AgentRunRecord.updated_at > cursor["updated_at"],
-                    and_(
-                        AgentRunRecord.updated_at == cursor["updated_at"],
-                        AgentRunRecord.run_id > cursor["run_id"],
-                    ),
-                )
+                tuple_(AgentRunRecord.updated_at, AgentRunRecord.run_id)
+                > (cursor["updated_at"], cursor["run_id"])
             )
         records = (
             query.order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)

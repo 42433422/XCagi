@@ -15,22 +15,8 @@ from typing import Any
 
 from sqlalchemy import func, or_, select
 
+from app.application.agent_orchestrator import verification_finance as finance
 from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
-from app.application.agent_orchestrator.verification_finance import (
-    FINANCE_ACTIONS as FINANCE_ACTIONS,
-)
-from app.application.agent_orchestrator.verification_finance import (
-    verify_finance_creation as verify_finance_creation,
-)
-from app.application.agent_orchestrator.verification_finance import (
-    verify_finance_deletion as verify_finance_deletion,
-)
-from app.application.agent_orchestrator.verification_finance import (
-    verify_finance_result as verify_finance_result,
-)
-from app.application.agent_orchestrator.verification_finance import (
-    verify_finance_update as verify_finance_update,
-)
 from app.application.agent_orchestrator.verification_readback import _report
 from app.db.models import (
     Customer,
@@ -45,6 +31,12 @@ from app.db.models import (
 )
 from app.domain.shared_services.purchase_service import purchase_execution_number
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+FINANCE_ACTIONS = finance.FINANCE_ACTIONS
+verify_finance_creation = finance.verify_finance_creation
+verify_finance_deletion = finance.verify_finance_deletion
+verify_finance_result = finance.verify_finance_result
+verify_finance_update = finance.verify_finance_update
 
 SALES_ACTIONS = frozenset(
     {"create_order", "confirm", "cancel", "deliver", "invoice", "payment", "credit_note"}
@@ -101,6 +93,10 @@ def _order(db, tenant: int, order_id: Any, model):
     return db.scalar(select(model).where(model.tenant_id == tenant, model.id == int(order_id)))
 
 
+def _ledger_cursor(db, tenant, model, *scope):
+    return db.scalar(select(func.max(model.id)).where(model.tenant_id == tenant, *scope)) or 0
+
+
 def capture_sales_baseline(step, context: dict[str, Any]) -> dict[str, Any]:
     """Called only by the host before dispatch; unavailable evidence stays unknown."""
     try:
@@ -122,14 +118,7 @@ def capture_sales_baseline(step, context: dict[str, Any]) -> dict[str, Any]:
                 ("allocation", ReceivableAllocation, ReceivableAllocation.sales_order_id),
                 ("journal", JournalEntry, JournalEntry.reference_id),
             ):
-                result[name + "_cursor"] = (
-                    db.scalar(
-                        select(func.max(model.id)).where(
-                            model.tenant_id == tenant, column == order.id
-                        )
-                    )
-                    or 0
-                )
+                result[name + "_cursor"] = _ledger_cursor(db, tenant, model, column == order.id)
             if step.action == "deliver":
                 item = next(
                     (
@@ -456,9 +445,7 @@ def verify_sales_creation(step, call, output: dict, context: dict) -> dict:
     if not isinstance(items, list) or not items:
         return _report("failed", "result_sales_effect_mismatch", source)
     with sales_read_scope(context, step.action) as (db, tenant):
-        order = db.scalar(
-            select(SalesOrder).where(SalesOrder.tenant_id == tenant, SalesOrder.id == data["id"])
-        )
+        order = _order(db, tenant, data["id"], SalesOrder)
         if order is None:
             return _report("inconclusive", "sales_order_not_visible", source)
         for key in ("id", "order_no", "customer_name", "state", "status", "invoice_status", "payment_state"):
@@ -617,9 +604,7 @@ def capture_purchase_baseline(run, step, context):
                 ("movement", InventoryTransaction),
                 ("journal", JournalEntry),
             ):
-                baseline[name + "_cursor"] = (
-                    db.scalar(select(func.max(model.id)).where(model.tenant_id == tenant)) or 0
-                )
+                baseline[name + "_cursor"] = _ledger_cursor(db, tenant, model)
             if step.action in {"create_order", "create_inbound"}:
                 baseline["execution_number"] = purchase_execution_number(
                     step.action, run.run_id, step.step_id, str(tenant)
@@ -660,9 +645,19 @@ def _purchase_items(rows, *, inbound=False):
     return result
 
 
-def _purchase_amount(rows):
-    return sum(
-        (_decimal(row["quantity"]) * _decimal(row.get("unit_price", 0)) for row in rows), Decimal(0)
+def _purchase_lines_match(row, params, *, inbound=False, replacing=False):
+    """Compare exact line multiplicities before checking the rounded document total."""
+    if _purchase_items(row.items, inbound=inbound) != _purchase_items(
+        params["items"] if replacing else (params.get("items") or []), inbound=inbound
+    ):
+        return False
+    total = _decimal(row.total_amount)
+    return total == sum(
+        (
+            _decimal(item["quantity"]) * _decimal(item.get("unit_price", 0))
+            for item in params["items"]
+        ),
+        Decimal(0),
     ).quantize(Decimal("0.01"))
 
 
@@ -688,11 +683,7 @@ def _purchase_claim(data, row):
 
 
 def _purchase_inbound(db, tenant, step, data, before):
-    row = db.scalar(
-        select(PurchaseInbound).where(
-            PurchaseInbound.tenant_id == tenant, PurchaseInbound.id == int(data.get("id") or 0)
-        )
-    )
+    row = _order(db, tenant, data.get("id") or 0, PurchaseInbound)
     original = before.get("original_order") or {}
     order = _order(db, tenant, original.get("order_id", 0), PurchaseOrder)
     if (
@@ -709,9 +700,7 @@ def _purchase_inbound(db, tenant, step, data, before):
         or row.supplier_id != step.params.get("supplier_id")
         or row.warehouse_id != step.params.get("warehouse_id")
         or not _purchase_claim(data, row)
-        or _purchase_items(row.items, inbound=True)
-        != _purchase_items(step.params.get("items") or [], inbound=True)
-        or _decimal(row.total_amount) != _purchase_amount(step.params["items"])
+        or not _purchase_lines_match(row, step.params, inbound=True)
     ):
         return None
     original_lines = {item["id"]: item for item in original["items"]}
@@ -852,9 +841,7 @@ def verify_purchase_result(
                         and order.warehouse_id == step.params.get("warehouse_id")
                         and all(item.id > before["line_cursor"] for item in order.items)
                         and bool(order.items)
-                        and _purchase_items(order.items)
-                        == _purchase_items(step.params.get("items") or [])
-                        and _decimal(order.total_amount) == _purchase_amount(step.params["items"])
+                        and _purchase_lines_match(order, step.params)
                     )
                 else:
                     old = before.get("original_order") or {}
@@ -880,12 +867,8 @@ def verify_purchase_result(
                     else:
                         valid = valid and order.status in {"draft", "rejected"}
                         if "items" in step.params:
-                            valid = (
-                                valid
-                                and _purchase_items(order.items)
-                                == _purchase_items(step.params["items"])
-                                and _decimal(order.total_amount)
-                                == _purchase_amount(step.params["items"])
+                            valid = valid and _purchase_lines_match(
+                                order, step.params, replacing=True
                             )
                         else:
                             valid = (

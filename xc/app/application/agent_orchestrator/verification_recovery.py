@@ -12,13 +12,19 @@ from itertools import tee
 from typing import Any
 
 from xcagi_core import (
+    REVERIFICATION_STATES,
     execution_outcome,
     original_receipts_match,
     result_error,
     reverification_targets,
     stopped_queue_matches,
+    verification_delay,
+)
+from xcagi_core import (
+    receipts_observed as _observed,
 )
 
+from app.application.agent_orchestrator.queue_claim_filters import observation_unleased
 from app.application.agent_orchestrator.result_verification import (
     pending_execution_receipt,
     restore_verified_artifacts,
@@ -42,7 +48,6 @@ from app.application.agent_orchestrator.task_models import run_outcome_uncertain
 from app.application.agent_orchestrator.verification_integrity import verified_execution_frontier
 from app.application.agent_orchestrator.verification_recovery_candidates import (
     _KEY,
-    _OBSERVABLE_RUN_STATES,
     _candidates,
     _eligible,
 )
@@ -220,8 +225,7 @@ def _stopped_queue_conditions(execution: Any) -> tuple[Any, ...]:
         Record.execution_count == execution.execution_count,
         Record.updated_at == execution.updated_at,
         matches("finished_at"),
-        or_(Record.lease_owner.is_(None), Record.lease_owner == ""),
-        or_(Record.lease_expires_at.is_(None), Record.lease_expires_at == ""),
+        observation_unleased(),
     )
 
 
@@ -375,7 +379,7 @@ def reverify_run(
     previous = repository.get(run_id)
     if previous is None:
         return None
-    if previous.status not in _OBSERVABLE_RUN_STATES:
+    if previous.status not in REVERIFICATION_STATES:
         raise VerificationRecoveryError("只有已停止的失败或待核验任务可以重新核验")
     context = _read_context(previous, runtime_context)
     run = copy.deepcopy(previous)
@@ -629,14 +633,6 @@ def verification_can_resume_checkpoint(run: AgentRun) -> bool:
     )
 
 
-def _observed(report: dict[str, Any]) -> bool:
-    return bool(report.get("steps")) and all(
-        item.get("status") in {"verified", "not_required"}
-        or item.get("code") == "original_delivery_observed_execution_unsettled"
-        for item in report["steps"]
-    )
-
-
 def recover_stopped_verification(
     run_id: str, *, repository=None, now: float | None = None
 ) -> dict[str, Any] | None:
@@ -661,7 +657,7 @@ def recover_stopped_verification(
             return None
         previous = copy.deepcopy(run)
         state = dict(run.metadata.get(_KEY) or {})
-        attempt = max(0, int(state.get("attempt") or 0)) + 1
+        attempt = state.get("attempt", 0) + 1
         token = uuid.uuid4().hex
         run.metadata[_KEY] = {
             **state,
@@ -753,7 +749,7 @@ def recover_stopped_verification(
             "attempt": attempt,
             "lease_until": 0,
             "next_attempt_at": (
-                finished_at + min(300, 5 * 2 ** min(attempt, 6))
+                finished_at + verification_delay(attempt)
                 if result["status"] == "pending"
                 else 0
             ),

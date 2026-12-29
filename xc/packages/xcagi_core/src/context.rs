@@ -191,6 +191,7 @@ impl View for Obj<'_> {
             function_call tool_call_id errors reason failed pending backlog blocked scope_issues
             blocked_missing_routing_decision blocked_independent_result_unavailable source_error
             thread_id turn_id host_attempt callId dispatch
+            verification_recovery next_attempt_at lease_until reason_code para_ack_checked
         )
     }
     fn null(&self) -> Self {

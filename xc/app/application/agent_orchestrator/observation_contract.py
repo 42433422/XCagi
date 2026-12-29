@@ -421,8 +421,9 @@ def list_observations(
 import logging
 import time
 
-from sqlalchemy import JSON, Float, case, cast, func, or_
+from xcagi_core import REVERIFICATION_MAX_ATTEMPT, valid_recovery_time, verification_delay
 
+from app.application.agent_orchestrator.queue_claim_filters import observation_unleased
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -432,45 +433,24 @@ PENDING = "observation_recovery_pending"
 RECOVERY = "observation_recovery"
 
 
-def _pending_query(db):
-    column = AgentRunRecord.payload_json
-    dialect = db.get_bind().dialect.name
-    if dialect == "sqlite":
-        payload = case((func.json_valid(column) == 1, column), else_="{}")
-        pending = func.json_extract(payload, f"$.metadata.{PENDING}") == 1
-        retry_at = func.json_extract(payload, f"$.metadata.{RECOVERY}.next_attempt_at")
-    elif dialect == "postgresql":
-        payload = cast(case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON)
-        pending = func.json_extract_path_text(payload, "metadata", PENDING) == "true"
-        retry_at = cast(
-            func.json_extract_path_text(payload, "metadata", RECOVERY, "next_attempt_at"), Float
-        )
-    else:
-        raise ValueError("observation recovery requires SQLite or PostgreSQL")
-    return db.query(AgentRunRecord).filter(pending), retry_at
-
-
 def reconcile_pending_observations(
     *, repository, limit: int = 50, now: float | None = None, stopped=None
 ) -> dict[str, Any]:
     """Repair receipt projections without invoking tools or changing task state."""
-    from app.application.agent_orchestrator.observation_contract import (
-        missing_tool_observations,
-        recover_tool_observations,
-    )
-
     result: dict[str, Any] = {"recovered": 0, "pending": 0, "conflicts": 0, "errors": 0}
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
         return {**result, "status": "not_durable"}
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
+    from app.application.agent_runtime.verification_schedule import RecoveryFields
 
     current = time.time() if now is None else float(now)
     repository._ensure_schema()
     SQLAlchemyTaskExecutionRepository(session_factory=repository._session_factory)._ensure_schema()
     with repository.transaction(read_only=True) as db:
-        query, retry_at = _pending_query(db)
+        fields = RecoveryFields(AgentRunRecord.payload_json, db.get_bind().dialect.name)
+        query = db.query(AgentRunRecord).filter(fields.flag(True, PENDING))
         result["pending"] = query.count()
         rows = (
             query.outerjoin(
@@ -478,14 +458,8 @@ def reconcile_pending_observations(
                 AgentTaskExecutionRecord.run_id == AgentRunRecord.run_id,
             )
             .filter(
-                func.coalesce(retry_at, 0) <= current,
-                or_(
-                    AgentTaskExecutionRecord.run_id.is_(None),
-                    (
-                        (func.coalesce(AgentTaskExecutionRecord.lease_owner, "") == "")
-                        & (func.coalesce(AgentTaskExecutionRecord.lease_expires_at, "") == "")
-                    ),
-                ),
+                fields.due(RECOVERY, "attempts", current),
+                observation_unleased(),
             )
             .order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)
             .limit(max(1, min(int(limit), 100)))
@@ -503,8 +477,19 @@ def reconcile_pending_observations(
         if stopped is not None and stopped():
             break
         run = copy.deepcopy(previous)
-        recovery = dict(run.metadata.get(RECOVERY) or {})
-        attempts = max(0, int(recovery.get("attempts") or 0)) + 1
+        # SQLite's JSON extraction and the run decoder can disagree on duplicate keys.
+        state = run.metadata.get(RECOVERY)
+        recovery = {} if state is None else state
+        attempt = recovery.get("attempts", 0) if isinstance(recovery, dict) else None
+        if (
+            run.metadata.get(PENDING) is not True
+            or type(attempt) is not int or not 0 <= attempt <= REVERIFICATION_MAX_ATTEMPT
+            or not valid_recovery_time(retry_at := recovery.get("next_attempt_at", 0))
+            or retry_at > current
+        ):
+            result["errors"] += 1
+            continue
+        attempts = attempt + 1
         try:
             count = recover_tool_observations(run)
             missing = missing_tool_observations(run)
@@ -514,7 +499,7 @@ def reconcile_pending_observations(
             recovery.update(attempts=attempts, last_attempt_at=current)
             if missing:
                 recovery.update(
-                    next_attempt_at=current + min(300, 5 * 2 ** min(attempts, 6)),
+                    next_attempt_at=current + verification_delay(attempts),
                     error="original_receipt_unavailable",
                 )
             else:
@@ -537,7 +522,7 @@ def reconcile_pending_observations(
                 **recovery,
                 "attempts": attempts,
                 "last_attempt_at": current,
-                "next_attempt_at": current + min(300, 5 * 2 ** min(attempts, 6)),
+                "next_attempt_at": current + verification_delay(attempts),
                 "error": type(exc).__name__,
             }
             try:

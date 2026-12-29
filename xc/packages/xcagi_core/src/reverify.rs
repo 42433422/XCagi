@@ -2,9 +2,90 @@
 //! incomplete receipt cannot be replaced by an older, convenient success.
 //! XCAGI additionally binds the original graph, tenant and stopped lease.
 use crate::{
+    context::View,
     outcomes::Receipt,
     plan::{can_replay, required, same_call, Record},
 };
+
+const OBSERVABLE: [&str; 4] = ["blocked", "failed", "running", "unknown"];
+const DONE: [&str; 3] = ["queued", "observed", "not_recoverable"];
+const MAX_ATTEMPT: u64 = i64::MAX as u64 - 1;
+
+/// Like Codex try_claim_stage1_job, recheck the current watermark and lease
+/// before claiming. The host still has to fence the original SQL queue row.
+pub fn eligible<V: crate::verification::Report>(
+    status: &V,
+    meta: &V,
+    due: impl Fn(&V) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    if !status.string().is_some_and(|s| OBSERVABLE.contains(&s))
+        || !meta
+            .field("verification")?
+            .text("protocol", crate::verification::PROTOCOL)?
+    {
+        return Ok(false);
+    }
+    let state = meta.field("verification_recovery")?;
+    if state.is_null() {
+        return Ok(true);
+    }
+    if !state.is_object() {
+        return Ok(false);
+    }
+    if let Some(n) = state.get("attempt")? {
+        let Some(count) = n.count(0)? else {
+            return Ok(false);
+        };
+        if V::compare(&count, &state.constant(MAX_ATTEMPT))?.is_gt() {
+            return Ok(false);
+        }
+    }
+    for key in ["next_attempt_at", "lease_until"] {
+        if let Some(value) = state.get(key)? {
+            if !due(&value)? {
+                return Ok(false);
+            }
+        }
+    }
+    let current = state.field("status")?;
+    if !current.is_null() && !current.is_string() {
+        return Ok(false);
+    }
+    let Some(label) = current.string().filter(|s| DONE.contains(s)) else {
+        return Ok(true);
+    };
+    // Only these historical observations can be revisited. An invalid marker
+    // must not authorize another read of an already checked delivery.
+    let reason = state.field("reason_code")?;
+    let checked = state.field("para_ack_checked")?;
+    Ok(
+        (label == "observed" && reason.equals("verification_finalization_blocked")?)
+            || (label == "not_recoverable"
+                && reason.equals("verification_receipt_not_observable")?
+                && (checked.is_null() || checked.is_false())
+                && meta
+                    .field("runtime_context")?
+                    .text("source", "super_employee")?),
+    )
+}
+
+pub fn observed<V: View>(report: &V) -> Result<bool, V::Error> {
+    report.field("steps")?.every(|step| {
+        let status = step.field("status")?;
+        if status.is_list() || status.is_object() {
+            return Ok(false);
+        }
+        Ok(matches!(status.string(), Some("verified" | "not_required"))
+            || step
+                .field("code")?
+                .equals("original_delivery_observed_execution_unsettled")?)
+    })
+}
+
+#[cfg_attr(feature="python", pyo3::pyfunction(signature=(attempt, goal=false)))]
+pub fn verification_delay(attempt: u64, goal: bool) -> f64 {
+    crate::task::backoff(attempt.min(6) as i32, 5., 2., if goal { 60. } else { 300. })
+}
 
 pub type Targets<R> = (Vec<(R, R)>, &'static str);
 
@@ -164,6 +245,28 @@ pub fn original_receipts_match<R: Record>(
 }
 
 #[test]
+fn recovery_requires_due_valid_evidence() {
+    use serde_json::{json, Value};
+    let check = |state: Value| {
+        let meta = json!({"verification":{"protocol":crate::verification::PROTOCOL},"verification_recovery":state});
+        eligible(&&json!("blocked"), &&meta, |t| {
+            Ok(t.as_u64().is_some_and(|n| n <= 10))
+        })
+        .unwrap()
+    };
+    assert!(check(json!({"attempt":MAX_ATTEMPT,"lease_until":10})));
+    assert!(!check(json!({"attempt":MAX_ATTEMPT+1})));
+    assert!(!check(json!({"lease_until":11})));
+    assert!(!observed(&&json!({"steps":[]})).unwrap());
+    assert!(!observed(
+        &&json!({"steps":[{"status":[], "code":"original_delivery_observed_execution_unsettled"}]})
+    )
+    .unwrap());
+    assert_eq!(verification_delay(u64::MAX, true), 60.);
+    assert_eq!(verification_delay(u64::MAX, false), 300.);
+}
+
+#[test]
 fn no_reverification_across_tenants_or_while_leased() {
     use serde_json::json;
     let mut row = json!({"run_id":1,"task_id":2,"user_id":3,"tenant_id":4,"state":"blocked","finished_at":null,"lease_owner":null,"lease_expires_at":null});
@@ -288,7 +391,33 @@ mod python {
         )
     }
 
+    #[pyfunction]
+    fn reverification_eligible(run: &Obj<'_>, now: f64) -> PyResult<bool> {
+        if !now.is_finite() || now < 0. {
+            return Ok(false);
+        }
+        super::eligible(&attr!(run, "status"), &attr!(run, "metadata"), |time| {
+            Ok(crate::review_schedule::valid_recovery_time(time)? && time.le(now)?)
+        })
+    }
+    #[pyfunction]
+    fn receipts_observed(report: &Obj<'_>) -> PyResult<bool> {
+        super::observed(report)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("REVERIFICATION_MAX_ATTEMPT", super::MAX_ATTEMPT)?;
+        m.add(
+            "REVERIFICATION_DONE",
+            pyo3::types::PyTuple::new(m.py(), super::DONE)?,
+        )?;
+        m.add(
+            "REVERIFICATION_STATES",
+            pyo3::types::PyTuple::new(m.py(), super::OBSERVABLE)?,
+        )?;
+        m.add_function(wrap_pyfunction!(reverification_eligible, m)?)?;
+        m.add_function(wrap_pyfunction!(receipts_observed, m)?)?;
+        m.add_function(wrap_pyfunction!(super::verification_delay, m)?)?;
         m.add_function(wrap_pyfunction!(reverification_targets, m)?)?;
         m.add_function(wrap_pyfunction!(stopped_queue_matches, m)?)?;
         m.add_function(wrap_pyfunction!(original_receipts_match, m)?)

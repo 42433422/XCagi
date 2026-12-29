@@ -17,6 +17,7 @@ from xcagi_core import QUEUE_RECORD_FIELDS, queue_release
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
     intact_approval,
+    observation_unleased,
     unleased_queue_row,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
@@ -150,15 +151,12 @@ def _lock_first_queue_insertion(db: Session, run_id: str) -> None:
 
 def fence_unleased_observation(db: Session, run_id: str) -> bool:
     """Hold the unleased queue row until the original observation CAS commits."""
-    from sqlalchemy import func
-
     from app.db.models.agent import AgentTaskExecutionRecord as Record
 
     query = db.query(Record).filter_by(run_id=run_id)
-    if query.filter(
-        func.coalesce(Record.lease_owner, "") == "",
-        func.coalesce(Record.lease_expires_at, "") == "",
-    ).update({Record.updated_at: Record.updated_at}, synchronize_session=False):
+    if query.filter(observation_unleased()).update(
+        {Record.updated_at: Record.updated_at}, synchronize_session=False
+    ):
         return True
     if query.first() is not None:
         return False
