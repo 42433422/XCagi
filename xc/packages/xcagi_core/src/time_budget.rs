@@ -263,8 +263,14 @@ fn active_time_totals(
     extend(&mut measured, &state.get_item("measured")?)?;
     extend(&mut measured, extra)?;
     merge(&mut measured).map_err(PyValueError::new_err)?;
+    let (elapsed, reserved) = totals(state, &measured)?;
+    Ok((measured, elapsed, reserved))
+}
+
+#[cfg(feature = "python")]
+fn totals(state: &Bound<'_, PyAny>, measured: &[[f64; 2]]) -> PyResult<(f64, f64)> {
     let compensated = state.py().version_info().minor >= 12;
-    let elapsed = duration(&measured, compensated);
+    let elapsed = duration(measured, compensated);
     let mut pending = Vec::new();
     let unconfirmed = state.get_item("unconfirmed")?.call_method0("values")?;
     for row in unconfirmed.try_iter()? {
@@ -276,7 +282,7 @@ fn active_time_totals(
     }
     let mut reserved = 0.0;
     if !pending.is_empty() {
-        pending.extend_from_slice(&measured);
+        pending.extend_from_slice(measured);
         merge(&mut pending).map_err(PyValueError::new_err)?;
         reserved = (duration(&pending, compensated) - elapsed).max(0.0);
     }
@@ -284,7 +290,48 @@ fn active_time_totals(
         time_seconds(&state.get_item("initial_seconds")?)? + elapsed,
     ))?;
     let legacy = time_seconds(&state.call_method1("get", ("legacy_reserved_seconds", 0))?)?;
-    Ok((measured, total, valid(Some(reserved + legacy))?))
+    Ok((total, valid(Some(reserved + legacy))?))
+}
+
+/// Both unions are sorted and disjoint. Equal elapsed time cannot excuse a gap.
+pub fn preserves_intervals(previous: &[[f64; 2]], mut measured: &[[f64; 2]]) -> bool {
+    for [start, end] in previous {
+        while matches!(measured.first(), Some([_, stop]) if stop <= start) {
+            measured = &measured[1..];
+        }
+        if !matches!(measured.first(), Some([lo, hi]) if lo <= start && hi >= end) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn validate_active_time(
+    runtime: &Bound<'_, PyAny>,
+    state: &Bound<'_, PyAny>,
+    previous: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    use crate::context::View;
+    let measured = interval_union(&state.get_item("measured")?)?;
+    if let Some(old) = previous {
+        let prior = interval_union(&old.get_item("measured")?)?;
+        if !preserves_intervals(&prior, &measured) {
+            return Err(PyValueError::new_err(
+                "measured active time cannot decrease",
+            ));
+        }
+    }
+    let (elapsed, reserved) = totals(state, &measured)?;
+    if !runtime.field("active_seconds")?.eq(elapsed)?
+        || !runtime.field("active_reserved_seconds")?.eq(reserved)?
+    {
+        return Err(PyValueError::new_err(
+            "active time totals differ from original interval evidence",
+        ));
+    }
+    Ok(())
 }
 
 /// Measured activity excludes the unobserved tail. Never lend a review
@@ -346,6 +393,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(active_time_remaining, m)?)?;
     m.add_function(wrap_pyfunction!(time_seconds, m)?)?;
     m.add_function(wrap_pyfunction!(interval_union, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_active_time, m)?)?;
     m.add_function(wrap_pyfunction!(active_time_totals, m)?)
 }
 

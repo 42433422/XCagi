@@ -1,5 +1,5 @@
 {
-  "lines": 3159233,
+  "lines": 3159209,
   "updated": "2026-12-30",
-  "note": "Share native context estimation, recovery registration, memory policy and learning validation"
+  "note": "Converge revision, replay, time and frozen goal checks in xcagi_core and deduplicate history tests"
 }

@@ -172,6 +172,74 @@ pub trait CheckpointFields: Receipt + crate::context::Meter {
 }
 impl CheckpointFields for &serde_json::Value {}
 
+/// A stale observer can carry an earlier prefix. Never replace the committed
+/// suffix or rebind the inventory that produced it (Codex replay checkpoint).
+pub fn phase_history<V: CheckpointFields + crate::plan::Record>(
+    prior: &V,
+    target: &V,
+    cas: bool,
+    invalid: impl Fn(&'static str) -> V::Error,
+) -> Result<Vec<(&'static str, V)>, V::Error> {
+    let old = prior.field(INVENTORY)?;
+    if cas && old.truthy()? {
+        let new = target.field(INVENTORY)?;
+        let changed = |keys: &[&'static str]| -> Result<bool, V::Error> {
+            for &key in keys {
+                if !new.field(key)?.same(&old.read(key)?)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if !new.is_object()
+            || changed(&[
+                "version",
+                "job_id",
+                "goal_digest",
+                "input_digest",
+                "answers",
+            ])?
+        {
+            return Err(invalid("original goal inventory input cannot change"));
+        }
+        if old.read("state")?.equals("frozen")?
+            && changed(&[
+                "state",
+                "phase",
+                "request",
+                "request_digest",
+                "inventory_digest",
+            ])?
+        {
+            return Err(invalid("frozen goal inventory cannot change"));
+        }
+    }
+    let mut selected = Vec::new();
+    for key in [
+        "decomposition_plan_history",
+        "decomposition_sdk_plan_history",
+    ] {
+        let a = prior.get(key)?;
+        let b = target.get(key)?;
+        let left = a.as_ref().and_then(View::list);
+        let right = b.as_ref().and_then(View::list);
+        if a.is_some() != left.is_some() || b.is_some() != right.is_some() {
+            return Err(invalid("decomposition evidence history must be a list"));
+        }
+        let n = left.as_ref().map_or(0, ExactSizeIterator::len);
+        let m = right.as_ref().map_or(0, ExactSizeIterator::len);
+        for (x, y) in left.into_iter().flatten().zip(right.into_iter().flatten()) {
+            if !x.identical(&y) && !x.same(&y)? {
+                return Err(invalid("committed decomposition evidence cannot change"));
+            }
+        }
+        if let Some(history) = (if m >= n { b } else { a }).filter(|_| n + m > 0) {
+            selected.push((key, history));
+        }
+    }
+    Ok(selected)
+}
+
 /// Codex rollout_reconstruction::select_input_compaction rejects an incomplete
 /// newest boundary. A marked SQL claim likewise cannot fall back to older work.
 pub fn checkpoint_claim<V: CheckpointFields>(
@@ -747,6 +815,19 @@ mod python {
         }
     }
     #[pyfunction]
+    fn phase_history<'py>(
+        prior: &Row<'py>,
+        target: &Row<'py>,
+        cas: bool,
+    ) -> PyResult<Vec<(&'static str, Value<'py>)>> {
+        super::phase_history(
+            prior.as_any(),
+            target.as_any(),
+            cas,
+            pyo3::exceptions::PyValueError::new_err,
+        )
+    }
+    #[pyfunction]
     fn checkpoint_claim<'py>(
         meta: &Row<'py>,
         review: bool,
@@ -824,6 +905,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(phase_history, m)?)?;
         m.add_function(wrap_pyfunction!(checkpoint_claim, m)?)?;
         m.add_function(wrap_pyfunction!(checkpoint_exhausted, m)?)?;
         m.add_function(wrap_pyfunction!(checkpoint_kind, m)?)?;

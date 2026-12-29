@@ -21,6 +21,7 @@ from xcagi_core import (
     parent_headroom,
     review_envelope,
     review_reserve,
+    validate_active_time,
     verification_time_seconds,
     verification_window,
 )
@@ -33,11 +34,7 @@ from app.domain.task_lifecycle.budget import (  # noqa: F401
     refresh_ai_budget_metadata,
 )
 from app.domain.task_lifecycle.goal_review_models import VERIFIER_VERSION as VERIFIER_VERSION
-from app.domain.task_lifecycle.queue_time_records import (
-    active_time_totals,
-    interval_union,
-    queue_time_calls,
-)
+from app.domain.task_lifecycle.queue_time_records import active_time_totals, queue_time_calls
 from app.domain.task_lifecycle.queue_time_records import time_seconds as _seconds
 
 JOB_KEY = "runtime_goal_verification_task"
@@ -314,12 +311,9 @@ def _time_totals(metadata, extra=()) -> None:
     metadata["active_reserved_seconds"] = reserved
 
 
-def validate_runtime_time_totals(runtime: dict[str, Any]) -> None:
-    if runtime.get("active_budget") is None:
-        return
-    _, elapsed, reserved = active_time_totals(_time_state(runtime))
-    if (runtime.get("active_seconds"), runtime.get("active_reserved_seconds")) != (elapsed, reserved):
-        raise ValueError("active time totals differ from original interval evidence")
+def validate_runtime_time_totals(runtime: dict[str, Any], previous=None) -> None:
+    if runtime.get("active_budget") is not None:
+        validate_active_time(runtime, _time_state(runtime), previous)
 
 
 def record_runtime_time(metadata, start: float, stop: float) -> None:
@@ -747,9 +741,7 @@ _ATTEMPT_FIELDS = (
 
 def _runtime_ledger(metadata):
     archived = metadata.get("codex_runtime")
-    if "xiaox_runtime" not in metadata and isinstance(archived, dict):
-        return archived
-    return metadata.get("xiaox_runtime") or {}
+    return metadata.get("xiaox_runtime", archived if isinstance(archived, dict) else None) or {}
 
 
 def _differs(new, old, fields):
@@ -799,24 +791,19 @@ def preserve_time_budget(run, previous) -> None:
             raise ValueError("original active time limit cannot increase or disappear")
         old_reserve = (old_runtime.get("verification_budget") or {}).get("seconds")
         new_reserve = (new_runtime.get("verification_budget") or {}).get("seconds")
-        if old_reserve is not None and (
-            new_reserve is None or _seconds(new_reserve) < _seconds(old_reserve)
-        ):
+        if old_reserve is not None and (new_reserve is None or _seconds(new_reserve) < _seconds(old_reserve)):
             raise ValueError("original verification time reserve cannot decrease or disappear")
-    if new_runtime.get("active_budget") and not old_runtime.get("active_budget"):
-        if new_runtime["active_budget"]["initial_seconds"] != old_runtime.get("active_seconds", 0):
-            raise ValueError("time accounting must retain original pre-upgrade consumption")
-    if old_runtime.get("active_budget") or "max_active_seconds" in (
-        old_runtime.get("runtime_config") or {}
-    ):
+    old, new = old_runtime.get("active_budget"), new_runtime.get("active_budget")
+    if new and not old and new["initial_seconds"] != old_runtime.get("active_seconds", 0):
+        raise ValueError("time accounting must retain original pre-upgrade consumption")
+    if old or "max_active_seconds" in (old_runtime.get("runtime_config") or {}):
         current_calls = new_runtime.get("calls") or {}
         for call_id, original in (old_runtime.get("calls") or {}).items():
             current_call = current_calls.get(call_id)
             identity = ("child_task_id", "child_run_id") if original.get("child_run_id") else ("child_task_id",)
             if not isinstance(current_call, dict) or _differs(current_call, original, identity):
                 raise ValueError("original time budget child binding cannot change or disappear")
-    if old_runtime.get("active_budget"):
-        old, new = old_runtime["active_budget"], new_runtime.get("active_budget")
+    if old:
         fields = ("version", "initial_seconds", "limit", "verification_seconds")
         if not new or _differs(new, old, fields):
             raise ValueError("original active time budget cannot be reset")
@@ -827,9 +814,7 @@ def preserve_time_budget(run, previous) -> None:
             old.get("legacy_reserved_seconds", 0)
         ):
             raise ValueError("legacy time uncertainty cannot be erased or refunded")
-        if interval_union([*old["measured"], *new["measured"]]) != interval_union(new["measured"]):
-            raise ValueError("measured active time cannot decrease")
-        validate_runtime_time_totals(new_runtime)
+        validate_runtime_time_totals(new_runtime, old)
         config = new_runtime.get("runtime_config") or {}
         if _seconds(config.get("max_active_seconds", 0)) > old["limit"]:
             raise ValueError("original active time limit cannot increase")

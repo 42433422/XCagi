@@ -10,6 +10,7 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_runtime import verification_budget as clock
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures import dispatcher_scenarios as scenarios
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -606,28 +607,18 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
 
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
-    from app.application.agent_runtime.verification_budget import (
-        initialize_verification_budget,
-        record_runtime_time,
-    )
-
-    store, run, grant = make_binding(
-        actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}
-    )
+    store, run, grant = make_binding(actor, runtime_config={} if legacy else {"max_active_seconds": 40.0})
 
     def observed(parent, metadata):
-        # An original pre-interval binding first persisted its scalar budget;
-        # do not delete a newer time ledger to manufacture that historical shape.
         metadata["runtime_config"].setdefault("max_active_seconds", 40.0)
-        initialize_verification_budget(
+        clock.initialize_verification_budget(
             parent, metadata, context_window=32000, max_model_calls=24, total_seconds=40.0
         )
         if legacy:
-            # This is the pre-upgrade representation written by the original
-            # runtime; its accumulated use must survive the first new fold.
+            # Persist the scalar first, without deleting an existing interval ledger.
             metadata["active_seconds"] = 7.0
         else:
-            record_runtime_time(metadata, 100.0, 107.0)
+            clock.record_runtime_time(metadata, 100.0, 107.0)
 
     store.update(run.run_id, observed)
     return store, run, grant
@@ -642,97 +633,75 @@ def _reject_time_edit(repository, original, changed, save_kind="save"):
     assert repository.get(original.run_id).to_dict() == original.to_dict()
 
 
+def _alter_time(original, damage):
+    changed = copy.deepcopy(original)
+    runtime = changed.metadata["xiaox_runtime"]
+    edits = {
+        "usage": lambda: runtime.update(active_seconds=0.0),
+        "removed_usage": lambda: runtime.pop("active_seconds"),
+        "history": lambda: runtime.pop("active_budget"),
+        "limit": lambda: runtime["runtime_config"].update(max_active_seconds=80.0),
+        "removed_limit": lambda: runtime["runtime_config"].pop("max_active_seconds"),
+        "verification": lambda: runtime["verification_budget"].update(seconds=0.0),
+        "removed_verification": lambda: runtime.pop("verification_budget"),
+        "ancestry": lambda: changed.metadata["runtime_context"].update(root_run_id="unrelated-original-task"),
+        "active_start_deleted": lambda: runtime.pop("active_started_at"),
+        "active_start_advanced": lambda: runtime.update(active_started_at=runtime["active_started_at"] + 1),
+        "deadline": lambda: runtime.update(deadline_at=runtime["deadline_at"] + 100),
+        "execution_deadline": lambda: runtime.update(execution_deadline_at=runtime["execution_deadline_at"] + 100),
+    }
+    edits[damage]()
+    return changed
+
+
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "usage",
-        "history",
-        "limit",
-        "verification",
-        "ancestry",
-        "active_start_deleted",
-        "active_start_advanced",
-        "deadline",
-        "execution_deadline",
-    ],
-)
-def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
-    trusted_actor, save_kind, damage
-):
+@pytest.mark.parametrize("damage", [
+    "usage", "history", "limit", "verification", "ancestry", "active_start_deleted",
+    "active_start_advanced", "deadline", "execution_deadline",
+])
+def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(trusted_actor, save_kind, damage):
     store, run, _grant = _binding_with_observed_time(trusted_actor())
     started = time.time() - 1.0
-    store.update(
-        run.run_id,
-        lambda _run, metadata: metadata.update(
-            active_started_at=started,
-            deadline_at=started + 33.0,
-            execution_deadline_at=started + 23.0,
-        ),
-    )
+    store.update(run.run_id, lambda _run, metadata: metadata.update(
+        active_started_at=started, deadline_at=started + 33, execution_deadline_at=started + 23,
+    ))
     original = store.repository.get(run.run_id)
-    changed = copy.deepcopy(original)
-    metadata = changed.metadata["xiaox_runtime"]
-    if damage == "usage":
-        metadata["active_seconds"] = 0.0
-    elif damage == "history":
-        metadata.pop("active_budget")
-    elif damage == "limit":
-        metadata["runtime_config"]["max_active_seconds"] = 80.0
-    elif damage == "verification":
-        metadata["verification_budget"]["seconds"] = 0.0
-    elif damage == "ancestry":
-        changed.metadata["runtime_context"]["root_run_id"] = "unrelated-original-task"
-    elif damage == "active_start_deleted":
-        metadata.pop("active_started_at")
-    elif damage == "active_start_advanced":
-        metadata["active_started_at"] = started + 1.0
-    elif damage == "deadline":
-        metadata["deadline_at"] += 100.0
-    else:
-        metadata["execution_deadline_at"] += 100.0
-    _reject_time_edit(store.repository, original, changed, save_kind)
+    _reject_time_edit(store.repository, original, _alter_time(original, damage), save_kind)
 
 
-@pytest.mark.parametrize(
-    "damage", ["usage", "removed_usage", "verification", "removed_verification", "removed_limit"]
-)
-def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
-    trusted_actor, damage
-):
-    from app.application.agent_runtime.verification_budget import (
-        fold_runtime_time,
-        runtime_time_remaining,
-    )
-
+@pytest.mark.parametrize("damage", [
+    "usage", "removed_usage", "verification", "removed_verification", "removed_limit",
+])
+def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(trusted_actor, damage):
     store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
     original = store.repository.get(run.run_id)
     assert "active_budget" not in original.metadata["xiaox_runtime"]
-    changed = copy.deepcopy(original)
-    metadata = changed.metadata["xiaox_runtime"]
-    if damage == "usage":
-        metadata["active_seconds"] = 0.0
-    elif damage == "removed_usage":
-        metadata.pop("active_seconds")
-    elif damage == "verification":
-        metadata["verification_budget"]["seconds"] = 0.0
-    elif damage == "removed_verification":
-        metadata.pop("verification_budget")
-    else:
-        metadata["runtime_config"].pop("max_active_seconds")
-    _reject_time_edit(store.repository, original, changed)
+    _reject_time_edit(store.repository, original, _alter_time(original, damage))
 
     # A read with no new activity preserves the historical snapshot. An explicit
     # host fold can migrate the representation, never the balance.
     assert store.reconcile_active_time(run.run_id).run.to_dict() == original.to_dict()
     binding = store.update(
         run.run_id,
-        lambda parent, metadata: fold_runtime_time(store.repository, parent, metadata),
+        lambda parent, metadata: clock.fold_runtime_time(store.repository, parent, metadata),
     )
     assert binding.metadata["active_seconds"] == 7.0
     assert binding.metadata["active_budget"]["initial_seconds"] == 7.0
-    assert runtime_time_remaining(binding.run, binding.metadata) == 23.0
-    assert runtime_time_remaining(binding.run, binding.metadata, verification=True) == 33.0
+    assert clock.runtime_time_remaining(binding.run, binding.metadata) == 23.0
+    assert clock.runtime_time_remaining(binding.run, binding.metadata, verification=True) == 33.0
+
+
+def test_host_time_fold_cannot_substitute_equal_duration_for_observed_work(trusted_actor):
+    store, run, _ = _binding_with_observed_time(trusted_actor())
+    original = store.repository.get(run.run_id)
+    changed = copy.deepcopy(original)
+    state = changed.metadata["xiaox_runtime"]["active_budget"]
+    with clock.time_budget_write(run.run_id):
+        state["measured"] = [[103, 107], [100, 103]]  # Same union, different ordering.
+        clock.preserve_time_budget(changed, original)
+        state["measured"] = [[104, 108], [100, 103]]
+        with pytest.raises(ValueError, match="measured active time cannot decrease"):
+            clock.preserve_time_budget(changed, original)
 
 
 def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_actor):
@@ -749,10 +718,6 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
 
 
 def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_runtime.verification_budget import (
-        prepare_child_time,
-        time_budget_write,
-    )
     from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
 
@@ -764,33 +729,31 @@ def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
     )
     settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "write"}])
     child = scenarios._admit_deferred_timed_child(setup, monkeypatch)
-    with time_budget_write(child.run_id):
-        prepare_child_time(setup.store.repository, child)
+    with clock.time_budget_write(child.run_id):
+        clock.prepare_child_time(setup.store.repository, child)
         setup.store.repository.save(child)
     assert child.metadata["execution"]["active_time"]["segments"] == []
     return setup, child
 
 
 def test_fold_validates_pending_and_batches_history(trusted_actor, monkeypatch, tmp_path, mocker):
-    from app.application.agent_runtime import verification_budget as budget
-
     setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
     segments = child.metadata["execution"]["active_time"]["segments"]
     segments.extend(
         {"attempt": i, "started_at": i, "observed_at": i, "finished_at": i + 2} for i in range(20)
     )
-    with budget.time_budget_write(child.run_id):
+    with clock.time_budget_write(child.run_id):
         setup.store.repository.save(child)
     parent = setup.store.get(setup.run.run_id).run
     metadata = parent.metadata["xiaox_runtime"]
-    totals = mocker.spy(budget, "active_time_totals")
-    budget.fold_runtime_time(setup.store.repository, parent, metadata)
+    totals = mocker.spy(clock, "active_time_totals")
+    clock.fold_runtime_time(setup.store.repository, parent, metadata)
     assert totals.call_count == 1
     assert metadata["active_budget"]["measured"] == [[0, 21]]
     pending = metadata["active_budget"]["unconfirmed"]
     pending[f"{child.run_id}:19"] = {"start": 19, "end": float("inf")}
     with pytest.raises(ValueError, match="active time budget is invalid"):
-        budget.fold_runtime_time(setup.store.repository, parent, metadata)
+        clock.fold_runtime_time(setup.store.repository, parent, metadata)
 
 
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])

@@ -260,13 +260,43 @@ impl GoalSchedule {
     }
 }
 
-#[cfg(feature = "python")]
-#[pymethods]
+#[cfg_attr(feature = "python", pymethods)]
 impl GoalTree {
+    /// Codex live_thread_spawn_descendants, bounded by this validated tree.
+    /// An employee append must also preserve the dependencies of unissued work.
+    pub fn revision_scope(
+        &self,
+        mut stack: Vec<String>,
+        started: Vec<String>,
+        append: bool,
+    ) -> Option<(HashSet<String>, HashSet<String>)> {
+        if append {
+            return Some((HashSet::new(), self.ancestors.keys().cloned().collect()));
+        }
+        let mut protected = HashSet::new();
+        for id in started {
+            if let Some(path) = self.ancestors.get(&id) {
+                protected.extend(path.iter().cloned());
+                protected.insert(id);
+            }
+        }
+        let mut removed = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if protected.contains(&id) {
+                return None;
+            }
+            if removed.insert(id.clone()) {
+                stack.extend(self.children.get(&id)?.iter().cloned());
+            }
+        }
+        Some((removed, protected))
+    }
+    #[cfg(feature = "python")]
     #[new]
     fn py_new(root: &str, ids: Vec<String>, parents: Links, repairs: Links) -> PyResult<Self> {
         Ok(Self::new(root, ids, parents, repairs)?)
     }
+    #[cfg(feature = "python")]
     #[pyo3(name = "schedule")]
     fn py_schedule(
         &self,
@@ -294,6 +324,7 @@ impl GoalTree {
             },
         )
     }
+    #[cfg(feature = "python")]
     #[pyo3(name = "project")]
     fn py_project(&self, facts: Vec<(String, Facts)>) -> PyResult<States> {
         Ok(self.project(facts)?)

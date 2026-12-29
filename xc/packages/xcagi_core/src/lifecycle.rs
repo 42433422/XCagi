@@ -25,6 +25,64 @@ pub fn valid_identity(id: &str) -> bool {
     !crate::recovery::blank(id) && id.chars().take(257).count() <= 256
 }
 
+/// Read-only replay of a single thread/turn. Unlike live TurnItems, a
+/// completion without a pending start is evidence of a gap, even on replay.
+#[derive(Default)]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "xcagi_core"))]
+pub struct ObservationTurn {
+    started: bool,
+    completed: bool,
+    pending: std::collections::HashSet<usize>,
+}
+
+#[cfg_attr(feature = "python", pyo3::pymethods)]
+impl ObservationTurn {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.completed
+    }
+
+    pub fn advance(&mut self, kind: &str, item: usize, interrupted: bool) -> Vec<&'static str> {
+        let mut faults = Vec::new();
+        if kind == "runtime.xiaox.turn.started" {
+            if self.started {
+                faults.push("turn_duplicate_start");
+            }
+            self.started = true;
+            return faults;
+        }
+        if !self.started {
+            faults.push("turn_start_missing");
+        }
+        if self.completed {
+            faults.push("event_after_turn_completion");
+        }
+        match kind {
+            "runtime.xiaox.turn.completed" => {
+                self.completed = true;
+                if interrupted {
+                    self.pending.clear();
+                } else if !self.pending.is_empty() {
+                    faults.push("item_completion_missing");
+                }
+            }
+            "runtime.xiaox.item.started" => {
+                self.pending.insert(item);
+            }
+            "runtime.xiaox.item.completed" if !self.pending.remove(&item) => {
+                faults.push("item_start_missing");
+            }
+            _ => {}
+        }
+        faults
+    }
+}
+
 /// Live bodies and the immutable SQL projection share a single identity and
 /// phase contract. A journal entry never contains the original private body.
 #[derive(Debug)]
@@ -831,6 +889,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         requests::host::register(m)?;
+        m.add_class::<ObservationTurn>()?;
         m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
         m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;
         m.add_function(wrap_pyfunction!(control_phase, m)?)?;

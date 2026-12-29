@@ -11,6 +11,7 @@ from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_state_dimensions import (
     _raw_execution,
+    preserve_phase_evidence,
     run_state_dimensions,
 )
 from app.application.agent_runtime.chat import runtime_chat_payload
@@ -324,3 +325,19 @@ def test_original_child_calls_outrank_verified_phase_and_aggregate_before_delive
     assert run_execution(run, children, StepOutputs) == "partial"
     receipt["tool_calls"].append({"output": {"requires_reconciliation": True}})
     assert run_execution(run, children, StepOutputs) == "unknown"
+
+
+@pytest.mark.parametrize("key", ["decomposition_plan_history", "decomposition_sdk_plan_history"])
+def test_stale_plan_preserves_committed_suffix_but_cannot_fork_or_rebind_it(key):
+    job = "runtime_goal_inventory_task"
+    run = AgentRun("owner", "plan", metadata={key: [{"id": 1}], job: {"state": "frozen", "request": "A"}})
+    stale = copy.deepcopy(run)
+    run.metadata[key].append({"id": 2})
+    preserve_phase_evidence(stale, run, cas=False)
+    assert stale.metadata[key] == run.metadata[key]
+    stale.metadata[key][1]["id"] = 3
+    with pytest.raises(ValueError, match="committed decomposition evidence"):
+        preserve_phase_evidence(stale, run, cas=True)
+    stale.metadata[job]["request"] = "B"
+    with pytest.raises(ValueError, match="frozen goal inventory"):
+        preserve_phase_evidence(stale, run, cas=True)

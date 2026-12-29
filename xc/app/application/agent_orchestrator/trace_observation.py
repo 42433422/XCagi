@@ -10,10 +10,10 @@ import copy
 import hashlib
 import json
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import dependency_order
+from xcagi_core import ObservationTurn, dependency_order
 
 from app.infrastructure.xiaox.lifecycle import METHODS as NATIVE_METHODS
 from app.infrastructure.xiaox.lifecycle import PROTOCOL as NATIVE_PROTOCOL
@@ -25,9 +25,7 @@ if TYPE_CHECKING:
 
 OBSERVATION_PROTOCOL = "agent-loop-observation.v1"
 ENVELOPE_KEY = "_loop_observation"
-SDK_METHODS = frozenset(
-    {"turn/started", "turn/completed", "item/started", "item/completed", "turn/plan/updated"}
-)
+SDK_METHODS = NATIVE_METHODS | {"turn/plan/updated"}
 
 
 def _digest(value: Any) -> str:
@@ -40,15 +38,17 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def stamp_event(run: AgentRun, event: RunEvent) -> None:
-    """Sequence every canonical entry path before its ordinary SQL transaction."""
-    # "observation" is already the frozen enterprise business measurement.
-    # Never replace that evidence with transport/integrity bookkeeping.
+def _stamp(run: AgentRun, event: RunEvent, index: int) -> None:
+    # "observation" belongs to the frozen enterprise measurement.
     event.data[ENVELOPE_KEY] = {
         "protocol": OBSERVATION_PROTOCOL,
-        "sequence": len(run.events) + 1,
-        "previous_event_id": run.events[-1].event_id if run.events else "",
+        "sequence": index + 1,
+        "previous_event_id": run.events[index - 1].event_id if index else "",
     }
+
+
+def stamp_event(run: AgentRun, event: RunEvent) -> None:
+    _stamp(run, event, len(run.events))
 
 
 def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
@@ -63,11 +63,7 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
             event.event_id not in persisted
             and _dict(event.data.get(ENVELOPE_KEY)).get("protocol") == OBSERVATION_PROTOCOL
         ):
-            event.data[ENVELOPE_KEY] = {
-                "protocol": OBSERVATION_PROTOCOL,
-                "sequence": index + 1,
-                "previous_event_id": run.events[index - 1].event_id if index else "",
-            }
+            _stamp(run, event, index)
     old = (previous.metadata.get("loop_observation") or {}) if previous is not None else {}
     incoming = run.metadata.get("loop_observation") or {}
     if old or incoming:
@@ -80,14 +76,12 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
         )
         positions = {event.event_id: index + 1 for index, event in enumerate(run.events)}
         checkpoint = copy.deepcopy(incoming.get("checkpoint") or {})
-        if (
-            checkpoint.get("last_event_id") not in persisted
-            and checkpoint.get("last_event_id") in positions
-        ):
-            checkpoint["event_count"] = positions[checkpoint["last_event_id"]]
+        last = checkpoint.get("last_event_id")
+        if last not in persisted and last in positions:
+            checkpoint["event_count"] = positions[last]
         previous_checkpoint = old.get("checkpoint") or {}
         if positions.get(str(previous_checkpoint.get("last_event_id") or ""), 0) > positions.get(
-            str(checkpoint.get("last_event_id") or ""), 0
+            str(last or ""), 0
         ):
             checkpoint = copy.deepcopy(previous_checkpoint)
         if checkpoint:
@@ -120,18 +114,10 @@ def sdk_event_summary(event: dict[str, Any], *, round_number: int) -> dict[str, 
     if method == "turn/plan/updated":
         plan = payload.get("plan") or []
         steps = [step for step in plan if isinstance(step, dict)] if isinstance(plan, list) else []
-        data.update(
-            plan_digest=_digest(plan),
-            step_count=len(steps),
-            step_status_counts=dict(
-                Counter(
-                    step.get("status")
-                    if step.get("status") in {"pending", "inProgress", "completed"}
-                    else "unknown"
-                    for step in steps
-                )
-            ),
-        )
+        statuses = (step.get("status") for step in steps)
+        known = {"pending", "inProgress", "completed"}
+        counts = Counter(status if status in known else "unknown" for status in statuses)
+        data.update(plan_digest=_digest(plan), step_count=len(steps), step_status_counts=dict(counts))
     return data
 
 
@@ -177,60 +163,37 @@ def record_sdk_event(
     ):
         raise XiaoxBindingError("runtime_event_conflict", "计划观察未绑定当前已授权原生轮次")
     data.update(generation=turn["generation"], host_attempt=turn["host_attempt"])
-    method = str(event["method"])
-    key = _digest(
-        [
-            run.run_id,
-            data["thread_id"],
-            data["turn_id"],
-            method,
-            data["item_id"],
-            data.get("plan_digest", ""),
-        ]
-    )
+    # All native lifecycle methods returned above. Only plan updates remain.
+    key = _digest([
+        run.run_id, data["thread_id"], data["turn_id"], event["method"],
+        data["item_id"], data["plan_digest"],
+    ])
     event_id = "evt_" + key[:32]
     existing = next((row for row in run.events if row.event_id == event_id), None)
     if existing is not None:
         if existing.data.get("payload_digest") != data["payload_digest"]:
             raise XiaoxBindingError("runtime_event_conflict", "相同计划身份出现不同原始观察")
         return None
+    kind = "runtime.xiaox.turn.plan.updated"
+    contract = run.metadata.get("runtime_goal_contract") or {}
     data.update(
         native_key=key,
         goal_digest=str(run.metadata.get("runtime_goal_digest") or ""),
+        plan_version=1 + sum(row.event_type == kind for row in run.events),
+        constraints_digest=_digest((contract.get("scope") or {}).get("constraints", {})),
     )
-    if method == "turn/plan/updated":
-        data["plan_version"] = 1 + sum(
-            row.event_type == "runtime.xiaox.turn.plan.updated" for row in run.events
-        )
-        contract = run.metadata.get("runtime_goal_contract") or {}
-        data["constraints_digest"] = _digest((contract.get("scope") or {}).get("constraints", {}))
-    recorded = run.add_event(
-        "runtime.xiaox." + method.replace("/", "."), data=data, event_id=event_id
+    recorded = run.add_event(kind, data=data, event_id=event_id)
+    # Preserve public plans only in tenant SQL. Omit reasoning and explanations.
+    # Claimed step statuses remain observations, never business receipts.
+    fields = (
+        "plan_version", "plan_digest", "payload_digest", "goal_digest", "constraints_digest",
+        "thread_id", "turn_id", "generation", "host_attempt",
     )
-    if method == "turn/plan/updated":
-        # Keep the public SDK plan only in the original tenant-owned SQL run.
-        # Explanations/reasoning never enter this snapshot or exported events.
-        # Its claimed statuses remain model observations, not business receipts.
-        run.metadata.setdefault("decomposition_sdk_plan_history", []).append(
-            {
-                "event_id": event_id,
-                **{
-                    key: data[key]
-                    for key in (
-                        "plan_version",
-                        "plan_digest",
-                        "payload_digest",
-                        "goal_digest",
-                        "constraints_digest",
-                        "thread_id",
-                        "turn_id",
-                        "generation",
-                        "host_attempt",
-                    )
-                },
-                "plan": copy.deepcopy((event.get("payload") or {}).get("plan") or []),
-            }
-        )
+    run.metadata.setdefault("decomposition_sdk_plan_history", []).append({
+        "event_id": event_id,
+        **{field: data[field] for field in fields},
+        "plan": copy.deepcopy((event.get("payload") or {}).get("plan") or []),
+    })
     return dict(recorded.data)
 
 
@@ -240,19 +203,38 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
 
     context = ensure_run_trace(run, live=False)
     findings: list[dict[str, str]] = []
-    ids = {event.event_id for event in run.events}
-    seen: set[str] = set()
-    turns: dict[tuple[str, str], dict[str, Any]] = {}
+    ids = dict.fromkeys((event.event_id for event in run.events), False)
+    turns: dict[tuple[str, str], ObservationTurn] = defaultdict(ObservationTurn)
+    # Intern legacy item IDs by exact Python equality, without string coercion.
+    items: dict[Any, int] = {}
+    closed: dict[tuple[str, str], bool] = {}
+    executing_thread = ""
+    witnessed = False
+    missing_rounds: list[str] = []
     observed = 0
 
     def fail(code: str, event_id: str = "") -> None:
         findings.append({"code": code, "event_id": event_id})
 
     for index, event in enumerate(run.events):
-        if event.event_id in seen:
+        if ids[event.event_id]:
             fail("event_duplicate", event.event_id)
-        seen.add(event.event_id)
+        ids[event.event_id] = True
         data = event.data
+        kind = event.event_type
+        native = data.get("native_key") or data.get("protocol") == NATIVE_PROTOCOL
+        thread, turn = data.get("thread_id"), data.get("turn_id")
+        # Host boundaries also apply to legacy events without the loop envelope.
+        if kind == "runtime.xiaox.started":
+            executing_thread, witnessed = str(thread or ""), False
+        elif kind == "runtime.xiaox.turn.started" and native and thread == executing_thread:
+            witnessed = True
+        elif kind == "runtime.xiaox.finished":
+            completed = data.get("runtime_status") == "completed"
+            closed[str(thread), str(turn)] = completed
+            if executing_thread and completed and not witnessed:
+                missing_rounds.append(event.event_id)
+            executing_thread = ""
         raw_envelope = data.get(ENVELOPE_KEY)
         if ENVELOPE_KEY not in data:
             legacy = _dict(data.get("observation"))
@@ -276,35 +258,18 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
             data.get(key) != context[key] for key in ("run_id", "trace_id", "task_id")
         ):
             fail("event_correlation_broken", event.event_id)
-        if not (data.get("native_key") or data.get("protocol") == NATIVE_PROTOCOL):
+        if not native:
             continue
-        if not data.get("thread_id") or not data.get("turn_id"):
+        if not thread or not turn:
             fail("native_identity_missing", event.event_id)
-        turn = turns.setdefault(
-            (str(data.get("thread_id")), str(data.get("turn_id"))),
-            {"started": False, "completed": False, "items": set()},
-        )
-        if event.event_type == "runtime.xiaox.turn.started":
-            if turn["started"]:
-                fail("turn_duplicate_start", event.event_id)
-            turn["started"] = True
-        else:
-            if not turn["started"]:
-                fail("turn_start_missing", event.event_id)
-            if turn["completed"]:
-                fail("event_after_turn_completion", event.event_id)
-            if event.event_type == "runtime.xiaox.turn.completed":
-                turn["completed"] = True
-                if turn["items"] and data.get("status") not in {"interrupted", "failed"}:
-                    fail("item_completion_missing", event.event_id)
-                elif data.get("status") in {"interrupted", "failed"}:
-                    turn["items"].clear()
-            elif event.event_type == "runtime.xiaox.item.started":
-                turn["items"].add(data["item_id"])
-            elif event.event_type == "runtime.xiaox.item.completed":
-                if data["item_id"] not in turn["items"]:
-                    fail("item_start_missing", event.event_id)
-                turn["items"].discard(data["item_id"])
+        item = 0
+        if kind in ("runtime.xiaox.item.started", "runtime.xiaox.item.completed"):
+            item = items.setdefault(data["item_id"], len(items))
+        interrupted = kind == "runtime.xiaox.turn.completed" and data.get("status") in {
+            "interrupted", "failed"
+        }
+        for code in turns[str(thread), str(turn)].advance(kind, item, interrupted):
+            fail(code, event.event_id)
     state = _dict(run.metadata.get("loop_observation"))
     for event_id in state.get("identity_conflicts", []):
         fail("native_identity_conflict", event_id)
@@ -318,39 +283,13 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
         or run.events[count - 1].event_id != checkpoint.get("last_event_id")
     ):
         fail("checkpoint_evidence_missing")
-    closed = {
-        (str(row.data.get("thread_id")), str(row.data.get("turn_id"))): row.data.get(
-            "runtime_status"
-        )
-        for row in run.events
-        if row.event_type == "runtime.xiaox.finished"
-    }
-    for identity, turn in turns.items():
-        if not turn["completed"] and closed.get(identity) == "completed":
+    # Host interruption never invents a native completion.
+    incomplete = [key for key, history in turns.items() if not history.complete()]
+    for key in incomplete:
+        if closed.get(key):
             fail("turn_completion_missing")
-    executing_thread = ""
-    observed_turns: set[str] = set()
-    for row in run.events:
-        if row.event_type == "runtime.xiaox.started":
-            executing_thread = str(row.data.get("thread_id") or "")
-            observed_turns = set()
-        elif (
-            row.event_type == "runtime.xiaox.turn.started"
-            and row.data.get("thread_id") == executing_thread
-            and (row.data.get("native_key") or row.data.get("protocol") == NATIVE_PROTOCOL)
-        ):
-            observed_turns.add(str(row.data.get("turn_id") or ""))
-        elif row.event_type == "runtime.xiaox.finished":
-            if (
-                executing_thread
-                and row.data.get("runtime_status") == "completed"
-                and not observed_turns
-            ):
-                fail("native_round_evidence_missing", row.event_id)
-            executing_thread = ""
-    # Host interruption closes observation, never invents native completion.
-    # The trace remains incomplete for independent quality evaluation.
-    incomplete = any(not turn["completed"] for turn in turns.values())
+    for event_id in missing_rounds:
+        fail("native_round_evidence_missing", event_id)
     return {
         "protocol": OBSERVATION_PROTOCOL,
         "scope": "canonical_sql_event_lifecycle",

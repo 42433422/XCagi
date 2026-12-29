@@ -12,6 +12,7 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
+    phase_history,
     raw_execution,
     run_approval_status,
     run_execution,
@@ -66,7 +67,9 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 def _run_evidence_snapshot(run: AgentRun) -> dict:
     """Specialized CAS validates source facts, excluding their derived views."""
-    snapshot = copy.deepcopy(run.to_dict())
+    snapshot = run.to_dict()
+    # Only the audit delta removes a nested key. All other comparisons are read-only.
+    snapshot["metadata"] = snapshot["metadata"].copy()
     for key in (*STATE_DIMENSION_FIELDS, "updated_at"):
         snapshot.pop(key)
     return snapshot
@@ -210,30 +213,8 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
                     target[key] = copy.deepcopy(prior[key])
                 else:
                     target.pop(key, None)
-    old_inventory = prior.get("runtime_goal_inventory_task")
-    if cas and old_inventory:
-        new_inventory = target.get("runtime_goal_inventory_task")
-        if not isinstance(new_inventory, dict) or any(
-            new_inventory.get(key) != old_inventory.get(key)
-            for key in ("version", "job_id", "goal_digest", "input_digest", "answers")
-        ):
-            raise ValueError("original goal inventory input cannot change")
-        if old_inventory.get("state") == "frozen" and any(
-            new_inventory.get(key) != old_inventory.get(key)
-            for key in ("state", "phase", "request", "request_digest", "inventory_digest")
-        ):
-            raise ValueError("frozen goal inventory cannot change")
-    for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
-        old = prior.get(key, [])
-        new = target.get(key, [])
-        if not isinstance(old, list) or not isinstance(new, list):
-            raise ValueError("decomposition evidence history must be a list")
-        common = min(len(old), len(new))
-        if old[:common] != new[:common]:
-            raise ValueError("committed decomposition evidence cannot change")
-        if old or new:
-            # Late writers may have an old prefix, never permission to erase it.
-            target[key] = copy.deepcopy(new if len(new) >= len(old) else old)
+    for key, history in phase_history(prior, target, cas):
+        target[key] = copy.deepcopy(history)
     if not cas:
         for key in (
             "xiaox_runtime",

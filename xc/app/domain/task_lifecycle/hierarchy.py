@@ -42,6 +42,14 @@ def _goal_key(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def _check_scope(parent, child, message: str) -> None:
+    for field in ("allowed_actions", "context_keys"):
+        if parent[field] is not None and (
+            child[field] is None or not set(child[field]) <= set(parent[field])
+        ):
+            _reject("hierarchy_permission_expansion", message)
+
+
 def _tree(plan: dict[str, Any]) -> GoalTree:
     """Enforce scope before indexing the immutable repair and ownership edges."""
     mapping, nodes = plan.get("replacements", {}), plan["nodes"]
@@ -66,11 +74,7 @@ def _tree(plan: dict[str, Any]) -> GoalTree:
             or not set(old["exclusive_resources"]) <= set(new["exclusive_resources"])
         ):
             _reject("hierarchy_replacement_invalid", "替代目标必须继承同父原子目标的需求与前置约束")
-        for field in ("allowed_actions", "context_keys"):
-            if old[field] is not None and (
-                new[field] is None or not set(new[field]) <= set(old[field])
-            ):
-                _reject("hierarchy_permission_expansion", "替代目标不能扩大原目标权限或上下文")
+        _check_scope(old, new, "替代目标不能扩大原目标权限或上下文")
         if old["budget_units"] is not None and (
             new["budget_units"] is None or new["budget_units"] > old["budget_units"]
         ):
@@ -160,11 +164,7 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
             parent = nodes[node["parent_node_id"]]
             if not coverage <= set(parent["covers"]):
                 _reject("hierarchy_coverage_invalid", "子目标不能越出父目标需求范围")
-            for field in ("allowed_actions", "context_keys"):
-                if parent[field] is not None and (
-                    node[field] is None or not set(node[field]) <= set(parent[field])
-                ):
-                    _reject("hierarchy_permission_expansion", "子目标不得扩大父目标权限或上下文")
+            _check_scope(parent, node, "子目标不得扩大父目标权限或上下文")
             if parent["budget_units"] is not None and (
                 node["budget_units"] is not None and node["budget_units"] > parent["budget_units"]
             ):
@@ -298,7 +298,7 @@ def revise_hierarchy(
         _reject("hierarchy_node_duplicate", "子目标标识不能重复")
     tree = _tree(plan)
     old_direct = set(tree.children[parent_id])
-    replacements = dict(plan.get("replacements", {}))
+    replacements = plan.get("replacements", {})
     repair_sources = {target: source for source, target in revision.replacements.items()}
     if len(repair_sources) != len(revision.replacements) or any(
         source not in old_direct or source in replacements
@@ -306,26 +306,28 @@ def revise_hierarchy(
         for source, target in revision.replacements.items()
     ):
         _reject("hierarchy_replacement_invalid", "只能为未替代的原同层目标增加唯一新目标")
-    if ROOT_NODE_ID in incoming or any(key in nodes and key not in old_direct for key in incoming):
+    reused = incoming.keys() & nodes.keys()
+    if ROOT_NODE_ID in incoming or not reused <= old_direct:
         _reject("hierarchy_identity_conflict", "不能移动已有目标、引用父目标或重用其他分支标识")
     # An append keeps every existing node, even those without a call yet.
-    if revision.append_employees:
-        if not old_direct or revision.replacements or incoming.keys() & nodes.keys() or any(
+    if revision.append_employees and (
+        not old_direct or revision.replacements or reused
+        or any(
             node.kind != "atomic" or not node.capability
             or (node.capability.tool_id, node.capability.action) != ("employee", "execute")
             for node in revision.nodes
-        ):
-            _reject("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")
-    direct = set() if revision.append_employees else old_direct - incoming.keys()
-    parents = tree.ancestors
-    removed = direct | {k for k in nodes if direct.intersection(parents[k])}
-    protected = set(nodes) if revision.append_employees else set()
+        )
+    ):
+        _reject("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")
     by_goal = _calls_by_goal(calls)
-    for bound_node in by_goal:
-        if isinstance(bound_node, str) and bound_node in nodes:
-            protected.update({bound_node, *parents[bound_node]})
-    if protected & removed:
+    scope = tree.revision_scope(
+        list(old_direct - incoming.keys()),
+        [k for k in by_goal if isinstance(k, str) and k in nodes],
+        revision.append_employees,
+    )
+    if scope is None:
         _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能删除")
+    removed, protected = scope
     for key in removed:
         del nodes[key]
     for key, node in incoming.items():
@@ -344,8 +346,7 @@ def revise_hierarchy(
             _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能重新解释")
         nodes[key] = node
     if revision.replacements:
-        replacements.update(revision.replacements)
-        plan["replacements"] = replacements
+        plan["replacements"] = {**replacements, **revision.replacements}
     tree = _tree(plan)
     _validate_replacement_receipts(plan, by_goal)
     if previous and nodes == previous["nodes"]:
@@ -358,8 +359,7 @@ def revise_hierarchy(
     ):
         _reject("hierarchy_started_node", "已提交业务目标的展开执行依赖不能改变")
     plan["execution_dependencies"] = dependencies
-    plan["version"] = version + 1
-    plan.update(strategy=revision.strategy, reason=revision.reason)
+    plan.update(version=version + 1, strategy=revision.strategy, reason=revision.reason)
     plan["decision"] = {
         "estimate_status": "model_estimates_not_measured",
         **copy.deepcopy({k: proposed[k] for k in (
