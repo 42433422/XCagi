@@ -5,6 +5,73 @@ use crate::cost::{remaining, Units};
 use crate::outcomes::Receipt;
 use crate::plan::{required, Record};
 
+/// A failed read cannot authorize replay, but it need not serialize a different
+/// employee's independent read. Unknown effects still fence the whole handoff.
+pub fn independent_read<R: Record + Receipt>(
+    old: &R,
+    new: &R,
+    readonly: impl FnOnce(&R, &R) -> Result<bool, R::Error>,
+    settled: impl FnOnce(&R) -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    let prior = required!(old, "metadata");
+    let next = required!(new, "metadata");
+    let contract = prior.field("subtask_contract")?;
+    let incoming = next.field("subtask_contract")?;
+    if !contract.field("relation")?.equals("handoff")?
+        || !incoming.field("relation")?.equals("handoff")?
+        || !matches!(
+            required!(old, "status").string(),
+            Some("failed" | "blocked")
+        )
+        || !prior.yes("non_retryable")?
+        || required!(old, "llm_calls").truthy()?
+    {
+        return Ok(false);
+    }
+    let distinct = |a: R, b: R| -> Result<bool, R::Error> {
+        Ok(a.is_string() && a.truthy()? && b.is_string() && b.truthy()? && !a.same(&b)?)
+    };
+    for key in ["employee_id", "run_id"] {
+        if !distinct(contract.field(key)?, incoming.field(key)?)? {
+            return Ok(false);
+        }
+    }
+    let request = |meta: &R| {
+        meta.field("plan")?
+            .field("metadata")?
+            .field("handoff_request")
+    };
+    if !distinct(request(&prior)?, request(&next)?)? {
+        return Ok(false);
+    }
+    let only = |values: R| {
+        values
+            .list()
+            .filter(|v| v.len() == 1)
+            .and_then(|mut v| v.next())
+    };
+    let (Some(step), Some(call), Some(target)) = (
+        only(required!(old, "steps")),
+        only(required!(old, "tool_calls")),
+        only(required!(new, "steps")),
+    ) else {
+        return Ok(false);
+    };
+    let output = required!(call, "output");
+    Ok(
+        required!(step, "step_id").same(&required!(call, "step_id"))?
+            && required!(step, "status").equals("failed")?
+            && required!(call, "status").equals("failed")?
+            && output.no("success")?
+            && required!(step, "output").same(&output)?
+            && required!(call, "metadata")
+                .field("verification_contract")?
+                .yes("read_only")?
+            && readonly(&required!(target, "tool_id"), &required!(target, "action"))?
+            && settled(&step)?,
+    )
+}
+
 pub fn call_matches<R: Record>(
     saved_step: &R,
     saved_call: &R,
@@ -439,6 +506,24 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
 
     #[pyfunction]
+    fn independent_handoff_read<'p>(
+        old: &Value<'p>,
+        new: &Value<'p>,
+        lookup: &Value<'p>,
+        settled: &Value<'p>,
+    ) -> PyResult<bool> {
+        super::independent_read(
+            old,
+            new,
+            |tool, action| {
+                let spec = lookup.call1((tool, action))?;
+                Ok(!spec.is_none() && spec.getattr("read_only")?.is_true())
+            },
+            |step| settled.call1((step,))?.extract(),
+        )
+    }
+
+    #[pyfunction]
     fn subtask_execution<'py>(
         run: Value<'py>,
         action: &str,
@@ -580,6 +665,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;
         m.add_function(wrap_pyfunction!(hierarchy_bound_receipt, m)?)?;
         m.add_function(wrap_pyfunction!(super::subtask_actions, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_limit, m)?)?;
@@ -675,4 +761,33 @@ fn child_resume_is_local_but_grants_expire_across_the_chain() {
         check("running", false, Some(1), "a"),
         "subtask_parent_cycle"
     );
+}
+
+#[test]
+fn failed_reads_never_release_writes_retries_or_unsettled_work() {
+    use serde_json::json;
+    let child = |id: &str| {
+        json!({
+            "status":"blocked", "metadata":{"non_retryable":true,
+                "subtask_contract":{"relation":"handoff","employee_id":id,"run_id":id},
+                "plan":{"metadata":{"handoff_request":id}}},
+            "llm_calls":[], "steps":[{"step_id":"s","status":"failed","tool_id":"db",
+                "action":"read","output":{"success":false}}],
+            "tool_calls":[{"step_id":"s","status":"failed","output":{"success":false},
+                "metadata":{"verification_contract":{"read_only":true}}}]
+        })
+    };
+    let (a, b) = (child("a"), child("b"));
+    let admit =
+        |x, y, read, settled| independent_read(&x, &y, |_, _| Ok(read), |_| Ok(settled)).unwrap();
+    assert!(admit(&a, &b, true, true));
+    assert!(!admit(&a, &a, true, true));
+    assert!(!admit(&a, &b, true, false));
+    assert!(!admit(&a, &b, false, true));
+    let mut changed = a.clone();
+    changed["tool_calls"][0]["step_id"] = json!("other");
+    assert!(!admit(&changed, &b, true, true));
+    let mut write = a.clone();
+    write["tool_calls"][0]["metadata"]["verification_contract"]["read_only"] = json!(false);
+    assert!(!admit(&write, &b, true, true));
 }
