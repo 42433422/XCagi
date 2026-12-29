@@ -1,5 +1,5 @@
 {
-  "lines": 3148115,
+  "lines": 3153312,
   "updated": "2026-12-29",
-  "note": "Incorporate main 547d4bac27 accounting employee Mod and authorized delivery (#3637), +2896 from upstream. Full main sync +3812, core work -18. Branch delta vs main +13737 including Rust runtime and tests."
+  "note": "主线 d22c3cd1b9 自上次基线累计 +4635 行。本批运行诊断、子任务授权、澄清及恢复共用原生内核，Rust 含无 Python 入口及测试 +896，应用 Python -362，回放与重启回归 +27，日志 +1，净增 562。后续随宿主迁移清退 PyO3 适配。"
 }
