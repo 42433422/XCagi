@@ -6,7 +6,7 @@ import operator
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
-from xcagi_core import WorkflowSchedule
+from xcagi_core import WorkflowSchedule, workflow_advance, workflow_release
 
 from app.application.workflow.ports import CheckpointStore
 from app.application.workflow.workflow_types import (
@@ -21,6 +21,7 @@ from app.application.workflow.workflow_types import (
     plan_fingerprint,
     workflow_schedule,
 )
+from app.domain.task_lifecycle.results import StepOutputs
 from app.infrastructure.workflow.langgraph_runtime import (
     _INTERNAL_CHANNELS,
     END,
@@ -46,7 +47,6 @@ class LangGraphConstructionMixin:
         def _failure_is_local(node: WorkflowNode, result: NodeExecutionResult) -> bool: ...
         @staticmethod
         def _settled_node_success(success: bool, output: dict[str, Any]) -> bool: ...
-        def _resolve_successor(self, node: WorkflowNode, output: dict[str, Any]) -> str | None: ...
         @staticmethod
         def _trace_entry(result: NodeExecutionResult) -> dict[str, Any]: ...
         def _result_dict(self, result: NodeExecutionResult) -> dict[str, Any]: ...
@@ -103,7 +103,7 @@ class LangGraphConstructionMixin:
         if serial_scheduler:
             self._add_serial_scheduler(graph, plan, topology)
         else:
-            self._add_edges(graph, plan)
+            self._add_edges(graph, plan, topology)
         return graph
 
     def compile_graph(
@@ -183,31 +183,15 @@ class LangGraphConstructionMixin:
             initial["plan_audit"] = self._plan_audit_record(
                 plan, submitted_plan_sha256, registry_validated
             )
-            graph = self.compile_graph(
+            return self._run_checked(
                 plan,
-                runtime_context=initial,
-                state_schema=state_schema,
-                max_retries=max_retries,
-                parallel=parallel,
-            )
-            final = self._stream_run(
-                graph,
-                plan,
-                dict(initial),
+                initial,
                 checkpointer,
-                parallel=parallel,
+                max_retries,
+                state_schema,
+                parallel,
                 receipts_authoritative="executed" in (runtime_context or {}),
             )
-            result = self._to_run_result(plan, final)
-            # Persist terminal completion and interaction pauses. Failed-node
-            # supersteps remain excluded so recovery cannot mistake a failed call
-            # for completed work.
-            final_status = (final.get("workflow_status") or {}).get("state")
-            if checkpointer is not None and (
-                result.success or final_status in {"waiting_user", "waiting_approval", "blocked"}
-            ):
-                self._save_checkpoint(checkpointer, plan, final)
-            return result
         finally:
             self._callback = None
 
@@ -229,52 +213,64 @@ class LangGraphConstructionMixin:
                 message=f"checkpoint 不存在: {checkpoint_id}",
             )
         initial = self._checkpoint_state(cp)
-        prior_audit = initial.get("plan_audit")
-        if (
-            not isinstance(prior_audit, dict)
-            or prior_audit.get("passed") is not True
-            or prior_audit.get("submitted_plan_sha256") != plan_fingerprint(plan)
-        ):
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=False,
-                message="工作流检查点未绑定当前审批计划，拒绝恢复；请重新规划并审批",
-            )
-        resume_plan = deepcopy(plan)
-        if prior_audit.get("registry_validated") is True:
-            from app.application.workflow.planning_graph_policy import validate_required_params
-            from app.application.workflow_registry_app import get_workflow_tool_registry
+        from xcagi_core import workflow_restore
 
-            registry = get_workflow_tool_registry()
-            if error := validate_required_params(
-                resume_plan, registry, unavailable_action="恢复计划中的工具动作已失效"
-            ):
-                return WorkflowRunResult(
-                    plan_id=plan.plan_id, success=False, message=f"恢复计划复核失败：{error}"
-                )
-        if plan_fingerprint(resume_plan) != prior_audit.get("plan_sha256"):
-            return WorkflowRunResult(
-                plan_id=plan.plan_id,
-                success=False,
-                message="工作流检查点计划版本已变化，拒绝恢复；请重新规划并审批",
-            )
-        initial["plan_audit"] = self._plan_audit_record(
-            resume_plan,
-            str(prior_audit.get("submitted_plan_sha256") or ""),
-            prior_audit.get("registry_validated") is True,
+        def refresh(submitted: str, registered: bool):
+            candidate = deepcopy(plan)
+            if registered:
+                from app.application.workflow.planning_graph_policy import validate_required_params
+                from app.application.workflow_registry_app import get_workflow_tool_registry
+
+                if error := validate_required_params(
+                    candidate,
+                    get_workflow_tool_registry(),
+                    unavailable_action="恢复计划中的工具动作已失效",
+                ):
+                    return None, f"恢复计划复核失败：{error}"
+            return candidate, self._plan_audit_record(candidate, submitted, registered)
+
+        candidate, audit = workflow_restore(
+            initial.get("plan_audit"), plan, plan_fingerprint, refresh
         )
+        if candidate is None:
+            return WorkflowRunResult(plan_id=plan.plan_id, success=False, message=audit)
+        initial["plan_audit"] = audit
+        return self._run_checked(
+            candidate, initial, checkpointer, max_retries, state_schema, parallel
+        )
+
+    def _run_checked(
+        self,
+        plan: PlanGraph,
+        initial: dict[str, Any],
+        checkpointer: CheckpointStore | None,
+        max_retries: int,
+        state_schema: StateSchema | None,
+        parallel: bool,
+        *,
+        receipts_authoritative: bool = False,
+    ) -> WorkflowRunResult:
+        from xcagi_core import workflow_save_terminal
+
         graph = self.compile_graph(
-            resume_plan,
+            plan,
             runtime_context=initial,
             state_schema=state_schema,
             max_retries=max_retries,
             parallel=parallel,
         )
-        final = self._stream_run(graph, resume_plan, dict(initial), checkpointer, parallel=parallel)
-        result = self._to_run_result(resume_plan, final)
-        final_status = (final.get("workflow_status") or {}).get("state")
-        if result.success or final_status in {"waiting_user", "waiting_approval", "blocked"}:
-            self._save_checkpoint(checkpointer, resume_plan, final)
+        final = self._stream_run(
+            graph,
+            plan,
+            dict(initial),
+            checkpointer,
+            parallel=parallel,
+            receipts_authoritative=receipts_authoritative,
+        )
+        result = self._to_run_result(plan, final)
+        status = (final.get("workflow_status") or {}).get("state")
+        if checkpointer is not None and workflow_save_terminal(result.success, status):
+            self._save_checkpoint(checkpointer, plan, final)
         return result
 
     @staticmethod
@@ -320,7 +316,9 @@ class LangGraphConstructionMixin:
                 rc.get("workflow_trace") or [], rc.get("node_outputs") or {}
             )
         ws = rc.get("workflow_status") or {}
-        success = bool(node_results) and ws.get("state") == "completed"
+        from xcagi_core import workflow_replay_success
+
+        success = workflow_replay_success(bool(node_results), ws.get("state"))
         return WorkflowRunResult(
             plan_id=plan_id,
             success=success,
@@ -409,16 +407,17 @@ class LangGraphConstructionMixin:
         rc.setdefault("results", [])
         return rc
 
-    def _add_edges(self, graph: StateGraph, plan: PlanGraph) -> None:
-        children: dict[str, list[str]] = {n.node_id: [] for n in plan.nodes}
+    def _add_edges(self, graph: StateGraph, plan: PlanGraph, topology: WorkflowSchedule) -> None:
+        roots, children = topology.forest()
+        for root in roots:
+            graph.add_edge(START, root)
         for node in plan.nodes:
-            if node.depends_on:
-                children[node.depends_on[0]].append(node.node_id)
-            else:
-                graph.add_edge(START, node.node_id)
-        for nid, targets in children.items():
+            nid = node.node_id
+            targets = children.get(nid, [])
             graph.add_conditional_edges(
-                nid, self._make_route_fn(nid, targets), {**{t: t for t in targets}, "__end__": END}
+                nid,
+                self._make_route_fn(nid, targets),
+                {**{t: t for t in targets}, "__end__": END},
             )
 
     def _add_serial_scheduler(
@@ -428,23 +427,10 @@ class LangGraphConstructionMixin:
         nodes = {node.node_id: node for node in plan.nodes}
 
         def schedule(state: dict[str, Any]) -> dict[str, Any]:
-            if self._failure_halts_graph(state):
+            decision = workflow_advance(topology, state, nodes, StepOutputs)
+            if decision is None:
                 return {"next_node": "__end__"}
-            executed = set(state.get("executed") or [])
-            blocked = set(state.get("blocked") or [])
-            outputs = state.get("node_outputs") or {}
-            selected = {}
-            for nid in executed:
-                output = outputs.get(nid)
-                if not isinstance(output, dict):
-                    continue
-                success = output.get("success") is True
-                if success and not self._settled_node_success(True, output):
-                    return {"next_node": "__end__"}
-                node = nodes.get(nid)
-                if node and (node.branches or node.next) and nid not in blocked:
-                    selected[nid] = self._resolve_successor(node, output) if success else None
-            target, newly_blocked, missing = topology.ready(executed, blocked, selected)
+            target, newly_blocked, missing = decision
             if missing:
                 return {
                     "next_node": "__end__",
@@ -485,25 +471,13 @@ class LangGraphConstructionMixin:
         )
 
     @staticmethod
-    def _failure_halts_graph(state: dict[str, Any]) -> bool:
-        failure = state.get("failure") or {}
-        # halt is only ever written True, so a parallel local failure cannot
-        # overwrite an earlier control/unknown-effect stop in the dict reducer.
-        return bool(failure and (failure.get("halt") or not failure.get("isolated")))
-
-    def _make_route_fn(self, nid: str, successors: list[str]) -> Any:
+    def _make_route_fn(nid: str, successors: list[str]) -> Any:
         def route(state: dict[str, Any]) -> Any:
-            if self._failure_halts_graph(state) or nid in (state.get("blocked") or []):
-                return "__end__"
-            # Clarification and approval are durable interaction checkpoints. The
-            # graph must stop at them; following a normal edge could execute a
-            # dependent write before the user has answered or approved it.
-            output = (state.get("node_outputs") or {}).get(nid, {})
-            if not isinstance(output, dict) or not self._settled_node_success(
-                output.get("success") is True, output
-            ):
-                return "__end__"
-            return successors if successors else "__end__"
+            return (
+                successors
+                if workflow_release(state, nid, StepOutputs) and successors
+                else "__end__"
+            )
 
         return route
 
@@ -535,9 +509,10 @@ class LangGraphConstructionMixin:
                 # node output become graph-state writes. Each original value is
                 # validated fail-closed via apply_state_schema (raises ValueError
                 # on type/merge mismatch — never silently dropped).
-                for key, sf in schema_fields.items():
-                    if not self._settled_node_success(result.success, result.output):
-                        break
+                settled = schema_fields and self._settled_node_success(
+                    result.success, result.output
+                )
+                for key, sf in schema_fields.items() if settled else ():
                     if key in _INTERNAL_CHANNELS or key not in result.output:
                         continue
                     value = result.output[key]
