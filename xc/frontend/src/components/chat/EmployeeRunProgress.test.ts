@@ -19,7 +19,7 @@ beforeEach(() => {
   fixture.scope = 'account-a'
   fixture.directory.mockReset().mockResolvedValue([{pack_id:'excel-employee', label:'Excel生成员'}])
   fixture.getRun.mockReset().mockResolvedValue({ success: true, data: {
-    run_id:'child-run', metadata: { runtime_context: { parent_run_id:'parent', employee_id:'excel-employee' },
+    run_id:'child-run', status:'completed', message:'合成子任务', final_output:{message:'合成结果'}, metadata: { runtime_context: { parent_run_id:'parent', employee_id:'excel-employee' },
       task_context: {task_id:'child-task', parent_run_id:'parent', conversation_id:'child-conversation'} },
   }})
   fixture.push.mockReset().mockResolvedValue(undefined)
@@ -42,7 +42,9 @@ describe('real attached employee progress', () => {
     expect(wrapper.text()).not.toContain('child-run')
     await wrapper.get('button').trigger('click'); await flushPromises()
     expect(fixture.getRun).toHaveBeenCalledWith('child-run')
-    expect(fixture.push).toHaveBeenCalledWith({name:'task-workspace', params:{taskId:'child-task'},query:{conversation:'child-conversation'}})
+    expect(fixture.push).not.toHaveBeenCalled()
+    expect(wrapper.get('[aria-label="员工任务详情"]').text()).toContain('合成子任务')
+    expect(wrapper.text()).toContain('合成结果')
   })
   it('rejects a child with mismatched parent or employee identity', async () => {
     const children = buildAgentRunTraceFromEvents([event], 'parent').attachedEmployeeRuns!
@@ -52,16 +54,29 @@ describe('real attached employee progress', () => {
     await wrapper.get('button').trigger('click'); await flushPromises()
     expect(fixture.push).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('详情暂不可用')
+    expect(wrapper.find('[aria-label="员工任务详情"]').exists()).toBe(false)
+  })
+  it('does not show another child detail when its original run is missing', async () => {
+    const children = buildAgentRunTraceFromEvents([event], 'parent').attachedEmployeeRuns!
+    const wrapper = mount(EmployeeRunProgress,{props:{parentRunId:'parent',children}})
+    await flushPromises()
+    fixture.getRun.mockResolvedValue({success:false})
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('详情暂不可用')
+    expect(wrapper.find('[aria-label="员工任务详情"]').exists()).toBe(false)
   })
   it('removes stale employee identity even if the new account has an identically named employee', async () => {
     const children = buildAgentRunTraceFromEvents([event], 'parent').attachedEmployeeRuns!
     const wrapper = mount(EmployeeRunProgress,{props:{parentRunId:'parent',children}})
     await flushPromises()
     expect(wrapper.text()).toContain('Excel生成员')
+    await wrapper.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.find('[aria-label="员工任务详情"]').exists()).toBe(true)
     fixture.scope = 'account-b'; fixture.directory.mockResolvedValue([{pack_id:'excel-employee',label:'Excel生成员'}])
     productReadAccountEpoch.value += 1
     await flushPromises()
     expect(wrapper.find('button').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Excel生成员')
+    expect(wrapper.find('[aria-label="员工任务详情"]').exists()).toBe(false)
   })
 })

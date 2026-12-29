@@ -118,6 +118,9 @@ export function withAgentRunReceipt(trace: AgentRunTraceData, action: string): A
       : ['cancelled', 'interrupted'].includes(action) ? 'cancelled'
         : ['blocked', 'rejected'].includes(action) ? 'blocked' : action === 'paused' ? 'paused' : 'waiting'
   return { ...trace, status, terminal: AGENT_TERMINAL_STATES.has(action) || action === 'interrupted',
+    attachedEmployeeRuns: trace.attachedEmployeeRuns?.map(child =>
+      (AGENT_TERMINAL_STATES.has(action) && ['running', 'planning', 'retrying', 'queued', 'pending', 'created'].includes(child.status))
+        ? { ...child, status: 'unknown' } : child),
     pending_approval: ['waiting_approval', 'waiting_user'].includes(action) ? trace.pending_approval : undefined,
     phases: trace.phases.map(phase => phase.status !== 'running' ? phase : {
       ...phase, status: phase.kind === 'tool' ? 'waiting' : status,
@@ -229,6 +232,7 @@ function toolPhasesOf(trace: AgentRunTraceData): TraceToolPhase[] {
  * - 单次只读工具且无审批/重试/失败（如 customers.query）——完整「智能任务」剧场抢视线
  */
 export function isTrivialChatTrace(trace: AgentRunTraceData | null | undefined): boolean {
+  if (trace?.attachedEmployeeRuns?.length) return false
   if (!trace || !trace.phases.length) return true
   const tools = toolPhasesOf(trace)
   if (tools.length === 0) return true
@@ -255,7 +259,21 @@ export function shouldShowAgentRunPlanGraph(trace: AgentRunTraceData | null | un
  * @param events 后端事件流（按时间顺序）
  * @param runId  AgentRun id
  */
-export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: string): AgentRunTraceData {
+/** The authorized detail endpoint refreshes only already-bound original child receipts. */
+export function projectAttachedEmployeeRuns(runId: string, childResults: unknown): AttachedEmployeeRun[] | undefined {
+  if (childResults === undefined) return undefined
+  return Object.entries(asRecord(childResults)).flatMap(([childId, raw]) => {
+    const row = asRecord(raw)
+    const employeeId = asString(row.employee_id).trim()
+    const status = asString(row.execution_state).trim()
+    if (!childId || childId === runId || row.run_id !== childId || row.parent_run_id !== runId
+      || row.source !== 'child_run' || !employeeId || !status) return []
+    return [{ runId: childId, employeeId, status }]
+  })
+}
+
+export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: string,
+  projectedChildren?: AttachedEmployeeRun[]): AgentRunTraceData {
   const list = Array.isArray(events) ? events : []
   const phases: TracePhase[] = []
   let intent = ''
@@ -656,6 +674,19 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     }
   }
 
+  // Detail is a fresh original child observation; do not let a delayed active
+  // attachment erase settled state, or rebind a different employee identity.
+  const attached = new Map(children)
+  if (projectedChildren !== undefined) children.clear()
+  for (const row of projectedChildren || []) {
+    if (!row.runId || row.runId === runId || !row.employeeId || !row.status) continue
+    const prior = attached.get(row.runId)
+    if (!prior || prior.employeeId === row.employeeId) children.set(row.runId, row)
+  }
+  if (terminal) for (const [id, child] of children) {
+    if (['running', 'planning', 'retrying', 'queued', 'pending', 'created'].includes(child.status))
+      children.set(id, { ...child, status: 'unknown' })
+  }
   return {
     ...runObservation,
     trace_id: runObservation.trace_id || traceId,

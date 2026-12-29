@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentRunEvent } from '@/api/agentRuns'
-import { buildAgentRunTraceFromEvents, isTrivialChatTrace, pendingTraceApproval, shouldShowAgentRunPlanGraph, withAgentRunReceipt } from './agentRunTraceModel'
+import { buildAgentRunTraceFromEvents, projectAttachedEmployeeRuns, isTrivialChatTrace, pendingTraceApproval, shouldShowAgentRunPlanGraph, withAgentRunReceipt } from './agentRunTraceModel'
 
 function ev(event_type: AgentRunEvent['event_type'], overrides: Partial<AgentRunEvent> = {}): AgentRunEvent {
   return {
@@ -484,4 +484,18 @@ describe('buildAgentRunTraceFromEvents', () => {
     expect(isTrivialChatTrace(trace)).toBe(false)
     expect(shouldShowAgentRunPlanGraph(trace)).toBe(false)
   })
+})
+
+
+it('projects only current bound employee child receipts and never reports stale work after cancellation', () => {
+  const event = ev('task.child_run_attached', { data: { child_run_id: 'child', employee_id: 'employee', status: 'running' } })
+  const rows = { child: {run_id:'child', parent_run_id:'run_test', employee_id:'employee', execution_state:'completed', source:'child_run'},
+    foreign:{run_id:'foreign', parent_run_id:'other', employee_id:'employee', execution_state:'running', source:'child_run'},
+    stale:{run_id:'stale', parent_run_id:'run_test', employee_id:'employee', execution_state:'running', source:'snapshot'} }
+  const trace = buildAgentRunTraceFromEvents([event, event], 'run_test', projectAttachedEmployeeRuns('run_test', rows))
+  expect(trace.attachedEmployeeRuns).toEqual([{runId:'child',employeeId:'employee',status:'completed'}])
+  expect(isTrivialChatTrace(trace)).toBe(false)
+  expect(buildAgentRunTraceFromEvents([event], 'run_test', []).attachedEmployeeRuns).toBeUndefined()
+  expect(projectAttachedEmployeeRuns('run_test', undefined)).toBeUndefined()
+  expect(withAgentRunReceipt(buildAgentRunTraceFromEvents([event], 'run_test'), 'cancelled').attachedEmployeeRuns?.[0].status).toBe('unknown')
 })

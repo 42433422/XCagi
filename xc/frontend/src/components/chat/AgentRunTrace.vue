@@ -121,6 +121,7 @@ const props = defineProps<{
   trace: AgentRunTraceData
   showDiagnosticMetadata?: boolean
   compactSummary?: boolean
+  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -237,7 +238,7 @@ function getPermissionBadge(toolId: string): ToolPermissionScope | null {
 }
 
 function canConfirmTool(phase: TraceToolPhase): boolean {
-  return phase.waiting_approval && Boolean(phase.step_id) && pendingTraceApproval(props.trace)?.stepId === phase.step_id
+  return !props.readOnly && phase.waiting_approval && Boolean(phase.step_id) && pendingTraceApproval(props.trace)?.stepId === phase.step_id
     && Boolean(getPermissionBadge(phase.tool_id))
 }
 

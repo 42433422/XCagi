@@ -4,7 +4,7 @@ import type { TaskItem } from './useChatPersistence'
 import type { ChatPlannerPayload } from '@/types/chat'
 import type { AgentRunEvent } from '@/api/agentRuns'
 import { parseApprovalCardFromPayload } from '@/utils/chatApprovalCard'
-import { buildAgentRunTraceFromEvents, isTrivialChatTrace, readExecutionObservation } from '@/utils/agentRunTraceModel'
+import { buildAgentRunTraceFromEvents, isTrivialChatTrace, readExecutionObservation, type AttachedEmployeeRun } from '@/utils/agentRunTraceModel'
 import { asRecord, asArray, asString, asNumber, asBoolean } from '@/utils/typeGuards'
 import { readPlannerBusinessResult } from '@/utils/readPlannerBusinessResult'
 import { runtimeContinuationFromPayload } from '@/utils/chatRuntimeContinuation'
@@ -163,7 +163,7 @@ export function useChatResponseAttach(deps: UseChatResponseAttachDeps) {
     const runId = asString(payload.activeRunId || payload.agentRunId) || target.id.replace(/^agent_(?:task_)?/, '')
     const events = asArray<AgentRunEvent>(payload.agentEvents)
     if (!events.length) return
-    const trace = buildAgentRunTraceFromEvents(events, runId)
+    const trace = buildAgentRunTraceFromEvents(events, runId, Array.isArray(payload.agentChildProgress) ? asArray<AttachedEmployeeRun>(payload.agentChildProgress) : undefined)
     // 闲聊无工具 / 单次成功只读工具：气泡只保留答案正文，不挂智能任务时间线与计划图
     if (isTrivialChatTrace(trace)) {
       for (let i = messages.value.length - 1; i >= 0; i -= 1) {
