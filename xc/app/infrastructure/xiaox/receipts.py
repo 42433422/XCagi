@@ -429,7 +429,10 @@ def _observe_call(store, binding, call, read_child):
         )
     )
     if verified and child.metadata.get("subtask_contract"):
-        from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
+        from app.application.agent_orchestrator.run_audit_scope import (
+            _independently_verified_child,
+            _native_child_run,
+        )
         from app.application.agent_orchestrator.subtask_contracts import (
             validate_run_contract_output,
         )
@@ -437,7 +440,7 @@ def _observe_call(store, binding, call, read_child):
         readback_failure: dict[str, Any] = {}
         try:
             validate_run_contract_output(child)
-            if isinstance(child.metadata.get("xiaox_runtime"), dict) or not any(
+            if _native_child_run(child) or not any(
                 step.action.startswith("browser_") for step in completed_steps
             ):
                 verified = _independently_verified_child(
@@ -750,6 +753,108 @@ def attach_verified_child_artifacts(
                     "已核验中间成果可供下载",
                     {"artifact_id": artifact.artifact_id, "child_run_id": child_id},
                 )
+
+
+def released_descendant_artifacts(run: AgentRun, read_run: Any) -> list[dict[str, Any]]:
+    """Project existing settled descendant file references, without another delivery gate."""
+    from app.application.agent_orchestrator.artifact_files import manifest_artifact_record
+    from app.domain.office_draft import DRAFT
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.runtime_receipts import receipt_verified
+
+    native = run.metadata.get("xiaox_runtime") or {}
+    calls = native.get("calls") if isinstance(native, dict) else None
+    if not isinstance(calls, dict):
+        return []
+    files: dict[tuple[str, str], dict[str, Any] | None] = {}
+    for row in calls.values():
+        if not isinstance(row, dict) or not receipt_verified(row):
+            continue
+        manifest = (row.get("receipt") or {}).get("result_manifest") or {}
+        root_id = row.get("child_run_id")
+        if (
+            not isinstance(manifest, dict) or not isinstance(root_id, str) or not root_id
+            or manifest.get("root_run_id") != root_id
+            or manifest.get("complete") is not True or manifest.get("state") != "completed"
+            or manifest.get("conflicts") or manifest.get("user_id") != run.user_id
+            or manifest.get("tenant_id") != tenant_id_of_run(run)
+            or manifest.get("mod_id") != mod_id_of_run(run)
+            or manifest.get("digest") != canonical_digest({
+                key: value for key, value in manifest.items() if key != "digest"
+            })
+        ):
+            continue
+        records = manifest.get("sources") or []
+        if not isinstance(records, list) or len(records) > 10000:
+            continue
+        sources = {source["run_id"]: source for source in records if isinstance(source, dict)
+                   and isinstance(source.get("run_id"), str)}
+        if len(sources) != len(records) or root_id not in sources:
+            continue
+        # Scope every recorded edge against the actual current run; no model URI
+        # and no claimed child can join this tree without a registered parent edge.
+        visited = set()
+        pending = [(root_id, run)]
+        while pending:
+            identity, parent = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            source = sources.get(identity)
+            try:
+                child = read_run(identity)
+            except RECOVERABLE_ERRORS:
+                continue
+            if (
+                not source or child is None or child.run_id != identity or not _same_owner(child, run)
+                or child.status != "completed" or source.get("execution_status") != "completed"
+                or source.get("parent_run_id") != parent.run_id
+                or (child.metadata.get("runtime_context") or {}).get("parent_run_id") != parent.run_id
+                or source.get("version") != child.updated_at
+            ):
+                continue
+            if identity != root_id:
+                registrations = parent.metadata.get("child_results") or {}
+                child_calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+                if not (isinstance(registrations, dict) and identity in registrations) and not (
+                    isinstance(child_calls, dict) and any(
+                        isinstance(call, dict) and call.get("child_run_id") == identity
+                        for call in child_calls.values()
+                    )
+                ):
+                    continue
+                references = source.get("artifacts") or []
+                for reference in references if isinstance(references, list) else []:
+                    if not isinstance(reference, dict):
+                        continue
+                    artifact = manifest_artifact_record(source, reference, child)
+                    if artifact is None or artifact.get("artifact_type") not in {"file", "office_document"}:
+                        continue
+                    metadata = artifact.get("metadata") or {}
+                    digest = metadata.get("sha256")
+                    aid = artifact.get("artifact_id")
+                    if (
+                        DRAFT in metadata or not isinstance(digest, str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                        or not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", aid)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", identity)
+                        or artifact.get("uri") != f"/api/agent/runs/{identity}/artifacts/{aid}"
+                    ):
+                        continue
+                    item = {
+                        "run_id": identity, "artifact_id": aid, "name": artifact.get("name", ""),
+                        "uri": artifact["uri"], "artifact_type": artifact["artifact_type"],
+                        "metadata": {"sha256": digest},
+                    }
+                    key = (identity, aid)
+                    prior = files.setdefault(key, item)
+                    if prior != item:
+                        files[key] = None
+            descendants = source.get("children") or []
+            if isinstance(descendants, list):
+                pending.extend((descendant, child) for descendant in descendants
+                               if isinstance(descendant, str) and descendant in sources)
+    return [item for item in files.values() if item is not None]
 
 
 def intermediate_artifacts(run: AgentRun, read_run: Any) -> list[dict[str, Any]]:

@@ -29,9 +29,12 @@ from app.application.persy_memory_utils import (
     _public_memory_record,
     _scope_denied,
     _utc_now_iso,
+    explicit_personal_project_fact,
     extract_explicit_memories,
-    merge_memory_graph as merge_memory_graph,
     review_explicit_capture,
+)
+from app.application.persy_memory_utils import (
+    merge_memory_graph as merge_memory_graph,
 )
 from app.application.user_memory.relation_retrieval import (
     memory_bytes,
@@ -384,26 +387,30 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         auto_review = normalized_scope in AUTO_REVIEW_SCOPES and _enabled("XCAGI_MEMORY_AUTO_REVIEW")
         if _SENSITIVE_PATTERN.search(message) or redact_text(message) != message:
             return empty
-        candidates = None
-        from app.infrastructure.memory.mem0_backend import get_long_term_memory
+        # The explicit user-owned project assertion is independently
+        # recognized, so do not ask a model to summarize or reinterpret it.
+        project = explicit_personal_project_fact(message) if normalized_scope == "user" else None
+        candidates = [project] if project is not None else None
+        if candidates is None:
+            from app.infrastructure.memory.mem0_backend import get_long_term_memory
 
-        try:
-            backend = get_long_term_memory()
-            extractor = getattr(backend, "extract_candidates", None)
-            if callable(extractor):
-                candidates = extractor(
-                    user_id=owner_id,
-                    user_message=message,
-                    assistant_message=assistant_message,
-                    metadata={
-                        "session_id": session_id,
-                        "source": source,
-                        "scope": normalized_scope,
-                    },
-                )
-        except RECOVERABLE_ERRORS:
-            # Model unavailability permits only the bounded offline candidate parser.
-            candidates = None
+            try:
+                backend = get_long_term_memory()
+                extractor = getattr(backend, "extract_candidates", None)
+                if callable(extractor):
+                    candidates = extractor(
+                        user_id=owner_id,
+                        user_message=message,
+                        assistant_message=assistant_message,
+                        metadata={
+                            "session_id": session_id,
+                            "source": source,
+                            "scope": normalized_scope,
+                        },
+                    )
+            except RECOVERABLE_ERRORS:
+                # Model unavailability permits only the bounded offline candidate parser.
+                candidates = None
         if candidates is None:
             candidates = extract_explicit_memories(
                 message, allow_user_reminder=normalized_scope == "user"

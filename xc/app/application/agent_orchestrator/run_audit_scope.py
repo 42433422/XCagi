@@ -150,6 +150,11 @@ def child_result_state(child: Any) -> str:
     )
 
 
+def _native_child_run(run: Any) -> bool:
+    """An empty repository bookkeeping map does not create a native run."""
+    return run.metadata.get("runtime_type") == "xiaox" or bool(run.metadata.get("xiaox_runtime"))
+
+
 def project_child_results(
     parent: Any,
     read_run: Callable[[str], Any],
@@ -185,7 +190,7 @@ def project_child_results(
             )
 
             verified = (
-                isinstance(child.metadata.get("xiaox_runtime"), dict) and contracted
+                _native_child_run(child) and contracted
             ) or verification_supports_business_completion(summarize_verification(child))
         return state, contract, work, verified
 
@@ -203,7 +208,7 @@ def _independently_verified_child(
     readback_failure: dict[str, Any] | None = None,
 ) -> bool:
     """Reject unverified children; optionally retain the fresh readback denial code."""
-    if contracted and isinstance(child.metadata.get("xiaox_runtime"), dict):
+    if contracted and _native_child_run(child):
         from app.application.agent_orchestrator.subtask_contracts import (
             native_child_result_verified,
         )

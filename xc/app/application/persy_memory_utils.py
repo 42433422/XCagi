@@ -38,6 +38,9 @@ def extract_explicit_memories(
 ) -> list[dict[str, Any]]:
     """Extract explicit, bounded facts for the conversation memory policy."""
 
+    if allow_user_reminder and (project := explicit_personal_project_fact(message)):
+        return [project]
+
     if allow_user_reminder and (sentence := _direct_capture_sentence(message)):
         if reminder := _USER_REMINDER.fullmatch(sentence):
             personal = [
@@ -282,6 +285,85 @@ _AUTO_REVIEW_RISK = re.compile(
 )
 
 
+# A project fact is not a task instruction or permission. Recognize only named,
+# personally asserted durable information; keep the user's complete text and
+# leave conflicting updates to the existing MemoryV2 review lifecycle.
+_PROJECT_REMINDER = re.compile(
+    r"^(?:这是(?:合成|测试)?(?:验收|项目)事实[，,]\s*)?"
+    r"(?:请)?(?:记住|(?:按(?:现有)?记忆流程)?保存并确认)(?:以下事实)?[：:]?\s*"
+)
+_PROJECT_ASSERTION = re.compile(
+    r"^(?:这个|我的)?(?:合成|测试)?(?:项目|验收代号)(?:名为)?\s*"
+    r"(?P<name>[\w-]{2,40}?)(?:的|[：:，,]|\s+)\s*(?P<facts>.+)$"
+)
+_PROJECT_INFO = re.compile(
+    r"(?:长期目标|项目目标|产品定位|技术方向|长期方向|里程碑|阶段目标|当前决策|决策|版本目标)"
+    r"(?:是|为|[:：])\s*[^，,；;。]{1,120}"
+)
+_PROJECT_MONEY = re.compile(
+    r"(?:固定金额|核验金额|金额固定)(?:是|为|[:：])\s*-?[0-9]{1,9}(?:\.[0-9]{1,4})?元"
+)
+_PROJECT_READ_ONLY = re.compile(
+    r"(?:操作(?:范围|限制)?(?:仅限|只限|为)只读(?:核验|查询)?"
+    r"|(?:禁止|不得)(?:修改|写入)(?:订单|业务数据)"
+    r"|(?:禁止|不得)创建业务单据)"
+)
+_PROJECT_RECEIPT_REQUEST = re.compile(r"请(?:给出|提供|返回)(?:真实)?记忆(?:保存)?回执")
+_PROJECT_PRIVATE_OR_TRANSIENT = re.compile(
+    r"(?:客户|联系人|手机|姓名|他人|同事|身份证|银行卡|邮件|住址|密钥|密码|保密|机密"
+    r"|老板|家人|朋友|第三方|别人|@|[0-9]{11,}"
+    r"|今天|昨天|刚才|临时|这次|本次|流水|订单号|付款|买入|支付|转账|购买|支出|发货|下单)"
+)
+_PROJECT_UNSAFE_DECISION = re.compile(r"(?:修改|写入|创建|删除|授权|执行|命令|操作|付款)")
+
+
+def explicit_personal_project_fact(message: str) -> dict[str, Any] | None:
+    """Bounded, affirmative project context asserted by the memory owner."""
+    from app.security.secrets_redactor import redact_text
+
+    raw = str(message or "").strip()
+    if not raw or len(raw) > 280 or _AUTO_REVIEW_RISK.search(raw) or redact_text(raw) != raw:
+        return None
+    reminder = _PROJECT_REMINDER.match(raw)
+    body = raw[reminder.end() :].strip() if reminder else raw
+    if not reminder and not body.startswith("我的项目"):
+        return None
+    match = _PROJECT_ASSERTION.fullmatch(body.rstrip("。；;！!").strip())
+    if match is None:
+        return None
+    name = match["name"]
+    if _PROJECT_PRIVATE_OR_TRANSIENT.search(name):
+        return None
+    clauses = [part.strip() for part in re.split(r"[，,；;。]", match["facts"])]
+    if not all(clauses):
+        return None
+    if reminder and clauses and _PROJECT_RECEIPT_REQUEST.fullmatch(clauses[-1]):
+        clauses.pop()  # A request for a receipt is not a lasting project fact.
+    if not 1 <= len(clauses) <= 4:
+        return None
+    for clause in clauses:
+        if _PROJECT_PRIVATE_OR_TRANSIENT.search(clause):
+            return None
+        if reminder and (_PROJECT_MONEY.fullmatch(clause) or _PROJECT_READ_ONLY.fullmatch(clause)):
+            continue
+        if not _PROJECT_INFO.fullmatch(clause) or _PROJECT_UNSAFE_DECISION.search(clause):
+            return None
+    detail = "，".join(clauses)
+    return {
+        "memory_type": "entity",
+        "key": f"项目.{name.casefold()}.长期信息",
+        "confidence": 0.98,
+        "value": {
+            "subject": name,
+            "predicate": "项目背景",
+            "object": detail,
+            "statement": f"项目{name}：{detail}",
+            "relation_cardinality": "one",
+            "entities": [{"name": name, "type": "project", "role": "subject"}],
+        },
+    }
+
+
 def _direct_capture_sentence(message: str) -> str | None:
     raw = str(message or "").strip()
     if not raw or len(raw) > 200 or _AUTO_REVIEW_RISK.search(raw):
@@ -294,6 +376,12 @@ def review_explicit_capture(
     candidate: dict[str, Any], message: str, scope: str
 ) -> dict[str, Any] | None:
     """Return the canonical independently supported candidate, or require review."""
+    if scope == "user" and (project := explicit_personal_project_fact(message)):
+        # Only the canonical assertion is eligible. A model cannot paraphrase
+        # a zero or a prohibition into an authorization at the commit boundary.
+        if all(candidate.get(key) == project[key] for key in ("memory_type", "key", "value")):
+            return project
+        return None
     if scope not in AUTO_REVIEW_SCOPES or not (sentence := _direct_capture_sentence(message)):
         return None
     direct = extract_explicit_memories(sentence, allow_user_reminder=scope == "user")

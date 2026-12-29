@@ -166,7 +166,9 @@ def test_local_refinement_preserves_other_branches_and_original_versions(hierarc
     assert view["all_business_verified"] is False
 
 
-def test_two_concurrent_revisions_cannot_overwrite_each_other(hierarchy_actor):
+@pytest.mark.parametrize("autoflush", [True, False])
+def test_two_concurrent_revisions_cannot_overwrite_each_other(hierarchy_actor, autoflush):
+    hierarchy_actor.factory.configure(autoflush=autoflush)
     store, run, grant = make_binding(hierarchy_actor)
 
     def submit(identity):
@@ -496,3 +498,37 @@ def test_file_backed_key_plan_revision_reuses_publication_authority(
         revised = revise(store, run, grant, proposal)
         assert revised.run.metadata["runtime_hierarchy"]["version"] == 1
         assert revised.run.metadata["runtime_context"] == before["metadata"]["runtime_context"]
+
+
+def test_native_plan_handoff_commits_with_production_no_autoflush(hierarchy_actor):
+    """The actual desktop session factory disables autoflush, including handoff readback."""
+    actor = hierarchy_actor
+    actor.factory.configure(autoflush=False)
+    store, run, grant = make_binding(actor)
+    proposal = revision(node("north"), node("south"))
+    first = revise(store, run, grant, proposal)
+    plan = first.run.metadata["runtime_hierarchy"]
+    assert set(plan["nodes"]) == {"root", "north", "south"}
+    assert plan["execution_dependencies"] == {"north": [], "south": []}
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    replay = revise(reopened, run, grant, proposal)
+    assert replay.run.to_dict() == first.run.to_dict()
+    assert len([e for e in replay.run.events if e.event_type == "runtime.hierarchy.revised"]) == 1
+
+
+def test_prepared_plan_flush_rolls_back_when_activation_is_denied(hierarchy_actor):
+    hierarchy_actor.factory.configure(autoflush=False)
+    store, run, grant = make_binding(hierarchy_actor)
+    before = store.get(run.run_id).run.to_dict()
+    visits = []
+
+    def deny_on_activation(binding, plan):
+        assert binding.run_id == run.run_id and plan["version"] == 1
+        visits.append(plan["version"])
+        if len(visits) == 2:
+            raise XiaoxBindingError("permission_denied", "已撤销能力")
+
+    with binding_error("permission_denied"):
+        revise(store, run, grant, revision(node()), validator=deny_on_activation)
+    assert visits == [1, 1]
+    assert store.repository.get(run.run_id).to_dict() == before

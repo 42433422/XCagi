@@ -280,6 +280,47 @@ def requested_office_suffix(value: str) -> str:
     return ""
 
 
+# Explicit named outputs are not a general filename detector. Only immediate
+# creation verb + literal basename pairs count; input paths, examples, questions
+# and later cancellations are excluded. No path resolution or file access occurs.
+_NAMED_OUTPUT = re.compile(
+    r"(?P<verb>生成|制作|导出|创建|新建|另存为|\bcreate\b|\bgenerate\b|\bexport\b|\bsave as\b)"
+    r"\s*(?P<name>[\w-][\w.-]{0,119}\.[A-Za-z][A-Za-z0-9]{0,15})"
+    r"(?=$|[\s（(）)\"'“”‘’。；;，,!?！？])",
+    re.IGNORECASE,
+)
+_OUTPUT_NON_REQUEST = re.compile(
+    r"(?:例如|比如|示例|假如|如果|如何|怎么|是否|\bfor example\b|\bhow (?:to|do|can)\b|\bif\b)",
+    re.IGNORECASE,
+)
+_OUTPUT_EN_NEGATION = re.compile(r"\b(?:do not|don't|never|no need to)\s*$", re.IGNORECASE)
+
+
+def explicit_named_deliverables(value: str) -> tuple[str, ...]:
+    """Recognize only literal, affirmative output basenames in the original request."""
+    if len(value) > _MAX_CHAT_INTENT_CHARS:
+        return ()
+    names: dict[str, None] = {}
+    for clause in re.split(r"[。；;，,！？!?\n]", value):
+        for match in _NAMED_OUTPUT.finditer(clause):
+            prefix = clause[:match.start()]
+            name = match["name"]
+            if _OUTPUT_NON_REQUEST.search(prefix):
+                continue
+            if (
+                is_negated_action_request(prefix + match["verb"])
+                or _OUTPUT_EN_NEGATION.search(prefix)
+            ):
+                names.pop(name, None)
+                continue
+            # A creation verb followed by "source.csv 的摘要" describes input,
+            # not an output basename. Ambiguous phrasing stays model-owned.
+            if re.match(r"\s*(?:的|['’]s\b)", clause[match.end():]):
+                continue
+            names.setdefault(name, None)
+    return tuple(names)
+
+
 def _negates_host_tool_evidence(value: str) -> bool:
     if is_negated_action_request(value):
         return True

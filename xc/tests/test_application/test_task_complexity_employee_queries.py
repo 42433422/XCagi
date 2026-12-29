@@ -66,6 +66,46 @@ def _binding(actor, *, context=None):
     return XiaoxBinding(run)
 
 
+def test_actual_installed_employee_guidance_crosses_original_mcp_wire(employee_account):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from tests.test_application.test_xiaox_mcp_tools import (
+        MCP_PATH,
+        _initialize_mcp,
+        _mcp_app,
+        _tool_call,
+    )
+
+    binding = _binding(employee_account.actor)
+    run = binding.run
+    # The ordinary grant path, not the read-only benchmark projection.
+    run.metadata.pop("xiaox_runtime", None)
+    repository = SQLAlchemyAgentRunRepository(session_factory=employee_account.actor.factory)
+    repository.save(run)
+    store = XiaoxBindingStore(repository)
+    grant = store.create(run.run_id, allowed_actions=["employee.execute"],
+                         runtime_config={"max_model_calls": 12, "max_cost_units": 25})
+    setup = SimpleNamespace(run=run, store=store, grant=grant, bridge=XiaoxToolBridge(store))
+    app, headers = _mcp_app(setup)
+    with TestClient(app) as client:
+        _initialize_mcp(client, MCP_PATH, headers)
+        result = _tool_call(client, headers, 1, "assess_task")
+    assert result["isError"] is False
+    content = result["structuredContent"]
+    assert content["assessment_submitted"] is False
+    assert content["complexity"]["status"] == "unknown"
+    assert content["host_facts"]["can_delegate"] is True
+    assert content["available_direct_actions"] == [{
+        "tool_id": "employee", "action": "execute",
+        "requires_published_contract": True, "authorization_unchanged": True,
+    }]
+    assert store.get(run.run_id).metadata["calls"] == {}
+
+
 @pytest.mark.parametrize("task_count", [0, 10, 100])
 def test_delegation_existence_does_not_read_employee_task_history(
     employee_account, monkeypatch, task_count
@@ -108,6 +148,11 @@ def test_delegation_existence_does_not_read_employee_task_history(
                     result = assess_task(XiaoxToolBridge, binding, {})
                     elapsed = (time.perf_counter_ns() - start) / 1_000_000
                 assert result["success"] and result["host_facts"]["can_delegate"]
+                assert result["assessment_operation"] == "read" and not result["assessment_submitted"]
+                assert result["available_direct_actions"] == [{
+                    "tool_id": "employee", "action": "execute",
+                    "requires_published_contract": True, "authorization_unchanged": True,
+                }]
                 if variant == "fixed":
                     assert counts["history_selects"] == 0
                 else:
@@ -201,6 +246,7 @@ def test_delegation_remains_closed_when_admission_fails(employee_account, reason
 
     result = assess_task(XiaoxToolBridge, binding, {})
     assert result["success"] and result["host_facts"]["can_delegate"] is False
+    assert result["available_direct_actions"] == []
 
 
 def test_assessment_denied_if_employee_catalogue_recheck_loses_authority(
