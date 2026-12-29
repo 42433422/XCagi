@@ -394,6 +394,47 @@ def test_two_real_signed_reader_instances_overlap(
         result.get("error")
     )
     assert result.get("ok") is True
+    from app.application.agent_runtime.chat import runtime_chat_payload
+    from app.domain.task_lifecycle.runtime_receipts import released_runtime_artifacts
+    from app.fastapi_routes.domains.agent.artifact_routes import router as artifact_router
+    from app.infrastructure.xiaox.receipts import released_descendant_artifacts
+
+    assert released_runtime_artifacts(result) == []  # direct outer has no files
+    files = released_descendant_artifacts(root, repo.get)
+    assert len(files) == 2, files
+    assert all(f["run_id"] == assigned.run_id for f in files)
+    expected = {(a["artifact_id"], a["metadata"]["sha256"])
+                for call in assigned.tool_calls for a in call.output["artifacts"]}
+    assert {(f["artifact_id"], f["metadata"]["sha256"]) for f in files} == expected
+    payload = runtime_chat_payload({**result, "output_artifacts": files}, conversation_id=session)
+    assert payload["data"]["output_artifacts"] == files
+
+    # Actual original HTTP download handler uses the real scoped principal;
+    # the reader bytes and hash are not taken from the model-written reply.
+    artifact_app = FastAPI()
+    artifact_app.include_router(artifact_router)
+    with TestClient(artifact_app, headers=actor.headers) as client:
+        for file in files:
+            response = client.get(file["uri"])
+            assert response.status_code == 200
+            assert hashlib.sha256(response.content).hexdigest() == file["metadata"]["sha256"]
+    stranger = trusted_actor(role="isolated-reader-stranger", permissions=["employee.execute"])
+    with TestClient(artifact_app, headers=stranger.headers) as client:
+        assert all(client.get(f["uri"]).status_code != 200 for f in files)
+    for attribute, invalid in (("user_id", "999999"), ("status", "failed")):
+        damaged = deepcopy(assigned)
+        setattr(damaged, attribute, invalid)
+        assert released_descendant_artifacts(root, lambda rid: damaged if rid == assigned.run_id else repo.get(rid)) == []
+
+    stale = deepcopy(root)
+    for call in stale.metadata["xiaox_runtime"]["calls"].values():
+        manifest = (call.get("receipt") or {}).get("result_manifest") or {}
+        for source in manifest.get("sources") or []:
+            for reference in source.get("artifacts") or []:
+                reference["uri"] = "https://example.invalid/forged.json"
+        if manifest:
+            manifest["digest"] = canonical_digest({key: value for key, value in manifest.items() if key != "digest"})
+    assert released_descendant_artifacts(stale, repo.get) == []
     assert outer_call.metadata["verification"]["accepted"]
     checks = [
         c for c in outer_call.metadata["verification"]["checks"] if c["source"] == "run_artifact"
@@ -403,8 +444,6 @@ def test_two_real_signed_reader_instances_overlap(
     assert {c["evidence"]["artifact_id"] for c in checks} == {
         c.output["artifacts"][0]["artifact_id"] for c in assigned.tool_calls
     }
-
-    from copy import deepcopy
 
     from app.application.agent_orchestrator.artifact_files import (
         artifact_path,

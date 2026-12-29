@@ -382,6 +382,28 @@ def compare_run_file_table(rows: Any, content: bytes, suffix: str) -> dict[str, 
     }
 
 
+def manifest_artifact_record(
+    source: dict[str, Any], reference: dict[str, Any], original: AgentRun | None
+) -> dict[str, Any] | None:
+    """Resolve an existing manifest reference; this does not read or re-evaluate the file."""
+    if original is None or source.get("verification_status") != "verified":
+        return None
+    artifact = next((
+        item.to_dict() for item in original.artifacts
+        if item.artifact_id == reference.get("artifact_id")
+    ), None)
+    metadata = artifact.get("metadata") if artifact else None
+    if (
+        artifact is None
+        or source.get("version") != original.updated_at
+        or reference.get("run_id") != original.run_id
+        or reference.get("uri") != artifact.get("uri")
+        or reference.get("sha256") != (metadata.get("sha256") if isinstance(metadata, dict) else None)
+    ):
+        return None
+    return artifact
+
+
 def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]:
     """Resolve recursive manifest references against their original verified run."""
     from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
@@ -406,27 +428,8 @@ def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]
         ):
             original = snapshots.get(source["run_id"])
             for reference in source.get("artifacts", []):
-                artifact = (
-                    next(
-                        (
-                            item.to_dict()
-                            for item in original.artifacts
-                            if item.artifact_id == reference["artifact_id"]
-                        ),
-                        None,
-                    )
-                    if original is not None
-                    else None
-                )
-                if (
-                    artifact is None
-                    or original is None
-                    or source.get("verification_status") != "verified"
-                    or source.get("version") != original.updated_at
-                    or reference["run_id"] != original.run_id
-                    or reference["uri"] != artifact.get("uri")
-                    or reference["sha256"] != _mapping(artifact.get("metadata")).get("sha256")
-                ):
+                artifact = manifest_artifact_record(source, reference, original)
+                if artifact is None or original is None:
                     raise XiaoxBindingError("delivery_changed", "后代交付文件缺少匹配的独立证明")
                 try:
                     read_verified_run_file(original.run_id, artifact)
