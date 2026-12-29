@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 from typing import Any
 
-from xcagi_core import reference_sites, reference_tokens, reference_value
+from xcagi_core import plan_reference_error, reference_sites, reference_tokens, reference_value
 
 _FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
@@ -33,24 +33,9 @@ def validate_plan_references(
     value: Any, allowed_sources: set[str] | frozenset[str], *, paths: set[tuple] | None = None
 ) -> str | None:
     """Reject malformed or undeclared plan references before any tool can run."""
-    allowed = {str(item) for item in allowed_sources}
-    for location, text in reference_sites(value, False):
-        if paths is not None:
-            paths.add(location)
-        parts = _EMBEDDED.split(text)
-        residue = "".join(parts[::2])
-        if len(parts) == 1 or "{{" in residue or "}}" in residue:
-            return "参数引用格式无效"
-        for path in parts[1::2]:
-            try:
-                tokens = _tokens(path.strip())
-            except UnresolvedReference:
-                return "参数引用路径无效"
-            if len(tokens) < 2 or tokens[0] is None:
-                return "参数引用必须包含前序节点和结果字段"
-            if tokens[0] not in allowed:
-                return f"参数引用的前序节点 {tokens[0]} 未声明为直接依赖"
-    return None
+    return plan_reference_error(
+        value, allowed_sources, paths, _EMBEDDED.split, _TOKEN.findall, sys.int_info.str_digits_check_threshold
+    )
 
 
 def apply_reference_values(payload, replacements):
@@ -179,7 +164,7 @@ def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) ->
     problems: list[str] = []
     from . import tool_spec
 
-    spec = tool_spec.build_tool_specs_v2().get((step.tool_id, step.action))
+    spec = tool_spec.build_tool_specs_v2(tool_id=step.tool_id).get((step.tool_id, step.action))
     ambiguities: list[AmbiguousReference] = []
     host, deferred = host_reference_params(step.tool_id, step.action, dict(step.params or {}))
     schema = spec.input_schema if spec else None

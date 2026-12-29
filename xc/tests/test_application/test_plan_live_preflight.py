@@ -32,6 +32,25 @@ def _node(node_id, tool_id, action, dependencies=()):
     )
 
 
+def test_live_preflight_refreshes_contract_for_each_node_and_attempt(monkeypatch):
+    from dataclasses import replace
+
+    from app.application.agent_orchestrator import tool_spec
+    from app.application.workflow.planning_graph_policy import validate_required_params
+    from tests.pure_builders import customers_registry
+
+    plan = PlanGraph("live", "query", nodes=[_node(i, "customers", "query") for i in ("a", "b")])
+    spec = get_tool_action_spec("customers", "query")
+    updated = replace(spec, input_schema={"type": "object", "required": ["new_field"]})
+    lookup = Mock(side_effect=[spec, updated, updated])
+    monkeypatch.setattr(tool_spec, "get_tool_action_spec", lookup)
+    registry = customers_registry()
+    assert "节点 b 未通过" in validate_required_params(plan, registry)
+    registry["customers"]["actions"]["query"]["input_schema"] = {}
+    assert "节点 a 未通过" in validate_required_params(plan, registry)
+    assert lookup.call_count == 3
+
+
 def test_planned_registry_only_copies_requested_tools(trusted_actor, monkeypatch):
     from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 
@@ -238,15 +257,20 @@ def test_resume_rechecks_call_after_live_validation(trusted_actor, monkeypatch):
         runtime_context=actor.context, auto_execute=False,
     )
     original = policy.validate_required_params
+    checked = []
 
     def refresh(plan, registry):
+        checked.append(plan)
         error = original(plan, registry)
         plan.nodes[0].params["query"] = "changed after permission check"
         return error
 
     monkeypatch.setattr(policy, "validate_required_params", refresh)
     assert "参数或依赖已变化" in runner._preflight_resume_plan(run, actor.context)
+    checked.clear()
     runner._execute_ready_steps(run, runtime_context=actor.context)
+    assert len(checked) == 1
+    assert "query" not in run.metadata["decomposition_plan_history"][-1]["plan"]["nodes"][0]["params"]
     assert run.status == "blocked"
     rejected = [e.data for e in run.events if e.event_type == "workflow.plan_audit_rejected"]
     assert len(rejected) == 1 and rejected[0]["node_id"] == "n"

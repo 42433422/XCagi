@@ -12,7 +12,6 @@ from app.application.workflow.ports import CheckpointStore
 from app.application.workflow.workflow_types import (
     NodeExecutionResult,
     PlanGraph,
-    StateField,
     StateSchema,
     WorkflowNode,
     WorkflowRunResult,
@@ -336,49 +335,33 @@ class LangGraphConstructionMixin:
     def _schema(
         self, runtime_context: dict[str, Any] | None, state_schema: StateSchema | None
     ) -> type[Any]:
+        append_channel: Any = Annotated[list, operator.add]
+        dict_channel: Any = Annotated[dict, _merge_dict]
         fields: dict[str, Any] = {
-            "node_outputs": Annotated[dict, _merge_dict],
-            "workflow_trace": Annotated[list, operator.add],
-            "workflow_status": Annotated[dict, _merge_dict],
-            "executed": Annotated[list, operator.add],
-            "blocked": Annotated[list, operator.add],
-            "results": Annotated[list, operator.add],
-            "failure": Annotated[dict, _merge_dict],
+            "node_outputs": dict_channel,
+            "workflow_trace": append_channel,
+            "workflow_status": dict_channel,
+            "executed": append_channel,
+            "blocked": append_channel,
+            "results": append_channel,
+            "failure": dict_channel,
             "message": str,
             "next_node": str,
         }
-        # Schema-declared keys get graph channels that mirror their merge semantics
-        # (append → list reducer, merge_dict → dict reducer, set → LastValue).
         effective = state_schema or self._state_schema
         if effective is not None:
             for sf in effective.fields.values():
-                fields.setdefault(sf.key, self._channel_for(sf))
-        # Plain runtime_context keys are opaque LastValue channels.
-        for extra in (runtime_context,):
-            if extra:
-                for key in extra:
-                    fields.setdefault(key, Any)
+                channel = append_channel if sf.merge == "append" else (
+                    dict_channel if sf.merge == "merge_dict" else Any
+                )
+                fields.setdefault(sf.key, channel)
+        for key in runtime_context or {}:
+            fields.setdefault(key, Any)
         # The functional TypedDict constructor intentionally accepts runtime fields;
         # expose the resulting class to LangGraph without pretending it is a static
         # TypedDict declaration.
         typed_dict_factory = cast(Any, TypedDict)
         return cast("type[Any]", typed_dict_factory("XCAGIWorkflowState", fields))
-
-    @staticmethod
-    def _channel_for(sf: StateField) -> Any:
-        """Return the graph-channel annotation matching a field's merge semantics."""
-        if sf.merge == "append":
-            return Annotated[list, operator.add]
-        if sf.merge == "merge_dict":
-            return Annotated[dict, _merge_dict]
-        return Any
-
-    @staticmethod
-    def _contribute(sf: StateField, value: Any) -> Any:
-        """Shape a node output value into the update a merge-semantics channel expects."""
-        if sf.merge == "append":
-            return [value]
-        return value
 
     def _initial_state(self, runtime_context: dict[str, Any] | None) -> dict[str, Any]:
         state = dict(runtime_context or {})
@@ -505,21 +488,17 @@ class LangGraphConstructionMixin:
             }
             if result.success:
                 update["workflow_status"] = {"state": "running", "last_node": nid}
-                # StateSchema writes: only schema-declared keys of a successful
-                # node output become graph-state writes. Each original value is
-                # validated fail-closed via apply_state_schema (raises ValueError
-                # on type/merge mismatch — never silently dropped).
-                settled = schema_fields and self._settled_node_success(
+                # Keep declaration order and validate one detached contribution per node.
+                if effective_schema is not None and schema_fields and self._settled_node_success(
                     result.success, result.output
-                )
-                for key, sf in schema_fields.items() if settled else ():
-                    if key in _INTERNAL_CHANNELS or key not in result.output:
-                        continue
-                    value = result.output[key]
-                    if effective_schema is None:  # defensive; schema_fields is empty in this case
-                        raise RuntimeError("workflow state schema is unavailable")
-                    apply_state_schema({}, effective_schema, writes={key: value})
-                    update[key] = self._contribute(sf, value)
+                ):
+                    writes = {
+                        key: result.output[key]
+                        for key in schema_fields
+                        if key not in _INTERNAL_CHANNELS and key in result.output
+                    }
+                    if writes:
+                        update.update(apply_state_schema({}, effective_schema, writes))
             else:
                 isolated, update["blocked"] = topology.failure(
                     nid,

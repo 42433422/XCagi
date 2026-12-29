@@ -326,4 +326,4 @@ fn schema_payload_error<'p>(
         path_prefix.into(),
     ))
 }
-native_functions!(pub(crate) register; schema_payload_error);
+native_functions!(pub(crate) register; schema_payload_error, crate::schema::plain_contract_json);

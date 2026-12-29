@@ -126,11 +126,11 @@ def _audit_plan(
     def validate() -> str | None:
         registry = _execution_registry(context, plan)
         if executing is not None:
-            from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+            from app.application.agent_orchestrator.decomposition_quality import (
+                record_plan_preflight,
+            )
 
-            record_plan_quality(executing, plan, tool_registry=registry)
-            if error := validate_plan_graph(plan):
-                return error
+            return record_plan_preflight(executing, plan, registry)
         return validate_required_params(plan, registry)
 
     return plan_preflight(plan, active, context, actor_tool_denial, validate)

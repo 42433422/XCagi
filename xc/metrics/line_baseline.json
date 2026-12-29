@@ -1,5 +1,5 @@
 {
-  "lines": 3160052,
+  "lines": 3160165,
   "updated": "2026-12-30",
-  "note": "Bind deferred plan fields to confirmed edges in Rust, share employee proof and event projection, and preserve cancellation and interrupted worker outcomes with typed host contracts, lazy field projection and Linux ownership checks"
+  "note": "Move workflow merges and reference checks into Rust, retain Mod value validation, and test per-node contract refresh and immutable preflight records"
 }

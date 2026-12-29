@@ -7,7 +7,6 @@ from typing import Any
 from xcagi_core import bind_plan_questions, deferred_plan_fields, plan_question_index
 
 from app.application import desktop_consent
-from app.application.workflow.clarification_inputs import action_input_metadata
 from app.application.workflow.clarification_node import build_clarify_node, needs_clarification
 from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
 from app.application.workflow.workflow_types import (
@@ -156,15 +155,20 @@ def validate_required_params(
             approval_required=node.node_id
             in (plan.metadata.get("approval_required_node_ids") or []),
         )
-        required_params = action_meta.get("required_params") or []
-        if not isinstance(required_params, list):
-            required_params = []
+        from app.application.agent_orchestrator.tool_spec import (
+            get_tool_action_spec,
+            validate_tool_call,
+        )
+
+        required_params = action_meta.get("required_params")
         params = node.params or {}
         details = deferred.get(node.node_id)
         allowed_missing = deferred_plan_fields(details) if details else set()
-        schema = (
-            action_input_metadata(node.tool_id, node.action, action_meta).get("input_schema") or {}
-        )
+        # Reuse one native contract only within this node. Recheck dynamic providers
+        # and actions that can be redirected by the payload at validation time.
+        dynamic = str(node.tool_id).startswith(("mcp__", "mod__"))
+        spec = get_tool_action_spec(node.tool_id, node.action) if dynamic or "input_schema" not in action_meta else None
+        schema = action_meta.get("input_schema", spec.input_schema if spec else None) or {}
         allowed_missing.update(
             key
             for key in ("user_id", "tenant_id")
@@ -175,23 +179,23 @@ def validate_required_params(
             validate_plan_references,
         )
 
+        sources = set(node.depends_on or [])
         reference_error = validate_plan_references(
-            host_reference_params(node.tool_id, node.action, params)[0], set(node.depends_on or [])
+            host_reference_params(node.tool_id, node.action, params)[0], sources
         )
         if reference_error:
             return f"节点 {node.node_id} 参数预检失败：{reference_error}"
-        for key in required_params:
+        for key in required_params if isinstance(required_params, list) else ():
             if key not in params or params.get(key) is None or str(params.get(key)).strip() == "":
                 if str(key) in allowed_missing:
                     continue
                 return f"节点 {node.node_id} 缺少 required_params: {key}"
-        from app.application.agent_orchestrator.tool_spec import validate_tool_call
-
         validation = validate_tool_call(
             node.tool_id,
             node.action,
             params,
-            allow_references_from=set(node.depends_on or []),
+            resolved_spec=None if dynamic or not isinstance(params, dict) or "action" in params else spec,
+            allow_references_from=sources,
             allow_missing_fields=allowed_missing,
         )
         if not validation.ok:

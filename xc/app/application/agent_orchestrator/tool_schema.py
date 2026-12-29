@@ -8,7 +8,7 @@ from functools import cache, lru_cache
 from typing import Any
 
 from xcagi_core import allows_empty_value as allows_empty_value
-from xcagi_core import schema_payload_error
+from xcagi_core import plain_contract_json, schema_payload_error
 from xcagi_core import type_matches as _type_matches  # noqa: F401 — existing predicate export
 
 from app.application.agent_orchestrator.param_references import validate_plan_references
@@ -37,9 +37,9 @@ def validate_schema_object(schema: dict[str, Any], payload: dict[str, Any]) -> t
 
 def _deferred_input_error(error: Any, references: set[tuple], missing: set[str]) -> bool:
     """Filter validator errors, never skip unrelated known fields in a pending plan."""
-    path = tuple(error.absolute_path)
     if error.validator == "format_unavailable" or not (references or missing):
         return False
+    path = tuple(error.absolute_path)
 
     def allowed_missing(candidate: tuple) -> bool:
         return bool(candidate) and (
@@ -72,27 +72,20 @@ def _deferred_input_error(error: Any, references: set[tuple], missing: set[str])
     return False
 
 
-def _schema_allows_blank_string(field_schema, value):
-    if not isinstance(field_schema, dict) or not isinstance(value, str):
-        return False
-    return (
-        field_schema.get("const") == value
-        or value in field_schema.get("enum", ())
-        or field_schema.get("minLength") == 0
-    )
-
-
 def _nonempty_required(validator, required, instance, schema):
     from jsonschema import Draft202012Validator, ValidationError
 
     yield from Draft202012Validator.VALIDATORS["required"](validator, required, instance, schema)
-    if isinstance(instance, dict):
-        properties = schema.get("properties") if isinstance(schema, dict) else {}
-        for name in required:
-            value = instance.get(name)
-            if not isinstance(value, str) or value.strip():
-                continue
-            if _schema_allows_blank_string((properties or {}).get(name) or {}, value):
+    if not isinstance(instance, dict):
+        return
+    properties = schema.get("properties") or {}
+    for name in required:
+        value = instance.get(name)
+        if isinstance(value, str) and not value.strip():
+            prop = properties.get(name)
+            if isinstance(prop, dict) and (
+                prop.get("const") == value or value in prop.get("enum", ()) or prop.get("minLength") == 0
+            ):
                 continue
             yield ValidationError(f"必填字段 {name} 不能为空")
 
@@ -132,7 +125,11 @@ def _input_validator(source: str, formats: tuple):
     checker.checks("phone")(
         lambda value: not isinstance(value, str) or re.fullmatch(r"1\d{10}", value) is not None
     )
-    return _validator_class()(schema, registry=Registry(), format_checker=checker)
+    validator = _validator_class()(schema, registry=Registry(), format_checker=checker)
+    return validator, '"array"' in source or '"reference_id"' in source
+
+
+_encode_schema = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
 
 
 def _validate_input_payload(
@@ -148,10 +145,9 @@ def _validate_input_payload(
     if not isinstance(payload, dict):
         return False, "参数必须是 object"
     try:
-        # JSON numeric values must be finite; Python's NaN evades numeric bounds.
-        json.dumps(payload, allow_nan=False)
-        source = json.dumps(schema, ensure_ascii=False, allow_nan=False)
-        validator = _input_validator(source, tuple(FormatChecker.checkers.items()))
+        if not plain_contract_json(payload):
+            json.dumps(payload, allow_nan=False)
+        validator, normalize = _input_validator(_encode_schema(schema), tuple(FormatChecker.checkers.items()))
     except (SchemaError, TypeError, ValueError, RecursionError, Unresolvable):
         return False, "工具契约或参数不是有效的 JSON Schema/JSON 对象"
     references: set[tuple] = set()
@@ -160,7 +156,7 @@ def _validate_input_payload(
         if reference_error:
             return False, reference_error
     # Legacy conversion only. Draft 2020-12 decides acceptance.
-    if '"array"' in source or '"reference_id"' in source:
+    if normalize:
         _validate_schema_payload(
             validator.schema, payload, subject="参数",
             allow_references_from=allow_references_from, allow_missing_fields=allow_missing_fields,
@@ -178,7 +174,7 @@ def _validate_input_payload(
     if error.validator == "required":
         return False, f"参数 {location} 缺少或为空的必填字段：{', '.join(error.validator_value)}"
     if error.validator == "format_unavailable":
-        return False, f"工具契约格式 {error.validator_value} 的校验器未安装或不受支持"
+        return False, error.message
     if error.validator == "maxItems":
         return False, f"参数 {location} 数量超限，请按契约拆分批次；原参数未截断"
     return False, f"参数 {location} 不符合工具契约（{error.validator}）"
