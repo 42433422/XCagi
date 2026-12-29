@@ -1,5 +1,9 @@
 //! Ordered workflow scheduling. Match graphlib's discovery order for diagnostics.
+pub mod attempt;
 pub mod clarification;
+pub mod revision;
+pub mod revision_execution;
+pub mod revision_storage;
 #[cfg(feature = "python")]
 use crate::verification::{child, Row};
 #[cfg(feature = "python")]
@@ -784,6 +788,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(plan_mismatch, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
+    attempt::python::register(m)?;
+    revision::register(m)?;
+    revision_execution::register(m)?;
+    revision_storage::register(m)?;
     clarification::python::register(m)?;
     m.add_function(wrap_pyfunction!(clarification_target, m)?)?;
     m.add_function(wrap_pyfunction!(clarification_candidates, m)?)?;

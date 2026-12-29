@@ -190,6 +190,15 @@ def test_lifetime_caps_do_not_reset_with_verified_progress():
     )
 
 
+@pytest.mark.parametrize("state", [["broken"], {"limits": [1]}, {"attempts": 1}])
+def test_malformed_revision_cannot_refill_candidate_capacity(state):
+    run = original()
+    run.metadata["plan_revision"] = state
+    blocked("strategy_state_invalid", lambda: candidate_limits(run))
+    blocked("strategy_state_invalid", lambda: reserve_batch(run, batch(), CONTEXT, PROGRESS))
+    assert "strategy_candidates" not in run.metadata
+
+
 @pytest.mark.parametrize("kind", ["spent", "attempts", "width"])
 def test_dynamic_width_respects_original_money_and_attempt_envelopes(kind):
     run = original()

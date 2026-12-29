@@ -17,9 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
     reference_sites,
     revision_calls,
-    revision_coverage,
-    revision_dependencies,
     revision_effects_safe,
+    revision_graph,
+    revision_groups,
     revision_recovery,
     revision_roots,
 )
@@ -36,7 +36,6 @@ from app.application.workflow.workflow_types import (
     _plan_order,
     step_plan_nodes,
     validate_plan_graph,
-    workflow_schedule,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
     build_goal_contract,
@@ -137,15 +136,6 @@ def goal_digest(run: AgentRun) -> str:
     return str(build_goal_contract(run)["digest"])
 
 
-def _contracts(plan: PlanGraph) -> dict[str, dict[str, Any]]:
-    value = plan.metadata.get("node_contracts")
-    if value is None:
-        return {}
-    if not isinstance(value, dict) or any(not isinstance(row, dict) for row in value.values()):
-        raise PlanRevisionError("invalid_plan_contract", "Original node contracts are invalid")
-    return value
-
-
 def _references(value: Any) -> list[tuple[str, str]]:
     return [
         (match[2], match[3])
@@ -166,42 +156,52 @@ def _map_references(value: Any, sources: dict[str, str], *, semantic: bool = Fal
     return apply_reference_values(copy.deepcopy(value), updates)
 
 
+def _revision_graph(plan, order, changed):
+    contracts = plan.metadata.get("node_contracts")
+    if contracts is None:
+        contracts = {}
+
+    def resource_facts():
+        if not isinstance(contracts, dict) or any(
+            not isinstance(row, dict) for row in contracts.values()
+        ):
+            raise PlanRevisionError("invalid_plan_contract", "Original node contracts are invalid")
+        active = {node.node_id for node in plan.nodes}
+        return [
+            (
+                key, row.get("reads") or [], row.get("writes") or [],
+                row.get("exclusive_resources") or [], row.get("consistency_group") or "",
+                row.get("dependency_facts_complete") is True,
+            )
+            for key, row in contracts.items() if key in active
+        ]
+
+    graph = revision_graph(
+        [
+            (
+                node.node_id, node.depends_on,
+                [branch.target for branch in node.branches] + ([node.next] if node.next else []),
+                _references(node.params),
+            )
+            for node in plan.nodes
+        ],
+        order, resource_facts, set(changed), PlanRevisionError,
+    )
+    return graph, contracts
+
+
 def failure_impact(plan: PlanGraph, failed_ids: list[str] | set[str]) -> FailureImpact:
     order, error = _plan_order(plan)
     if error:
         raise PlanRevisionError("invalid_plan", error)
-    failures = set(failed_ids)
-    identities = {node.node_id for node in plan.nodes}
-    if not failures or not failures <= identities:
-        raise PlanRevisionError(
-            "unknown_failure_node", "Failure nodes must belong to the active plan"
-        )
-    references = []
-    for node in plan.nodes:
-        for source, _path in _references(node.params):
-            if source not in identities:
-                raise PlanRevisionError("invalid_reference", f"Unknown input source: {source}")
-            if source not in node.depends_on:
-                references.append((source, node.node_id))
-    contracts = _contracts(plan)
-    implicit = revision_dependencies(
-        [
-            (key, row.get("reads") or [], row.get("writes") or [],
-             row.get("exclusive_resources") or [], row.get("consistency_group") or "")
-            for key, row in contracts.items() if key in identities
-        ],
-        references,
-    )
-    roots, affected = workflow_schedule(plan, order, implicit=implicit).impact(failures)
+    graph, _ = _revision_graph(plan, order, failed_ids)
+    roots, affected, independent, implicit, unknown = graph.impact()
     return FailureImpact(
-        root_node_ids=sorted(roots),
-        affected_node_ids=sorted(affected),
-        independent_node_ids=sorted(identities - affected),
+        root_node_ids=roots,
+        affected_node_ids=affected,
+        independent_node_ids=independent,
         implicit_edges=implicit,
-        unknown_dependencies=not all(
-            (contracts.get(node) or {}).get("dependency_facts_complete") is True
-            for node in identities
-        ),
+        unknown_dependencies=unknown,
     )
 
 
@@ -381,7 +381,8 @@ def validate_and_apply_revision(
         raise PlanRevisionError(
             "invalid_revision_payload", "Revision must be finite JSON data"
         ) from exc
-    if error := validate_plan_graph(plan):
+    order, error = _plan_order(plan)
+    if error:
         raise PlanRevisionError("invalid_plan", error)
     current_version = (run.metadata.get("plan_revision") or {}).get("version", 0)
     if revision.base_version != current_version:
@@ -393,33 +394,14 @@ def validate_and_apply_revision(
     old_nodes = {node.node_id: node for node in plan.nodes}
     new_nodes = {node.node_id: node.to_node() for node in revision.nodes}
     replaced = set(revision.replacements)
-    if not replaced or not replaced <= set(old_nodes):
-        raise PlanRevisionError(
-            "invalid_replacement", "Replaced nodes must belong to the active plan"
-        )
-    if len(new_nodes) != len(revision.nodes) or set(new_nodes) & (
-        set(old_nodes) | {step.node_id for step in run.steps}
-    ):
-        raise PlanRevisionError(
-            "node_identity_reused",
-            "New node identities must never reuse an executed or active identity",
-        )
-    assigned = [node for group in revision.replacements.values() for node in group]
-    if sorted(assigned) != sorted(new_nodes) or not all(revision.replacements.values()):
-        raise PlanRevisionError(
-            "invalid_replacement", "Every new node must belong to exactly one replacement"
-        )
-    if set(revision.contracts) != set(new_nodes) or set(revision.output_sources) != replaced:
-        raise PlanRevisionError(
-            "missing_contract", "Each replacement needs output and acceptance contracts"
-        )
-    if any(node.next or node.branches for node in revision.nodes):
-        raise PlanRevisionError(
-            "routing_contract_changed",
-            "Revisions preserve original routing; new conditional coverage needs independent approval",
-        )
+    groups = list(revision.replacements.items())
     steps = {step.node_id: step for step in run.steps}
-    impact = failure_impact(plan, replaced)
+    revision_groups(
+        (set(old_nodes), set(steps)), groups, [node.node_id for node in revision.nodes],
+        set(revision.contracts), set(revision.output_sources),
+        any(node.next or node.branches for node in revision.nodes), PlanRevisionError,
+    )
+    graph, prior_contracts = _revision_graph(plan, order, replaced)
     index = revision_calls(run.tool_calls)
     for identity in replaced:
         step = steps.get(identity)
@@ -431,42 +413,15 @@ def validate_and_apply_revision(
             raise PlanRevisionError(
                 "reconciliation_required", "Original effects must be reconciled before replacement"
             )
-    failures = {
-        step.node_id for step in run.steps if step.status == "failed" and step.node_id in old_nodes
-    }
-    if (
-        not failures
-        or not (replaced & failures)
-        or not replaced <= set(failure_impact(plan, failures).affected_node_ids)
-    ):
-        raise PlanRevisionError(
-            "unrelated_replacement",
-            "Revision must replace a failed node and remain inside its affected subgraph",
-        )
-    if any(
-        steps[identity].status in {"completed", "running"}
-        for identity in impact.affected_node_ids
-        if identity not in replaced and identity in steps
-    ):
-        raise PlanRevisionError(
-            "affected_result_requires_reverification",
-            "Changed inputs invalidate downstream result reuse",
-        )
+    graph.require_scope([(step.node_id, step.status) for step in run.steps], PlanRevisionError)
     for contract in revision.contracts.values():
         if not all(item.strip() for item in [*contract.goal_refs, *contract.acceptance]):
             raise PlanRevisionError(
                 "missing_contract", "Goal and acceptance references cannot be empty"
             )
         _check_schema(contract.output_schema)
-    prior_contracts = _contracts(plan)
-    entries: dict[str, str] = {}
-    for identity, group in revision.replacements.items():
-        source = revision.output_sources[identity]
-        if source not in group:
-            raise PlanRevisionError(
-                "invalid_output_source", "Output source must belong to the replacement"
-            )
-        original = old_nodes[identity]
+
+    def check_contract(identity, group, source):
         prior = prior_contracts.get(identity) or {}
         goal_refs = set(prior.get("goal_refs") or [identity])
         coverage = set().union(*(set(revision.contracts[node].goal_refs) for node in group))
@@ -483,42 +438,21 @@ def validate_and_apply_revision(
                 "incompatible_output",
                 "Replacement output must preserve the frozen downstream schema",
             )
-        roots = [node for node in group if not set(new_nodes[node].depends_on) & set(group)]
-        if not roots:
-            raise PlanRevisionError("invalid_replacement", "Replacement has no entry node")
-        incoming_routes = any(
-            node.next == identity or any(branch.target == identity for branch in node.branches)
-            for node in plan.nodes
-        )
-        if incoming_routes and len(roots) != 1:
-            raise PlanRevisionError(
-                "ambiguous_branch_entry", "Conditional replacement needs one entry node"
-            )
-        entries[identity] = roots[0]
-        for root in roots:
-            new_nodes[root].depends_on = list(
-                dict.fromkeys([*new_nodes[root].depends_on, *original.depends_on])
-            )
-        sink = new_nodes[source]
+
+    entries, dependencies = graph.connect(
+        groups,
+        {node.node_id: node.depends_on for node in (*plan.nodes, *new_nodes.values())},
+        revision.output_sources, check_contract, PlanRevisionError,
+    )
+    for identity, source in revision.output_sources.items():
+        original, sink = old_nodes[identity], new_nodes[source]
         if original.next or original.branches:
-            if sink.next or sink.branches:
-                raise PlanRevisionError(
-                    "routing_contract_changed",
-                    "Replacement cannot override original branch routing",
-                )
             sink.next, sink.branches = original.next, copy.deepcopy(original.branches)
-        if not revision_coverage(source, {node: new_nodes[node].depends_on for node in group}):
-            raise PlanRevisionError(
-                "uncovered_replacement_output",
-                "Output source must depend on every replacement task",
-            )
     candidate = copy.deepcopy(plan)
     candidate.nodes = [node for node in candidate.nodes if node.node_id not in replaced]
     candidate.nodes.extend(new_nodes.values())
     for node in candidate.nodes:
-        node.depends_on = list(
-            dict.fromkeys(revision.output_sources.get(source, source) for source in node.depends_on)
-        )
+        node.depends_on = dependencies[node.node_id]
         node.params = _map_references(node.params, revision.output_sources)
         node.next = entries.get(node.next, node.next) if node.next is not None else None
         for branch in node.branches:
@@ -527,17 +461,13 @@ def validate_and_apply_revision(
             raise PlanRevisionError("invalid_reference", error)
     if error := validate_plan_graph(candidate):
         raise PlanRevisionError("invalid_plan", error)
-    for node in plan.nodes:
-        if node.node_id in replaced:
-            continue
-        for source, path in _references(node.params):
-            if source in replaced and not _has_output_path(
-                revision.contracts[revision.output_sources[source]].output_schema, path
-            ):
-                raise PlanRevisionError(
-                    "incompatible_output",
-                    "Replacement does not guarantee a required downstream field",
-                )
+    for source, path in graph.downstream():
+        schema = revision.contracts[revision.output_sources[source]].output_schema
+        if not _has_output_path(schema, path):
+            raise PlanRevisionError(
+                "incompatible_output",
+                "Replacement does not guarantee a required downstream field",
+            )
     candidate.metadata["node_contracts"] = {
         **{
             key: copy.deepcopy(value)

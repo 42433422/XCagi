@@ -14,6 +14,8 @@ import math
 import time
 from typing import Any
 
+from xcagi_core import revision_candidate, revision_ledger, revision_reservation
+
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_runtime.verification_budget import (
     budget_exceeded_payload,
@@ -21,9 +23,6 @@ from app.application.agent_runtime.verification_budget import (
 )
 from app.application.workflow.workflow_types import PlanGraph, plan_from_dict, plan_to_dict
 from app.utils.path_io.json_records import canonical_digest as _digest
-
-_MAX_ATTEMPTS = 4
-_MAX_WITHOUT_PROGRESS = 2
 
 
 class RedecompositionBlocked(ValueError):
@@ -37,46 +36,8 @@ class RedecompositionBlocked(ValueError):
 
 def _state(run: AgentRun) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
     state = run.metadata.get("plan_revision", {})
-    if not isinstance(state, dict):
-        raise RedecompositionBlocked("revision_state_invalid", "计划修订账本无效，保留原任务")
-    version = state.get("version", 0)
-    attempts = state.get("attempts", [])
-    limits = state.get("limits", {})
-    if (
-        type(version) is not int
-        or version < 0
-        or not isinstance(attempts, list)
-        or not isinstance(limits, dict)
-    ):
-        raise RedecompositionBlocked("revision_state_invalid", "计划修订计数或上限无效")
-    selected = {}
-    for key, maximum in (
-        ("max_attempts", _MAX_ATTEMPTS),
-        ("max_without_progress", _MAX_WITHOUT_PROGRESS),
-    ):
-        value = limits.get(key, maximum)
-        if type(value) is not int or not 0 <= value <= maximum:
-            raise RedecompositionBlocked("revision_state_invalid", "原任务重拆上限无效")
-        selected[key] = value
-    if len(attempts) > _MAX_ATTEMPTS:
-        raise RedecompositionBlocked("revision_state_invalid", "原任务重拆历史超过宿主上限")
-    identities = set()
-    for row in attempts:
-        if (
-            not isinstance(row, dict)
-            or not isinstance(row.get("attempt_id"), str)
-            or not row["attempt_id"]
-            or row["attempt_id"] in identities
-            or type(row.get("base_version")) is not int
-            or not 0 <= row["base_version"] <= version
-            or any(
-                not isinstance(row.get(key), str) or len(row[key]) != 64
-                for key in ("proposal_digest", "progress_digest")
-            )
-        ):
-            raise RedecompositionBlocked("revision_state_invalid", "原任务重拆历史身份无效")
-        identities.add(row["attempt_id"])
-    return state, attempts, selected
+    limits = revision_ledger(state, RedecompositionBlocked)
+    return state, state.get("attempts", []), limits
 
 
 def _progress(run: AgentRun) -> tuple[list[dict[str, Any]], str]:
@@ -144,46 +105,17 @@ def reserve_redecomposition_attempt(
     Rejections after reservation still consume the original task's attempt. The
     record is immutable, so a crash, new plan or retry cannot refill the limit.
     """
-    if run.status in {"completed", "cancelled", "paused", "rejected"}:
-        raise RedecompositionBlocked("revision_run_inactive", "原任务已结束或暂停，不允许重拆")
-    state, attempts, limits = _state(run)
-    if type(expected_version) is not int or expected_version != state.get("version", 0):
-        raise RedecompositionBlocked("revision_conflict", "原计划已变化，请重新读取任务证据")
-    if not isinstance(attempt_id, str) or not 0 < len(attempt_id) <= 160:
-        raise RedecompositionBlocked("revision_attempt_invalid", "计划修订尝试身份无效")
-    if not isinstance(proposal, dict):
-        raise RedecompositionBlocked("revision_proposal_invalid", "替代计划必须是结构化对象")
-    proposal_digest = _digest(proposal)
-    previous = next((row for row in attempts if row["attempt_id"] == attempt_id), None)
-    if previous is not None:
-        if (
-            previous["base_version"] != expected_version
-            or previous["proposal_digest"] != proposal_digest
-        ):
-            raise RedecompositionBlocked("revision_attempt_conflict", "同一尝试不能更换替代计划")
-        return copy.deepcopy(previous)
-    _budget_check(run)
-    if len(attempts) >= limits["max_attempts"]:
-        raise RedecompositionBlocked("revision_attempts_exhausted", "原任务累计重拆次数已达上限")
-    _artifacts, progress_digest = _progress(run)
-    if (
-        sum(row["progress_digest"] == progress_digest for row in attempts)
-        >= limits["max_without_progress"]
-    ):
-        raise RedecompositionBlocked("revision_no_progress", "没有新增已核验成果，停止重复重拆")
-    record = {
-        "attempt_id": attempt_id,
-        "base_version": expected_version,
-        "proposal_digest": proposal_digest,
-        "progress_digest": progress_digest,
-        "created_at": utc_now_iso(),
-    }
-    run.metadata["plan_revision"] = {
-        **copy.deepcopy(state),
-        "version": expected_version,
-        "attempts": [*copy.deepcopy(attempts), record],
-        "limits": limits,
-    }
+    record, limits = revision_reservation(
+        run, attempt_id, expected_version, proposal, _digest, _budget_check, _progress,
+        RedecompositionBlocked,
+    )
+    if limits is None:
+        return copy.deepcopy(record)
+    record["created_at"] = utc_now_iso()
+    state = copy.deepcopy(run.metadata.get("plan_revision", {}))
+    state.setdefault("attempts", []).append(record)
+    state.update(version=expected_version, limits=limits)
+    run.metadata["plan_revision"] = state
     return copy.deepcopy(record)
 
 
@@ -207,20 +139,7 @@ def validate_redecomposition_candidate(
     if current is None:
         raise RedecompositionBlocked("revision_plan_missing", "原任务执行图缺失")
     fingerprint = str(plan_fingerprint(plan))
-    history = state.get("history", [])
-    if not isinstance(history, list) or any(not isinstance(row, dict) for row in history):
-        raise RedecompositionBlocked("revision_state_invalid", "原计划历史无效")
-    seen = {
-        value
-        for row in history
-        for key in ("fingerprint", "base_fingerprint")
-        if isinstance(value := row.get(key), str)
-    }
-    seen.add(plan_fingerprint(current))
-    if fingerprint in seen:
-        raise RedecompositionBlocked(
-            "revision_duplicate_plan", "替代计划与已尝试计划等价，必须改变实际执行方法"
-        )
+    revision_candidate(state, fingerprint, current, plan_fingerprint, RedecompositionBlocked)
     return fingerprint
 
 
