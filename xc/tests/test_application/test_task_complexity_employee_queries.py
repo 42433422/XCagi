@@ -108,6 +108,11 @@ def test_delegation_existence_does_not_read_employee_task_history(
                     result = assess_task(XiaoxToolBridge, binding, {})
                     elapsed = (time.perf_counter_ns() - start) / 1_000_000
                 assert result["success"] and result["host_facts"]["can_delegate"]
+                assert result["assessment_operation"] == "read" and not result["assessment_submitted"]
+                assert result["available_direct_actions"] == [{
+                    "tool_id": "employee", "action": "execute",
+                    "requires_published_contract": True, "authorization_unchanged": True,
+                }]
                 if variant == "fixed":
                     assert counts["history_selects"] == 0
                 else:
@@ -201,6 +206,7 @@ def test_delegation_remains_closed_when_admission_fails(employee_account, reason
 
     result = assess_task(XiaoxToolBridge, binding, {})
     assert result["success"] and result["host_facts"]["can_delegate"] is False
+    assert result["available_direct_actions"] == []
 
 
 def test_assessment_denied_if_employee_catalogue_recheck_loses_authority(

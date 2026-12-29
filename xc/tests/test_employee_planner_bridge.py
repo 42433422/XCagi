@@ -146,6 +146,72 @@ def test_employee_install_refreshes_one_registry_once(employee_mods_root, monkey
     assert registry.is_employee_tool("csv-full-read-employee")
 
 
+def test_execute_installed_excel_employee_inline_table_real_artifact(
+    employee_mods_root, tmp_path, monkeypatch, trusted_actor
+):
+    """Exercise the actual installed test pack, original actor/run receipt and workbook bytes."""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from app.application.agent_orchestrator.artifact_files import read_verified_run_file
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.domain.shared_services.tools_workflow_workspace import _registered_router_employee
+    from app.infrastructure.mods.package import compute_directory_hash
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.mod_sdk.employee_tool_registry import invalidate_employee_tool_cache
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    pack_id = "excel-generate-employee"
+    pack = employee_mods_root / pack_id
+    shutil.copytree(Path(__file__).parents[1] / "mods" / "_employees" / pack_id, pack)
+    # Existing test-only installed-pack receipt protocol; no production signature.
+    receipt = {"schema_version": 1, "signature_verified": True,
+               "content_sha256": compute_directory_hash(str(pack))}
+    (pack / ".xcagi-install-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    invalidate_employee_tool_cache()
+    owner = trusted_actor()
+    params = {
+        "employee_id": pack_id,
+        "task": "Generate an isolated synthetic two-row workbook",
+        "input": {"action": "convert", "table_json": {
+            "columns": ["Item", "Qty"],
+            "rows": [{"Item": "DEMO-A", "Qty": 2}, {"Item": "DEMO-B", "Qty": 3}],
+        }, "output_relpath": "outputs/synthetic.xlsx"},
+    }
+    step = AgentStep(node_id="synthetic-excel", tool_id="employee", action="execute", params=params)
+    call = ToolCall(step_id=step.step_id, node_id=step.node_id,
+                    tool_id=step.tool_id, action=step.action, params=params)
+    run = AgentRun(str(owner.user_id), params["task"], status="running",
+                   steps=[step], tool_calls=[call],
+                   metadata={"runtime_context": owner.context})
+    repository = SQLAlchemyAgentRunRepository(session_factory=owner.factory)
+    with tenant_scope(owner.tenant_id):
+        repository.save(run)
+        original = repository.get(run.run_id).tool_calls[0]
+        context = {**owner.context, "run_id": run.run_id, "step_id": original.step_id,
+                   "node_id": original.node_id, "call_id": original.call_id,
+                   "input_sha256": canonical_hash(original.params)}
+        result = _registered_router_employee("execute", params, context, "normal", "")
+    assert result["success"], result
+    [artifact] = result["artifacts"]
+    assert artifact["metadata"]["run_id"] == run.run_id
+    assert artifact["metadata"]["owner_user_id"] == str(owner.user_id)
+    assert artifact["metadata"]["tenant_id"] == str(owner.tenant_id)
+    assert artifact["metadata"]["call_id"] == original.call_id
+    assert artifact["metadata"]["params_sha256"] == canonical_hash(original.params)
+    workbook = load_workbook(BytesIO(read_verified_run_file(run.run_id, artifact)), read_only=True)
+    try:
+        assert list(workbook.active.values) == [
+            ("Item", "Qty"), ("DEMO-A", 2), ("DEMO-B", 3),
+        ]
+    finally:
+        workbook.close()
+
+
 def test_execute_employee_csv_read_tool(employee_mods_root, tmp_path, monkeypatch, trusted_actor):
     from io import BytesIO
 

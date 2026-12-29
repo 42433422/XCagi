@@ -205,6 +205,63 @@ def _record_unknown_write(setup):
     return binding, receipt, arguments
 
 
+def test_empty_assess_task_returns_a_query_not_a_committed_assessment(setup):
+    before = copy.deepcopy(complexity_view(setup.binding().run))
+    response = setup.invoke("assess_task", {})
+    assert response["success"] is True  # the read completed
+    assert response["assessment_operation"] == "read"
+    assert response["assessment_submitted"] is False
+    assert response["complexity"]["status"] == "unknown"
+    assert response["assessment_submission"]["required_fields"] == [
+        "assessment", "expected_revision", "observation_digest",
+    ]
+    assert response["assessment_submission"]["expected_revision"] == before["revision"]
+    assert response["assessment_submission"]["observation_digest"] == before["observation_digest"]
+    assert response["available_direct_actions"] == []
+    assert complexity_view(setup.binding().run) == before
+
+
+def test_direct_employee_guidance_only_reflects_existing_host_fast_path(setup):
+    from app.application.agent_runtime.task_complexity import (
+        _available_direct_actions,
+        execution_advice,
+    )
+
+    run = setup.binding().run
+    binding = SimpleNamespace(run=run, context={})
+    facts = {
+        "can_delegate": True, "available_tools": ["employee.execute"],
+        "tool_risks": {"employee.execute": "medium"}, "unknown_effects": 0, "external_wait": 0,
+        "remaining_cost_units": 10, "remaining_active_seconds": 60,
+    }
+    spec = SimpleNamespace(tool_id="employee", action="execute",
+                           is_read_only_call=lambda p: False)
+    assert execution_advice(binding, spec, {}) is None
+    assert _available_direct_actions(binding, facts) == [{
+        "tool_id": "employee", "action": "execute",
+        "requires_published_contract": True, "authorization_unchanged": True,
+    }]
+    assert _available_direct_actions(binding, {**facts, "can_delegate": False}) == []
+    assert _available_direct_actions(binding, {**facts, "available_tools": []}) == []
+    assert _available_direct_actions(binding, {**facts, "tool_risks": {"employee.execute": "high"}}) == []
+    assert _available_direct_actions(binding, {**facts, "unknown_effects": 1}) == []
+    assert _available_direct_actions(binding, {**facts, "external_wait": 1}) == []
+    assert _available_direct_actions(binding, {**facts, "remaining_cost_units": 0}) == []
+    binding.context["_runtime_execution_mode"] = "plan"
+    assert _available_direct_actions(binding, facts) == []
+    binding.context.clear()
+    run.metadata["task_complexity_reassessment"] = True
+    assert _available_direct_actions(binding, facts) == []
+    assert execution_advice(binding, spec, {})["error_code"] == "complexity_assessment_required"
+    run.metadata.pop("task_complexity_reassessment")
+    run.metadata["ai_cost_budget_exceeded"] = True
+    assert _available_direct_actions(binding, facts) == []
+    run.metadata.pop("ai_cost_budget_exceeded")
+    run.metadata[KEY]["status"] = "blocked"
+    assert _available_direct_actions(binding, facts) == []
+    assert execution_advice(binding, spec, {})["error_code"] == "complexity_assessment_required"
+
+
 def test_default_activation_and_mcp_discovery_use_existing_authority(setup):
     result = setup.invoke("assess_task", {})
     assert result["success"] is True

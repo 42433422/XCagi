@@ -208,7 +208,7 @@ def recognition_instructions(run: Any) -> str:
         "工具返回复杂度重评标记、原补答、前提变化或发现遗漏时，沿原run提交新评估；"
         f"{desktop}"
         "单次 excel_analysis.export 导出已有行可直接提交。仅将本轮已写好的正文提交为原对话 Word 草稿时，直接提交 draft_publication 等待原审批，无需额外评估。"
-        "重复相同评估无需再提交。assess_task无参可读取当前版本与授权能力。初始状态："
+        "重复相同评估无需再提交。assess_task无参仅查询；available_direct_actions沿已发布契约直达，权限预算不变。初始状态："
         + json.dumps(complexity_view(run), ensure_ascii=False, allow_nan=False)
     )
 
@@ -367,6 +367,51 @@ def _persist_assessment(run: Any, assessed: dict[str, Any], *, source: str) -> N
     run.events.append(event)
 
 
+def _employee_direct_ready(run: Any) -> bool:
+    """The original complexity fast path, not a business authorization."""
+    metadata = run.metadata
+    current = metadata.get(KEY) or {}
+    return (
+        not metadata.get("task_complexity_reassessment")
+        and not metadata.get("ai_cost_budget_exceeded")
+        and current.get("status") != "blocked"
+    )
+
+
+def _available_direct_actions(binding: Any, facts: dict[str, Any]) -> list[dict[str, Any]]:
+    """Advertise only live, already allowed paths; never grant authority or mark work done."""
+    from app.domain.task_lifecycle.execution_mode import (
+        CONTEXT_KEY,
+        METADATA_KEY,
+        ExecutionModeError,
+        normalize_mode,
+    )
+
+    try:
+        execution_mode = (
+            normalize_mode(binding.context.get(CONTEXT_KEY)) == "execute"
+            and normalize_mode(binding.run.metadata.get(METADATA_KEY)) == "execute"
+        )
+    except ExecutionModeError:
+        return []
+    if (
+        execution_mode
+        and _employee_direct_ready(binding.run)
+        and facts.get("can_delegate") is True
+        and "employee.execute" in facts.get("available_tools", ())
+        and (facts.get("tool_risks") or {}).get("employee.execute") in {"low", "medium"}
+        and not facts.get("unknown_effects")
+        and not facts.get("external_wait")
+        and (facts.get("remaining_cost_units") is None or facts["remaining_cost_units"] > 0)
+        and (facts.get("remaining_active_seconds") is None or facts["remaining_active_seconds"] > 0)
+    ):
+        return [{
+            "tool_id": "employee", "action": "execute",
+            "requires_published_contract": True, "authorization_unchanged": True,
+        }]
+    return []
+
+
 def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Read or submit recognition; never submit business work inside this function."""
     if not recognition_active(binding.run):
@@ -391,7 +436,22 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
         return {"success": success, "complexity": complexity_view(run), "host_facts": _facts_view(facts)}
 
     if not arguments:
-        return response(binding.run, True)
+        # Successful read, not a successfully submitted assessment. Present the
+        # real revision and permitted existing fast path rather than forcing a
+        # second model loop or manufacturing a complexity level.
+        result = response(binding.run, True)
+        current = result["complexity"]
+        return {
+            **result,
+            "assessment_operation": "read",
+            "assessment_submitted": False,
+            "assessment_submission": {
+                "required_fields": list(_ASSESSMENT_FIELDS),
+                "expected_revision": current.get("revision", 0),
+                "observation_digest": current.get("observation_digest"),
+            },
+            "available_direct_actions": _available_direct_actions(binding, facts),
+        }
     expected = arguments.get("expected_revision")
     if type(expected) is not int or expected < 0 or arguments.keys() != set(_ASSESSMENT_FIELDS):
         raise XiaoxBindingError("invalid_arguments", "评估必须绑定原观察版本与摘要")
@@ -466,7 +526,7 @@ def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[st
     initial = current.get("status") == "unknown" and not current.get("revision")
     reassess = metadata.get("task_complexity_reassessment")
     ready = not reassess and not metadata.get("ai_cost_budget_exceeded")
-    if action == OFFICE_ACTION or (action == ("employee", "execute") and ready and current.get("status") != "blocked"):
+    if action == OFFICE_ACTION or (action == ("employee", "execute") and _employee_direct_ready(binding.run)):
         return None
     if (action == ("excel_analysis", "export") and initial and ready
             and not metadata.get("runtime_hierarchy") and not binding.context.get("parent_run_id")):
