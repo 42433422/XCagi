@@ -1,9 +1,5 @@
-"""员工协作编排：``collaboration.depends_on`` 本地依赖图执行。
-
-把 manifest 声明的上游依赖建模为 LangGraph DAG；上游 ``node_outputs``
-注入下游 ``EmployeeAgent.run`` 输入。
-
-仅用于 FHD 本地/桌面单机场景，不回写 MODstore duty_graph。
+"""XCAGI 本地员工协作沿用 AgentRun 的 LangGraph 依赖图。
+仅把已核验的上游 node_outputs 交给下游，不回写 MODstore duty_graph。
 """
 
 from __future__ import annotations
@@ -430,7 +426,7 @@ def _project_collaboration_result(employee_id: str, plan: PlanGraph, run: Any) -
     return _collaboration_receipts(employee_id, plan, run)[0]
 
 
-def _collaboration_receipts(employee_id: str, plan: PlanGraph, run: Any):
+def _collaboration_receipts(employee_id: str, plan: PlanGraph, run: Any) -> tuple[dict, dict, dict]:
     from app.application.agent_orchestrator.result_verification import _verified_output_for_call
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
     from app.domain.task_lifecycle.results import execution_result_envelopes

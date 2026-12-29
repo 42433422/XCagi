@@ -1,8 +1,5 @@
-"""Candidate comparison on the original SDK, run snapshot and revision transaction.
-
-The model supplies alternative revisions, never host scores, a policy or a
-winner. Evaluation has no business side effects. Activation remains exclusively
-in ``submit_revision`` and the existing SQL parent/child/queue CAS.
+"""Compare model proposals under host policy on the original task.
+Only submit_revision can activate a winner through the SQL parent, child and queue transaction.
 """
 
 from __future__ import annotations
@@ -512,7 +509,7 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
     }
     reference.metadata = {**child.metadata, _KEY: comparison}
     history_projection = selection_history(bridge.store.repository, reference)
-    observations = {}
+    observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for item in history_projection["outcomes"]:
         if type(item.get("success")) is bool:
             key = (item["selected_strategy"], item["plan_fingerprint"])
