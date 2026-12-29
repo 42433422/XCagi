@@ -1,5 +1,5 @@
 {
-  "lines": 3159415,
+  "lines": 3159401,
   "updated": "2026-12-29",
-  "note": "Share turn identity, approval settlement, employee receipts and memory operations"
+  "note": "Consolidate memory governance, action matching and shared vector store operations"
 }
