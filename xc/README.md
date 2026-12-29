@@ -78,6 +78,7 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 - 同版 Codex（Apache-2.0）的 `core/src/agent/{registry,control/resume}.rs`、`core/src/tools/orchestrator.rs` 和 `state/src/runtime/{goals,threads}.rs` 提供并发容量、恢复前回读、先验权限、目标身份和先过滤再分页的依据。XCAGI Rust 复用 [lru 0.18.2](https://github.com/jeromefroe/lru-rs)（MIT）轮转待补派员工，按原回执确认。任务归属逐次读取全部尝试，继续使用宿主的岗位、记忆与 Mod 授权。
 - 对照 Codex 0.171.0（Apache-2.0）的 `utils/pty/src/process_group.rs`、`exec-server/src/no_follow/unix.rs` 及 `core/src/tools/{sandboxing,registry}.rs`。小 X 和员工 Shell 共用 Rust 进程组清理，先确认子进程归属再回收。审批与员工分派由 Rust 选择处理路径，宿主核对实时授权、Mod 信任和已打开的目录句柄。
+- 对照 Codex 0.171.0（Apache-2.0）`core/src/{client,tools/context}.rs` 的完成事件和工具输出，以及 `app-server/src/bespoke_event_handling.rs`、`state/src/runtime/thread_attachments.rs`。XCAGI Rust 按轮次匹配失败事件、按原回执投影员工交付物，资格探测和实际结算共用平台凭证校验。宿主保留岗位、Mod 授权、精确十进制计费和原账本事务。
 - 沿用 Codex 0.171.0（Apache-2.0）`git-utils/src/apply.rs` 的预检与执行一致性原则。员工补丁由 Git 在单文件隔离副本中应用，XCAGI Rust 校验换行、权限和快照，宿主保留岗位授权、写锁及撤销。
 - 对照同版 Codex（Apache-2.0）`core/src/exec.rs`、`core/src/agent/control/delivery.rs` 及 `state/src/runtime/thread_attachments.rs`，XCAGI Rust 统一截止时间、原始回执和上传归属校验。经营指标用 [regex 1.12.3](https://github.com/rust-lang/regex/tree/1.12.3)（MIT / Apache-2.0）判定操作数与分母，保留精确整数和允许超过 100% 的相对比例。
 - 小 X 派工参考上述 Codex 版本（Apache-2.0）的 `agent/control/{completion,watch}.rs` 终态回传与 `state/src/runtime/backfill.rs` 租约条件更新。XCAGI Rust 复核子任务契约、员工等待和恢复资格，原 SQLAlchemy 事务按租户、任务、轮次和租约核对队列快照。

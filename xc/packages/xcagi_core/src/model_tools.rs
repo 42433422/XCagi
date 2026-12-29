@@ -608,9 +608,105 @@ impl ModelToolContract {
     }
 }
 
+/// Codex McpToolOutput separates model context from the original receipt.
+/// XCAGI only projects a single settled call. A list can supply candidates
+/// before publication, but only a published contract can thin its audit data.
+pub fn projection<R: crate::verification::Report>(
+    row: &R,
+    kind: &str,
+) -> std::result::Result<Option<R>, R::Error> {
+    if !row.text("status", "completed")?
+        || !row.yes("success")?
+        || row.marked("pending_approval")?
+        || row.marked("needs_user_input")?
+        || row.marked("reconciliation_required")?
+    {
+        return Ok(None);
+    }
+    let calls = row.field("tool_calls")?;
+    let Some(mut items) = calls.list().filter(|it| it.len() == 1) else {
+        return Ok(None);
+    };
+    let Some(call) = items.next().filter(|v| v.is_object()) else {
+        return Ok(None);
+    };
+    let meta = call.field("metadata")?;
+    let verification = row.field("verification")?;
+    if kind == "catalog" {
+        return Ok((row.marked("call_id")?
+            && row.yes("verified")?
+            && meta.field("verification_contract")?.yes("read_only")?
+            && verification.text("status", "verified")?
+            && row.field("result_manifest")?.yes("complete")?)
+        .then_some(call));
+    }
+    if !row.yes("contract_checked")?
+        || !call.text("tool_id", "employee")?
+        || !call.text("status", "completed")?
+    {
+        return Ok(None);
+    }
+    if matches!(kind, "list" | "published") {
+        let output = call.field("output")?;
+        let data = output.field("data")?;
+        if !row.yes("execution_receipt_verified")?
+            || !call.text("action", "list")?
+            || !output.yes("success")?
+            || !data.is_list()
+        {
+            return Ok(None);
+        }
+        if kind == "published" {
+            let contract = row.field("employee_execution_contract")?;
+            if !row.nonempty(&["call_id"])?
+                || !data.truthy()?
+                || !contract.text("tool_id", "employee")?
+                || !contract.text("action", "execute")?
+                || !contract.marked("schema_digest")?
+            {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(call));
+    }
+    let proof = meta.field("verification")?;
+    if kind == "assignment"
+        && call.text("action", "execute")?
+        && row.yes("verified")?
+        && row.field("result_manifest")?.yes("complete")?
+        && verification.yes("accepted")?
+        && proof.yes("accepted")?
+    {
+        for check in proof.field("checks")?.list().into_iter().flatten() {
+            let evidence = check.field("evidence")?;
+            if check.text("source", "employee_assignment_run")?
+                && check.text("status", "passed")?
+                && evidence.yes("business_effect_verified")?
+            {
+                let delivery = evidence.field("verified_delivery")?;
+                return Ok(delivery
+                    .field("assignment_outputs")?
+                    .is_object()
+                    .then_some(delivery));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_projection<'py>(
+    row: &Bound<'py, PyAny>,
+    kind: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    projection(row, kind)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalize_action, m)?)?;
+    m.add_function(wrap_pyfunction!(tool_projection, m)?)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

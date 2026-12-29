@@ -124,6 +124,13 @@ def _public_event(method, data):
     return {"method": method, **{key: data[key] for key in keys}, "payload": payload}
 
 
+def _continuation_ready(run: AgentRun, answering: bool) -> bool:
+    waiting = AgentTurn.continuation(run.status, answering)
+    if waiting is None:
+        raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+    return bool(waiting)
+
+
 def _apply_user_feedback(
     run: AgentRun, metadata: dict[str, Any], task: str, input_data: Any
 ) -> None:
@@ -147,23 +154,16 @@ def _apply_user_feedback(
             run.metadata.get("runtime_requests") or {}
         ):
             raise XiaoxBindingError("request_conflict", "原任务反馈缺少已受理的请求标识")
-        if canonicalize("agent", run.status) not in {"queued", "running"}:
-            raise XiaoxBindingError("run_inactive", "原任务尚未到达安全续跑状态")
-    elif run.status in {"waiting_user", "waiting_input"}:
+    if question and _continuation_ready(run, True):
         run.status = "queued"
     elif canonicalize("agent", run.status) not in {"queued", "running"}:
-        raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+        reason = "原任务仍有独立审批或授权等待" if question else "原任务尚未到达安全续跑状态"
+        raise XiaoxBindingError("run_inactive", reason)
     if question:
         metadata.pop("waiting_input")
     from app.application.agent_orchestrator.observation_contract import append_runtime_user_answer
 
-    append_runtime_user_answer(
-        run,
-        question=question,
-        answer=task,
-        input_data=input_data,
-        request_key=request_key,
-    )
+    append_runtime_user_answer(run, question=question, answer=task, input_data=input_data, request_key=request_key)
 
 
 async def run_xiaox_agent(
@@ -515,10 +515,11 @@ async def run_xiaox_agent(
                 fold_runtime_time(store.repository, run, metadata)
                 if started_at := metadata.pop("active_started_at", None):
                     record_runtime_time(metadata, float(started_at), time.time())
+                active_seconds = float(metadata.get("active_seconds") or 0)
                 if result.get("error_code") == "goal_inventory_interrupted":
-                    result["retryable"] = result["resume_required"] = float(
-                        metadata.get("active_seconds") or 0
-                    ) < float(config.turn_timeout_seconds) and inventory_recovery_ready(run)
+                    result["retryable"] = result["resume_required"] = (
+                        active_seconds < float(config.turn_timeout_seconds) and inventory_recovery_ready(run)
+                    )
                 interrupted_verification(
                     run,
                     metadata,
@@ -539,9 +540,9 @@ async def run_xiaox_agent(
                     "react_execution_budget_exhausted",
                 }:
                     verification.update(state="blocked", terminal_code=result["error_code"])
-                if verification.get("state") in {"running", "pending", "needs_work"} and float(
-                    metadata.get("active_seconds") or 0
-                ) >= float(config.turn_timeout_seconds):
+                if verification.get("state") in {"running", "pending", "needs_work"} and (
+                    active_seconds >= float(config.turn_timeout_seconds)
+                ):
                     # A blocked wait never counts against the active time budget.
                     verification.update(state="blocked", terminal_code="runtime_budget_exhausted")
                 if verification:
@@ -550,68 +551,39 @@ async def run_xiaox_agent(
                         result["retryable"] = False
                     if verification.get("terminal_code"):
                         result["terminal_code"] = verification["terminal_code"]
-                result["active_seconds"] = float(metadata.get("active_seconds") or 0)
+                result["active_seconds"] = active_seconds
                 result["model_request_attempts"] = len(metadata.get("model_requests") or {})
                 from app.application.agent_orchestrator.trace_payloads import (
                     runtime_model_observation,
                 )
 
                 result.update(runtime_model_observation(run))
-                if result.get("error_code") == budget_stop and not result.get(
-                    "reconciliation_required"
-                ):
-                    # Report the budget stop even after an earlier verification failure.
-                    run.metadata.pop("runtime_failure_kind", None)
-                    run.metadata.pop("runtime_failure_stage", None)
-                    run.metadata.pop("runtime_failure_reason", None)
-                if (
-                    str(result.get("error_code") or "").startswith("react_")
-                    and result.get("execution_state") == "blocked"
-                ):
-                    run.metadata.update(
-                        runtime_failure_stage="recovery",
-                        runtime_failure_kind=result["error_code"],
-                        runtime_failure_reason=result["error"],
-                    )
                 from app.application.agent_runtime.runtime_error_surface import (
                     apply_native_capability_rejection,
                 )
 
+                # A prior attempt's diagnostic must not override the current budget or receipt.
+                fields = ("failure_kind", "failure_reason", "failure_stage")
+                code = result.get("error_code")
+                if code == budget_stop and not result.get("reconciliation_required"):
+                    for key in fields:
+                        run.metadata.pop("runtime_" + key, None)
+                if str(code or "").startswith("react_") and result.get("execution_state") == "blocked":
+                    run.metadata.update(
+                        runtime_failure_stage="recovery", runtime_failure_kind=code,
+                        runtime_failure_reason=result["error"],
+                    )
                 if apply_native_capability_rejection(result, pending_model=bool(pending_model)):
                     status = "blocked"
-                    run.metadata.update(
-                        runtime_failure_stage=result["failure_stage"],
-                        runtime_failure_kind=result["failure_kind"],
-                        runtime_failure_reason=result["failure_reason"],
-                    )
+                    run.metadata.update({"runtime_" + key: result[key] for key in fields})
                 result.update(_failure_diagnostics(run, result))
-                # Only refine a generic failed turn. An uncertain charge, business
-                # outcome, approval, or more specific host verdict takes precedence.
-                if (
-                    result["failure_stage"] == "runtime"
-                    and result["failure_kind"] == "failed"
-                    and result.get("execution_state") == "failed"
-                    and not result.get("reconciliation_required")
-                    and result.get("trajectory")
-                ):
-                    terminal = result["trajectory"][-1]
-                    if (
-                        terminal.get("event") == "turn/completed"
-                        and terminal.get("turn_id") == result.get("turn_id")
-                        and terminal.get("status") == "failed"
-                        and terminal.get("native_error_kind")
-                    ):
-                        result["failure_kind"] = terminal["native_error_kind"]
-                # Keep transient errors in the attempt ledger.
-                for key, value in (
-                    ("runtime_failure_kind", result["failure_kind"]),
-                    ("runtime_failure_reason", result["failure_reason"]),
-                    ("runtime_failure_stage", result["failure_stage"]),
-                ):
-                    if value:
-                        run.metadata[key] = value
+                if terminal := AgentTurn.failure_event(result, qualification=False):
+                    result["failure_kind"] = terminal["native_error_kind"]
+                for key in fields:
+                    if value := result[key]:
+                        run.metadata["runtime_" + key] = value
                     else:
-                        run.metadata.pop(key, None)
+                        run.metadata.pop("runtime_" + key, None)
                 _project_child_calls(run, rows)
                 if result.get("reconciliation_required"):
                     controlled = runtime_status in {"cancelled", "paused"}
@@ -631,21 +603,17 @@ async def run_xiaox_agent(
                     run.status not in AGENT_TERMINAL_STATES
                     and run.status != "paused"
                     # Answer cleanup cannot consume an independent approval/auth gate.
-                    and not (
-                        run.status in {"waiting_approval", "waiting_auth"}
-                        and (answer_to_waiting_input or status == "waiting_user")
-                    )
+                    and AgentTurn.continuation(
+                        run.status, answer_to_waiting_input or status == "waiting_user"
+                    ) is not None
                 ):
                     run.status = status
                 elif run.status != "completed" and result["ok"]:
                     withhold_runtime_output(result, status=run.status, error="业务结果未通过核验")
                 elif run.status != "completed":
                     result.update(
-                        ok=False,
-                        business_completed=False,
-                        reply_completed=False,
-                        exit_status=run.status,
-                        execution_state=run.status,
+                        ok=False, business_completed=False, reply_completed=False,
+                        exit_status=run.status, execution_state=run.status,
                     )
                 if direct and result["ok"]:
                     run.metadata["runtime_goal_verification"] = facts["goal_verification"]
@@ -813,12 +781,8 @@ async def run_xiaox_agent(
         if previous is not None:
             result["artifacts"] = [artifact.to_dict() for artifact in previous.run.artifacts]
             prior = previous.run.metadata["xiaox_runtime"]
-            if (
-                answer_to_waiting_input
-                and prior.get("waiting_input")
-                and previous.run.status in {"waiting_approval", "waiting_auth"}
-            ):
-                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+            if answer_to_waiting_input and prior.get("waiting_input"):
+                _continuation_ready(previous.run, True)
             if (
                 prior.get("coordinator_active")
                 and float(prior.get("expires_at", float("inf"))) > time.time()
@@ -918,18 +882,9 @@ async def run_xiaox_agent(
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
             store._validate_current(_run, metadata, generation)
-            if answer_to_waiting_input and _run.status in {"waiting_approval", "waiting_auth"}:
-                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
-            if _run.status in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}:
-                # The original receipts and explicit answer were checked above.
-                # Synchronous continuations use the same durable queued edge as
-                # the worker path before a new execution attempt can start.
+            if _continuation_ready(_run, answer_to_waiting_input):
                 _run.status = "queued"
-                _run.add_event(
-                    "runtime.continuation.queued",
-                    "原任务续跑已就绪",
-                    {"generation": generation},
-                )
+                _run.add_event("runtime.continuation.queued", "原任务续跑已就绪", {"generation": generation})
             now = time.time()
             fold_runtime_time(store.repository, _run, metadata, now=now)
             timeout = min(
@@ -937,29 +892,20 @@ async def run_xiaox_agent(
             )
             if timeout <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务活动预算已耗尽")
+            max_calls = int(pinned.get("max_model_calls", 24))
             if not direct:  # Keep the frozen envelope for pre-upgrade jobs.
                 initialize_verification_budget(
                     _run,
                     metadata,
                     context_window=config.context_window,
-                    max_model_calls=min(
-                        int(pinned.get("max_model_calls", 24)), model_call_ceiling()
-                    ),
+                    max_model_calls=min(max_calls, model_call_ceiling()),
                     total_seconds=timeout,
                 )
-            ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
+            ensure_control(metadata, max_calls)
             metadata.update(active_started_at=now, deadline_at=now + timeout)
-            # Frozen review reserve is charged against the original run limit,
-            # not a nested invocation slice. A leftover I/O budget smaller than
-            # the reserved review window must still leave that slice for execution.
-            metadata["execution_deadline_at"] = now + max(
-                0.0,
-                min(
-                    timeout,
-                    runtime_time_remaining(_run, metadata, now=now, verification=False),
-                ),
-            )
-            metadata["active_phase"] = "execution"
+            # Charge frozen review reserve against the run before applying the invocation limit.
+            execution = runtime_time_remaining(_run, metadata, now=now, verification=False)
+            metadata.update(execution_deadline_at=now + max(0.0, min(timeout, execution)), active_phase="execution")
 
         binding = mutate(begin_active)
         actual_config = replace(

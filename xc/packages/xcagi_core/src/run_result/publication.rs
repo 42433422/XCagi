@@ -247,7 +247,7 @@ fn publish_runtime_goal<'py>(
 
 // Preserve planning diagnostics even if the user paused the run after the
 // budget was consumed. An active child or unresolved charge still owns the turn.
-fn budget_message(code: &str) -> Option<&'static str> {
+pub(crate) fn budget_message(code: &str) -> Option<&'static str> {
     Some(match code {
         "model_call_budget_exhausted" => "本轮模型调用次数已达上限，任务未完成。",
         "tool_call_budget_exhausted" => "本轮工具调用次数已达上限，任务未完成。",

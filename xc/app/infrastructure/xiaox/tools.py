@@ -12,7 +12,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +24,7 @@ from xcagi_core import (
     parallel_read_eligible,
     publish_contracts,
     published_digest,
+    tool_projection,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
@@ -260,80 +261,40 @@ def _original_batches(binding):
     return {} if batches and goal_answers(binding.run) else batches
 
 
+def _model_result(receipt, call, output, *, assignment=False):
+    """Keep only public fields in the model view. SQL retains the original audit evidence."""
+    keys: tuple[str, ...] = ("call_id", "run_id", "task_id", "status", "success", "verified")
+    if assignment:
+        keys += ("contract_checked",)
+    keys += ("ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required")
+    if assignment:
+        keys += ("state_dimensions", "message", "feedback")
+    view = {key: receipt[key] for key in keys if key in receipt}
+    verification = receipt["verification"]
+    view["verification"] = {key: verification[key] for key in (
+        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
+    ) if key in verification}
+    public = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
+    view["tool_calls"] = [{**public, "output": output}]
+    return view
+
+
 def _catalog_view(binding, arguments, receipt):
-    """Summarize a complete roster for MCP only. task_evidence still reads the original."""
     from app.domain.task_lifecycle.runtime_receipts import catalog_summary
 
+    call = tool_projection(receipt, "catalog")
+    if call is None or goal_answers(binding.run):
+        return receipt
     goal = binding.run.metadata.get("runtime_goal_contract") or {}
-    calls = receipt.get("tool_calls") or []
-    if (not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict)
-            or not receipt.get("call_id") or receipt.get("status") != "completed"
-            or receipt.get("success") is not True or receipt.get("verified") is not True
-            or receipt.get("reconciliation_required") or receipt.get("pending_approval")
-            or receipt.get("needs_user_input") or goal_answers(binding.run)):
-        return receipt
-    call = calls[0]
-    metadata, verification, manifest = call.get("metadata"), receipt.get("verification"), receipt.get("result_manifest")
-    if not all(isinstance(value, dict) for value in (metadata, verification, manifest)):
-        return receipt
-    check = metadata.get("verification_contract")
-    if (not isinstance(check, dict) or check.get("read_only") is not True
-            or verification.get("status") != "verified" or manifest.get("complete") is not True
-            or not (summary := catalog_summary(goal, arguments, call))):
-        return receipt
-    # Only the model view is reduced. Do not echo names via params, manifest or step evidence.
-    view = {k: receipt[k] for k in (
-        "call_id", "run_id", "task_id", "status", "success", "verified", "ai_cost_units_total",
-        "needs_user_input", "pending_approval", "reconciliation_required",
-    ) if k in receipt}
-    view["verification"] = {k: verification[k] for k in (
-        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
-    ) if k in verification}
-    public = {k: call[k] for k in ("call_id", "tool_id", "action", "status", "cost_units") if k in call}
-    return {**view, "tool_calls": [{**public, "output": summary}]}
+    summary = catalog_summary(goal, arguments, call)
+    return _model_result(receipt, call, summary) if summary else receipt
 
 
 def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Thin the repeated audit envelope, never the authorized employee roster.
-
-    Only the successful model-facing list with a published execution contract
-    is eligible. The complete original call, including audit metadata, stays
-    in the SQL receipt and remains available through task_evidence.
-    """
-    if (
-        receipt.get("status") != "completed"
-        or receipt.get("success") is not True
-        or receipt.get("contract_checked") is not True
-        or receipt.get("execution_receipt_verified") is not True
-        or receipt.get("reconciliation_required")
-        or receipt.get("pending_approval")
-        or receipt.get("needs_user_input")
-        or not isinstance(receipt.get("call_id"), str)
-        or not receipt["call_id"]
-        or not isinstance(receipt.get("employee_execution_contract"), dict)
-        or (receipt["employee_execution_contract"].get("tool_id"),
-            receipt["employee_execution_contract"].get("action")) != ("employee", "execute")
-        or not receipt["employee_execution_contract"].get("schema_digest")
-    ):
+    """Keep the complete authorized roster and execution contract on the model side."""
+    call = tool_projection(receipt, "published")
+    if call is None:
         return receipt
-    calls = receipt.get("tool_calls")
-    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-        return receipt
-    call = calls[0]
-    output = call.get("output")
-    if (
-        (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
-        or not isinstance(output, dict)
-        or output.get("success") is not True
-        or not isinstance(output.get("data"), list)
-        or not output["data"]
-    ):
-        return receipt
-
-    # Keep the model's employee choices, every roster value, verification,
-    # status, approval feedback, published schema, and identity intact. Only
-    # the duplicated inner call metadata and independent audit envelope are
-    # omitted; neither carries a new model-action authorization.
     view = {k: value for k, value in receipt.items() if k not in {"call_receipts", "result_manifest"}}
     view["tool_calls"] = [{k: value for k, value in call.items() if k != "metadata"}]
     view["receipt_detail"] = {"tool": "task_evidence", "call_id": receipt["call_id"]}
@@ -341,56 +302,24 @@ def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
-    """Return one canonical copy of an already delivered employee batch to the model.
-
-    The host's SQL receipt, verification evidence and result manifest are never
-    changed. Failures, approvals, and non-assignment operations stay intact.
-    """
+    """Return a single copy of verified outputs, keyed by original local task IDs."""
     group = receipt.get("receipts")
     if isinstance(group, list):
         return {**receipt, "receipts": [_assignment_model_view(item) if isinstance(item, dict) else item for item in group]}
-    calls = receipt.get("tool_calls") or []
-    manifest = receipt.get("result_manifest") or {}
-    verification = receipt.get("verification") or {}
-    if (
-        receipt.get("status") != "completed" or receipt.get("success") is not True
-        or receipt.get("verified") is not True or receipt.get("contract_checked") is not True
-        or receipt.get("pending_approval") or receipt.get("needs_user_input") or receipt.get("reconciliation_required")
-        or not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict)
-        or not isinstance(manifest, dict) or manifest.get("complete") is not True
-        or not isinstance(verification, dict) or verification.get("accepted") is not True
-    ):
+    delivery = tool_projection(receipt, "assignment")
+    if delivery is None:
         return receipt
-    call = calls[0]
-    if (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "execute", "completed"):
-        return receipt
-    proof = (call.get("metadata") or {}).get("verification") or {}
-    if not isinstance(proof, dict) or proof.get("accepted") is not True:
-        return receipt
-    delivery = next((check.get("evidence", {}).get("verified_delivery")
-                     for check in proof.get("checks", []) if isinstance(check, dict)
-                     and check.get("source") == "employee_assignment_run" and check.get("status") == "passed"
-                     and isinstance(check.get("evidence"), dict)
-                     and check["evidence"].get("business_effect_verified") is True), None)
-    if not isinstance(delivery, dict) or not isinstance(delivery.get("assignment_outputs"), dict):
-        return receipt
-    # assignment_outputs and node_outputs are two names for the same original
-    # results. Retain all actual fields under local task IDs; omit audit copies.
+    manifest = receipt["result_manifest"]
     data = {key: value for key, value in delivery.items() if key != "node_outputs"}
-    refs = [artifact for source in manifest.get("sources", []) if isinstance(source, dict)
-            for artifact in source.get("artifacts", []) if isinstance(artifact, dict)]
-    view = {key: receipt[key] for key in (
-        "call_id", "run_id", "task_id", "status", "success", "verified", "contract_checked",
-        "ai_cost_units_total", "needs_user_input", "pending_approval", "reconciliation_required",
-        "state_dimensions", "message", "feedback",
-    ) if key in receipt}
-    view["verification"] = {key: verification[key] for key in (
-        "protocol", "status", "accepted", "independently_verified_steps", "contract_only_steps"
-    ) if key in verification}
-    public_call = {key: call[key] for key in ("call_id", "tool_id", "action", "status", "cost_units") if key in call}
-    return {**view, "tool_calls": [{**public_call, "output": {"success": True, "data": data}}],
-            "original_artifact_refs": refs,
-            "model_view": "assignment_outputs_once",
+    sources = manifest.get("sources", [])
+    if not isinstance(sources, Iterable):
+        return receipt
+    groups = [source.get("artifacts", []) for source in sources if isinstance(source, dict)]
+    if not all(isinstance(items, Iterable) for items in groups):
+        return receipt
+    refs = [artifact for items in groups for artifact in items if isinstance(artifact, dict)]
+    view = _model_result(receipt, receipt["tool_calls"][0], {"success": True, "data": data}, assignment=True)
+    return {**view, "original_artifact_refs": refs, "model_view": "assignment_outputs_once",
             "result_manifest_digest": manifest.get("digest")}
 
 
@@ -539,17 +468,16 @@ class XiaoxToolBridge:
             return False
         check_params = params or {}
         context = binding.context
-        event = context.get("_employee_event_binding")
-        if params is None and (spec.tool_id, spec.action) == ("employee", "execute") and isinstance(event, dict):
-            check_params = {"employee_id": event.get("employee_id")}
-        if (spec.tool_id, spec.action) == ("employee", "execute") and params is not None:
-            employees = spec.input_schema.get("properties", {}).get("employee_id", {}).get("enum")
-            if employees is not None and params.get("employee_id") not in employees:
-                return False
-        if (spec.tool_id, spec.action) == ("business_db", "read"):
-            # The catalog already projected the authorized entity enum. Discovery
-            # and describe have no entity parameter; do not recheck a fictitious
-            # generic permission in place of the actual entity permissions.
+        if (spec.tool_id, spec.action) == ("employee", "execute"):
+            event = context.get("_employee_event_binding")
+            if params is None and isinstance(event, dict):
+                check_params = {"employee_id": event.get("employee_id")}
+            elif params is not None:
+                employees = spec.input_schema.get("properties", {}).get("employee_id", {}).get("enum")
+                if employees is not None and params.get("employee_id") not in employees:
+                    return False
+        elif (spec.tool_id, spec.action) == ("business_db", "read"):
+            # Discovery uses the first authorized entity, never a generic permission.
             entities = spec.input_schema.get("properties", {}).get("entity", {}).get("enum", [])
             if "entity" in check_params:
                 if check_params["entity"] not in entities:
@@ -558,13 +486,10 @@ class XiaoxToolBridge:
                 check_params = {**check_params, "entity": entities[0]}
             else:
                 return False
-        return (
-            actor_tool_denial(
-                spec.tool_id, spec.action, context, check_params,
-                resolved_actor=resolved_actor, resolved_spec=spec,
-            )
-            is None
-        )
+        return actor_tool_denial(
+            spec.tool_id, spec.action, context, check_params,
+            resolved_actor=resolved_actor, resolved_spec=spec,
+        ) is None
 
     @contextmanager
     def _scope(self, token: str) -> Iterator[XiaoxBinding]:
@@ -722,21 +647,16 @@ class XiaoxToolBridge:
         self, binding: XiaoxBinding, query: str,
     ) -> tuple[list[dict[str, Any]], ToolActionSpecV2 | None]:
         """Find installed staff through the existing catalog and bound run scope."""
-        from app.application.capability_catalog import (
-            available_employees,
-            rank_available_employees,
-        )
+        from app.application.capability_catalog import available_employees, rank_available_employees
 
         allowed = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
         if allowed is not None and not {"employee.list", "employee.execute"} <= set(allowed):
             return [], None
         try:
-            self.authorized_action_spec(
-                binding, {"tool_id": "employee", "action": "list"}, describe=True,
-            )
-            execute = self.authorized_action_spec(
-                binding, {"tool_id": "employee", "action": "execute"}, describe=True,
-            )
+            _, execute = [
+                self.authorized_action_spec(binding, {"tool_id": "employee", "action": action}, describe=True)
+                for action in ("list", "execute")
+            ]
         except XiaoxBindingError as exc:
             if exc.code in {"permission_denied", "capability_not_found"}:
                 return [], None
@@ -1011,27 +931,11 @@ class XiaoxToolBridge:
 
     def _employee_list_contract(self, binding: XiaoxBinding, receipt: dict[str, Any]) -> dict[str, Any]:
         """Publish the same live contract as discovery after a genuine employee list receipt."""
-        if (
-            receipt.get("status") != "completed" or receipt.get("success") is not True
-            or receipt.get("contract_checked") is not True
-            or receipt.get("execution_receipt_verified") is not True
-            or receipt.get("pending_approval") or receipt.get("reconciliation_required")
-            or receipt.get("needs_user_input")
-        ):
-            return receipt
-        calls = receipt.get("tool_calls") or []
-        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-            return receipt
-        call = calls[0]
-        output = call.get("output")
-        if (
-            (call.get("tool_id"), call.get("action"), call.get("status")) != ("employee", "list", "completed")
-            or not isinstance(output, dict) or output.get("success") is not True
-            or not isinstance(output.get("data"), list)
-        ):
+        call = tool_projection(receipt, "list")
+        if call is None:
             return receipt
         listed = {
-            row["employee_id"] for row in output["data"]
+            row["employee_id"] for row in call["output"]["data"]
             if isinstance(row, dict) and isinstance(row.get("employee_id"), str)
         }
         if not listed:

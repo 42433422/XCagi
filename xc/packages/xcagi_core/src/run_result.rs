@@ -9,7 +9,7 @@ mod publication;
 #[cfg(feature = "python")]
 use crate::verification::Row;
 #[cfg(feature = "python")]
-pub(crate) use publication::runtime_budget_stop_reason;
+pub(crate) use publication::{budget_message, runtime_budget_stop_reason};
 #[cfg(feature = "python")]
 use pyo3::{
     prelude::*,

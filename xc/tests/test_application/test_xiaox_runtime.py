@@ -581,6 +581,12 @@ def test_verified_child_receipts_are_projected_not_fabricated(setup_runtime, mon
     assert projected.metadata["child_call_id"] == "call-child"
     assert result["output_artifacts"] == result["artifacts"] == verified_receipt_artifacts([row])
     assert len(result["output_artifacts"]) == 1
+    alias = copy.deepcopy(row)
+    original = alias["receipt"]["artifacts"][0]
+    original["name"] = "另一份显示名.xlsx"
+    assert verified_receipt_artifacts([row, alias]) == result["artifacts"]
+    original["artifact_type"] = "office_document" if file["artifact_type"] == "file" else "file"
+    assert not verified_receipt_artifacts([row, alias, row])
     assert store.run.final_output["xiaox_result"]["output_artifacts"] == result["output_artifacts"]
     assert not store.run.artifacts  # The file is owned by the original child only.
     assert result["run_events"][-1]["event_type"] == "runtime.xiaox.finished"

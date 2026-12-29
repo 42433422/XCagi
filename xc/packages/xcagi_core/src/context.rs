@@ -667,6 +667,73 @@ mod python {
         ))
     }
     #[pyfunction]
+    fn valid_model_usage(row: &Obj<'_>) -> PyResult<bool> {
+        Ok(super::usage(row, false)?.is_some())
+    }
+
+    // Codex ResponseEvent::Completed binds usage to one response. Our market
+    // also attests the route and original request before recording a charge.
+    #[pyfunction]
+    fn platform_receipt_error(
+        proof: &Obj<'_>,
+        expected: &Bound<'_, PyDict>,
+        usage: &Obj<'_>,
+        probe: bool,
+    ) -> PyResult<Option<&'static str>> {
+        use crate::verification::{child, flag, nonempty, text};
+        use pyo3::types::PyInt;
+        const MISMATCH: &str = "Platform settlement does not match the authorized request";
+        const COUNT: &str = "Platform settlement usage does not match the response";
+        let Ok(row) = proof.cast::<PyDict>() else {
+            return Ok(Some(MISMATCH));
+        };
+        for (key, value) in expected.iter() {
+            if row.get_item(key)?.map_or(Ok(true), |v| v.ne(value))? {
+                return Ok(Some(MISMATCH));
+            }
+        }
+        if probe {
+            if dict_field!(row, "usage").ne(usage)? {
+                return Ok(Some(COUNT));
+            }
+        } else {
+            let Some(raw) = child(row, "usage")? else {
+                return Ok(Some(COUNT));
+            };
+            for (name, field) in [
+                ("input_tokens", "prompt_tokens"),
+                ("output_tokens", "completion_tokens"),
+                ("total_tokens", "total_tokens"),
+            ] {
+                let Some(n) = raw.get_item(name)? else {
+                    return Ok(Some(COUNT));
+                };
+                if !n.is_exact_instance_of::<PyInt>() || n.ne(usage.get_item(field)?)? {
+                    return Ok(Some(COUNT));
+                }
+            }
+        }
+        let byok = matches!(
+            dict_field!(row, "key_source").extract::<&str>(),
+            Ok("byok" | "user" | "user_override")
+        );
+        let billed = flag(row, "billed", true)?;
+        let complete = text(row, "billing_status", if byok { "byok" } else { "settled" })?
+            && (if billed {
+                !byok
+            } else {
+                flag(row, "billed", false)?
+            })
+            && nonempty(row, &["request_id"])?
+            && if probe {
+                byok || nonempty(row, &["hold_no"])?
+            } else {
+                !billed || dict_field!(row, "hold_no").is_truthy()?
+            };
+        Ok((!complete).then_some("Platform billing has not completed"))
+    }
+
+    #[pyfunction]
     fn response_usage<'py>(response: Obj<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let py = response.py();
         let Some(result) = super::response_usage(response)? else {
@@ -749,6 +816,8 @@ mod python {
         m.add_function(wrap_pyfunction!(pending_adoption, m)?)?;
         m.add_function(wrap_pyfunction!(intent_slots, m)?)?;
         m.add_function(wrap_pyfunction!(intent_question, m)?)?;
+        m.add_function(wrap_pyfunction!(valid_model_usage, m)?)?;
+        m.add_function(wrap_pyfunction!(platform_receipt_error, m)?)?;
         m.add_function(wrap_pyfunction!(response_usage, m)?)?;
         m.add_function(wrap_pyfunction!(frozen_context_fields, m)?)?;
         m.add_function(wrap_pyfunction!(request_context_capacity, m)?)

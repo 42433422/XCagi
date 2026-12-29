@@ -525,7 +525,7 @@ def verified_receipt_artifacts(
                 "previous_version": marker["previous_version"],
             }
 
-    files = {}
+    files: dict[tuple[str, str], dict[str, Any] | None] = {}
     protocol = "xcagi.result-verification.v1"
     for row in rows:
         if not isinstance(row, dict) or draft_action(row) != drafts or not receipt_verified(row):
@@ -538,14 +538,7 @@ def verified_receipt_artifacts(
         checked = artifact_proofs(verification.get("steps") or [], run_id, protocol=protocol)
         for item, publication in verified_files(run_id, checked, receipt.get("artifacts") or [],
                                                 DRAFT, publication_for if drafts else None):
-            identity = (run_id, item["artifact_id"])
-            digest, kind = item["metadata"]["sha256"], item["artifact_type"]
-            prior = files.setdefault(identity, {
-                "run_id": run_id, "artifact_id": identity[1], "name": item["name"], "uri": item["uri"],
-                "artifact_type": kind, "metadata": {"sha256": digest}, **publication,
-            })
-            if prior and (prior["metadata"]["sha256"] != digest or prior["artifact_type"] != kind):
-                files[identity] = None
+            xcagi_core.record_receipt_file(files, run_id, item, DRAFT, publication)
     return [file for file in files.values() if file]
 
 
