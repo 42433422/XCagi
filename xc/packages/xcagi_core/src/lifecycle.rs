@@ -10,6 +10,8 @@ mod requests;
 #[cfg(feature = "python")]
 mod trace;
 pub use control::*;
+#[cfg(feature = "python")]
+pub(crate) use requests::host::{bound_queue_turn, interrupted_queue_receipt};
 pub use requests::{queue_worker_turn, runtime_request_key};
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";

@@ -19,7 +19,7 @@ from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -41,6 +41,7 @@ from xcagi_core import (
     original_request,
     prepare_provider_request,
     provider_identity,
+    reconcile_provider_receipt,
     remediation_budget,
     reserve_sample,
     response_usage,
@@ -119,6 +120,7 @@ _REJECTION_CODES = (
     retry_policy.MODEL_SCHEMA_REJECTED,
 )
 _REFUSALS = {
+    None: ("model_request_released", "原模型请求已失败，市场确认无需计费。"),
     retry_policy.MODEL_CONTEXT_LIMIT: (
         "model_input_over_budget",
         "模型拒绝了超出上下文上限的输入。",
@@ -126,6 +128,7 @@ _REFUSALS = {
     retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
     retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
 }
+_RECONCILIATION_MESSAGES = (_REFUSALS, _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED])
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
@@ -498,41 +501,16 @@ def _finish(
         if terminal is None:
             return
         assert settled is not None and usage is not None
-        field, original = "reconciled_response", reconciled_response
-        if original is None:
-            field, original = "reconciled_rejection", reconciled_rejection
-        if original is not None:
-            if field in call and canonical_digest(call[field]) != canonical_digest(original):
-                raise ModelGatewayContractError(
-                    "model_receipt_conflict", "Original terminal receipt cannot change"
-                )
-            call.setdefault(field, original)
-            call["gateway_receipt_state"] = (reconciled_rejection or {}).get("state", "completed")
-            if reconciled_response is not None:
-                provider_identity(
-                    call, reconciled_response, None, True, canonical_digest,
-                    termination_reason, ModelGatewayContractError,
-                )
-            if reconciled_rejection is not None:
-                code = reconciled_rejection.get("code")
-                kind, reason = (
-                    ("model_request_released", "原模型请求已失败，市场确认无需计费。")
-                    if code is None
-                    else _REFUSALS.get(code, _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED])
-                )
-                call["diagnostic"] = {
-                    **(call.get("diagnostic") or {}),
-                    "failure_kind": kind,
-                    "failure_reason": reason,
-                    "outcome": "not_started",
-                    "retryable": False,
-                }
-            if not terminal:
-                run.add_event(
-                    "runtime.model.reconciled",
-                    "已核对原模型终态与计量，未重放调用",
-                    {"model_request_id": request_id},
-                )
+        reconciled = reconcile_provider_receipt(
+            call, reconciled_response, reconciled_rejection, _RECONCILIATION_MESSAGES,
+            canonical_digest, termination_reason, ModelGatewayContractError,
+        )
+        if reconciled and not terminal:
+            run.add_event(
+                "runtime.model.reconciled",
+                "已核对原模型终态与计量，未重放调用",
+                {"model_request_id": request_id},
+            )
         retain_model_response(
             call, state, verification_response, inventory_response, canonical_digest,
             ModelGatewayContractError, None if terminal else execution_response, _function_arguments,
@@ -550,11 +528,11 @@ def _finish(
             _record_input(call, usage)
         cost = settled["cost_units"]
         call.update(usage=usage, cost_units=cost)
-        if state == "failed" and original is not None:
+        if state == "failed" and reconciled:
             from app.infrastructure.xiaox.model_checkpoint import record_checkpoint_rejection
 
             record_checkpoint_rejection(run, request_id, call)
-        status = "completed" if state == "completed" else "failed"
+        status: Literal["completed", "failed"] = "completed" if state == "completed" else "failed"
         run.add_event(
             f"runtime.model.{status}",
             data={"request_id": request_id, "purpose": call.get("purpose")},
@@ -1038,6 +1016,8 @@ async def forward_responses(request: Request):
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
 
+        platform_receipt: Any = None
+
         async def observe_identity(response: Any) -> dict[str, int] | None:
             nonlocal platform_receipt
             if not isinstance(response, dict):
@@ -1471,7 +1451,7 @@ async def forward_responses(request: Request):
         )
     except (ModelReservationError, TenantBudgetExceeded) as exc:
         tenant_denied = isinstance(exc, TenantBudgetExceeded)
-        if claimed and not reserved and (tenant_denied or not exc.reconciliation_required):
+        if claimed and not reserved and (isinstance(exc, TenantBudgetExceeded) or not exc.reconciliation_required):
 
             def rejected(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]

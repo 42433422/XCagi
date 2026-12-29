@@ -468,6 +468,9 @@ def test_lost_queue_finish_reads_returned_runtime_result_without_another_turn(
     worker(state, recovered, "recovery-worker")
     assert len(state.calls) == 1
     assert state.queue.get(run_id).state == "succeeded"
+    meta = state.repository.get(run_id).metadata
+    outer = meta["runtime_requests"][meta["_xiaox_queued_request"]["request_key"]]
+    assert outer["state"] == "returned" and outer["result"] == result
 
 
 @pytest.mark.parametrize("unsettled", ["model", "business", "admitted"])

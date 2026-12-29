@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import uuid
+from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -148,7 +149,7 @@ class AgentTaskDispatcher:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._coordinator: threading.Thread | None = None
-        self._outcome_workers: dict[str, _RecoveryObserver] = {}
+        self._outcome_workers: dict[str, _RecoveryObserver] = defaultdict(_RecoveryObserver)
         self._deferred_handoffs = core.DeferredHandoffs()
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
         self._diagnostic_worker: threading.Thread | None = None
@@ -381,9 +382,7 @@ class AgentTaskDispatcher:
         with self._active_lock:
             scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
             for kind, module, function, mode in scans:
-                observer = self._outcome_workers.get(kind)
-                if observer is None:
-                    observer = self._outcome_workers[kind] = _RecoveryObserver()
+                observer = self._outcome_workers[kind]
                 if not observer.begin(
                     time.monotonic(), self._stop.is_set(), _live(observer.thread),
                     _HANDOFF_RETRY_SECONDS if mode == "handoff" else None,
@@ -622,9 +621,7 @@ class AgentTaskDispatcher:
             started = time.monotonic()
             try:
                 renewed = self._execution_repo.heartbeat(
-                    run_id,
-                    item.owner_id,
-                    execution_count=item.execution.execution_count,
+                    run_id, item.owner_id, execution_count=item.execution.execution_count,
                     lease_seconds=self._lease_seconds,
                 )
             except _HEARTBEAT_ERRORS:
@@ -642,21 +639,18 @@ class AgentTaskDispatcher:
         )
 
         sql = self._durable_repository
-        durable = sql is not None
         repository = ClaimedRunRepository(sql, execution, owner_id) if sql is not None else self._run_repo
-        error_code = ""
-        state = "failed"
+        outcome = ("failed", "")
         abandon = xiaox_run = False
-        effect_token = _open_effect.set(
-            (self._execution_repo, execution.run_id, owner_id, execution.execution_count)
-        )
+        claim = (execution.run_id, owner_id, execution.execution_count)
+        effect_token = _open_effect.set((self._execution_repo, *claim))
         try:
             from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
             from app.node_role import company_platform_host
 
             preview = self._run_repo.get(execution.run_id)
             if preview is None or not same_execution_run(preview, execution):
-                state, error_code = "unknown", "needs_verification"
+                outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             if company_platform_host():
                 from app.infrastructure.auth import agent_mod_scope as mod_scope
@@ -669,23 +663,22 @@ class AgentTaskDispatcher:
                 else:
                     authorized = mod_scope.company_control_session(context["_actor_authorization"])
                 if not authorized:
-                    state, error_code = "blocked", "desktop_host_required"
+                    outcome = ("blocked", "desktop_host_required")
                     return
             if has_legacy_runtime_binding(preview):
                 # Preserve legacy signed output for explicit reconciliation.
-                xiaox_run = True
-                state, error_code = "unknown", "needs_verification"
+                outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             orchestrator = self._orchestrator_factory(repository)
             if preview.metadata.get("runtime_type") == "xiaox":
                 from app.infrastructure.xiaox.queued_runtime import execute_queued_runtime
 
                 xiaox_run = True
-                if not durable:
+                if sql is None:
                     raise RuntimeError("queued Xiaox execution requires durable SQL storage")
                 with worker_claim_scope(self._run_repo, execution, owner_id):
                     result = execute_queued_runtime(self._run_repo, execution, owner_id)
-                state, error_code = xiaox_queue_outcome(result)
+                outcome = xiaox_queue_outcome(result)
                 return
             if chain.cross_module_ready(preview):
                 receipt = chain.execute_claimed_cross_module(
@@ -693,15 +686,13 @@ class AgentTaskDispatcher:
                     request_id=str(preview.metadata.get("approval_request_id") or ""),
                     finish=False,
                 )
-                state, error_code = cross_module_queue_outcome(preview, receipt)
+                outcome = cross_module_queue_outcome(preview, receipt)
                 return
-            scope = worker_claim_scope(self._run_repo, execution, owner_id) if durable else nullcontext()
+            scope = worker_claim_scope(self._run_repo, execution, owner_id) if sql is not None else nullcontext()
             with scope:
                 run = orchestrator.execute_dispatched_run(execution.run_id, recovered=execution.recovery_count > 0)
-            if run is None:
-                error_code = "worker_run_unavailable"
-            else:
-                state, error_code = dispatched_run_state(run)
+            report = dispatched_run_state(run) if run is not None else None
+            outcome = core.worker_outcome(report, failed=False, unverified=False)
         except EltCheckpointWorkerExited:
             abandon = True
             try:
@@ -715,38 +706,34 @@ class AgentTaskDispatcher:
             abandon = True
             logger.warning("transaction fault abandoned lease for %s", execution.run_id)
         except WorkerLeaseLost:
-            error_code = "worker_lease_lost"
+            outcome = ("failed", "worker_lease_lost")
             logger.info("worker stopped after lease loss for run %s", execution.run_id)
         except BOUNDARY_ERRORS:  # Includes timeout; settle the original run before the queue.
             logger.exception("agent task worker failed for run %s", execution.run_id)
-            error_code = "needs_verification" if xiaox_run else "worker_execution_failed"
+            outcome = core.worker_outcome(None, failed=True, unverified=xiaox_run)
             if xiaox_run:
-                state = "unknown"
-            else:
-                try:
-                    lifecycle = self._execution_repo.lifecycle(execution.run_id)
-                    failed_run = self._orchestrator_factory(repository).fail_dispatched_run(
-                        execution.run_id, open_effects=bool(lifecycle.get("effects"))
-                    )
-                    if failed_run is not None:
-                        state, code = dispatched_run_state(failed_run)
-                        error_code = code or (error_code if state == "failed" else "")
-                except WorkerLeaseLost:
-                    abandon = True
-                except BOUNDARY_ERRORS:
-                    # Keep the lease recoverable when the durable projection failed.
-                    abandon = True
-                    logger.exception("agent task failure receipt could not be persisted")
+                return
+            try:
+                lifecycle = self._execution_repo.lifecycle(execution.run_id)
+                failed_run = self._orchestrator_factory(repository).fail_dispatched_run(
+                    execution.run_id, open_effects=bool(lifecycle.get("effects"))
+                )
+                if failed_run is not None:
+                    outcome = core.worker_outcome(dispatched_run_state(failed_run), failed=True, unverified=False)
+            except WorkerLeaseLost:
+                abandon = True
+            except BOUNDARY_ERRORS:
+                # Keep the lease recoverable when the durable projection failed.
+                abandon = True
+                logger.exception("agent task failure receipt could not be persisted")
         finally:
             _open_effect.reset(effect_token)
             try:
-                if not abandon:
-                    finished = self._finish_claim(execution, owner_id, state, error_code)
-                    if finished is not None:
-                        self._observe_settled(finished)
+                if not abandon and (finished := self._finish_claim(execution, owner_id, *outcome)) is not None:
+                    self._observe_settled(finished)
             finally:
                 with self._active_lock:
-                    self._active.release((execution.run_id, owner_id, execution.execution_count))
+                    self._active.release(claim)
                 self._wake.set()
 
     def _finish_claim(
@@ -790,16 +777,13 @@ class AgentTaskDispatcher:
 
             recover_terminal_outcome(finished.run_id, repository=self._run_repo)
 
-        def observe(kind: str, operation: Callable[[], None]) -> None:
-            if self._coordinator is not None:
+        for kind, operation in (("recovery_learning", learn), ("outcome", outcome)):
+            if operation is outcome and finished.state != "succeeded":
+                break
+            if self._coordinator is None:  # The caller releases its repository on return.
+                self._readback(kind, operation)
+            else:
                 self._submit_recovery_read(kind, finished.run_id, operation, self._stop)
-                return
-            # A single-claim caller releases its repository on return.
-            self._readback(kind, operation)
-
-        observe("recovery_learning", learn)
-        if finished.state == "succeeded":
-            observe("outcome", outcome)
 
 
 _dispatcher: AgentTaskDispatcher | None = None

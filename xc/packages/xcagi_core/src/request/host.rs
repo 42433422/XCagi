@@ -858,6 +858,67 @@ fn gateway_completion(response: &Obj<'_>) -> PyResult<Option<super::Failure>> {
     super::completion(response)
 }
 
+/// Codex thread_processor::collect_resume_override_mismatches compares an
+/// active snapshot with caller overrides. XCAGI rejects mismatches before
+/// looking up a receipt, even for a previously completed turn.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn runtime_request_contract<'py>(
+    payload: &Row<'py>,
+    meta: &Obj<'py>,
+    task_id: &Obj<'py>,
+    instructions: &str,
+    completion: &str,
+    mode: &str,
+    actions: &Obj<'py>,
+    flags: (bool, bool, bool, bool),
+    digest: &Obj<'py>,
+    error: &Bound<'py, PyType>,
+) -> PyResult<Row<'py>> {
+    use crate::{context::View, memory_graph::object};
+    let (paused, queued, management, gated) = flags;
+    let history = digest.call1((payload.get_item("history")?,))?;
+    let task = if meta.is_none() {
+        task_id.clone()
+    } else {
+        let deny = |code: &str, msg: &str| Err(PyErr::from_value(error.call1((code, msg))?));
+        let stored = meta.field("runtime_task_id")?;
+        if !task_id.is_none() && task_id.ne(&stored)? {
+            return deny("request_conflict", "原运行任务的宿主任务标识不能改变");
+        }
+        if !stored.is_none() && meta.field("task_context")?.field("task_id")?.ne(&stored)? {
+            return deny("request_conflict", "原运行任务的任务绑定已改变");
+        }
+        if !gated && meta.field("runtime_gate_required")?.is_truthy()? {
+            return deny("gate_required", "原任务的员工工具检查不可省略");
+        }
+        if meta.field("runtime_instruction_digest")?.ne(instructions)? {
+            return deny("runtime_changed", "原任务的运行指令不能改变");
+        }
+        if meta.field("runtime_completion_mode")?.ne(completion)? {
+            return deny("runtime_changed", "原任务的完成判定不能改变");
+        }
+        if match meta.get("runtime_execution_mode")? {
+            Some(saved) => saved.ne(mode)?,
+            None => mode != "execute",
+        } {
+            return deny("runtime_changed", "原任务的执行模式不能改变");
+        }
+        if actions.ne(meta.field("runtime_allowed_actions")?)? {
+            return deny("owner_changed", "原任务的工具授权范围不能改变");
+        }
+        stored
+    };
+    let request = object!(payload.py(), payload; task, answer_to_waiting_input;
+        input:payload.get_item("input_data")?, completion_mode:completion,
+        instructions:instructions, allowed_actions:actions, start_paused:paused,
+        start_queued:queued, history:history, task_id:task);
+    if management || meta.field("management_dispatch_sha256")?.is_truthy()? {
+        request.set_item("management_dispatch", true)?;
+    }
+    Ok(request)
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "RESPONSES_TERMINAL_STATES",
@@ -872,6 +933,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         completion_is_incomplete, required_model_capabilities, gateway_terminal,
         gateway_settlement, gateway_rejection, gateway_diagnostic, model_unsettled,
         model_requests_unsettled, retain_model_response, portable_fallback_body,
-        prepare_request_input, prepare_provider_request,
+        prepare_request_input, prepare_provider_request, runtime_request_contract,
     )
 }

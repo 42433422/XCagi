@@ -1,5 +1,5 @@
 {
-  "lines": 3159103,
+  "lines": 3159310,
   "updated": "2026-12-30",
-  "note": "棘轮下调"
+  "note": "Move queue recovery, resume authority and immutable provider receipts to typed Rust bindings while retaining Python entry compatibility"
 }

@@ -51,7 +51,7 @@ pub(super) mod host {
     /// Shared by admission, claim, recovery and publication, including
     /// continuation jobs whose outer key need not be a user turn digest.
     #[pyfunction]
-    fn bound_queue_turn(run: &Obj<'_>, key: &Obj<'_>) -> PyResult<Option<String>> {
+    pub(crate) fn bound_queue_turn(run: &Obj<'_>, key: &Obj<'_>) -> PyResult<Option<String>> {
         let Some(id) = key.string() else {
             return Ok(None);
         };
@@ -73,7 +73,7 @@ pub(super) mod host {
     }
 
     #[pyfunction]
-    fn interrupted_queue_receipt<'py>(
+    pub(crate) fn interrupted_queue_receipt<'py>(
         run: &Obj<'py>,
         key: &Obj<'py>,
     ) -> PyResult<Option<Obj<'py>>> {

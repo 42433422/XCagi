@@ -889,11 +889,74 @@ mod python {
         })
     }
 
+    /// Bind a late terminal snapshot inside the same transaction as the usage
+    /// receipt. Replaying the same snapshot may fill missing identity evidence.
+    #[pyfunction]
+    fn reconcile_provider_receipt<'py>(
+        call: &Row<'py>,
+        response: Option<&Row<'py>>,
+        rejection: Option<&Row<'py>>,
+        refusals: (Row<'py>, Obj<'py>),
+        digest: &Obj<'py>,
+        reason: &Obj<'py>,
+        error: &Bound<'py, PyType>,
+    ) -> PyResult<bool> {
+        let (field, original) = match (response, rejection) {
+            (Some(row), _) => ("reconciled_response", row),
+            (None, Some(row)) => ("reconciled_rejection", row),
+            _ => return Ok(false),
+        };
+        if let Some(prior) = call.get_item(field)? {
+            if !digest.call1((prior,))?.eq(digest.call1((original,))?)? {
+                return Err(PyErr::from_value(error.call1((
+                    "model_receipt_conflict",
+                    "Original terminal receipt cannot change",
+                ))?));
+            }
+        } else {
+            call.set_item(field, original)?;
+        }
+        let state = rejection
+            .map(|row| row.get_item("state"))
+            .transpose()?
+            .flatten();
+        call.set_item(
+            "gateway_receipt_state",
+            state.unwrap_or_else(|| intern!(call.py(), "completed").clone().into_any()),
+        )?;
+        if let Some(row) = response {
+            provider_identity(
+                call,
+                row,
+                &call.py().None().into_bound(call.py()),
+                true,
+                digest,
+                reason,
+                error,
+            )?;
+        }
+        if let Some(row) = rejection {
+            let code = dict_field!(row, "code");
+            let message = refusals.0.get_item(code)?.unwrap_or(refusals.1);
+            let diagnostic = PyDict::new(call.py());
+            let prior = dict_field!(call, "diagnostic");
+            if prior.is_truthy()? {
+                diagnostic.update(prior.cast()?)?;
+            }
+            diagnostic.set_item("failure_kind", message.get_item(0)?)?;
+            diagnostic.set_item("failure_reason", message.get_item(1)?)?;
+            diagnostic.set_item("outcome", "not_started")?;
+            diagnostic.set_item("retryable", false)?;
+            call.set_item("diagnostic", diagnostic)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
         native_functions!(m; single_gateway_attempt)?;
         m.add_class::<PyGatewayAttempts>()?;
-        native_functions!(m; provider_identity, response_terminal_status)?;
+        native_functions!(m; provider_identity, response_terminal_status, reconcile_provider_receipt)?;
         m.add_class::<EventSequence>()
     }
 }

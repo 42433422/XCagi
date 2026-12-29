@@ -14,8 +14,9 @@ from xcagi_core import (
     bound_queue_turn,
     queue_effects_open,
     queue_initial,
-    queue_parent_status,
-    queue_verdict,
+    queue_worker_claim,
+    queue_worker_finish,
+    queue_worker_start,
     queue_worker_turn,
     runtime_request_key,
 )
@@ -47,7 +48,6 @@ from app.domain.task_lifecycle.agent_runtime_result_base import QUEUE_NOTICE
 from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
     interrupted_queue_result,
-    model_unsettled,
     receipt_verified,
     withhold_runtime_output,
 )
@@ -507,35 +507,17 @@ def _execute_queued_runtime(
     if execution.recovery_count:
         recover_abandoned_goal_verification(store, execution.run_id, claimed=True)
     binding = store.get(execution.run_id)
-    run, metadata = binding.run, binding.metadata
-    pending = run.metadata.get("_xiaox_queued_request")
-    if not isinstance(pending, dict):
-        raise XiaoxBindingError("request_missing", "原任务缺少已保存的队列请求")
-    original = (run.metadata.get("runtime_requests") or {}).get(pending["request_key"], {})
-    if pending.get("state") == "returned" and isinstance(original.get("result"), dict):
-        return copy.deepcopy(original["result"])
-    worker_turn = bound_queue_turn(run, pending["request_key"])
-    if not worker_turn:
-        raise XiaoxBindingError("binding_conflict", "后台轮次与原始请求不一致")
-    worker_key = runtime_request_key(worker_turn, run.user_id)
-    previous = (run.metadata.get("runtime_requests") or {}).get(worker_key)
-    result: dict[str, Any]
-    if previous is not None:
-        stored_result = previous.get("result")
-        if not isinstance(stored_result, dict):
-            stored_result = interrupted_queue_result(run, pending["request_key"])
-        if isinstance(stored_result, dict):
-            result = copy.deepcopy(stored_result)
-        else:
-            result = _failure(
-                "reconciliation_required", "后台请求结果尚未确定，未重放", run_id=run.run_id
-            )
-            result.update(execution_state="unknown", reconciliation_required=True)
+    run = binding.run
+    pending, worker_turn, saved = queue_worker_start(run, XiaoxBindingError, _failure)
+    if worker_turn is None:
+        assert saved is not None  # A terminal outer request always supplies its receipt.
+        return copy.deepcopy(saved)
+    if saved is not None:
+        result = copy.deepcopy(saved)
     else:
-        store._validate_authority(run, metadata)
+        store._validate_authority(run, binding.metadata)
         store._validate_control(run)
-        if metadata.get("generation", 0) != pending["generation"] or model_unsettled(metadata):
-            raise XiaoxBindingError("reconciliation_required", "原运行状态已变化，不能重放队列请求")
+        queue_worker_claim(run, pending, worker_turn, XiaoxBindingError)
         # Qualification may take several model round trips. Publish the real
         # lease before that wait, without admitting an SDK turn or a tool call.
         def report_claim(parent: AgentRun, current: dict[str, Any]) -> None:
@@ -543,13 +525,7 @@ def _execute_queued_runtime(
 
             requests = parent.metadata.get("runtime_requests") or {}
             outer = requests.get(pending["request_key"]) or {}
-            if (
-                bound_queue_turn(parent, pending["request_key"]) != worker_turn
-                or worker_key in requests
-                or current.get("generation", 0) != pending["generation"]
-                or model_unsettled(current)
-            ):
-                raise XiaoxBindingError("binding_conflict", "接单时原请求已变化")
+            queue_worker_claim(parent, pending, worker_turn, XiaoxBindingError, recheck=True)
             from app.node_role import company_platform_host
             from app.utils.deployment import is_desktop_mode
 
@@ -603,56 +579,18 @@ def _execute_queued_runtime(
             result = interrupted
 
     def finish(parent: AgentRun, current: dict[str, Any]) -> None:
-        if bound_queue_turn(parent, pending["request_key"]) != worker_turn:
-            raise XiaoxBindingError("binding_conflict", "队列请求已变化")
         from app.infrastructure.xiaox.model_checkpoint import pending_model_checkpoint
-
-        def original_request() -> bool:
-            requests = parent.metadata.get("runtime_requests") or {}
-            return (
-                not parent.tool_calls and not parent.steps
-                and len(requests) == 1 and pending["request_key"] in requests
-                and requests[pending["request_key"]].get("state") == "queued"
-            )
 
         def rows():
             return ({"call_id": key, **row} for key, row in current.get("calls", {}).items())
 
-        checkpoint = result.get("pending_model_checkpoint")
-        waiting_model = bool(checkpoint and checkpoint == pending_model_checkpoint(parent, list(rows())))
-        verdict = queue_verdict(
-            result, current, pending, waiting_model,
+        status = queue_worker_finish(
+            parent, pending, worker_turn, result, XiaoxBindingError,
+            lambda: pending_model_checkpoint(parent, list(rows())),
             lambda: bool(current.get("calls")) and all(receipt_verified(row) for row in rows()),
-            original_request,
+            withhold_runtime_output,
         )
-        if verdict == "partial":
-            result.update(retryable=False, reconciliation_required=True)
-        elif verdict == "unknown":
-            if result.get("ok") is True:
-                withhold_runtime_output(
-                    result, status="unknown", error="执行或模型计量结果尚未确定，请核对原任务回执"
-                )
-            result.update(
-                ok=False,
-                business_completed=False,
-                verified_operations=False,
-                execution_state="unknown",
-                exit_status="unknown",
-                reconciliation_required=True,
-            )
-        elif verdict == "not_started":
-            result["execution_started"] = False
         _return_queue_result(parent, pending["request_key"], result)
-        if result.get("reconciliation_required"):
-            parent.metadata.update(
-                non_retryable=True, recovery={"state": "manual_reconciliation_required"}
-            )
-            current.update(
-                revoked=True, coordinator_active=False, close_reason="reconciliation_required"
-            )
-        status = queue_parent_status(
-            parent.status, result.get("execution_state") or "", bool(result.get("reconciliation_required"))
-        )
         if status:
             parent.status = status
             parent.final_output["xiaox_result"] = copy.deepcopy(result)

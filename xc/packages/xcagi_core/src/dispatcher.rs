@@ -179,6 +179,20 @@ fn dispatch_candidates<'py>(
     Ok((approvals, selected))
 }
 
+type Report<'a> = (&'a str, &'a str);
+
+/// Like Codex completion watchers, prefer the final report after a failure.
+/// XCAGI also fences unverified runs and keeps the original failure code.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn worker_outcome(receipt: Option<Report<'_>>, failed: bool, unverified: bool) -> Report<'_> {
+    match (failed, receipt) {
+        _ if unverified => crate::queue::VERIFY,
+        (false, None) => ("failed", "worker_run_unavailable"),
+        (true, None | Some(("failed", ""))) => ("failed", "worker_execution_failed"),
+        (_, Some(result)) => result,
+    }
+}
+
 /// A renewal must come no later than halfway through the shortest lease.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn dispatch_intervals(
@@ -242,7 +256,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<workers::DeferredHandoffs>()?;
     native_functions!(m;
         worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
-        dispatch_intervals,
+        dispatch_intervals, worker_outcome,
     )
 }
 

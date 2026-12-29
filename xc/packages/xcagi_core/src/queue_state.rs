@@ -85,6 +85,8 @@ impl<'a> Release<'a> {
 #[cfg(feature = "python")]
 mod strict_json;
 #[cfg(feature = "python")]
+mod worker;
+#[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
@@ -96,7 +98,7 @@ mod python {
         prelude::*,
         types::{PyDict, PyInt, PyList, PyString, PyTuple},
     };
-    type Value<'py> = Bound<'py, PyAny>;
+    pub(super) type Value<'py> = Bound<'py, PyAny>;
 
     /// A live claim defers startup (None), a parked state never dispatches
     /// (false). Check the retry budget only after proving the checkpoint safe.
@@ -266,7 +268,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
+    pub(super) fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
         Ok(dict_field!(current, "generation").eq(0)?
             && dict_field!(pending, "generation").eq(0)?
             && dict_field!(current, "runtime_status").eq("not_started")?
@@ -274,7 +276,7 @@ mod python {
     }
 
     #[pyfunction(signature=(current, waiting_model=false))]
-    fn queue_effects_open(current: &Row<'_>, waiting_model: bool) -> PyResult<bool> {
+    pub(super) fn queue_effects_open(current: &Row<'_>, waiting_model: bool) -> PyResult<bool> {
         if crate::request::model_unsettled(current, false)? && !waiting_model {
             return Ok(true);
         }
@@ -429,6 +431,7 @@ mod python {
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
             queue_change,
         )?;
+        super::worker::register(m)?;
         super::strict_json::register(m)
     }
 }
