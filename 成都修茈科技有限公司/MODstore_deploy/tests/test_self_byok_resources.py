@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -9,15 +10,37 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from modstore_server import llm_api
-from modstore_server.models import UserLlmCredential
+from modstore_server.models import User, UserLlmCredential
 
 
-def test_self_byok_resources_reads_provider_column_only(monkeypatch):
+@pytest.fixture
+def owned_credentials_db():
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
-    UserLlmCredential.__table__.create(engine)
-    factory = sessionmaker(bind=engine)
+
+    @event.listens_for(engine, "connect")
+    def enforce_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        # The host register listener also enforces foreign keys in a full suite.
+        # Build the actual referenced users table and real fixture principals.
+        User.__table__.create(engine)
+        UserLlmCredential.__table__.create(engine)
+        factory = sessionmaker(bind=engine)
+        with factory.begin() as db:
+            db.add_all(
+                User(id=uid, username=f"fixture-owner-{uid}", password_hash="test-only")
+                for uid in (1, 2)
+            )
+        yield engine, factory
+    finally:
+        engine.dispose()
+
+
+def test_self_byok_resources_reads_provider_column_only(monkeypatch, owned_credentials_db):
+    engine, factory = owned_credentials_db
     with factory.begin() as db:
         db.add_all(
             [
@@ -68,17 +91,14 @@ def test_self_byok_resources_reads_provider_column_only(monkeypatch):
         assert "fixture-secret" not in response.text
     assert len(observed) == 2
     assert all("provider" in select and "api_key_encrypted" not in select for select in observed)
-    engine.dispose()
 
 
-def test_customer_mimo_quota_reuses_owner_only_resolution_and_official_monitor(monkeypatch):
+def test_customer_mimo_quota_reuses_owner_only_resolution_and_official_monitor(
+    monkeypatch, owned_credentials_db
+):
     from unittest.mock import AsyncMock, Mock
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    UserLlmCredential.__table__.create(engine)
-    factory = sessionmaker(bind=engine)
+    _engine, factory = owned_credentials_db
     with factory.begin() as db:
         db.add_all(
             [
@@ -129,12 +149,9 @@ def test_customer_mimo_quota_reuses_owner_only_resolution_and_official_monitor(m
     )
     assert "quota" not in client.get(path).json()["providers"][0]
     fetch.assert_awaited_once()
-    engine.dispose()
 
 
 def test_kimi_open_api_money_balance_has_no_membership_percent():
-    import pytest
-
     from modstore_server.llm_quota_monitor import parse_moonshot_prepaid_balance
 
     result = parse_moonshot_prepaid_balance(
