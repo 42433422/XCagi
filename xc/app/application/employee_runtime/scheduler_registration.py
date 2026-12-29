@@ -1,8 +1,4 @@
-"""Persist the original owner enrollment and independent notification grants.
-
-Canonical admission keeps the registration fence and discovery; this writer
-uses those same helpers and the original host preference transaction.
-"""
+"""Persist an owner enrollment and its independent notification grants in one host transaction."""
 
 from __future__ import annotations
 
@@ -12,11 +8,17 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.employee_runtime import scheduler_canonical as cron
-from app.domain.employee.registration_window import window_fields
+from app.domain.employee.registration_window import enrollment_matches, window_fields
 
 if TYPE_CHECKING:
     from app.application.employee_runtime.scheduler import EmployeeCronJob
+
+
+_ENROLLMENT_FIELDS = (
+    "user_id", "tenant_id", "actor_id", "mod_id", "active_mod_id", "employee_id",
+    "employee_tool_allowlist", "mutation_policy", "workspace_root", "workspace_id", "workspace_path",
+    "service_source", "template_base_dir", "route_module", "_actor_authorization", "_mod_authorization",
+)
 
 
 def set_registration(
@@ -32,6 +34,7 @@ def set_registration(
     """Persist opt-in/out in the existing reserved host preference table; no task is executed."""
     from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.employee_runtime import scheduler_canonical as cron
     from app.db.models import UserPreference
     from app.domain.employee.cron_failure_notice import registration_notice_grant
     from app.domain.shared_services.user_preference_service import _lock_preference_write
@@ -48,45 +51,13 @@ def set_registration(
         and not platform_employee_actor(context)
     ):
         raise cron.UnifiedTaskConflictError("管理定时作业需要当前平台管理员授权")
-    if enabled and (not job.enabled or "_credential_authorization" in context):
-        raise cron.UnifiedTaskConflictError("定时登记需要已启用任务及非委托授权")
-    if (
-        enabled
-        and actor_tool_denial(
-            "employee",
-            "execute",
-            context,
-            {
-                "employee_id": job.employee_id,
-                "task": job.task,
-                "input": {},
-            },
-        )
-        is not None
-    ):
-        raise cron.UnifiedTaskConflictError("当前账号未获定时员工执行权限")
-    safe = {
-        key: copy.deepcopy(context[key])
-        for key in (
-            "user_id",
-            "tenant_id",
-            "actor_id",
-            "mod_id",
-            "active_mod_id",
-            "employee_id",
-            "employee_tool_allowlist",
-            "mutation_policy",
-            "workspace_root",
-            "workspace_id",
-            "workspace_path",
-            "service_source",
-            "template_base_dir",
-            "route_module",
-            "_actor_authorization",
-            "_mod_authorization",
-        )
-        if key in context
-    }
+    if enabled:
+        if not job.enabled or "_credential_authorization" in context:
+            raise cron.UnifiedTaskConflictError("定时登记需要已启用任务及非委托授权")
+        request = {"employee_id": job.employee_id, "task": job.task, "input": {}}
+        if actor_tool_denial("employee", "execute", context, request) is not None:
+            raise cron.UnifiedTaskConflictError("当前账号未获定时员工执行权限")
+    safe = {key: copy.deepcopy(context[key]) for key in _ENROLLMENT_FIELDS if key in context}
     scope_hash = authorization_scope_hash(context)
     if enabled and authorization_scope_hash(safe) != scope_hash:
         raise cron.UnifiedTaskConflictError("当前授权包含不可持续的单次任务凭据")
@@ -103,14 +74,10 @@ def set_registration(
         # Renewing the same enrollment must not erase an already due occurrence.
         unchanged = (
             enabled
-            and old.get("enabled") is True
-            and all(old.get(key) == value for key, value in bounds.items())
             and old.get("scope_hash") == scope_hash
-            and cron.registered_schedule_matches(old, job)
+            and all(old.get(key) == value for key, value in bounds.items())
+            and enrollment_matches(old, job)
             and isinstance(old.get("registered_at"), str)
-        )
-        registered_at = (
-            old["registered_at"] if unchanged else cron.datetime.now(cron.UTC).isoformat()
         )
         generation = cron._registration_generation(old) if unchanged else uuid.uuid4().hex
         grants = {}
@@ -125,12 +92,15 @@ def set_registration(
             )
             if grant:
                 grants[key] = grant
-        value = json.dumps(
+        if row is None:
+            row = UserPreference(user_id=owner, preference_key=cron._REGISTRATION_KEY)
+            db.add(row)
+        row.preference_value = json.dumps(
             {
                 "enabled": enabled,
                 "job_id": job.job_id,
                 "employee_id": job.employee_id,
-                "registered_at": registered_at,
+                "registered_at": old["registered_at"] if unchanged else cron.datetime.now(cron.UTC).isoformat(),
                 "scope_hash": scope_hash,
                 "generation": generation,
                 **job.calendar_fields(),
@@ -140,11 +110,3 @@ def set_registration(
             },
             allow_nan=False,
         )
-        if row is None:
-            db.add(
-                UserPreference(
-                    user_id=owner, preference_key=cron._REGISTRATION_KEY, preference_value=value
-                )
-            )
-        else:
-            row.preference_value = value

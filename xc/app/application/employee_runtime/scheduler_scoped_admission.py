@@ -8,11 +8,10 @@ from datetime import UTC, datetime
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
 from app.application.employee_runtime import scheduler_canonical as cron
 from app.application.employee_runtime.scheduler_admission import incident_decision
-from app.application.workflow.workflow_types import plan_from_dict
 from app.db.models import NeuroEventLog
 from app.db.models.mobile_notification import MobileNotificationOutbox, notification_recipient_scope
 from app.db.models.user import User
-from app.domain.employee.registration_window import registered_schedule_matches
+from app.domain.employee.registration_window import enrollment_matches
 from app.domain.shared_services.user_preference_service import _lock_preference_write
 from app.utils.operational_errors import BOUNDARY_ERRORS
 from app.utils.time import utc_now_naive
@@ -45,8 +44,7 @@ def scoped_status(job, context, repository, *, include_history=False):
             return None
         data = json.loads(rows[0].payload)
         registration = cron._registration_payload(cron._registration_record(db, job, context))
-        if (registration.get("enabled") is not True
-                or not registered_schedule_matches(registration, job)
+        if (not enrollment_matches(registration, job)
                 or registration.get("scope_hash") != authorization_scope_hash(context)
                 or data["generation"] != cron._registration_generation(registration)):
             return None
@@ -70,9 +68,7 @@ def _original_run(db, job, context, repository, slot):
     if run is None:
         return None
     cron._assert_original(run, job, context)
-    if run.metadata["cron_occurrence"]["scheduled_for"] != slot or not cron.cron_task_correlation(
-        run, run.metadata.get("runtime_context") or {}, plan_from_dict(run.metadata.get("plan")),
-    ):
+    if not cron.occurrence_matches(run, slot):
         raise ValueError("Invalid original cron occurrence")
     return run.run_id
 

@@ -35,7 +35,11 @@ from app.application.employee_runtime.scheduler_discovery import (
 from app.application.employee_runtime.scheduler_discovery import (
     discover_due_candidates as discover_due_candidates,
 )
+from app.application.employee_runtime.scheduler_registration import (
+    set_registration as set_registration,
+)
 from app.domain.employee.registration_window import (
+    enrollment_matches,
     registered_schedule_matches,
     window_state,
 )
@@ -172,6 +176,14 @@ def _queue_settled(row, run_id, task, owner, tenant, *, dependency):
     )
 
 
+def occurrence_matches(run, slot):
+    from app.application.workflow.workflow_types import plan_from_dict
+
+    return run.metadata["cron_occurrence"].get("scheduled_for") == slot and cron_task_correlation(
+        run, run.metadata.get("runtime_context") or {}, plan_from_dict(run.metadata.get("plan")),
+    )
+
+
 def dependency_succeeded(
     job: EmployeeCronJob,
     context: dict[str, Any],
@@ -179,7 +191,6 @@ def dependency_succeeded(
     scheduled_for: datetime,
 ) -> bool:
     """Verify the original settled run for this series and UTC slot, including past runs."""
-    from app.application.workflow.workflow_types import plan_from_dict
     from app.domain.task_lifecycle.control import SessionBook
 
     _assert_context(context)
@@ -201,20 +212,10 @@ def dependency_succeeded(
         _assert_original(run, job, context)
         registration = _registration_record(db, job, context)
         if registration is not None:
-            _assert_registration_matches(
-                registration,
-                context,
-                scheduled_for,
-                _registration_generation(_registration_payload(registration)),
-                job=job,
-            )
+            saved = _registration_payload(registration)
+            _assert_enrollment(saved, context, scheduled_for, _registration_generation(saved), job=job)
         return (
-            run.metadata["cron_occurrence"].get("scheduled_for") == slot
-            and cron_task_correlation(
-                run,
-                run.metadata.get("runtime_context") or {},
-                plan_from_dict(run.metadata.get("plan")),
-            )
+            occurrence_matches(run, slot)
             and run.status == "completed"
             and child_result_state(run) == "completed"
             and run_state_dimensions(run)["verification_status"] == "passed"
@@ -282,21 +283,9 @@ def _candidate(
     }
     inputs = copy.deepcopy(payload)
     for reserved in (
-        "session_id",
-        "user_id",
-        "tenant_id",
-        "workspace_root",
-        "_runtime_context",
-        "runtime_context",
-        "_actor_authorization",
-        "_mod_authorization",
-        "run_id",
-        "agent_run_id",
-        "task_id",
-        "turn_id",
-        "idempotency_key",
-        "cron_job_id",
-        "trigger",
+        "session_id", "user_id", "tenant_id", "workspace_root", "_runtime_context",
+        "runtime_context", "_actor_authorization", "_mod_authorization", "run_id",
+        "agent_run_id", "task_id", "turn_id", "idempotency_key", "cron_job_id", "trigger",
     ):
         inputs.pop(reserved, None)
     from app.application.employee_runtime.tool_scope import platform_dispatch
@@ -434,26 +423,19 @@ def _publish_occurrence(
         dialect = db.get_bind().dialect.name
         if dialect == "sqlite":
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        enrollment = None
         if automatic:
             if dialect == "postgresql":
                 from app.domain.shared_services.user_preference_service import (
                     _lock_preference_write,
                 )
 
-                _lock_preference_write(
-                    db,
-                    _REGISTRATION_PREFIX + task_id(job, context),
-                    _REGISTRATION_KEY,
-                )
+                _lock_preference_write(db, _REGISTRATION_PREFIX + task_id(job, context), _REGISTRATION_KEY)
             registration = _registration_record(db, job, context, lock=True)
             if registration is not None:
-                _assert_registration_matches(
-                    registration,
-                    context,
-                    scheduled_for,
-                    registration_generation,
-                    job=job,
-                    new_admission=True,
+                enrollment = _assert_registration_matches(
+                    registration, context, scheduled_for, registration_generation,
+                    job=job, new_admission=True,
                 )
         query = db.query(AgentTaskRecord).filter_by(
             tenant_id=descriptor.tenant_id,
@@ -462,44 +444,25 @@ def _publish_occurrence(
         )
         observed = query.one_or_none()
         original_id = str(observed.active_run_id or "") if observed is not None else ""
-        if (
-            automatic
-            and registration is None
-            and (
-                registration_generation
-                or not original_id
-                or job.restricted
-            )
-        ):
+        if automatic and enrollment is None and (registration_generation or not original_id or job.restricted):
             raise UnifiedTaskConflictError("首次或受限星期、月内日期自动执行需要账号明确登记")
         # Existing approval and worker transactions use different lock orders.
         # On PostgreSQL these bounded admission locks never wait on that graph;
         # contention rolls the whole attempt back, preserving the original run.
-        original = execution = None
+        execution = None
         if original_id:
-            saved = (
-                db.query(AgentRunRecord)
-                .filter_by(run_id=original_id)
-                .with_for_update(nowait=True)
-                .one_or_none()
-            )
-            original = repository._record_to_run(saved) if saved is not None else None
-            execution = (
-                db.query(AgentTaskExecutionRecord)
-                .filter_by(run_id=original_id)
-                .with_for_update(nowait=True)
-                .one_or_none()
-            )
+            saved = db.get(AgentRunRecord, original_id, with_for_update={"nowait": True})
+            execution = db.get(AgentTaskExecutionRecord, original_id, with_for_update={"nowait": True})
             locked = query.populate_existing().with_for_update(nowait=True).one()
             if str(locked.active_run_id or "") != original_id:
                 raise UnifiedTaskConflictError("定时任务已由另一调度者推进，请读取原任务")
         else:
             locked = repository._lock_task_record(db, descriptor)
             saved = db.get(AgentRunRecord, locked.active_run_id)
-            original = repository._record_to_run(saved) if saved is not None else None
+        original = repository._record_to_run(saved) if saved is not None else None
         if original is not None:
             _assert_original(original, job, context)
-            if automatic and registration is None and not _legacy_daily_run(original, job):
+            if automatic and enrollment is None and not _legacy_daily_run(original, job):
                 raise UnifiedTaskConflictError("星期或月内日期范围已变更，需要账号重新登记")
             if not _slot_advances(original, candidate, automatic, locked=True):
                 return receipt(original, replay=True)
@@ -520,9 +483,9 @@ def _publish_occurrence(
             apply_task_context(candidate, candidate.metadata["runtime_context"])
         elif original_id or str(locked.active_run_id or "") != candidate.run_id:
             raise UnifiedTaskConflictError("原定时执行缺失，不能用新轮次替代")
-        if automatic and registration is not None:
+        if enrollment is not None:
             for kind in ("failure", "result"):
-                grant = _registration_payload(registration).get(f"{kind}_notice_grant")
+                grant = enrollment.get(f"{kind}_notice_grant")
                 if grant:
                     candidate.metadata[f"cron_{kind}_notice_grant"] = {
                         "registration_generation": registration_generation,
@@ -581,18 +544,23 @@ def occurrence_stats(
     }
 
 
+def bind_cron_actor(context: dict[str, Any], session_id: str, mod_id: str) -> dict[str, Any]:
+    from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope, bind_agent_mod_scope
+
+    identity = {"session_id": session_id, "user_id": str(context["user_id"]), "mod_id": mod_id}
+    actor = bind_agent_actor_scope(execution_tenant_id=str(context["tenant_id"]), **identity)
+    bound = {**context, "_actor_authorization": actor}
+    if mod_id:
+        bound["_mod_authorization"] = bind_agent_mod_scope(**identity)
+    return bound
+
+
 def renew_registered_context(context: dict[str, Any]) -> dict[str, Any]:
     """Renew only an already registered scope with a matching current live session."""
     from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
     from app.db import HostSessionLocal
     from app.db.models.user import Session
-    from app.infrastructure.auth.agent_mod_scope import (
-        AgentModAuthorizationError,
-        actor_binding_is_sealed,
-        bind_agent_actor_scope,
-        bind_agent_mod_scope,
-        validate_actor_context,
-    )
+    from app.infrastructure.auth.agent_mod_scope import actor_binding_is_sealed
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     if validate_actor_context(context) is None:
@@ -619,27 +587,13 @@ def renew_registered_context(context: dict[str, Any]) -> dict[str, Any]:
         mod_id = str(previous.get("mod_id") or "")
         for sid in candidates:
             try:
-                renewed = {
-                    **context,
-                    "_actor_authorization": bind_agent_actor_scope(
-                        session_id=sid,
-                        user_id=str(context["user_id"]),
-                        execution_tenant_id=str(context["tenant_id"]),
-                        mod_id=mod_id,
-                    ),
-                }
-                if mod_id:
-                    renewed["_mod_authorization"] = bind_agent_mod_scope(
-                        session_id=sid,
-                        user_id=str(context["user_id"]),
-                        mod_id=mod_id,
-                    )
+                renewed = bind_cron_actor(context, sid, mod_id)
                 if (
                     authorization_scope_hash(renewed) == original_scope
                     and validate_actor_context(renewed) is None
                 ):
                     return renewed
-            except (AgentModAuthorizationError, *RECOVERABLE_ERRORS):
+            except RECOVERABLE_ERRORS:
                 continue
     except RECOVERABLE_ERRORS:
         return context
@@ -674,28 +628,23 @@ def _registration_active(record, job, slot, *, new_admission):
     try:
         return (
             slot is not None
-            and record.get("enabled") is True
-            and registered_schedule_matches(record, job)
-            and window_state(record, slot) == "active"
-            and (not new_admission or window_state(record, datetime.now(UTC)) == "active")
+            and enrollment_matches(record, job)
+            and window_state(record, slot, now=datetime.now(UTC) if new_admission else None) == "active"
             and datetime.fromisoformat(record["registered_at"]) <= slot
         )
     except (TypeError, ValueError, KeyError):
         return False
 
 
-def _assert_registration_matches(
-    row,
-    context: dict[str, Any],
-    scheduled_for: datetime,
-    generation: str,
-    *,
-    job: EmployeeCronJob,
-    new_admission: bool = False,
-) -> None:
+def _assert_registration_matches(row, context, scheduled_for, generation, *, job, new_admission=False):
+    record = _registration_payload(row)
+    _assert_enrollment(record, context, scheduled_for, generation, job=job, new_admission=new_admission)
+    return record
+
+
+def _assert_enrollment(record, context, scheduled_for, generation, *, job, new_admission=False):
     from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
 
-    record = _registration_payload(row)
     try:
         valid = (
             _registration_active(record, job, scheduled_for, new_admission=new_admission)
@@ -716,7 +665,7 @@ def registration_details(job, context, repository):
         if row is None:
             return {}
         record = _registration_payload(row)
-        enabled = record.get("enabled") is True and registered_schedule_matches(record, job)
+        enabled = enrollment_matches(record, job)
         return {
             "registration_enabled": enabled,
             "notify_on_execution_failure": enabled and bool(record.get("failure_notice_grant")),
@@ -737,12 +686,6 @@ def registration_enabled(job, context, repository):
     return registration_details(job, context, repository).get("registration_enabled")
 
 
-def set_registration(job: EmployeeCronJob, context: dict[str, Any], **options: Any) -> None:
-    from app.application.employee_runtime.scheduler_registration import set_registration as persist
-
-    persist(job, context, **options)
-
-
 def registered_contexts(
     job: EmployeeCronJob,
     repository: SQLAlchemyAgentRunRepository,
@@ -753,7 +696,7 @@ def registered_contexts(
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
     with repository.transaction(read_only=True) as db:
-        registrations = {}
+        registrations = set()
         contexts = []
         if candidates is not None and candidates.repository is not repository:
             candidates = None
@@ -764,7 +707,7 @@ def registered_contexts(
             if not row.user_id.startswith(_REGISTRATION_PREFIX):
                 continue
             item = _registration_payload(row)
-            registrations[row.user_id] = item
+            registrations.add(row.user_id)
             if item.get("job_id") != job.job_id or item.get("employee_id") != job.employee_id:
                 continue
             context = item.get("context")
@@ -787,12 +730,10 @@ def registered_contexts(
         )
         legacy = []
         recheck_legacy = False
-        if candidates:
-            # Read current enrollment presence in the same statement as the active run.
-            # The final publish still locks and validates the individual owner enrollment.
-            records = records.add_columns(preferences.exists())
+        # Read enrollment presence alongside the active run. Publication rechecks under lock.
         for row in _candidate_rows(
-            records, AgentTaskRecord.id, candidates.tasks if candidates else None
+            records.add_columns(preferences.exists()) if candidates else records,
+            AgentTaskRecord.id, candidates.tasks if candidates else None,
         ):
             if candidates:
                 record, tenant_id, has_enrollments = row

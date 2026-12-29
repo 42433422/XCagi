@@ -576,9 +576,33 @@ pub fn employee_cron_admission(
     }
     if discovery_failed || unaccounted != 0 {
         let shift = retries.min(5);
-        return (false, false, shift + 1, (15 << shift).min(300));
+        let delay = crate::task::backoff(shift as i32, 15., 2., 300.);
+        return (false, false, shift + 1, delay as u64);
     }
     (true, receipts, 0, 0)
+}
+
+/// Every registered scope needs a durable current-slot receipt. A failed
+/// business result accounts for admission but cannot make the tick successful.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_tick(
+    active: bool,
+    discovery_failed: bool,
+    counts: (usize, usize, usize),
+    retries: u64,
+) -> (bool, bool, bool, usize, u64, u64) {
+    let (registered, covered, successful) = counts;
+    let missing = registered.abs_diff(covered);
+    let (complete, admitted, retries, delay) =
+        employee_cron_admission(active, discovery_failed, missing, covered != 0, retries);
+    (
+        complete,
+        admitted,
+        admitted && successful == covered,
+        missing,
+        retries,
+        delay,
+    )
 }
 
 const MEMORY_PREFIX: &str = "emp:v2:";
@@ -1096,6 +1120,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
     m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_cron_tick, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_incident, m)?)?;
     m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
     m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
@@ -1170,6 +1195,10 @@ fn cron_keeps_order_and_rechecks_admission_only() {
     };
     assert_eq!(visit(false), (None, vec!["b", "a"]));
     assert_eq!(visit(true).0, Some(0));
+    let tick = |counts| employee_cron_tick(true, false, counts, 0);
+    assert_eq!(tick((2, 1, 1)), (false, false, false, 1, 1, 15));
+    assert_eq!(tick((2, 2, 1)), (true, true, false, 0, 0, 0));
+    assert_eq!(tick((2, 2, 2)), (true, true, true, 0, 0, 0));
     assert_eq!(
         employee_cron_admission(true, false, 1, true, 5),
         (false, false, 6, 300)

@@ -1,5 +1,6 @@
 //! Like Codex QueueService::start, bind the original queued input, not a
 //! caller-supplied source. XCAGI also verifies the series, turn and frozen call.
+pub mod registration;
 use crate::{
     plan::{required, same_call},
     surface::Source,
@@ -176,6 +177,18 @@ pub fn notice_grant<V: crate::context::Meter + crate::outcomes::Receipt>(
         .then_some(true))
 }
 
+const COMPLETED: [&str; 2] = ["completed", "succeeded"];
+
+// An unknown or mismatched management receipt can be reviewed, never certified.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn employee_notice_outcome(state: Option<&str>, status: Option<&str>) -> Option<&'static str> {
+    match (state?, status?) {
+        (s, "completed") if COMPLETED.contains(&s) => Some("completed"),
+        ("failed", "failed") => Some("failed"),
+        _ => None,
+    }
+}
+
 /// Codex notify_parent_of_terminal_turn additionally needs XCAGI's settled
 /// execution lease, effects and independent verification before delivery.
 pub fn notice_event<V: crate::dimensions::RunData + crate::context::Meter>(
@@ -194,7 +207,7 @@ pub fn notice_event<V: crate::dimensions::RunData + crate::context::Meter>(
         return Ok(None);
     }
     let state = queue.attr("state")?;
-    if !(state.equals(expected)? || result_ready && state.equals("succeeded")?)
+    if employee_notice_outcome(state.string(), status.string()) != Some(expected)
         || queue.attr("execution_count")?.count(1)?.is_none()
         || !queue.attr("finished_at")?.truthy()?
         || queue.attr("lease_owner")?.truthy()?
@@ -258,7 +271,11 @@ mod host {
         )
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::registration::register(m)?;
         m.add_function(wrap_pyfunction!(super::employee_cron_dates, m)?)?;
+        let done = pyo3::types::PyTuple::new(m.py(), super::COMPLETED)?;
+        m.add("EMPLOYEE_NOTICE_STATES", (done, ("failed", "unknown")))?;
+        m.add_function(wrap_pyfunction!(super::employee_notice_outcome, m)?)?;
         m.add_function(wrap_pyfunction!(employee_notice_grant, m)?)?;
         m.add_function(wrap_pyfunction!(employee_notice_event, m)?)?;
         m.add_function(wrap_pyfunction!(employee_cron_correlation, m)?)

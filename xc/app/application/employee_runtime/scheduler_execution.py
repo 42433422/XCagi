@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from xcagi_core import employee_cron_admission, employee_pending_result
+from xcagi_core import employee_cron_tick, employee_pending_result
 
 from app.domain.task_lifecycle.results import StepOutputs
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -58,26 +59,13 @@ def _manual_session_context(
         return context
     if context.get("tenant_id") is not None and str(context["tenant_id"]) != str(tenant):
         return context
-    from app.infrastructure.auth.agent_mod_scope import (
-        AgentModAuthorizationError,
-        bind_agent_actor_scope,
-        bind_agent_mod_scope,
-    )
+    from app.application.employee_runtime.scheduler_canonical import bind_cron_actor
 
     mod_id = str(context.get("mod_id") or context.get("active_mod_id") or "")
     try:
-        binding = bind_agent_actor_scope(
-            session_id=identifier, user_id=str(user.id),
-            execution_tenant_id=str(tenant), mod_id=mod_id,
-        )
-        bound = {**context, "user_id": int(user.id), "tenant_id": int(tenant),
-                 "session_id": identifier, "_actor_authorization": binding}
-        if mod_id:
-            bound["_mod_authorization"] = bind_agent_mod_scope(
-                session_id=identifier, user_id=str(user.id), mod_id=mod_id,
-            )
-        return bound
-    except (AgentModAuthorizationError, *RECOVERABLE_ERRORS):
+        live = {**context, "user_id": int(user.id), "tenant_id": int(tenant), "session_id": identifier}
+        return bind_cron_actor(live, identifier, mod_id)
+    except RECOVERABLE_ERRORS:
         return context
 
 
@@ -102,10 +90,7 @@ def _execute_job_task(
         SQLAlchemyTaskExecutionRepository,
     )
     from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime.scheduler_canonical import (
-        read_occurrence,
-        submit_occurrence,
-    )
+    from app.application.employee_runtime import scheduler_canonical as cron
 
     context = dict(runtime_context or {})
     registration_generation = str(context.pop("_cron_registration_generation", "") or "")
@@ -121,15 +106,11 @@ def _execute_job_task(
 
         reason = "life_actor_unavailable"
         try:
-            from app.application.employee_runtime.scheduler_canonical import (
-                renew_registered_context,
-            )
-
             if not user_id:
                 raise ValueError(reason)
             reason = "scheduled_actor_reauthorization_required"
 
-            context = renew_registered_context(context)
+            context = cron.renew_registered_context(context)
             if validate_actor_context(context) is not None:
                 raise ValueError("scheduled_actor_reauthorization_required")
             # Management employees use their original actor scope, not enterprise Life identity.
@@ -169,7 +150,7 @@ def _execute_job_task(
         # this slot with different input. Automatic reconciliation reads it, not
         # a new request with changed parameters.
         if source == "cron":
-            original = read_occurrence(job, context, repository)
+            original = cron.read_occurrence(job, context, repository)
             if original and _slot_admitted({"result": original}, scheduled_for):
                 return _admission_result(original)
             if getattr(job, "schedule_depends_on", ()) and not _dependencies_ready(
@@ -178,7 +159,7 @@ def _execute_job_task(
                 return _admission_refusal(
                     "定时前置任务未完成，等待同账号的权威回执", "employee_cron_dependency_pending"
                 )
-        result = submit_occurrence(
+        result = cron.submit_occurrence(
             job,
             task=task or job.task,
             payload=dict(input_data or {}),
@@ -242,7 +223,7 @@ def _apply_job_outcome(
         except ZoneInfoNotFoundError:
             tz = ZoneInfo("UTC")
         job.next_run_at = _facade()._next_daily_run(datetime.now(tz), job.hour, job.minute, job.weekdays, job.monthdays)
-    if pending or job.last_status in {"blocked_config", "failed"}:
+    if pending or not ok:
         _facade()._invoke_alert_hook(job.job_id, job.last_error, job.to_dict())
 
 
@@ -260,7 +241,9 @@ def _slot_admitted(row: dict[str, Any], scheduled_for: datetime | None) -> bool:
 def _latest_due_slot(job: EmployeeCronJob, now: datetime) -> datetime:
     """Coalesce downtime to the latest elapsed daily slot, not tomorrow's slot."""
     local = now.astimezone(ZoneInfo(job.timezone or "UTC"))
-    return _facade()._latest_daily_run(local, job.hour, job.minute, job.weekdays, job.monthdays)
+    from app.application.employee_runtime.scheduler import _latest_daily_run
+
+    return _latest_daily_run(local, job.hour, job.minute, job.weekdays, job.monthdays)
 
 
 def _covers_slot(receipt: dict[str, Any] | None, slot: datetime) -> bool:
@@ -270,11 +253,9 @@ def _covers_slot(receipt: dict[str, Any] | None, slot: datetime) -> bool:
 
 
 def _scheduled_dependencies(job: EmployeeCronJob) -> list[EmployeeCronJob | None]:
-    from copy import deepcopy
-
     with _facade()._lock:
         return [
-            deepcopy(_facade()._jobs.get(key)) if key != job.job_id else None
+            copy.deepcopy(_facade()._jobs.get(key)) if key != job.job_id else None
             for key in getattr(job, "schedule_depends_on", ())
         ]
 
@@ -305,29 +286,16 @@ def _tick_still_active(configured, original_due):
     )
 
 
-def _automatic_tick(job, configured, original_due, repository, dependencies, candidates=None):
-    from copy import copy
-
+def _automatic_tick(job, configured, original_due, repository, dependencies, candidates=None) -> dict[str, Any]:
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+    from app.application.employee_runtime import scheduler_canonical as cron
+    from app.application.employee_runtime import scheduler_scoped_admission as scoped
     from app.application.employee_runtime.scheduler_admission import observe_discovery
-    from app.application.employee_runtime.scheduler_canonical import (
-        read_occurrence,
-        registered_contexts,
-        renew_registered_context,
-    )
-    from app.application.employee_runtime.scheduler_scoped_admission import (
-        observe_scoped,
-        scoped_status,
-    )
 
     # Once SQL admission has been deferred, keep its identity across daily boundaries.
     now = datetime.now(UTC)
-    if (
-        job.restricted
-        and original_due is not None and original_due > now
-    ):
-        # A restricted plan must not admit a past slot on an early cron tick.
+    if job.restricted and original_due is not None and original_due > now:
         return {"success": False, "admitted": False, "admission_complete": False,
                 "error_code": "employee_cron_not_due", "job": configured.to_dict()}
     if job.next_retry_at is not None and original_due is not None and original_due <= now:
@@ -335,49 +303,46 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
     else:
         slot = _latest_due_slot(job, now)
     job.next_run_at = slot
-    receipts = []
-    unaccounted = 0
+    covered = successful = 0
     dependency_pending = False
     discovery_failed = False
     try:
         if not isinstance(repository, SQLAlchemyAgentRunRepository):
             raise UnifiedTaskConflictError("定时任务需要统一 SQL 事实源")
-        contexts = (registered_contexts(job, repository) if candidates is None
-                    else registered_contexts(job, repository, candidates))
-    except (UnifiedTaskConflictError, *RECOVERABLE_ERRORS):
+        contexts = (cron.registered_contexts(job, repository) if candidates is None
+                    else cron.registered_contexts(job, repository, candidates))
+    except RECOVERABLE_ERRORS:
         contexts = []
         discovery_failed = True
-    with _facade()._lock:
-        discovery_is_current = _tick_still_active(configured, original_due)
+
+    def active_tick():
+        with _facade()._lock:
+            return _tick_still_active(configured, original_due)
+
     discovery_audit = (observe_discovery(job, slot, failed=discovery_failed)
-                       if discovery_is_current else {"audit_status": "cancelled"})
+                       if active_tick() else {"audit_status": "cancelled"})
     audit_unavailable = False
     routing_unavailable = False
-    for index, context in enumerate(contexts):
-        with _facade()._lock:
-            if not _tick_still_active(configured, original_due):
-                unaccounted += len(contexts) - index
-                break
+    for context in contexts:
+        if not active_tick():
+            break
         reason = None
         generation = ""
         account_slot = slot
         try:
             generation = context.pop("_cron_registration_generation", "")
-            context = renew_registered_context(context)
+            context = cron.renew_registered_context(context)
             if generation:
-                prior = scoped_status(job, context, repository)
+                prior = scoped.scoped_status(job, context, repository)
                 if prior and prior["status"] == "pending":
                     account_slot = min(slot, datetime.fromisoformat(prior["scheduled_for"]))
-            account_job = copy(job)
-            account_job.next_run_at = account_slot
-            original = read_occurrence(job, context, repository)
-            if _covers_slot(original, account_slot):
-                receipt = original
-            elif not _dependencies_ready(dependencies, context, repository, account_slot):
-                dependency_pending = True
-                unaccounted += 1
-                continue
-            else:
+            receipt = cron.read_occurrence(job, context, repository)
+            if not _covers_slot(receipt, account_slot):
+                if not _dependencies_ready(dependencies, context, repository, account_slot):
+                    dependency_pending = True
+                    continue
+                account_job = copy.copy(job)
+                account_job.next_run_at = account_slot
                 _, receipt, _ = _facade()._execute_job_task(
                     account_job,
                     task=None,
@@ -388,44 +353,37 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
                     source="cron",
                     runtime_context={**context, "_cron_registration_generation": generation},
                 )
-            receipts.append(receipt)
-            if not _covers_slot(receipt, account_slot):
-                unaccounted += 1
-                if receipt.get("error_code") == "employee_cron_dependency_pending":
-                    dependency_pending = True
-                    continue
-                reason = "admission_unconfirmed"
-            elif account_slot < slot:
-                # The restored occurrence has priority; keep the current slot due.
-                unaccounted += 1
+                if not _covers_slot(receipt, account_slot):
+                    if receipt.get("error_code") == "employee_cron_dependency_pending":
+                        dependency_pending = True
+                        continue
+                    reason = "admission_unconfirmed"
+            # Restoring an earlier slot leaves the present one due. Do not
+            # retain full tenant receipts while iterating other accounts.
+            if reason is None and receipt is not None and account_slot == slot:
+                if receipt.get("success") is True:
+                    successful += 1
+                covered += 1
         except BOUNDARY_ERRORS:
-            unaccounted += 1
             reason = "scope_or_readback_unavailable"
             logger.warning("employee cron scope or occurrence unavailable job_id=%s", job.job_id)
         if generation:
-            with _facade()._lock:
-                still_active = _tick_still_active(configured, original_due)
-            if still_active:
-                observation = observe_scoped(job, context, generation, repository, account_slot, failure=reason)
+            if active_tick():
+                observation = scoped.observe_scoped(job, context, generation, repository, account_slot, failure=reason)
                 audit_unavailable |= observation == "unknown"
                 routing_unavailable |= observation in {"unknown", "scope_unavailable", "no_registration"}
         elif reason:
             # A legacy task is dispatchable but supplies no explicit notice recipient.
             routing_unavailable = True
-    with _facade()._lock:
-        current_tick = _tick_still_active(configured, original_due)
     routing_audit = (observe_discovery(job, slot, failed=routing_unavailable, scope_routing=True)
-                     if current_tick and not discovery_failed else {"audit_status": "not_evaluated"})
+                     if active_tick() and not discovery_failed else {"audit_status": "not_evaluated"})
 
-    # A durable run for the requested slot, not business success, accounts for
-    # admission. Failed discovery, blocked prior runs and dependency waits retain
-    # a bounded read/admission recheck; never replay an existing business effect.
     now = datetime.now(ZoneInfo(job.timezone or "UTC"))
     with _facade()._lock:
         current = _facade()._jobs.get(job.job_id)
         active = _tick_still_active(configured, original_due)
-        complete, admitted, retries, delay = employee_cron_admission(
-            active, discovery_failed, unaccounted, bool(receipts), configured.retry_count
+        complete, admitted, success, unaccounted, retries, delay = employee_cron_tick(
+            active, discovery_failed, (len(contexts), covered, successful), configured.retry_count
         )
         if active:
             current.retry_count = retries
@@ -446,7 +404,7 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
                 current.last_error = ""
         snapshot = (current or configured).to_dict()
     return {
-        "success": admitted and all(row.get("success") is True for row in receipts),
+        "success": success,
         "scheduled_for": slot.astimezone(UTC).isoformat(),
         "discovery_audit": discovery_audit,
         "scoped_audit_unavailable": audit_unavailable,
@@ -478,8 +436,6 @@ def run_employee_cron_job(
     In-memory jobs contain schedule configuration only. Restart, parallel callers
     and a different tenant must all consult their own canonical task/run.
     """
-    import copy
-
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 
     jid = str(job_id or "").strip()
@@ -488,10 +444,7 @@ def run_employee_cron_job(
         configured = _facade()._jobs.get(jid)
         if configured is None:
             return {"success": False, "error": f"unknown employee cron job: {jid}"}
-        if source == "cron" and (
-            not configured.enabled
-            or not _facade()._auto_cron_enabled()
-        ):
+        if source == "cron" and not (configured.enabled and _facade()._auto_cron_enabled()):
             return {
                 "success": False,
                 "error_code": "employee_cron_disabled",
@@ -499,16 +452,15 @@ def run_employee_cron_job(
             }
         original_due = configured.next_run_at
         job = copy.deepcopy(configured)
-        dependencies = _scheduled_dependencies(job)
-        if job.next_run_at is None:
+        automatic = source == "cron" and runtime_context is None
+        dependencies = _scheduled_dependencies(job) if automatic else []
+        if source == "manual":
+            job.next_run_at = _facade()._manual_daily_slot(job, datetime.now(ZoneInfo(job.timezone or "UTC")))
+        elif job.next_run_at is None:
             job.next_run_at = _facade()._initial_scheduled_run(
                 datetime.now(ZoneInfo(job.timezone or "UTC")), job.hour, job.minute, job.weekdays, job.monthdays
             )
-        if source == "manual":
-            job.next_run_at = _facade()._manual_daily_slot(
-                job, datetime.now(ZoneInfo(job.timezone or "UTC"))
-            )
-    if source == "cron" and runtime_context is None:
+    if automatic:
         return _automatic_tick(
             job, configured, original_due, get_agent_run_repository(), dependencies, _discovery_candidates
         )

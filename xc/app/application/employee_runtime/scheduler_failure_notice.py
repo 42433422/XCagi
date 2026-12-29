@@ -1,4 +1,4 @@
-"""Project an opted-in original cron failure to its current owner's existing inbox."""
+"""Project cron and management dispatch receipts to the authorized inbox."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
-from xcagi_core import employee_notice_grant
+from xcagi_core import EMPLOYEE_NOTICE_STATES, employee_notice_grant, employee_notice_outcome
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_execution_models import same_execution_run
@@ -30,8 +30,9 @@ from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, 
 from app.utils.operational_errors import is_database_transaction_conflict
 from app.utils.time import utc_now_naive
 
-_MARKER = "cron_failure_notice_grant"
-_RESULT_MARKER = "cron_result_notice_grant"
+_COMPLETED, _REVIEW = EMPLOYEE_NOTICE_STATES
+_MANAGEMENT_STATES = _COMPLETED + _REVIEW
+_FAILED, _UNKNOWN = _REVIEW
 
 
 class _NoticeRevoked(ValueError):
@@ -98,7 +99,8 @@ def _project(repository, snapshot, *, result_ready=False):
             raise _NoticeRevoked()
         return False
 
-    marker = _RESULT_MARKER if result_ready else _MARKER
+    kind = "result" if result_ready else "failure"
+    marker = f"cron_{kind}_notice_grant"
     occurrence = snapshot.metadata.get("cron_occurrence")
     grant = snapshot.metadata.get(marker)
     if not isinstance(occurrence, dict) or not employee_notice_grant(grant, result_ready):
@@ -132,8 +134,8 @@ def _project(repository, snapshot, *, result_ready=False):
         except (KeyError, TypeError, ValueError):
             return False
         context = cron.renew_registered_context(saved["context"])
-        cron._assert_registration_matches(
-            registration,
+        cron._assert_enrollment(
+            saved,
             context,
             datetime.fromisoformat(occurrence["scheduled_for"]),
             grant.get("registration_generation", ""),
@@ -218,9 +220,7 @@ def _project(repository, snapshot, *, result_ready=False):
                 created_at=utc_now_naive(),
                 domain="employee_cron_execution",
                 source="employee_scheduler",
-                event_type="cron.execution.result_notice_queued"
-                if result_ready
-                else "cron.execution.failure_notice_queued",
+                event_type=f"cron.execution.{kind}_notice_queued",
                 correlation_id=receipt,
                 audit_key=receipt,
                 side_effect="queued",
@@ -261,7 +261,7 @@ def _management_notice(repository, snapshot):
     with repository.transaction() as db:
         _begin_notice_write(db)
         queue = db.get(AgentTaskExecutionRecord, snapshot.run_id, with_for_update={"nowait": True})
-        if not queue or not queue.result_notice_pending or queue.state not in {"succeeded", "completed", "failed", "unknown"}:
+        if not queue or not queue.result_notice_pending or queue.state not in _MANAGEMENT_STATES:
             return False
         row = db.get(AgentRunRecord, snapshot.run_id, with_for_update={"nowait": True})
         run = repository._record_to_run(row) if row else None
@@ -279,12 +279,12 @@ def _management_notice(repository, snapshot):
             employee_admin(context, actor) or designated_operator(context)
         ):
             raise _NoticeRevoked()
-        status = "执行结果待核对"
-        if queue.state == "failed" and run.status == "failed":
-            status = "执行失败"
-        elif queue.state in {"succeeded", "completed"} and run.status == "completed":
-            if _verified_management_employee(run, context, db, datetime.now(UTC)) == employee:
-                status = "已完成并核验"
+        outcome = employee_notice_outcome(queue.state, run.status)
+        status = "执行失败" if outcome == _FAILED else "执行结果待核对"
+        if outcome == "completed" and _verified_management_employee(
+            run, context, db, datetime.now(UTC)
+        ) == employee:
+            status = "已完成并核验"
         report = ImApplicationService(db).stage_employee_notice(
             actor.id, employee, f"派工{status}，请在任务工作区查看原回执。\n运行编号 {run.run_id}"
         )
@@ -299,13 +299,13 @@ def _notice_page(db, after, result_ready):
         state = AgentTaskExecutionRecord.state
         page = select(run_id).outerjoin(AgentRunRecord, AgentRunRecord.run_id == run_id).where(
             AgentTaskExecutionRecord.result_notice_pending.is_(True),
-            state.in_(("completed", "succeeded"))
-            | (state.in_(("failed", "unknown")) & (AgentRunRecord.intent == "xiaox.runtime")),
+            state.in_(_COMPLETED)
+            | (state.in_(_REVIEW) & (AgentRunRecord.intent == "xiaox.runtime")),
         )
     else:
         run_id = AgentRunRecord.run_id
         page = select(run_id).where(
-            AgentRunRecord.status == "failed", AgentRunRecord.plan_id.startswith("employee-cron-")
+            AgentRunRecord.status == _FAILED, AgentRunRecord.plan_id.startswith("employee-cron-")
         )
     return list(db.scalars(page.where(run_id > after).order_by(run_id).limit(8)))
 
@@ -341,7 +341,7 @@ def reconcile_cron_failure_notices(*, repository, stopped, cursor):
                 break
             cursor[key] = run_id
             run = repository.get(run_id)
-            if run is None or (not result_ready and run.status != "failed"):
+            if run is None or (not result_ready and run.status != _FAILED):
                 continue
             try:
                 queued += _queue_notice(repository, run, run_id, result_ready)
