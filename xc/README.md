@@ -74,6 +74,8 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 软件购买继续复用 lockfile 固定的 [Vue 3.5.45](https://github.com/vuejs/core)、[Vue Router 5.5.1](https://github.com/vuejs/router) 与 [Element Plus 2.14.8](https://github.com/element-plus/element-plus)（均为 MIT），沿原组件、登录回跳、订单与支付结果页面展示一个软件买断选项。支付履约复用 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）的事务和已有订单幂等机制；独立支付服务沿用 [Spring Boot 4.0.8](https://github.com/spring-projects/spring-boot) 与 [WeChat Pay Java 0.2.17](https://github.com/wechatpay-apiv3/wechatpay-java)（Apache-2.0，版本见 `java_payment_service/pom.xml`）。新增适配只处理标准 SKU、历史授权兼容、固定试用到期和商业条款镜像；定制仍走确认报价后的原订单，AI 仍走原钱包，不新增计费框架。当前价格与交付边界见[账号 SSOT](docs/account_system_ssot.md#221-企业购买形态)；受控测试支付不代表生产验收。
 
+子任务与续跑对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `core/src/state/turn.rs` 按请求取回答复、`core/src/tools/handlers/multi_agents/wait.rs` 订阅后复查终态和 `state/src/runtime/guardian_feedback.rs` 按线程保存反馈。XCAGI Rust 保留原事件链、策略版本与摘要、员工执行凭据核验，SQL 事务仍由宿主管理。
+
 记忆重投和员工回执对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `state/src/runtime/memories.rs` 写入归属、`agent/control/completion.rs` 终态通知、`multi_agents_v2/wait.rs` 等待和 `executed_tool_calls/request_metadata.rs` 逐项匹配。XCAGI 用原任务的记忆授权和登记记录校验投递，写操作按原子任务与独立回执对账，客户名单逐项核对命中和缺失。
 
 任务修订和回放对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `agent/control/runtime_context.rs` 子树遍历、`protocol/thread_history.rs` 轮次事件、`session/rollout_reconstruction.rs` 检查点和 `multi_agents_v2/wait.rs` 等待期限。XCAGI 的 Rust 内核还保护已派工的祖先节点、冻结目标、已提交的计划历史和累计执行区间，持久化沿用原任务事务。

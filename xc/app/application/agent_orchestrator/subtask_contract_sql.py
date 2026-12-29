@@ -6,7 +6,7 @@ import copy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import subtask_context_matches, subtask_contract_link
+from xcagi_core import subtask_answer_valid, subtask_context_matches, subtask_contract_link
 
 from app.application.agent_orchestrator.subtask_contracts import (
     CONTRACT_KEY,
@@ -356,7 +356,6 @@ def check_subtask_write(db: Any, repository: Any, run_id: str) -> AgentRun:
     return run
 
 
-
 def _invalid() -> SubtaskContractError:
     return SubtaskContractError(
         "subtask_revision_invalid", "合同修订必须重放原待回答问题，并保留原任务边界及历史"
@@ -382,38 +381,11 @@ def _answer_transition(run: Any, previous: Any) -> Any:
     from app.application.agent_orchestrator.clarification import apply_clarification_answer
     from app.application.agent_orchestrator.observation_contract import record_user_feedback
 
-    if previous.status != "waiting_user" or run.status not in {"waiting_user", "queued"}:
+    if not subtask_answer_valid(run, previous):
         raise _invalid()
-    prefix = [event.to_dict() for event in previous.events]
-    if [event.to_dict() for event in run.events[: len(prefix)]] != prefix:
-        raise _invalid()
-    additions = run.events[len(prefix) :]
-    answers = [event for event in additions if event.event_type == "step.clarification_answered"]
-    if len(answers) != 1 or not additions or answers[0] is not additions[0]:
-        raise _invalid()
-    event = answers[0]
-    answer = event.data.get("answer")
-    if (
-        event.run_id != previous.run_id
-        or event.data.get("answered_by") != previous.user_id
-        or not isinstance(answer, dict)
-        or set(answer) != {"parameters", "confirmed", "allowed_fields"}
-        or not isinstance(answer["parameters"], dict)
-        or type(answer["confirmed"]) is not bool
-        or not isinstance(answer["allowed_fields"], list)
-        or any(type(value) is not str for value in answer["allowed_fields"])
-    ):
-        raise _invalid()
-    waiting = next(
-        (step for step in previous.steps if step.step_id == event.data.get("step_id")), None
-    )
-    declared_fields = {
-        row["key"]
-        for row in ((waiting.output if waiting else {}).get("fields") or [])
-        if isinstance(row, dict) and isinstance(row.get("key"), str)
-    }
-    if not set(answer["allowed_fields"]) <= declared_fields:
-        raise _invalid()
+    offset = len(previous.events)
+    event, observation = run.events[offset : offset + 2]
+    answer = event.data["answer"]
     replay = copy.deepcopy(previous)
     try:
         apply_clarification_answer(
@@ -425,42 +397,26 @@ def _answer_transition(run: Any, previous: Any) -> Any:
             answered_by=previous.user_id,
             _prepare_contract_revision=False,
         )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise _invalid() from exc
-    reproduced = replay.events[-1]
-    # Reuse original source identity only after replaying the complete answer;
-    # generated UUID/time would otherwise change every observation on SQL CAS.
-    if event.data != reproduced.data or event.sequence not in (0, len(prefix) + 1):
-        raise _invalid()
-    reproduced.event_id = event.event_id
-    reproduced.created_at = event.created_at
-    reproduced.sequence = event.sequence
-    answered_step = next(step for step in replay.steps if step.step_id == event.data["step_id"])
-    try:
+        reproduced = replay.events[-1]
+        # Only a reproduced answer may inherit the original source identity and clock.
+        if event.data != reproduced.data:
+            raise _invalid()
+        reproduced.event_id = event.event_id
+        reproduced.created_at = event.created_at
+        reproduced.sequence = event.sequence
+        answered_step = next(step for step in replay.steps if step.step_id == event.data["step_id"])
         record_user_feedback(replay, reproduced, step=answered_step)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise _invalid() from exc
-    expected_observation = replay.events[-1]
-    observations = [row for row in additions if row.event_id == expected_observation.event_id]
-    if len(observations) != 1 or len(additions) < 2 or observations[0] is not additions[1]:
-        raise _invalid()
-    observation = observations[0]
-    try:
+        expected = replay.events[-1]
         recorded_at = observation.data["recorded_at"]
         if datetime.fromisoformat(recorded_at).tzinfo is None:
             raise _invalid()
     except (KeyError, TypeError, ValueError) as exc:
         raise _invalid() from exc
     # Normalize the host recording clock before comparing both projections.
-    expected_observation.data["recorded_at"] = recorded_at
+    expected.data["recorded_at"] = recorded_at
     answered_step.observations[-1]["recorded_at"] = recorded_at
-    if (
-        observation.run_id != expected_observation.run_id
-        or observation.event_type != expected_observation.event_type
-        or observation.message != expected_observation.message
-        or observation.data != expected_observation.data
-        or observation.sequence not in (0, len(prefix) + 2)
-    ):
+    expected.created_at, expected.sequence = observation.created_at, observation.sequence
+    if expected != observation:
         raise _invalid()
     if observation.sequence:
         answered_step.observations[-1]["sequence"] = observation.sequence

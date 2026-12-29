@@ -535,6 +535,96 @@ pub fn subtask_actions(
     Some((allowed.into_iter().collect(), required, forbidden))
 }
 
+/// Codex TurnState consumes one pending input. SQL replay must also preserve
+/// its event prefix, owner, field scope and the adjacent observation identity.
+pub fn answer_valid<R: crate::surface::Source + crate::dimensions::RunData>(
+    run: &R,
+    previous: &R,
+    dump: impl Fn(&R) -> Result<R, R::Error>,
+    exact_text: impl Fn(&R) -> bool,
+) -> Result<bool, R::Error> {
+    const ANSWER: &str = "step.clarification_answered";
+    let status = run.attr("status")?;
+    if !previous.attr("status")?.equals("waiting_user")?
+        || !(status.equals("queued")? || status.equals("waiting_user")?)
+    {
+        return Ok(false);
+    }
+    let (events, prior) = (run.attr("events")?, previous.attr("events")?);
+    let (Some(mut tail), Some(prefix)) = (events.list(), prior.list()) else {
+        return Ok(false);
+    };
+    let offset = prefix.len();
+    for old in prefix {
+        let Some(new) = tail.next() else {
+            return Ok(false);
+        };
+        if dump(&new)?.different(&dump(&old)?)? {
+            return Ok(false);
+        }
+    }
+    let (Some(event), Some(observation)) = (tail.next(), tail.next()) else {
+        return Ok(false);
+    };
+    for (pos, row) in [(offset + 1, &event), (offset + 2, &observation)] {
+        let seq = row.attr("sequence")?;
+        if !seq.index(0)? && !seq.index(pos)? {
+            return Ok(false);
+        }
+    }
+    let observation_id = observation.attr("event_id")?;
+    if !event.attr("event_type")?.equals(ANSWER)?
+        || event.attr("event_id")?.same(&observation_id)?
+        || event.attr("run_id")?.different(&previous.attr("run_id")?)?
+    {
+        return Ok(false);
+    }
+    if !observation
+        .attr("event_type")?
+        .equals("observation.recorded")?
+    {
+        return Ok(false);
+    }
+    for row in tail {
+        if row.attr("event_id")?.same(&observation_id)? || row.attr("event_type")?.equals(ANSWER)? {
+            return Ok(false);
+        }
+    }
+    let data = event.attr("data")?;
+    let answer = data.field("answer")?;
+    if data
+        .field("answered_by")?
+        .different(&previous.attr("user_id")?)?
+        || !answer.is_object()
+        || answer.size()? != 3
+        || !answer.field("parameters")?.is_object()
+        || !(answer.yes("confirmed")? || answer.no("confirmed")?)
+    {
+        return Ok(false);
+    }
+    let Some(step) = crate::plan::clarification::question(previous, &data.field("step_id")?)?
+    else {
+        return Ok(false);
+    };
+    let allowed = answer.field("allowed_fields")?;
+    let Some(mut names) = allowed.list() else {
+        return Ok(false);
+    };
+    let mut declared = std::collections::HashSet::new();
+    for row in step
+        .attr("output")?
+        .field("fields")?
+        .list()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(key) = row.field("key")?.string() {
+            declared.insert(key.to_owned());
+        }
+    }
+    Ok(names.all(|name| exact_text(&name) && name.string().is_some_and(|s| declared.contains(s))))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
@@ -543,6 +633,16 @@ mod python {
     use crate::verification::Row;
     use pyo3::{prelude::*, types::PyList};
     type Value<'py> = Bound<'py, PyAny>;
+
+    #[pyfunction]
+    fn subtask_answer_valid<'p>(run: &Value<'p>, previous: &Value<'p>) -> PyResult<bool> {
+        super::answer_valid(
+            run,
+            previous,
+            |row| row.call_method0("to_dict"),
+            |name| name.is_exact_instance_of::<pyo3::types::PyString>(),
+        )
+    }
 
     #[pyfunction]
     fn subtask_contract_link<'p>(
@@ -722,6 +822,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(subtask_answer_valid, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;
         m.add_function(wrap_pyfunction!(independent_handoff_read, m)?)?;

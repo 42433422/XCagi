@@ -204,6 +204,39 @@ def stage_queued_request(
     return result
 
 
+def resume_candidates(repository: SQLAlchemyAgentRunRepository, query: Any, cursor: dict | None, limit: int):
+    """Read a stable page inside the caller's transaction, including malformed rows for cursor progress."""
+    from sqlalchemy import and_, or_
+
+    from app.db.models.agent import AgentRunRecord
+
+    updated, identity = AgentRunRecord.updated_at, AgentRunRecord.run_id
+    if cursor:
+        after = and_(updated == cursor["updated_at"], identity > cursor["run_id"])
+        query = query.filter(or_(updated > cursor["updated_at"], after))
+    return [
+        (repository._record_to_run(row), row.updated_at, row.run_id)
+        for row in query.order_by(updated, identity).limit(limit).all()
+    ]
+
+
+def stage_resume_request(
+    run: AgentRun, key: str, digest: str, source: str, *, task: str | None = None, checkpoint: str | None = None
+) -> None:
+    """Stage only in the owning transaction. stage_queued_request snapshots the full payload."""
+    resume = {"model_checkpoint_request_id": checkpoint} if checkpoint else {}
+    run.metadata.setdefault("runtime_requests", {})[key] = {
+        "digest": digest, "state": "admitted", "created_at": utc_now_iso(), "source": source, **resume,
+    }
+    stage_queued_request(run, key, {
+        "task": run.message if task is None else task,
+        **resume,
+        "input_data": run.metadata.get("_xiaox_input_data"),
+        "history": run.metadata.get("_xiaox_history"),
+        "answer_to_waiting_input": False,
+    })
+
+
 def _return_queue_result(run: AgentRun, key: str, result: dict[str, Any]) -> None:
     run.metadata["_xiaox_queued_request"]["state"] = "returned"
     run.metadata["runtime_requests"][key].update(
@@ -225,7 +258,7 @@ def recover_abandoned_goal_verification(
     return recover_checkpoint(
         store,
         run_id,
-        stage_queued_request=stage_queued_request,
+        stage_resume_request=stage_resume_request,
         return_queue_result=_return_queue_result,
         claimed=claimed,
         now=now,

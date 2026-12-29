@@ -407,7 +407,7 @@ pub fn settled_failure<R: Receipt>(
 /// Failed writes still require the original explicit no-effect proof.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn settled_receipt<'py>(
+pub(crate) fn settled_receipt<'py>(
     row: &Dict<'py>,
     steps: &Value<'py>,
     rejected: &Value<'py>,

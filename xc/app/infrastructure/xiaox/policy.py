@@ -21,8 +21,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from xcagi_core import PROJECTION_STATES, qualification_evidence
 from xcagi_core import QUALIFICATION_CHECKS as QUALIFICATION_CHECKS
-from xcagi_core import qualification_evidence
 
 from app.infrastructure.llm.response_completion import strict_json_loads, termination_reason
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
@@ -740,24 +740,23 @@ def resume_ready_xiaox_runs(
     settled_child: Any = None,
 ) -> int:
     """Queue original threads after approval/readback, independently of HTTP GETs."""
-    import copy
     import logging
-    import time
 
-    from sqlalchemy import and_, or_
-
-    from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_repository import SQLAlchemyAgentRunRepository
     from app.db.models.agent import AgentRunRecord
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.lifecycle import canonical_digest
-    from app.infrastructure.xiaox.queued_runtime import enqueue_resume, stage_queued_request
-    from app.infrastructure.xiaox.receipt_projection import refresh_xiaox_receipts
-    from app.infrastructure.xiaox.receipt_projection_admission import (
+    from app.infrastructure.xiaox.queued_runtime import (
+        enqueue_resume,
+        resume_candidates,
+        stage_resume_request,
+    )
+    from app.infrastructure.xiaox.receipt_projection import (
         _continuation_ready,
         projection_allowed,
+        refresh_xiaox_receipts,
     )
-    from app.infrastructure.xiaox.receipts import resume_error
+    from app.infrastructure.xiaox.receipts import _same_owner, resume_error
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     logger = logging.getLogger(__name__)
@@ -766,32 +765,14 @@ def resume_ready_xiaox_runs(
     with repository.transaction(read_only=True) as db:
         query = db.query(AgentRunRecord).filter(
             AgentRunRecord.intent == "xiaox.runtime",
-            AgentRunRecord.status.in_(("waiting_user", "running", "unknown", "blocked")),
+            AgentRunRecord.status.in_(PROJECTION_STATES),
         )
         if settled_child is not None:
             context = settled_child.metadata.get("runtime_context") or {}
             if not context.get("parent_run_id"):
                 return 0
             query = query.filter(AgentRunRecord.run_id == context["parent_run_id"])
-        if cursor:
-            query = query.filter(
-                or_(
-                    AgentRunRecord.updated_at > cursor["updated_at"],
-                    and_(
-                        AgentRunRecord.updated_at == cursor["updated_at"],
-                        AgentRunRecord.run_id > cursor["run_id"],
-                    ),
-                )
-            )
-        records = (
-            query.order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)
-            .limit(max(0, min(limit, 200)))
-            .all()
-        )
-        candidates = [
-            (repository._record_to_run(record), record.updated_at, record.run_id)
-            for record in records
-        ]
+        candidates = resume_candidates(repository, query, cursor, max(0, min(limit, 200)))
     if not candidates and cursor is not None:
         cursor.clear()
     count = 0
@@ -806,22 +787,14 @@ def resume_ready_xiaox_runs(
             continue
         try:
             if settled_child is not None:
-                from app.application.agent_orchestrator.task_models import (
-                    mod_id_of_run,
-                    tenant_id_of_run,
-                )
-
-                if (candidate.user_id != settled_child.user_id
-                    or tenant_id_of_run(candidate) != tenant_id_of_run(settled_child)
-                    or mod_id_of_run(candidate) != mod_id_of_run(settled_child)):
+                if not _same_owner(candidate, settled_child):
                     continue
                 calls = (candidate.metadata.get("xiaox_runtime") or {}).get("calls") or {}
                 if not any(row.get("child_run_id") == settled_child.run_id for row in calls.values()):
                     continue
             current = refresh_xiaox_receipts(candidate, repository=repository)
             binding = store.get(current.run_id)
-            metadata = binding.metadata
-            if not projection_allowed(current) or metadata.get("waiting_input"):
+            if not projection_allowed(current) or binding.metadata.get("waiting_input"):
                 continue
             rows = store.receipt_snapshot(current.run_id)
             binding = store.get(current.run_id)
@@ -838,12 +811,6 @@ def resume_ready_xiaox_runs(
                     raise XiaoxBindingError("request_limit", "原任务续跑次数已达到上限")
                 if current_metadata.get("waiting_input"):
                     raise XiaoxBindingError("binding_conflict", "原任务仍等待用户补充")
-                parent.metadata.setdefault("runtime_requests", {})[key] = {
-                    "digest": canonical_digest(rows),
-                    "state": "admitted",
-                    "created_at": utc_now_iso(),
-                    "source": "verified_child_receipts",
-                }
                 updates = []
                 for row in rows:
                     receipt = row.get("receipt") or {}
@@ -851,15 +818,10 @@ def resume_ready_xiaox_runs(
                     message = str(receipt.get("message") or "").strip()
                     if not status and not message:
                         continue
-                    action = " / ".join(
-                        part
-                        for part in (str(row.get("tool_id") or ""), str(row.get("action") or ""))
-                        if part
-                    )
-                    line = f"- {action or '子任务'}：{status or '返回'}"
-                    if message:
-                        line += f"（{message}）"
-                    updates.append(line)
+                    parts = (str(row.get(k) or "") for k in ("tool_id", "action"))
+                    action = " / ".join(filter(None, parts)) or "子任务"
+                    detail = f"（{message}）" if message else ""
+                    updates.append(f"- {action}：{status or '返回'}{detail}")
                 task = parent.message
                 if updates:
                     task += (
@@ -869,16 +831,7 @@ def resume_ready_xiaox_runs(
                         "如果被权限或环境阻塞，请直接说明结果、原因和用户可执行的下一步，"
                         "不要重复已处理的审批或同一失败调用。"
                     )
-                stage_queued_request(
-                    parent,
-                    key,
-                    {
-                        "task": task,
-                        "input_data": copy.deepcopy(parent.metadata.get("_xiaox_input_data")),
-                        "history": copy.deepcopy(parent.metadata.get("_xiaox_history")),
-                        "answer_to_waiting_input": False,
-                    },
-                )
+                stage_resume_request(parent, key, canonical_digest(rows), "verified_child_receipts", task=task)
 
             enqueue_resume(store, binding.run, enqueue, receipt_continuation=True)
             count += 1

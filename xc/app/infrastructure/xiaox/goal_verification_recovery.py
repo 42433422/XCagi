@@ -28,7 +28,7 @@ def recover_abandoned_goal_verification(
     store: XiaoxBindingStore,
     run_id: str,
     *,
-    stage_queued_request: Callable[[AgentRun, str, dict[str, Any]], dict[str, Any]],
+    stage_resume_request: Callable[[AgentRun, str, str, str], None],
     return_queue_result: Callable[[AgentRun, str, dict[str, Any]], None],
     claimed: bool = False,
     now: float | None = None,
@@ -268,22 +268,8 @@ def recover_abandoned_goal_verification(
             raise XiaoxBindingError("binding_conflict", "原核验恢复请求已存在")
         if inventory:
             checkpoint["recovery_count"] += 1
-        run.metadata["runtime_requests"][key] = {
-            "digest": checkpoint["job_id"],
-            "state": "admitted",
-            "created_at": utc_now_iso(),
-            "source": f"independent_goal_{'compensation' if compensating else kind}",
-        }
-        stage_queued_request(
-            run,
-            key,
-            {
-                "task": run.message,
-                "input_data": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
-                "history": copy.deepcopy(run.metadata.get("_xiaox_history")),
-                "answer_to_waiting_input": False,
-            },
-        )
+        source = f"independent_goal_{'compensation' if compensating else kind}"
+        stage_resume_request(run, key, checkpoint["job_id"], source)
 
     if inventory and not claimed:
 

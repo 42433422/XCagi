@@ -136,6 +136,12 @@ def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_
     assert not _continuation_ready(run, [read_row, {**failed_row, "read_only": False}])
     uncertain = {**read_row["receipt"], "execution": {"outcome": "unknown"}}
     assert not _continuation_ready(run, [{**read_row, "receipt": uncertain}, failed_row])
+    prior[:] = [{**read_row, "state": "unknown"}, {**failed_row, "call_id": "other"}]
+    assert not _continuation_ready(run, [read_row, failed_row])
+    run.final_output["xiaox_result"]["exit_status"] = "continuation_pending"
+    assert _continuation_ready(run, [read_row, failed_row])
+    assert not _continuation_ready(run, [])
+    assert not _continuation_ready(run, [{**read_row, "receipt": uncertain}, failed_row])
     if peer_state == "cancelled":
         assert read_failure_message([read_row, failed_row]) == "操作已取消，未执行。"
 
