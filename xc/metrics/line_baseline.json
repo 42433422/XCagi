@@ -1,5 +1,5 @@
 {
-  "lines": 3159665,
+  "lines": 3159627,
   "updated": "2026-12-29",
-  "note": "Share 28 ORM projections in the native record layout"
+  "note": "Consolidate employee cron and task control in Rust"
 }
