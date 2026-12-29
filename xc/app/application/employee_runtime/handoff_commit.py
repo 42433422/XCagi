@@ -43,6 +43,7 @@ from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+_BINDINGS = ("_actor_authorization", "_mod_authorization", "workspace_id")
 
 
 def commit_registered_handoff(
@@ -70,14 +71,9 @@ def commit_registered_handoff(
         return _rejected("handoff_unauthorized", "父员工与任务记录不一致")
     target = body.get("target")
     permissions = body.get("permissions")
-    if (
-        type(target) is not str
-        or not target.strip()
-        or not isinstance(permissions, list)
-        or not permissions
-    ):
+    target = target.strip() if type(target) is str else ""
+    if not target or not isinstance(permissions, list) or not permissions:
         return _rejected("handoff_context_missing", "交接缺少目标员工或工具范围")
-    target = target.strip()
     card, card_error = load_identity_card(workspace, target)
     if card_error:
         return _rejected(card_error, "目标员工身份不可核验")
@@ -90,9 +86,8 @@ def commit_registered_handoff(
     delegated = _delegated_call(body)
     if isinstance(delegated, dict):
         return delegated
-    tool_id, action, params = delegated
     bindings = {"workspace_path": str(Path(workspace).resolve())}
-    for key in ("_actor_authorization", "_mod_authorization", "workspace_id"):
+    for key in _BINDINGS:
         if context.get(key) is not None:
             bindings[key] = copy.deepcopy(context[key])
     if (
@@ -110,16 +105,7 @@ def commit_registered_handoff(
     if denial is not None:
         return denial
     return _persistent_handoff(
-        body,
-        context,
-        identity_ids,
-        parent,
-        target,
-        scope,
-        tool_id,
-        action,
-        params,
-        bindings,
+        body, context, identity_ids, parent, target, scope, delegated, bindings,
         unavailable=_availability_error(card),
     )
 
@@ -139,13 +125,12 @@ def _persistent_handoff(
     task: dict[str, Any],
     target: str,
     scope: list[str],
-    tool_id: str,
-    action: str,
-    params: dict[str, Any],
+    delegated: tuple[str, str, dict[str, Any]],
     bindings: dict[str, Any],
     *,
     unavailable: str,
 ) -> dict[str, Any]:
+    tool_id, action, params = delegated
     run: AgentRun | None = None
     try:
         repository = get_agent_run_repository()
@@ -327,7 +312,7 @@ def is_handoff_bridge(run: AgentRun) -> bool:
         return False
     bindings = {
         key: ctx[key]
-        for key in ("workspace_path", "workspace_id", "_actor_authorization", "_mod_authorization")
+        for key in ("workspace_path", *_BINDINGS)
         if ctx.get(key) is not None
     }
     return run.run_id == _bridge_run_id(identity, bindings) and _same_parent(
@@ -345,14 +330,13 @@ def _same_parent(run: AgentRun, identity: dict[str, str], bindings: dict[str, An
 
 def _same_task_scope(run: AgentRun, identity: dict[str, str], bindings: dict[str, Any]) -> bool:
     context = run.metadata.get("runtime_context") or {}
+    if run.user_id != identity["user_id"]:
+        return False
+    task = task_context_of(run)
     return (
-        run.user_id == identity["user_id"]
-        and task_context_of(run).get("task_id") == identity["task_id"]
-        and task_context_of(run).get("workspace_path") == bindings["workspace_path"]
-        and all(
-            context.get(key) == bindings.get(key)
-            for key in ("_actor_authorization", "_mod_authorization", "workspace_id")
-        )
+        task.get("task_id") == identity["task_id"]
+        and task.get("workspace_path") == bindings["workspace_path"]
+        and all(context.get(key) == bindings.get(key) for key in _BINDINGS)
         and all(str(context.get(key) or "") == identity[key] for key in ("tenant_id", "user_id"))
     )
 
@@ -596,21 +580,14 @@ def _child_receipt(
     linked = (parent.metadata.get("child_results") or {}).get(child.run_id)
     step = child.steps[0] if child.steps else None
     executed = {} if step is None else dict(step.params or {})
-    same_call = (
-        len(child.steps) == 1
-        and step is not None
-        and step.tool_id == tool_id
-        and step.action == action
-        and executed == params
-    )
-    same_tenant = str(context.get("tenant_id") or "") == tenant_id
-    same_user = child.user_id == user_id and str(context.get("user_id") or "") == user_id
-    same_parent = (
-        str(context.get("parent_task_id") or "") == task_id
-        and context.get("parent_run_id") == parent.run_id
-    )
-    same_employee = str(context.get("employee_id") or "") == target
+    expected = {
+        "tenant_id": tenant_id, "user_id": user_id, "employee_id": target, "parent_task_id": task_id
+    }
     same_tools = list(context.get("employee_tool_allowlist") or []) == list(delegated)
+    parent_scope = parent.metadata.get("runtime_context") or {}
+    status = {
+        "parent_task_id": task_id, "child_task_id": child.run_id, "execution_status": child.status
+    }
     if (
         step is None
         or child.run_id == parent.run_id
@@ -626,27 +603,17 @@ def _child_receipt(
             linked.get(key) != context.get(key)
             for key in ("parent_task_id", "parent_run_id", "tenant_id", "employee_id")
         )
-        or not same_call
-        or not same_user
-        or not same_tenant
-        or not same_parent
-        or not same_employee
+        or len(child.steps) != 1
+        or step.tool_id != tool_id
+        or step.action != action
+        or executed != params
+        or child.user_id != user_id
+        or context.get("parent_run_id") != parent.run_id
+        or any(str(context.get(key) or "") != value for key, value in expected.items())
         or not same_tools
-        or any(
-            context.get(key) != (parent.metadata.get("runtime_context") or {}).get(key)
-            for key in (
-                "_actor_authorization",
-                "_mod_authorization",
-                "workspace_path",
-                "workspace_id",
-            )
-        )
+        or any(context.get(k) != parent_scope.get(k) for k in (*_BINDINGS, "workspace_path"))
     ):
-        return _rejected("handoff_receipt_mismatch", "子员工交接回执与原任务不一致") | {
-            "parent_task_id": task_id,
-            "child_task_id": child.run_id,
-            "execution_status": child.status,
-        }
+        return _rejected("handoff_receipt_mismatch", "子员工交接回执与原任务不一致") | status
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
 
     state = child_result_state(child)
@@ -654,9 +621,7 @@ def _child_receipt(
         return _unknown_handoff(task_id, parent.run_id, child.run_id)
     if employee_handoff_pending(state):
         return _rejected("handoff_pending", "原子任务仍在执行或等待，未重新派发") | {
-            "parent_task_id": task_id,
-            "child_task_id": child.run_id,
-            "execution_status": child.status,
+            **status,
             "execution_state": state,
             "status": state,
             "in_progress": True,
@@ -669,11 +634,7 @@ def _child_receipt(
         or execution_result_error(child.final_output)
         or execution_result_error(step.output)
     ):
-        return _rejected("handoff_child_failed", "子员工尚未成功完成委托任务") | {
-            "parent_task_id": task_id,
-            "child_task_id": child.run_id,
-            "execution_status": child.status,
-        }
+        return _rejected("handoff_child_failed", "子员工尚未成功完成委托任务") | status
     # Admission now records the child before execution. Its queued snapshot is
     # an identity link, never a completion receipt; a lost completion ACK is
     # recoverable only from the original call and independent source evidence.

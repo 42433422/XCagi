@@ -1,6 +1,8 @@
 //! Codex 0.171.0 thread_spawn and agent/control/spawn distinguish a parent
 //! from the role it delegates. The original SQL run owns the lineage.
 
+use crate::context::View;
+
 // The Python adapter interns these same names. Native dispatch needs only strings.
 macro_rules! fields {
     ($($group:ident: $($key:ident)+;)+ | $($other:ident)+) => {
@@ -25,6 +27,7 @@ fields! {
     GRANTS: _credential_authorization _employee_event_binding;
     LINEAGE: parent_run_id parent_task_id root_run_id;
     | owner local_user_id node_id step_id run_id turn_id client_request_id
+        task_id title attempt workspace_path isolation
 }
 const REQUEST: &[&str] = &[
     "tenant_id",
@@ -113,6 +116,81 @@ pub fn turn<T, E>(
     Ok(active("client_request_id")?.map(Turn::Client))
 }
 
+/// Codex ThreadMetadataBuilder projects a closed list of fields. Preserve the
+/// first usable XCAGI binding before trimming, including historical aliases.
+pub fn task_bindings<V: View>(
+    context: &V,
+    previous: &V,
+    mut emit: impl FnMut(&'static str, V, usize) -> Result<(), V::Error>,
+) -> Result<(), V::Error> {
+    const FIELDS: &[(&str, &[&str], usize)] = &[
+        ("task_id", &["task_id"], 160),
+        ("title", &["task_title"], 80),
+        ("conversation_id", &["conversation_id", "session_id"], 160),
+        ("root_run_id", &["root_run_id"], 96),
+        ("parent_run_id", &["parent_run_id"], 96),
+        ("attempt", &["task_attempt"], 0),
+        (
+            "workspace_id",
+            &["workspace_id", "workspace", "mod_id"],
+            160,
+        ),
+        (
+            "workspace_path",
+            &["worktree_path", "workspace_path", "cwd"],
+            1024,
+        ),
+        ("isolation", &["workspace_isolation"], 48),
+        ("turn_id", &["turn_id"], 160),
+        ("client_request_id", &["client_request_id"], 160),
+    ];
+    'field: for &(name, aliases, limit) in FIELDS {
+        for &key in aliases {
+            if let Some(value) = context.get(key)? {
+                if value.truthy()? {
+                    emit(name, value, limit)?;
+                    continue 'field;
+                }
+            }
+        }
+        emit(name, previous.field(name)?, limit)?;
+    }
+    Ok(())
+}
+
+/// Only pre-lineage standalone runs may identify their own root for learning.
+/// A malformed or missing source must never borrow the live request's task ID.
+pub fn learning_root<V: View>(task: &V, meta: &V, intent: &V) -> Result<Option<bool>, V::Error> {
+    let valid = |v: &V| {
+        v.string()
+            .is_some_and(|s| !crate::runtime_receipts::trim(s).is_empty())
+    };
+    if !valid(&task.field("task_id")?) {
+        return Ok(None);
+    }
+    if let Some(root) = task.get("root_run_id")? {
+        return Ok(valid(&root).then_some(false));
+    }
+    let runtime = meta.field("runtime_context")?;
+    let kind = meta.field("runtime_type")?;
+    if (runtime.truthy()? && !runtime.is_object())
+        || intent.equals("xiaox.runtime")?
+        || kind.is_object()
+        || kind.is_list()
+        || matches!(kind.string(), Some("xiaox" | "codex"))
+    {
+        return Ok(None);
+    }
+    for source in [task, &runtime] {
+        for &name in LINEAGE {
+            if source.field(name)?.truthy()? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(true))
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 
@@ -120,12 +198,13 @@ pub(crate) use python::register;
 mod python {
     use super::*;
     use crate::verification::Row;
+    type Obj<'py> = Bound<'py, PyAny>;
     use pyo3::types::{PyDict, PyInt};
 
     #[pyfunction(signature=(context, owner, *, request=false))]
     fn thread_identity<'py>(
         context: &Row<'py>,
-        owner: &Bound<'py, PyAny>,
+        owner: &Obj<'py>,
         request: bool,
     ) -> PyResult<Row<'py>> {
         let identity = PyDict::new(context.py());
@@ -150,7 +229,7 @@ mod python {
         ancestor: bool,
     ) -> PyResult<Option<Row<'py>>> {
         let patch = PyDict::new(request.py());
-        let valid_id = |value: &Bound<'_, PyAny>| {
+        let valid_id = |value: &Obj<'_>| {
             value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyString>()
         };
         let allowed = owner_matches(
@@ -192,8 +271,8 @@ mod python {
     fn employee_thread_context<'py>(
         context: &Row<'py>,
         employee: &Bound<'py, PyString>,
-        digest: &Bound<'py, PyAny>,
-        workspace: Option<&Bound<'py, PyAny>>,
+        digest: &Obj<'py>,
+        workspace: Option<&Obj<'py>>,
     ) -> PyResult<Row<'py>> {
         let ctx = context.copy()?;
         ctx.set_item(intern!(ctx.py(), "employee_id"), employee)?;
@@ -222,7 +301,87 @@ mod python {
         Ok(ctx)
     }
 
+    #[pyfunction]
+    fn task_descriptor<'py>(
+        run: &Obj<'py>,
+        context: &Obj<'py>,
+        previous: &Obj<'py>,
+    ) -> PyResult<Row<'py>> {
+        use pyo3::types::PySlice;
+        let py = run.py();
+        let out = PyDict::new(py);
+        let strip = |value: Bound<'py, PyAny>| value.str()?.call_method0(intern!(py, "strip"));
+        let run_id = run.getattr(intern!(py, "run_id"))?;
+        task_bindings(context, previous, |key, value, limit| {
+            let name = host_key(py, key);
+            if key == "attempt" {
+                return out.set_item(name, value);
+            }
+            let mut text = if value.is_truthy()? {
+                strip(value)?
+            } else {
+                match key {
+                    "turn_id" | "client_request_id" => return Ok(()),
+                    "task_id" | "root_run_id" => strip(run_id.clone())?,
+                    "title" => {
+                        let message = run.getattr(intern!(py, "message"))?;
+                        if message.is_truthy()? {
+                            strip(message)?
+                        } else {
+                            intern!(py, "").clone().into_any()
+                        }
+                    }
+                    "isolation" => {
+                        return out.set_item(
+                            name,
+                            if context.field("worktree_path")?.truthy()? {
+                                intern!(py, "worktree")
+                            } else {
+                                intern!(py, "business_workspace")
+                            },
+                        )
+                    }
+                    _ => return out.set_item(name, intern!(py, "")),
+                }
+            };
+            let size = text.len()?;
+            if size > limit {
+                text = text.get_item(PySlice::new(py, 0, limit as isize, 1))?;
+            }
+            match key {
+                "turn_id" | "client_request_id" if size == 0 => return Ok(()),
+                "title" if size == 0 => {
+                    let end = run_id.get_item(PySlice::new(py, -8, isize::MAX, 1))?;
+                    return out.set_item(name, intern!(py, "智能任务 ").as_any().add(end)?);
+                }
+                "title" if size >= limit => {
+                    let mut source = context.field("task_title")?;
+                    if !source.is_truthy()? {
+                        source = run.getattr(intern!(py, "message"))?;
+                    }
+                    if source.is_truthy()? && strip(source)?.len()? > limit {
+                        text = text.call_method0(intern!(py, "rstrip"))?.add("…")?;
+                    }
+                }
+                _ => (),
+            }
+            out.set_item(name, text)
+        })?;
+        Ok(out)
+    }
+
+    #[pyfunction]
+    fn source_task_root<'a>(
+        task: &Obj<'a>,
+        meta: &Obj<'a>,
+        intent: &Obj<'a>,
+    ) -> PyResult<Option<bool>> {
+        learning_root(task, meta, intent)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(task_descriptor, m)?)?;
+        m.add_function(wrap_pyfunction!(source_task_root, m)?)?;
         m.add_function(wrap_pyfunction!(thread_owner_patch, m)?)?;
         m.add_function(wrap_pyfunction!(thread_identity, m)?)?;
         m.add_function(wrap_pyfunction!(employee_thread_context, m)?)

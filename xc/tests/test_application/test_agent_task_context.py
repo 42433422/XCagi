@@ -4,7 +4,11 @@ import pytest
 
 from app.application.agent_orchestrator.chat_trace import _resolved_user_id
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.task_context import apply_task_context
+from app.application.agent_orchestrator.task_context import (
+    SourceTaskIdentityError,
+    apply_task_context,
+    source_task_context,
+)
 
 
 def test_task_context_keeps_conversation_separate_from_task_and_tracks_workspace() -> None:
@@ -288,3 +292,13 @@ def test_task_creation_survives_observation_failure_and_cancel_is_distinct(monke
     assert caught.value is cancelled
     assert run.events[-1].data["error_code"] == "agent_phase_cancelled"
     assert run.events[-1].data["error_type"] == "CancelledError"
+
+
+def test_learning_cannot_invent_a_root_for_a_child_or_overwrite_legacy_evidence():
+    run = AgentRun(user_id="7", message="复核")
+    run.metadata["task_context"] = {"task_id": "task"}
+    assert source_task_context(run)["root_run_id"] == run.run_id
+    assert "root_run_id" not in run.metadata["task_context"]
+    run.metadata["runtime_context"] = {"parent_task_id": "p"}
+    with pytest.raises(SourceTaskIdentityError):
+        source_task_context(run)

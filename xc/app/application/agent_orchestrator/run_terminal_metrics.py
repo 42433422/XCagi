@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from xcagi_core import transition_reason
 
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.infrastructure.observability.metrics import observe_run_terminal
@@ -20,33 +21,6 @@ if TYPE_CHECKING:
 
 _PENDING = "agent_run_terminal_metrics"
 _STATE_EVENT = "run.state_changed"
-_REASON_EVENTS = {
-    "run.created",
-    "run.started",
-    "run.completed",
-    "run.failed",
-    "run.cancelled",
-    "run.paused",
-    "run.clarification_resumed",
-    "run.retrying",
-    "run.interrupted",
-    "run.waiting_user",
-    "runtime.xiaox.started",
-    "runtime.xiaox.finished",
-    "tool.failed",
-    "tool.completed",
-    "approval.requested",
-    "approval.resolved",
-    "workflow.graph_rejected",
-    "planner.blocked",
-}
-_PUBLIC_ERRORS = {
-    "agent_run_internal_error",
-    "agent_run_failed",
-    "agent_phase_failed",
-    "agent_phase_cancelled",
-    "interrupted_by_restart",
-}
 logger = logging.getLogger(__name__)
 
 
@@ -106,15 +80,13 @@ def record_state_transition(
         ),
         None,
     )
-    reason = "initial_persistence" if previous is None else "reason_not_recorded"
-    raw_code = str(cause.data.get("error_code") or "") if cause else ""
-    event_type = cause.event_type if cause and cause.event_type in _REASON_EVENTS else "other"
-    # Error messages, model text and tool payloads never enter the audit summary.
-    code = raw_code if raw_code in _PUBLIC_ERRORS else ""
-    if cause is not None:
-        reason = code or (event_type if event_type != "other" else "event_reference")
-    if requested_status != run.status:
-        reason = "persistence_evidence_reconciled"
+    raw = str(cause.data.get("error_code") or "") if cause else ""
+    label = cause.event_type if cause else None
+    if cause and not (isinstance(label, str) and label.isascii()):
+        label = "other"
+    reason, event_type, code = transition_reason(
+        previous is None, requested_status != run.status, raw if raw.isascii() else "", label
+    )
     from app.application.agent_orchestrator.business_harness import harness_event_context
     from app.application.agent_orchestrator.run_events import RunEvent
     from app.application.agent_orchestrator.task_context import ensure_run_trace
@@ -136,11 +108,9 @@ def record_state_transition(
             "reason_code": reason,
             "reason_recorded": reason != "reason_not_recorded",
             "reason_event_id": cause.event_id if cause else None,
-            "reason_event_type": event_type if cause else None,
+            "reason_event_type": event_type,
             "error_code": code,
-            "reported_code_sha256": hashlib.sha256(raw_code.encode()).hexdigest()
-            if raw_code
-            else None,
+            "reported_code_sha256": hashlib.sha256(raw.encode()).hexdigest() if raw else None,
         },
     )
     stamp_event(run, audit_event)

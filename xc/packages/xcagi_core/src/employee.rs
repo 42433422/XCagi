@@ -517,6 +517,53 @@ fn employee_memory_matches(
     Ok((long_term && !private) || identity("user_id", viewer)?)
 }
 
+// The registered tool's write policy wins over any observation flags.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn employee_gate_action(write: bool, burn_in: bool, read_only: bool) -> &'static str {
+    match (write, burn_in, read_only) {
+        (true, _, _) => "code_write",
+        (_, true, true) => "employee_read_only_observe",
+        _ => "employee_execute",
+    }
+}
+
+// Like Codex agent-roles, validate the role before dispatch. A tenant-bound
+// card must supply its own identity, never inherit the requested name.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_identity_card<'py>(
+    target: &Bound<'py, PyString>,
+    loaded: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use crate::memory_graph::object;
+    let Ok(row) = loaded.cast::<PyDict>() else {
+        return Ok(None);
+    };
+    let py = row.py();
+    let id = dict_field!(row, "employee_id");
+    let tenant = dict_field!(row, "tenant_id");
+    let strip = intern!(py, "strip");
+    if !id.is_exact_instance_of::<PyString>()
+        || !id.call_method0(strip)?.eq(target)?
+        || !(tenant.is_exact_instance_of::<PyString>() || tenant.is_exact_instance_of::<PyInt>())
+    {
+        return Ok(None);
+    }
+    let tenant = tenant.str()?.call_method0(strip)?;
+    if !tenant.is_truthy()? {
+        return Ok(None);
+    }
+    let card = object!(py; employee_id: target, tenant_id: tenant);
+    for key in ["available", "timeout", "crash", "unrecoverable"] {
+        match row.get_item(key)? {
+            Some(flag) if flag.is_exact_instance_of::<PyBool>() => card.set_item(key, flag)?,
+            Some(_) => return Ok(None),
+            None => card.set_item(key, key == "available")?,
+        }
+    }
+    Ok(Some(card))
+}
+
 pub(crate) const ID_KEYS: [&str; 4] = ["employee_id", "pack_id", "tool_name", "id"];
 
 #[cfg(feature = "python")]
@@ -811,6 +858,8 @@ fn employee_failure<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dispatch::register(m)?;
+    m.add_function(wrap_pyfunction!(employee_gate_action, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_identity_card, m)?)?;
     m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
     m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;

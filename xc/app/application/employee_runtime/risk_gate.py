@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from xcagi_core import employee_gate_action
+
 from app.domain.autonomy.autonomy_guard import evaluate_risk, get_autonomy_guard
 
 
@@ -19,28 +21,23 @@ def gate_action_or_block(
     input_data: dict[str, Any],
 ) -> dict[str, Any]:
     payload = dict(input_data or {})
-    level, inferred_reason = get_autonomy_guard().assess_employee_risk(
-        manifest or {}, handlers, payload
+    guard = get_autonomy_guard()
+    level, inferred_reason = guard.assess_employee_risk(manifest or {}, handlers, payload)
+    action_name = employee_gate_action(
+        payload.get("tool") in guard.list_code_write_tools(),
+        payload.get("burn_in") is True,
+        payload.get("burn_in_read_only") is True,
     )
-    action_name = (
-        "code_write"
-        if payload.get("tool") in {"patch_file", "write_file"}
-        else "employee_read_only_observe"
-        if payload.get("burn_in") is True and payload.get("burn_in_read_only") is True
-        else "employee_execute"
-    )
+    action_id = str(payload.get("action_id") or "")
     decision = evaluate_risk(
         {
             "action": action_name,
             "risk_level": level.value,
-            "action_id": str(payload.get("action_id") or ""),
+            "action_id": action_id,
             "rollback_path": "employee_compensating_action",
         },
-        {
-            **payload,
-            "trigger": "employee_runtime",
-        },
-        action_id=str(payload.get("action_id") or "") or None,
+        {**payload, "trigger": "employee_runtime"},
+        action_id=action_id or None,
         source=f"employee_runtime:{employee_id}",
     )
     result = {
@@ -52,11 +49,7 @@ def gate_action_or_block(
     }
     if not decision.allowed:
         result.update(
-            {
-                "blocked": True,
-                "pending_approval": decision.requires_confirmation,
-                "detail": decision.reason,
-            }
+            blocked=True, pending_approval=decision.requires_confirmation, detail=decision.reason
         )
     return result
 

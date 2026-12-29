@@ -718,20 +718,6 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(
         engine.dispose()
 
 
-def _timed_ledger(trusted_actor, monkeypatch, tmp_path, admission_sessions, request):
-    from tests.test_application.test_xiaox_plan_revisions import (
-        _controlled_runtime_clock,
-        _time_budget_bridge,
-    )
-
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(
-        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
-    )
-    scenarios._assert_time_ledger_dialect(setup, request)
-    return setup, clock
-
-
 def test_timed_cas_fences_the_child_and_decodes_the_parent_once_per_change(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request, mocker
 ):
@@ -742,7 +728,9 @@ def test_timed_cas_fences_the_child_and_decodes_the_parent_once_per_change(
     )
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
-    setup, _ = _timed_ledger(trusted_actor, monkeypatch, tmp_path, admission_sessions, request)
+    setup, _ = scenarios._timed_bridge(
+        trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+    )
     child = scenarios._admit_deferred_timed_child(setup, monkeypatch)
     repo = setup.store.repository
     original = previous = repo.get(setup.run.run_id)
@@ -785,7 +773,9 @@ def test_timed_cas_fences_the_child_and_decodes_the_parent_once_per_change(
 def test_unchanged_time_checks_preserve_the_complete_sql_snapshot(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
-    setup, clock = _timed_ledger(trusted_actor, monkeypatch, tmp_path, admission_sessions, request)
+    setup, clock = scenarios._timed_bridge(
+        trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+    )
     before = setup.store.repository.get(setup.run.run_id).to_dict()
     clock[0] += 5.0
     assert setup.store.reconcile_active_time(setup.run.run_id).run.to_dict() == before
@@ -815,7 +805,9 @@ def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
     )
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
-    setup, clock = _timed_ledger(trusted_actor, monkeypatch, tmp_path, admission_sessions, request)
+    setup, clock = scenarios._timed_bridge(
+        trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+    )
     started = clock[0]
     child = scenarios._admit_deferred_timed_child(setup, monkeypatch)
     repository = setup.store.repository
