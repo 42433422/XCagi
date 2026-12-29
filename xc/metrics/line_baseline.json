@@ -1,5 +1,5 @@
 {
-  "lines": 3159345,
+  "lines": 3159257,
   "updated": "2026-12-29",
-  "note": "Unify employee recovery, eligibility, authority reads and assessment commits"
+  "note": "Share worker supervision, file edit and snapshot verification paths"
 }
