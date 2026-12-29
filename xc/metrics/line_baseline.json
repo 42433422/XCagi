@@ -1,5 +1,5 @@
 {
-  "lines": 3159401,
+  "lines": 3159364,
   "updated": "2026-12-29",
-  "note": "Consolidate memory governance, action matching and shared vector store operations"
+  "note": "Share employee wait, subtask revision and task execution fences"
 }
