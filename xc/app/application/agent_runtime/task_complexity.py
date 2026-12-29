@@ -378,6 +378,16 @@ def _employee_direct_ready(run: Any) -> bool:
     )
 
 
+def _requires_explicit_named_plan(binding: Any) -> bool:
+    """A declared multi-file goal must retain its complete original plan."""
+    from app.domain.conversation.services.chat_tool_intent import explicit_named_deliverables
+
+    metadata = binding.run.metadata
+    goal_text = ((metadata.get("runtime_goal_contract") or {}).get("request") or {}).get("text")
+    names = explicit_named_deliverables(str(goal_text or getattr(binding.run, "message", "") or ""))
+    return len(names) > 1 and not metadata.get("runtime_hierarchy")
+
+
 def _available_direct_actions(binding: Any, facts: dict[str, Any]) -> list[dict[str, Any]]:
     """Advertise only live, already allowed paths; never grant authority or mark work done."""
     from app.domain.task_lifecycle.execution_mode import (
@@ -396,6 +406,7 @@ def _available_direct_actions(binding: Any, facts: dict[str, Any]) -> list[dict[
         return []
     if (
         execution_mode
+        and not _requires_explicit_named_plan(binding)
         and _employee_direct_ready(binding.run)
         and facts.get("can_delegate") is True
         and "employee.execute" in facts.get("available_tools", ())
@@ -526,6 +537,17 @@ def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[st
     initial = current.get("status") == "unknown" and not current.get("revision")
     reassess = metadata.get("task_complexity_reassessment")
     ready = not reassess and not metadata.get("ai_cost_budget_exceeded")
+    # Keep the same explicit goal gate as the assessment's advertised fast path.
+    if (
+        _requires_explicit_named_plan(binding)
+        and action in {OFFICE_ACTION, ("employee", "execute"), ("excel_analysis", "export")}
+    ):
+        return {
+            "success": False, "verified": False, "status": "not_started",
+            "error_code": "complexity_plan_required",
+            "message": "原任务有多个明确文件交付物。先用 task_plan_read 和 task_plan_revise 保留所有目标与真实依赖，再执行就绪节点。",
+            "complexity": complexity_view(binding.run),
+        }
     if action == OFFICE_ACTION or (action == ("employee", "execute") and _employee_direct_ready(binding.run)):
         return None
     if (action == ("excel_analysis", "export") and initial and ready
