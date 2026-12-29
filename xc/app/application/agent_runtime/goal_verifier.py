@@ -63,10 +63,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_answers,
     goal_evidence_snapshot,
     goal_report_coverage,
-    goal_source_catalogue,
-    plan_navigation_entries,
     planned_tool_calls,
-    review_schema,
     valid_compensation_review,
     validate_goal_review,
     validate_runtime_goal,
@@ -87,6 +84,7 @@ from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance,
     preserves_source_bindings,
     readonly_goal_response_text,
+    review_inputs,
     review_judgments,
     review_obligations,
 )
@@ -220,7 +218,7 @@ def _verify_runtime_goal_batch(
     previous = (
         binding.run.metadata.get("runtime_goal_verification") if source_batch is None else None
     )
-    if _matched_report(previous, input_identity, VERIFIER_VERSION):
+    if isinstance(previous, dict) and _matched_report(previous, input_identity, VERIFIER_VERSION):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
         if coverage["completed"]:
@@ -305,7 +303,7 @@ def _verify_runtime_goal_batch(
         if source_blocks
         else {}
     )
-    schema = review_schema(
+    schema, wire_schema, sources, entries = review_inputs(
         contract,
         answers=answers,
         action_catalog=action_catalog,
@@ -314,21 +312,12 @@ def _verify_runtime_goal_batch(
         source_block_ids=tuple(source_blocks),
         response_block_ids=tuple(response_blocks),
     )
-    # Source/goal identity policy belongs to host validation, not format retry.
-    # Keep the full policy in the advertised schema; validate wire citations here.
-    wire_schema = copy.deepcopy(schema)
-    assessment = wire_schema["$defs"]["GoalAssessment"]
-    for identity in ("source_id", "goal_id"):
-        assessment["properties"][identity].pop("enum", None)
-    assessment["allOf"] = [
-        rule for rule in assessment["allOf"] if "source_id" not in rule["if"]["properties"]
-    ]
-    wire_validator = Draft202012Validator(wire_schema) if file_evidence is not None else None
+    wire_validator = Draft202012Validator(wire_schema) if wire_schema is not None else None
     payload = {
         "task": "verify_runtime_goal",
         "rules": list(_RULES),
         "original_request": request_view,
-        "source_catalogue": goal_source_catalogue(contract, answers),
+        "source_catalogue": sources,
         "original_obligations": review_obligations(contract, answers, source_batch=source_batch),
         "host_constraints": contract["scope"].get("constraints") or {},
         **(
@@ -362,7 +351,7 @@ def _verify_runtime_goal_batch(
         payload["file_evidence"] = documents
     if response_blocks:
         payload["response_blocks"] = response_blocks
-    if entries := plan_navigation_entries(contract):
+    if entries:
         payload["desktop_navigation"] = entries
     if plan_delivery and plan_delivery.proof:
         payload["verified_plan_delivery"] = plan_delivery.proof

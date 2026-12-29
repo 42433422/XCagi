@@ -6,10 +6,12 @@ import copy
 import json
 import re
 from collections.abc import Sequence
+from functools import cache
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
+    goal_review_schemas,
     goal_source_spans,
     obligation_mismatches,
     owned_uploads,
@@ -633,7 +635,17 @@ def plan_navigation_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
-def review_schema(
+@cache
+def _review_template() -> str:
+    # Only the static Pydantic definition is shared across principals.
+    return json.dumps(GoalReview.model_json_schema(), ensure_ascii=False, allow_nan=False)
+
+
+def review_schema(contract: dict[str, Any], **options: Any) -> dict[str, Any]:
+    return review_inputs(contract, **options)[0]
+
+
+def review_inputs(
     contract: dict[str, Any],
     *,
     action_catalog: dict[str, list[str]] | None = None,
@@ -642,96 +654,21 @@ def review_schema(
     source_block_ids: tuple[str, ...] = (),
     response_block_ids: tuple[str, ...] = (),
     answers: Sequence[dict[str, Any]] = (),
-) -> dict[str, Any]:
-    schema = GoalReview.model_json_schema()
-    # A stored aggregate may contain many batches; each model response stays bounded.
-    for key in ("goals", "violations", "uncovered_sources"):
-        schema["properties"][key]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
-    schema["properties"]["feedback"]["maxLength"] = 12000
-    assessment = schema["$defs"]["GoalAssessment"]
-    properties = assessment["properties"]
-    properties["evidence_ids"]["items"]["enum"] = ["response", *receipt_ids]
-    assessment["allOf"] = [
-        {
-            "if": {"properties": {"kind": {"enum": ["reply", "planned_action"]}}},
-            "then": {
-                "properties": {"evidence_ids": {"items": {"const": "response"}, "maxItems": 1}}
-            },
-        }
-    ]
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Bind the advertised schema and citation checks to the same host snapshot."""
     sources = goal_source_catalogue(contract, answers)
-    properties["source_id"]["enum"] = list(sources)
-    source_kinds: dict[tuple[str, ...], list[str]] = {}
-    for identity, source in sources.items():
-        source_kinds.setdefault(tuple(source["allowed_kinds"]), []).append(identity)
-    for source_types, identities in source_kinds.items():
-        bound: dict[str, Any] = {"properties": {"kind": {"enum": list(source_types)}}}
-        if source_types == ("reply", "constraint"):
-            bound["properties"].update(
-                status={"enum": ["satisfied", "unmet"]},
-                evidence_ids={"items": {"const": "response"}, "maxItems": 1},
-            )
-            bound["if"] = {"properties": {"kind": {"const": "constraint"}}}
-            bound["then"] = {"properties": {"evidence_ids": {"minItems": 1}}}
-        assessment["allOf"].append(
-            {"if": {"properties": {"source_id": {"enum": identities}}}, "then": bound}
-        )
-    plan_content = schema["properties"]["plan_content"]
-    if contract["scope"].get("plan_delivery_version") == 1:
-        plan_content.pop("default")
-        plan_content.pop("anyOf")
-        plan_content["enum"] = ["steps", "narrative"]
-        schema["required"].append("plan_content")
-    else:
-        schema["properties"].pop("plan_content")
-    kinds = properties["kind"]["enum"]
-    if contract["scope"].get("requested_deliverable") == "action_plan":
-        kinds.remove("read")
-        kinds.remove("write")
-        # Use the same tenant-visible business identities as MCP tools/list.
-        # Transport tool names and inaccessible tool/action pairs are not business operations.
-        if action_catalog:
-            schema["$defs"]["PlannedToolCall"]["oneOf"] = [
-                {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
-                for tool_id, actions in action_catalog.items()
-            ]
-        elif action_catalog is not None:
-            properties["planned_calls"]["maxItems"] = 0
-    else:
-        kinds.remove("planned_action")
-    if entries := plan_navigation_entries(contract):
-        ids = schema["$defs"]["PlannedNavigation"]["properties"]["navigation_id"]
-        ids["enum"] = [entry["id"] for entry in entries]
-    else:
-        properties.pop("planned_navigation")
-        schema["$defs"].pop("PlannedNavigation")
-    if file_evidence is None:
-        properties.pop("file_basis")
-        properties.pop("file_citations")
-        schema["$defs"].pop("FileCitation")
-    else:
-        schema["properties"]["feedback_disposition"].pop("default")
-        schema["required"].append("feedback_disposition")
-        properties["file_basis"].pop("anyOf")
-        properties["file_basis"].pop("default")
-        properties["file_basis"]["enum"] = ["independent", "passages", "complete"]
-        assessment["allOf"].append(
-            {
-                "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
-                "then": {"required": ["file_basis"]},
-            }
-        )
-        if source_block_ids and response_block_ids:
-            schema["$defs"]["FileCitation"] = {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["source_block_id", "response_block_id"],
-                "properties": {
-                    "source_block_id": {"type": "string", "enum": list(source_block_ids)},
-                    "response_block_id": {"type": "string", "enum": list(response_block_ids)},
-                },
-            }
-        else:
-            properties["file_citations"].update(maxItems=0, items=False)
-            schema["$defs"].pop("FileCitation")
-    return schema
+    entries = plan_navigation_entries(contract)
+    scope = contract["scope"]
+    advertised, wire = goal_review_schemas(_review_template(), {
+        "batch": GOAL_REVIEW_BATCH_SIZE,
+        "sources": [(key, row["allowed_kinds"]) for key, row in sources.items()],
+        "receipts": receipt_ids,
+        "plan": scope.get("requested_deliverable") == "action_plan",
+        "delivery": scope.get("plan_delivery_version") == 1,
+        "actions": None if action_catalog is None else list(action_catalog.items()),
+        "navigation": [entry["id"] for entry in entries],
+        "files": file_evidence is not None,
+        "blocks": source_block_ids,
+        "responses": response_block_ids,
+    })
+    return json.loads(advertised), json.loads(wire) if wire else None, sources, entries

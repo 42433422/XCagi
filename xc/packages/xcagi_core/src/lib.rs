@@ -64,6 +64,8 @@ pub mod manifest;
 pub mod mcp;
 pub mod memory;
 pub mod memory_graph;
+#[cfg(feature = "python")]
+mod metric_answer;
 pub mod migration;
 pub mod model_tools;
 pub mod outcomes;
@@ -86,6 +88,7 @@ pub mod request;
 pub mod reverify;
 pub mod review_batches;
 pub mod review_schedule;
+pub mod review_schema;
 mod risk;
 pub mod rpc;
 pub mod run_result;
@@ -280,6 +283,9 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     progress::register(m)?;
     run_result::register(m)?;
     arguments::register(m)?;
+    schema::validation::register(m)?;
+    metric_answer::register(m)?;
+    m.add_function(wrap_pyfunction!(review_schema::goal_review_schemas, m)?)?;
     provider::register(m)?;
     executor::register(m)?;
     step::register(m)?;

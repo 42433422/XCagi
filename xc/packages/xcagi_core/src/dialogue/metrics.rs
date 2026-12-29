@@ -17,13 +17,13 @@ grammar! {
 }
 type Field = (&'static str, &'static str);
 type Category = (&'static str, &'static str, &'static [&'static str]);
-const MARKET: &[Category] = &[
+pub(crate) const MARKET: &[Category] = &[
     ("listed", "在架", &["在架", "上架"]),
     ("pending", "待审", &["待审", "待审核", "审核中"]),
     ("restricted", "受限", &["受限", "限制"]),
     ("delisted", "下架", &["下架"]),
 ];
-const DELIVERY: &[Category] = &[
+pub(crate) const DELIVERY: &[Category] = &[
     (
         "standard",
         "购买交付",

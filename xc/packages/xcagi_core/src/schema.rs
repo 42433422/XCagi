@@ -1,6 +1,8 @@
 //! Codex tools/src/json_schema/types.rs primitive and union types.
 //! Full contract validation stays with Draft202012Validator. This also serves
 //! XCAGI's legacy output checks and workflow state declarations.
+#[cfg(feature = "python")]
+pub(crate) mod validation;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 

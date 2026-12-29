@@ -337,8 +337,9 @@ pub fn reference_tokens(
     Ok(path)
 }
 
+pub mod resolve;
 #[cfg(feature = "python")]
-pub(crate) use python::register;
+pub(crate) use python::{normalize_field, numeric_bound_error, register, string_constraint_error};
 #[cfg(feature = "python")]
 mod python {
     use super::{Rule, CONTROL, IDENTITY};
@@ -430,7 +431,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn numeric_bound_error(
+    pub(crate) fn numeric_bound_error(
         key: &Obj<'_>,
         value: &Obj<'_>,
         prop: &Bound<'_, PyDict>,
@@ -454,7 +455,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn string_constraint_error(
+    pub(crate) fn string_constraint_error(
         key: &Obj<'_>,
         value: &Obj<'_>,
         prop: &Bound<'_, PyDict>,
@@ -512,7 +513,7 @@ mod python {
     /// Only these two legacy conversions can affect the concrete execution
     /// payload. All other input acceptance belongs to the standard validator.
     #[pyfunction]
-    fn normalize_field<'py>(
+    pub(crate) fn normalize_field<'py>(
         value: &Obj<'py>,
         key: &Obj<'py>,
         prop: &Bound<'py, PyDict>,
@@ -679,6 +680,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         use pyo3::types::PyFrozenSet;
+        super::resolve::register(m)?;
         m.add_function(wrap_pyfunction!(coerce_schema_scalars, m)?)?;
         m.add("TOOL_CONTROL_FIELDS", PyFrozenSet::new(m.py(), CONTROL)?)?;
         m.add("QUERY_IDENTITY_FIELDS", PyFrozenSet::new(m.py(), IDENTITY)?)?;

@@ -1,12 +1,4 @@
-"""Resolve ``{{node_id.path}}`` step references before an agent step runs (#2288).
-
-The planner sometimes writes parameters that point at an earlier step's output,
-e.g. ``{{query_product.data_preview[0].id}}``. They are resolved against the
-outputs of completed steps only when the reference names exactly one value; a
-list with several rows is ambiguous and is never silently narrowed to its first
-row. Anything left unresolved is reported so the step is refused before any
-tool (and therefore any business write) is called.
-"""
+"""Resolve completed direct dependencies before approval, never picking a row by position."""
 
 from __future__ import annotations
 
@@ -15,12 +7,11 @@ import sys
 from copy import deepcopy
 from typing import Any
 
-from xcagi_core import reference_sites, reference_tokens
+from xcagi_core import reference_sites, reference_tokens, reference_value
 
 _FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
 _TOKEN = re.compile(r"\[(\d+)\]|\.?([A-Za-z_\u4e00-\u9fff][\w\-\u4e00-\u9fff]*)|([\s\S]+)")
-_ALIASES = {"data_preview": "data", "rows": "data", "items": "data", "result": "data"}
 _NO_SELECTION = object()
 
 
@@ -77,12 +68,7 @@ def apply_reference_values(payload, replacements):
 def host_reference_params(
     tool_id: str, action: str, params: dict[str, Any]
 ) -> tuple[dict[str, Any], list[tuple[tuple[Any, ...], dict[str, Any]]]]:
-    """Separate the existing employee chain's own prior-node references from its host.
-
-    Only valid references within the four-step chain are deferred. Its original
-    runtime resolves them after each registered child, before the child tool's
-    normal schema, permission and unresolved-reference gates.
-    """
+    """Defer only valid employee-local dependencies until each child's own approval gates."""
     if (tool_id, action) != ("employee", "execute"):
         return params, []
     input_params = params.get("input")
@@ -119,62 +105,16 @@ def _tokens(path: str) -> list[str | None]:
         raise UnresolvedReference(str(exc) or f"无法识别的引用 {{{{{path}}}}}") from exc
 
 
-def _single(rows: list[Any], path: str, selected_row: Any = _NO_SELECTION) -> Any:
-    if len(rows) == 1:
-        return rows[0]
-    if not rows:
-        raise UnresolvedReference(f"{{{{{path}}}}} 引用的前序结果为空")
-    if selected_row is not _NO_SELECTION and any(row is selected_row for row in rows):
-        return selected_row
-    raise AmbiguousReference(
-        f"{{{{{path}}}}} 引用的前序结果有 {len(rows)} 条，无法确定是哪一条",
-        rows=rows,
-        path=path,
-    )
-
-
 def _lookup(
-    outputs: dict[str, Any],
-    path: str,
-    expected_type: str = "",
-    *,
-    selected_row: Any = _NO_SELECTION,
+    outputs: dict[str, Any], path: str, expected_type: str = "", *, selected_row: Any = _NO_SELECTION,
 ) -> Any:
-    tokens = _tokens(path.strip())
-    head = tokens[0] if tokens else ""
-    if not isinstance(head, str) or head not in outputs:
-        raise UnresolvedReference(f"{{{{{path}}}}} 引用的步骤 {head or '?'} 尚未完成")
-    current: Any = outputs[head]
-    for token in tokens[1:]:
-        if token is None:
-            if not isinstance(current, list):
-                raise UnresolvedReference(f"{{{{{path}}}}} 的下标无法唯一确定")
-            current = _single(current, path, selected_row)
-            continue
-        for _ in range(3):
-            if isinstance(current, list):
-                current = _single(current, path, selected_row)
-            elif isinstance(current, dict):
-                key = token if token in current else _ALIASES.get(token, token)
-                if key in current:
-                    current = current[key]
-                    break
-                if "data" not in current:
-                    raise UnresolvedReference(f"{{{{{path}}}}} 在前序结果中找不到字段 {token}")
-                current = current["data"]
-            else:
-                raise UnresolvedReference(f"{{{{{path}}}}} 在前序结果中找不到字段 {token}")
-        else:
-            raise UnresolvedReference(f"{{{{{path}}}}} 在前序结果中找不到字段 {token}")
-    if (expected_type == "array" and isinstance(current, list)) or (
-        expected_type == "object" and isinstance(current, dict)
-    ):
-        return deepcopy(current)
-    if isinstance(current, list):
-        current = _single(current, path, selected_row)
-    if current is None or current == "" or isinstance(current, (dict, list)):
-        raise UnresolvedReference(f"{{{{{path}}}}} 没有解析出具体值")
-    return current
+    value, reason = reference_value(outputs, _tokens(path.strip()), expected_type, selected_row)
+    if not reason:
+        return deepcopy(value) if isinstance(value, (dict, list)) else value
+    message = f"{{{{{path}}}}} {reason}"
+    if value is not None:
+        raise AmbiguousReference(message, rows=value, path=path)
+    raise UnresolvedReference(message)
 
 
 def substitute_selected_reference(value: str, path: str, selected: Any) -> Any:
@@ -191,10 +131,7 @@ def substitute_selected_reference(value: str, path: str, selected: Any) -> Any:
 
 
 def resolve_references(
-    value: Any,
-    outputs: dict[str, Any],
-    problems: list[str],
-    schema: dict[str, Any] | None = None,
+    value: Any, outputs: dict[str, Any], problems: list[str], schema: dict[str, Any] | None = None,
     ambiguities: list[AmbiguousReference] | None = None,
 ) -> Any:
     """Return ``value`` with references substituted; unresolved ones go to ``problems``."""
@@ -206,10 +143,7 @@ def resolve_references(
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [
-            resolve_references(v, outputs, problems, schema.get("items"), ambiguities)
-            for v in value
-        ]
+        return [resolve_references(v, outputs, problems, schema.get("items"), ambiguities) for v in value]
     if not isinstance(value, str) or "{{" not in value:
         return value
     full = _FULL.match(value)
@@ -241,24 +175,15 @@ UNRESOLVED_CODE = "unresolved_param_reference"
 
 
 def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) -> bool:
-    """Resolve ``step.params`` in place; on failure fail the run without calling a tool.
-
-    Runs before the confirmation gate, so the approval card and its grant hash
-    cover the concrete values rather than the template text.
-    """
+    """Freeze concrete values before computing the approval grant or calling a tool."""
     problems: list[str] = []
-    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+    from . import tool_spec
 
-    spec = build_tool_specs_v2().get((step.tool_id, step.action))
+    spec = tool_spec.build_tool_specs_v2().get((step.tool_id, step.action))
     ambiguities: list[AmbiguousReference] = []
     host, deferred = host_reference_params(step.tool_id, step.action, dict(step.params or {}))
-    resolved = resolve_references(
-        host,
-        node_outputs,
-        problems,
-        spec.input_schema if spec else None,
-        ambiguities,
-    )
+    schema = spec.input_schema if spec else None
+    resolved = resolve_references(host, node_outputs, problems, schema, ambiguities)
     if not problems:
         problems = [f"无法识别的占位符 {p[:80]}" for p in unresolved_placeholders(resolved)]
     if not problems:
@@ -284,51 +209,32 @@ def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) ->
             ]
         except UnresolvedReference:
             projections = []
-        if (
-            destination
-            and projections
-            and pause_for_ambiguous_target(
-                run,
-                step,
-                ambiguity.rows,
-                field=str(destination[-1]),
-                field_path=destination,
-                reference=ambiguity.path,
-                projections=projections,
-            )
+        if destination and projections and pause_for_ambiguous_target(
+            run, step, ambiguity.rows, field=str(destination[-1]), field_path=destination,
+            reference=ambiguity.path, projections=projections,
         ):
             return True
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     unsafe = []
     for completed in run.steps:
         if completed.status != "completed":
             continue
-        spec = get_tool_action_spec(completed.tool_id, completed.action)
+        spec = tool_spec.get_tool_action_spec(completed.tool_id, completed.action)
         if not (completed.idempotent and spec and spec.idempotent):
             unsafe.append(completed.step_id)
     if unsafe:
         run.metadata["non_retryable"] = True
         run.metadata["recovery"] = {
-            "state": "manual_reconciliation_required",
-            "error_code": UNRESOLVED_CODE,
-            "step_ids": unsafe,
+            "state": "manual_reconciliation_required", "error_code": UNRESOLVED_CODE, "step_ids": unsafe,
         }
     message = unresolved_message(step.description or step.node_id, problems)
-    step.status = "failed"
-    step.error = message
+    run.status = step.status = "failed"
+    run.error = step.error = message
     step.output = {"success": False, "error_code": UNRESOLVED_CODE, "message": message}
-    run.status = "failed"
-    run.error = message
     run.final_output = {
-        "node_outputs": dict(node_outputs),
-        "failed_step_id": step.step_id,
-        "error": message,
-        "error_code": UNRESOLVED_CODE,
+        "node_outputs": dict(node_outputs), "failed_step_id": step.step_id,
+        "error": message, "error_code": UNRESOLVED_CODE,
     }
-    run.add_event(
-        "step.reference_unresolved",
-        message,
-        {"step_id": step.step_id, "node_id": step.node_id, "problems": problems[:5]},
-    )
+    detail = {"step_id": step.step_id, "node_id": step.node_id, "problems": problems[:5]}
+    run.add_event("step.reference_unresolved", message, detail)
     return True
