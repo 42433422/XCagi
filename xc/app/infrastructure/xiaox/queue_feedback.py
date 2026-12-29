@@ -6,7 +6,7 @@ import copy
 import re
 from typing import Any
 
-from xcagi_core import queue_initial
+from xcagi_core import bound_queue_turn, queue_initial, runtime_request_key
 
 from app.application.agent_orchestrator.run_events import RunEvent
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
@@ -52,11 +52,10 @@ def _require_active_feedback_window(
 ) -> None:
     attempt = metadata.get("runtime_attempt") or {}
     window = metadata.get("user_feedback_window") or {}
-    worker_key = canonical_digest(
-        {"turn_id": pending.get("worker_turn_id"), "owner": current.user_id}
-    )
+    turn = bound_queue_turn(current, pending.get("request_key"))
+    worker_key = runtime_request_key(turn, current.user_id) if turn else None
     if (
-        not source_turn
+        not worker_key or not source_turn
         or current.status != "running"
         or execution.state not in {"running", "claimed"}
         or window.get("execution_count") != execution.execution_count
@@ -148,7 +147,7 @@ def matches_feedback_source(requests: dict[str, Any], source_key: str, run: Agen
     return (
         isinstance(turn, str)
         and bool(turn.strip())
-        and canonical_digest({"turn_id": turn, "owner": run.user_id}) == source_key
+        and runtime_request_key(turn, run.user_id) == source_key
     )
 
 
@@ -270,7 +269,7 @@ def accept_queue_feedback(
     from app.db.models.user import User
 
     context = parent.metadata["runtime_context"]
-    key = canonical_digest({"turn_id": request_id, "owner": parent.user_id})
+    key = runtime_request_key(request_id, parent.user_id)
     with (
         api_key_execution_publication_scope(context) as credential_current,
         store.repository.transaction() as db,
@@ -309,9 +308,7 @@ def accept_queue_feedback(
             raise XiaoxBindingError("reconciliation_required", "原队列记录需要核对")
         receipt = _checked_feedback_receipt(current, requests, key, request_id)
         source_key = receipt.get("feedback_source_key", pending.get("request_key"))
-        if source_turn is not None and source_key != canonical_digest(
-            {"turn_id": source_turn, "owner": current.user_id}
-        ):
+        if source_turn is not None and source_key != runtime_request_key(source_turn, current.user_id):
             raise XiaoxBindingError("binding_conflict", "原回执与当前轮次不一致")
         identity: dict[str, Any] = {"queued_feedback": message}
         if artifact_version is not None:
@@ -395,7 +392,7 @@ def read_queue_feedback_receipt(run: AgentRun, request_id: str) -> dict[str, Any
     requests = run.metadata.get("runtime_requests")
     if not isinstance(requests, dict):
         return None
-    key = canonical_digest({"turn_id": request_id, "owner": run.user_id})
+    key = runtime_request_key(request_id, run.user_id)
     try:
         entry = _checked_feedback_receipt(run, requests, key, request_id)
         event_id = entry.get("feedback_event_id")
@@ -423,7 +420,7 @@ def has_queue_feedback_evidence(run: AgentRun, request_id: str) -> bool:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", request_id):
         return False
     requests = run.metadata.get("runtime_requests")
-    key = canonical_digest({"turn_id": request_id, "owner": run.user_id})
+    key = runtime_request_key(request_id, run.user_id)
     return (isinstance(requests, dict) and key in requests) or any(
         event.event_type == "runtime.input_answered"
         and isinstance(event.data, dict)

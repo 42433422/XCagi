@@ -414,6 +414,31 @@ fn employee_tool_denial(
     Ok((!granted).then_some(("employee_tool_not_granted", "AI 员工未被授权调用该工具")))
 }
 
+/// Codex tools/approvals.rs keeps human checkpoints out of automatic review.
+/// Only the original wait notice can enter the live actor and policy checks.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn automatic_approval_candidate(
+    step: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    claims: &Fields<'_>,
+) -> PyResult<bool> {
+    if step.is_none()
+        || step.getattr("tool_id")?.eq("catalog_products_v1")?
+        || event.is_none()
+        || dict_field!(claims, "waiting_event_id").ne(event.getattr("event_id")?)?
+    {
+        return Ok(false);
+    }
+    let data = event.getattr("data")?.cast_into::<PyDict>()?;
+    Ok(!dict_field!(&data, "reason").is_truthy()?
+        && data.contains("idempotent")?
+        && !step
+            .getattr("output")?
+            .call_method1("get", ("requires_user_decision",))?
+            .is_truthy()?)
+}
+
 // Signed grants and historical receipts must carry the same optional
 // evidence families. Preserve their rejection order across all three gates.
 #[cfg(feature = "python")]
@@ -813,6 +838,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .map(|id| (id, tool_permission(id, "query")))
             .into_py_dict(py)?,
     )?;
+    m.add_function(wrap_pyfunction!(automatic_approval_candidate, m)?)?;
     m.add_function(wrap_pyfunction!(approval_scope_change, m)?)?;
     m.add_function(wrap_pyfunction!(approval_claims_match, m)?)?;
     m.add_function(wrap_pyfunction!(employee_scope_matches, m)?)?;

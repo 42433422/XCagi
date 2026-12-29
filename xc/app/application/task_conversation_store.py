@@ -7,6 +7,8 @@ from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
 
+from xcagi_core import runtime_request_key
+
 from app.db.models import AIConversation, AIConversationSession
 from app.db.session import get_db
 from app.domain.conversation.message_visibility import (
@@ -309,7 +311,6 @@ def _refresh_queued_turn(
         child_continuation,
         valid_chat_queue_metadata,
     )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     run = get_agent_run_repository().get(view["run_id"])
     if run is None:
@@ -320,7 +321,7 @@ def _refresh_queued_turn(
         or not _turn_matches(run, view["run_id"], context, context["_conversation_revision"])
     ):
         return None
-    key = canonical_digest({"turn_id": view["turn_id"], "owner": run.user_id})
+    key = runtime_request_key(view["turn_id"], run.user_id)
     receipt = (run.metadata.get("runtime_requests") or {}).get(key)
     if not isinstance(receipt, dict) or receipt.get("turn_id") != view["turn_id"]:
         return None

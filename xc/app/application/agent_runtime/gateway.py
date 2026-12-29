@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from xcagi_core import thread_identity, thread_owner_patch
+from xcagi_core import runtime_request_key, thread_identity, thread_owner_patch
 
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -163,7 +163,7 @@ def _duplicate_result(
     if request.get("state") == "queued":
         from app.infrastructure.xiaox.queued_runtime import recover_interrupted_queue_request
 
-        key = canonical_digest({"turn_id": request.get("turn_id"), "owner": run.user_id})
+        key = runtime_request_key(request.get("turn_id"), run.user_id)
         if result := recover_interrupted_queue_request(repository, run, key):
             return {**public_runtime_result(result), "deduplicated": True}
     if isinstance(request.get("result"), dict):
@@ -310,7 +310,7 @@ async def run_runtime_task_async(
             "history": history,
             "answer_to_waiting_input": answer_to_waiting_input,
         }
-        request_key = canonical_digest({"turn_id": context["turn_id"], "owner": owner})
+        request_key = runtime_request_key(context["turn_id"], owner)
         instruction_digest = canonical_digest(system_prompt)
         requested = {
             "task": task,

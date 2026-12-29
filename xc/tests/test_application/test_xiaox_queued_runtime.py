@@ -214,6 +214,33 @@ def test_claimed_queue_worker_settles_chat_without_a_view(runtime_entry, monkeyp
         ]
 
 
+def test_interruption_requires_the_original_queue_worker(queued_run):
+    from app.domain.task_lifecycle.agent_runtime_result_base import interrupted_queue_result
+
+    state, run_id = queued_run
+    run = state.repository.get(run_id)
+    pending = run.metadata["_xiaox_queued_request"]
+    key = pending["request_key"]
+    run.status = "blocked"
+    run.metadata["xiaox_runtime"].update(
+        generation=pending["generation"] + 1, revoked=True, coordinator_active=False
+    )
+    result = {"run_id": run_id, "execution_state": "unknown", "reconciliation_required": True, "ok": False}
+    run.final_output["xiaox_result"] = result
+    for original in (True, False):
+        turn = "queue_" + canonical_digest([run_id if original else "different-run", key])
+        pending["worker_turn_id"] = turn
+        worker = canonical_digest({"turn_id": turn, "owner": run.user_id})
+        run.metadata["runtime_requests"][worker] = {"turn_id": turn, "state": "interrupted"}
+        recovered = interrupted_queue_result(run, key)
+        assert recovered == (result if original else None)
+        assert recovered is not result
+        if original:
+            run.metadata["xiaox_runtime"]["generation"] = True
+            assert interrupted_queue_result(run, key) is None
+            run.metadata["xiaox_runtime"]["generation"] = pending["generation"] + 1
+
+
 @pytest.mark.parametrize("legacy_unstarted", [False, True])
 def test_http_queue_request_and_worker_turn_have_separate_stable_identities(
     queued_run, legacy_unstarted

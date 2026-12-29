@@ -9,17 +9,17 @@ from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.db.models.agent_approval import AgentApprovalConsumption
 
 
+def stage_consumption(db: Session, *, jti: str, run_id: str, step_id: str) -> None:
+    db.add(AgentApprovalConsumption(jti=jti, run_id=run_id, step_id=step_id, consumed_at=utc_now_iso()))
+
+
 class SQLAlchemyApprovalConsumptionRepository:
     def __init__(self, session_factory: Callable[[], Session]):
         self._session_factory = session_factory
 
     def consume(self, *, jti: str, run_id: str, step_id: str) -> bool:
         with self._session_factory() as db:
-            db.add(
-                AgentApprovalConsumption(
-                    jti=jti, run_id=run_id, step_id=step_id, consumed_at=utc_now_iso()
-                )
-            )
+            stage_consumption(db, jti=jti, run_id=run_id, step_id=step_id)
             try:
                 db.commit()
             except IntegrityError:

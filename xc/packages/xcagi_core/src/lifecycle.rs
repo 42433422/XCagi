@@ -6,6 +6,8 @@ use crate::{
 };
 
 mod control;
+mod requests;
+pub use requests::{queue_worker_turn, runtime_request_key};
 pub use control::*;
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
@@ -796,6 +798,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        requests::host::register(m)?;
         m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
         m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;
         m.add_function(wrap_pyfunction!(control_phase, m)?)?;

@@ -6,10 +6,10 @@ import copy
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import xcagi_core as core
 from sqlalchemy.exc import IntegrityError
-from xcagi_core import employee_handoff_actions, employee_handoff_pending
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -35,9 +35,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as
 from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS, apply_ai_budget_metadata
 from app.domain.task_lifecycle.results import (
     execution_result_error,
+    execution_result_facts,
     execution_result_outcome_unknown,
-    execution_result_requires_reconciliation,
-    execution_result_wait_reason,
 )
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -86,10 +85,8 @@ def commit_registered_handoff(
     delegated = _delegated_call(body)
     if isinstance(delegated, dict):
         return delegated
-    bindings = {"workspace_path": str(Path(workspace).resolve())}
-    for key in _BINDINGS:
-        if context.get(key) is not None:
-            bindings[key] = copy.deepcopy(context[key])
+    bindings = _handoff_fields(context, _BINDINGS)
+    bindings["workspace_path"] = str(Path(workspace).resolve())
     if (
         context.get("_actor_authorization") is not None
         or context.get("_mod_authorization") is not None
@@ -184,7 +181,7 @@ def _persistent_handoff(
         plan.metadata["handoff_request"] = fingerprint
         # The canonical subtask admission combines this ceiling with the durable
         # parent budget; neither the request body nor a retry grants more credit.
-        plan.metadata.update(_handoff_budget_fields(context))
+        plan.metadata.update(_handoff_fields(context, AI_COST_BUDGET_KEYS))
         AgentOrchestrator(repository=repository).start_employee_handoff(
             run,
             employee_id=target,
@@ -276,7 +273,7 @@ def _parent_run(
     run.metadata["runtime_context"] = {
         **identity,
         **bindings,
-        **_handoff_budget_fields(context),
+        **_handoff_fields(context, AI_COST_BUDGET_KEYS),
         "source": "employee_continuity",
         "task_type": "employee",
     }
@@ -310,11 +307,7 @@ def is_handoff_bridge(run: AgentRun) -> bool:
     identity, rejection = _handoff_identity_ids({}, ctx)
     if rejection is not None or identity is None or not ctx.get("workspace_path"):
         return False
-    bindings = {
-        key: ctx[key]
-        for key in ("workspace_path", *_BINDINGS)
-        if ctx.get(key) is not None
-    }
+    bindings = _handoff_fields(ctx, ("workspace_path", *_BINDINGS))
     return run.run_id == _bridge_run_id(identity, bindings) and _same_parent(
         run, identity, bindings
     )
@@ -332,11 +325,10 @@ def _same_task_scope(run: AgentRun, identity: dict[str, str], bindings: dict[str
     context = run.metadata.get("runtime_context") or {}
     if run.user_id != identity["user_id"]:
         return False
-    task = task_context_of(run)
+    expected = {"task_id": identity["task_id"], "workspace_path": bindings["workspace_path"]}
     return (
-        task.get("task_id") == identity["task_id"]
-        and task.get("workspace_path") == bindings["workspace_path"]
-        and all(context.get(key) == bindings.get(key) for key in _BINDINGS)
+        core.execution_scope_matches(task_context_of(run), expected)
+        and core.execution_scope_matches(context, {k: bindings.get(k) for k in _BINDINGS})
         and all(str(context.get(key) or "") == identity[key] for key in ("tenant_id", "user_id"))
     )
 
@@ -355,11 +347,7 @@ def _read_handoff(
         and ((run.metadata.get("plan") or {}).get("metadata") or {}).get("handoff_request")
         == fingerprint
     ]
-    if (
-        parent is None
-        or not _same_parent(parent, identity, request["bindings"])
-        or len(children) != 1
-    ):
+    if parent is None or not _same_parent(parent, identity, request["bindings"]) or len(children) != 1:
         return _unknown_handoff(identity["task_id"], parent_id)
     child = children[0]
     receipt = _child_receipt(
@@ -375,37 +363,24 @@ def _read_handoff(
         params=request["params"],
         read_run=repository.get,
     )
-    if (
-        receipt.get("success")
-        or receipt.get("in_progress")
-        or (
-            receipt.get("error_code") == "handoff_child_failed"
-            and (
-                child.status in {"failed", "cancelled", "rejected"}
-                or (
-                    child.status == "blocked"
-                    and all(
-                        step.status == "failed" and step.output.get("success") is False
-                        for step in child.steps
-                    )
-                )
-            )
-            and not execution_result_requires_reconciliation(child.final_output)
-            and not execution_result_wait_reason(child.final_output)
-            and all(
-                not execution_result_requires_reconciliation(step.output)
-                and not execution_result_wait_reason(step.output)
-                for step in child.steps
-            )
-        )
-    ):
-        return {
-            **receipt,
-            "parent_run_id": parent_id,
-            "child_run_id": child.run_id,
-            "retryable": False,
-        }
-    return _unknown_handoff(identity["task_id"], parent_id, child.run_id)
+    if not (receipt.get("success") or receipt.get("in_progress")):
+        if receipt.get("error_code") != "handoff_child_failed" or not _settled_failure(child):
+            return _unknown_handoff(identity["task_id"], parent_id, child.run_id)
+    return {**receipt, "parent_run_id": parent_id, "child_run_id": child.run_id, "retryable": False}
+
+
+def _settled_failure(child: AgentRun) -> bool:
+    if child.status == "blocked":
+        if not all(s.status == "failed" and s.output.get("success") is False for s in child.steps):
+            return False
+    elif child.status not in {"failed", "cancelled", "rejected"}:
+        return False
+    # The Rust envelope walker returns wait and reconciliation together.
+    def settled(output):
+        wait, _, _, reconcile = execution_result_facts(output)
+        return not wait and not reconcile
+
+    return settled(child.final_output) and all(settled(step.output) for step in child.steps)
 
 
 def _unknown_handoff(task_id: str, parent_id: str, child_id: str = "") -> dict[str, Any]:
@@ -457,13 +432,8 @@ def _availability_error(card: dict[str, Any]) -> str:
     return ""
 
 
-def _handoff_budget_fields(context: dict[str, Any]) -> dict[str, Any]:
-    """Only trusted invocation ceilings enter the existing budget ledger."""
-    return {
-        key: copy.deepcopy(context[key])
-        for key in AI_COST_BUDGET_KEYS
-        if key in context and context[key] is not None
-    }
+def _handoff_fields(context, fields):
+    return {key: copy.deepcopy(context[key]) for key in fields if context.get(key) is not None}
 
 
 def _handoff_scope_within_grants(
@@ -479,7 +449,7 @@ def _handoff_scope_within_grants(
             not isinstance(item, str) for item in raw
         ):
             return False
-        return employee_handoff_actions(scope, list(raw), legacy) is not None
+        return core.employee_handoff_actions(scope, list(raw), legacy) is not None
 
     frozen = parent.metadata.get("runtime_context") or {}
     for source in (frozen, context):
@@ -519,7 +489,7 @@ def _authorized_scope(
         return [], _rejected("handoff_unauthorized", "父任务没有可委托的工具范围")
     tool_id, action, params = delegated_call
     allowed = [str(raw or "").strip() for raw in permissions]
-    actions = employee_handoff_actions(allowed, list(map(str, grant)), True)
+    actions = core.employee_handoff_actions(allowed, list(map(str, grant)), True)
     if actions is None:
         return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
     delegated = f"{tool_id}.{action}"
@@ -591,35 +561,23 @@ def _child_receipt(
     if (
         step is None
         or child.run_id == parent.run_id
-        or not isinstance(linked, dict)
-        or (
-            linked.get("status") in {"completed", "failed", "cancelled", "rejected"}
-            and (
-                linked.get("status") != child.status
-                or linked.get("final_output") != child.final_output
-            )
-        )
-        or any(
-            linked.get(key) != context.get(key)
-            for key in ("parent_task_id", "parent_run_id", "tenant_id", "employee_id")
-        )
+        or not core.employee_handoff_link(linked, child, context, expected)
         or len(child.steps) != 1
         or step.tool_id != tool_id
         or step.action != action
         or executed != params
         or child.user_id != user_id
         or context.get("parent_run_id") != parent.run_id
-        or any(str(context.get(key) or "") != value for key, value in expected.items())
         or not same_tools
-        or any(context.get(k) != parent_scope.get(k) for k in (*_BINDINGS, "workspace_path"))
+        or not core.execution_scope_matches(context, {k: parent_scope.get(k) for k in (*_BINDINGS, "workspace_path")})
     ):
         return _rejected("handoff_receipt_mismatch", "子员工交接回执与原任务不一致") | status
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
 
     state = child_result_state(child)
-    if state == "unknown" or execution_result_outcome_unknown(linked):
+    if state == "unknown" or execution_result_outcome_unknown(cast(dict[str, Any], linked)):
         return _unknown_handoff(task_id, parent.run_id, child.run_id)
-    if employee_handoff_pending(state):
+    if core.employee_handoff_pending(state):
         return _rejected("handoff_pending", "原子任务仍在执行或等待，未重新派发") | {
             **status,
             "execution_state": state,
@@ -673,15 +631,13 @@ def _child_receipt(
     }
     return {
         "success": True,
-        "parent_task_id": task_id,
-        "child_task_id": child.run_id,
+        **status,
         "child_run_id": child.run_id,
         "parent_run_id": parent.run_id,
         "target_employee": target,
         "tenant_id": tenant_id,
         "user_id": user_id,
         "employee_id": target,
-        "execution_status": child.status,
         "delegated_tools": list(delegated),
         "result": result,
     }

@@ -6,7 +6,9 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from xcagi_core import automatic_approval_candidate, execution_scope_matches
 
+from app.application.agent_orchestrator.approval_consumption_repository import stage_consumption
 from app.application.agent_orchestrator.approval_grant import (
     _EVIDENCE_KEY,
     ApprovalGrantError,
@@ -121,19 +123,13 @@ def reserve_approval_queue(db: Session, execution: AgentTaskExecutionRecord | No
         or not execution_requeue_allowed(execution.state)
     ):
         return False
+    fence = (
+        "run_id", "task_id", "tenant_id", "user_id", "state", "updated_at",
+        "execution_count", "lease_owner", "lease_expires_at",
+    )
     return (
         db.query(AgentTaskExecutionRecord)
-        .filter_by(
-            run_id=execution.run_id,
-            task_id=execution.task_id,
-            tenant_id=execution.tenant_id,
-            user_id=execution.user_id,
-            state=execution.state,
-            updated_at=execution.updated_at,
-            execution_count=execution.execution_count,
-            lease_owner=execution.lease_owner,
-            lease_expires_at=execution.lease_expires_at,
-        )
+        .filter_by(**{key: getattr(execution, key) for key in fence})
         .update(
             {AgentTaskExecutionRecord.updated_at: AgentTaskExecutionRecord.updated_at},
             synchronize_session=False,
@@ -168,11 +164,7 @@ def enqueue_claimed_workspace_approval(
             .filter_by(request_no=receipt["approval_request_id"], tenant_id=int(tenant))
             .one_or_none()
         )
-        if approval is None or str(approval.status) not in {
-            "pending",
-            "in_progress",
-            "approved",
-        }:
+        if approval is None or str(approval.status) not in {"pending", "in_progress", "approved"}:
             return False
         try:
             body = json.loads(approval.business_data or "{}")
@@ -213,7 +205,6 @@ def publish_workspace_approval(
     from app.application.agent_orchestrator.task_execution_models import same_execution_run
     from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
     from app.db.models.agent import AgentTaskCommandRecord
-    from app.domain.task_lifecycle.control import SessionBook
 
     assert_shared_task_storage(runs, queue)
     with runs.transaction() as db:
@@ -286,8 +277,10 @@ def _bind_continuation_session(
             set(runtime_context) != {"source"}
             or run.user_id != principal_id
             or not authenticated_actor_binding
-            or authenticated_actor_binding != context.get("_actor_authorization")
-            or authenticated_binding != context.get("_mod_authorization")
+            or not execution_scope_matches(context, {
+                "_actor_authorization": authenticated_actor_binding,
+                "_mod_authorization": authenticated_binding,
+            })
         ):
             raise ManualApprovalRequired("自动续跑需要原账号和原登录会话，请在原任务中确认")
         return
@@ -308,12 +301,7 @@ def _stage_automatic_continuation(run: AgentRun, claims: dict[str, Any], princip
     event = latest_wait_event(run, step) if step is not None else None
     if (
         step is None
-        or step.tool_id == "catalog_products_v1"
-        or event is None
-        or claims.get("waiting_event_id") != event.event_id
-        or event.data.get("reason")
-        or "idempotent" not in event.data
-        or step.output.get("requires_user_decision")
+        or not automatic_approval_candidate(step, event, claims)
         or actor_tool_denial(step.tool_id, step.action, context, step.params) is not None
         or RunRepair.auto_execution_decision(step, context, waiting_continuation=True, preview=True)
         is None
@@ -349,10 +337,18 @@ def _apply_signed_approval(
     claims: dict[str, Any],
     principal_id: str,
     runtime_context: dict[str, Any],
+    *,
+    db: Session | None = None,
 ) -> None:
     if runtime_context.get("source") == "chat_approval_full_auto":
         _stage_automatic_continuation(run, claims, principal_id)
         return
+    if db is not None:
+        from app.application.agent_orchestrator.registered_approval import (
+            settle_registered_write_approval,
+        )
+
+        settle_registered_write_approval(db, run, principal_id)
     if claims["tool_id"] == "catalog_products_v1":
         evidence = dict(run.metadata.get(_EVIDENCE_KEY) or {})
         step_id = str(claims["step_id"])
@@ -378,27 +374,8 @@ def _apply_signed_approval(
     }
 
 
-def _consume_and_enqueue(
-    db: Session,
-    runs: SQLAlchemyAgentRunRepository,
-    queue: SQLAlchemyTaskExecutionRepository,
-    run: AgentRun,
-    *,
-    token: str,
-    claims: dict[str, Any],
-    old_payload: str,
-    require_new: bool,
-    principal_id: str,
-    runtime_context: dict[str, Any],
-) -> None:
-    db.add(
-        AgentApprovalConsumption(
-            jti=str(claims["jti"]),
-            run_id=run.run_id,
-            step_id=str(claims["step_id"]),
-            consumed_at=utc_now_iso(),
-        )
-    )
+def _reserve_signed_approval(db: Session, run: AgentRun, claims: dict[str, Any], old_payload: str) -> None:
+    stage_consumption(db, jti=str(claims["jti"]), run_id=run.run_id, step_id=str(claims["step_id"]))
     db.flush()
     # The payload comparison also protects SQLite, where FOR UPDATE is ignored.
     changed = (
@@ -411,15 +388,6 @@ def _consume_and_enqueue(
     )
     if changed != 1:
         raise ApprovalGrantError("审批任务已变化")
-    if runtime_context.get("source") != "chat_approval_full_auto":
-        from app.application.agent_orchestrator.registered_approval import (
-            settle_registered_write_approval,
-        )
-
-        settle_registered_write_approval(db, run, principal_id)
-    _apply_signed_approval(run, token, claims, principal_id, runtime_context)
-    runs.save_in_session(db, run)
-    queue.enqueue_in_session(db, run, requested_by=principal_id, require_new=require_new)
 
 
 def approve_and_enqueue(
@@ -506,18 +474,10 @@ def approve_and_enqueue(
                     authenticated_binding,
                     authenticated_actor_binding,
                 )
-                _consume_and_enqueue(
-                    db,
-                    runs,
-                    queue,
-                    run,
-                    token=token,
-                    claims=claims,
-                    old_payload=old_payload,
-                    require_new=execution is None,
-                    principal_id=principal_id,
-                    runtime_context=runtime_context,
-                )
+                _reserve_signed_approval(db, run, claims, old_payload)
+                _apply_signed_approval(run, token, claims, principal_id, runtime_context, db=db)
+                runs.save_in_session(db, run)
+                queue.enqueue_in_session(db, run, requested_by=principal_id, require_new=execution is None)
                 return run
         # Commit the original queue and run expiry before signalling a late decision.
         raise ApprovalGrantError("审批已超时")
