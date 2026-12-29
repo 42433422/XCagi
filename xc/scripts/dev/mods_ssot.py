@@ -336,18 +336,18 @@ def _standalone_adapter(adapter: Path) -> bytes:
     rules = ROOT / "packages/xcagi_core/src/employee/translation.json"
     checks = []
     for marker, path in json.loads(rules.read_text(encoding="utf-8")):
-        *parent, key = path.split(".")
-        obj = "_mapping(v2" + "".join(f", {part!r}" for part in parent) + ")"
-        value = f"{obj}.get({key!r})"
+        *parent, key = map(json.dumps, path.split("."))
+        obj = "_mapping(v2" + "".join(f", {part}" for part in parent) + ")"
+        value = f"{obj}.get({key})"
         checks.append({
-            "Present": f"{key!r} in {obj}",
+            "Present": f"{key} in {obj}",
             "NonNull": f"{value} is not None",
             "Truthy": f"bool({value})",
         }[marker])
     hook = "from xcagi_core import employee_needs_translation as needs_executor_translation"
     before, after = adapter.read_text(encoding="utf-8").split(hook)
     body = "\n        or ".join(checks)
-    predicate = f"def needs_executor_translation(v2: dict[str, Any]) -> bool:\n    return (\n        {body}\n    )"
+    predicate = f"\ndef needs_executor_translation(v2: dict[str, Any]) -> bool:\n    return (\n        {body}\n    )"
     return (before + predicate + after).encode()
 
 

@@ -121,9 +121,7 @@ class EmployeeAgent:
             return None
         try:
             from app.application.employee_runtime.metrics import record_orchestration
-            from app.application.employee_runtime.orchestrator import (
-                EmployeeOrchestrator,
-            )
+            from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
 
             orch = EmployeeOrchestrator()
             skill = (runtime_context or {}).get("_management_skill_id")
@@ -183,14 +181,11 @@ class EmployeeAgent:
         if not suffix:
             return config
         new_cfg = deepcopy(config)
-        cog = new_cfg.get("cognition")
-        if not isinstance(cog, dict):
-            cog = {}
-            new_cfg["cognition"] = cog
-        agent = cog.get("agent")
-        if not isinstance(agent, dict):
-            agent = {}
-            cog["agent"] = agent
+        agent = new_cfg
+        for key in ("cognition", "agent"):
+            if not isinstance(agent.get(key), dict):
+                agent[key] = {}
+            agent = agent[key]
         base = str(agent.get("system_prompt") or "")
         agent["system_prompt"] = (base + "\n\n" + suffix) if base else suffix
         return new_cfg
@@ -210,14 +205,10 @@ class EmployeeAgent:
         employee_id: str,
         runtime_context: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        from app.application.employee_runtime.knowledge_context import (
-            employee_knowledge_context,
-        )
+        from app.application.employee_runtime.knowledge_context import employee_knowledge_context
 
         try:
-            suffix = employee_knowledge_context(
-                employee_id, manifest, task, runtime_context
-            )
+            suffix = employee_knowledge_context(employee_id, manifest, task, runtime_context)
         except RECOVERABLE_ERRORS:
             logger.debug("employee knowledge recall skipped", exc_info=True)
             return config
@@ -266,7 +257,10 @@ class EmployeeAgent:
         if denial := employee_admission_denial(employee_id, trusted_context, payload=payload):
             return denial
 
-        from app.application.employee_runtime.management_skills import management_dispatch_input
+        from app.application.employee_runtime.management_skills import (
+            employee_business_input,
+            management_dispatch_input,
+        )
 
         try:
             management_input = management_dispatch_input(
@@ -284,16 +278,7 @@ class EmployeeAgent:
         solution_task = bool(management_input and reception_action(employee_id, management_input))
         if session_id:
             trusted_context.setdefault("session_id", session_id)
-        for key in (
-            "invoke_mode",
-            "mode",
-            "source",
-            "client_surface",
-            "root_employee_id",
-            "upstream_outputs",
-            "skip_collaboration",
-        ):
-            payload.pop(key, None)
+        payload = employee_business_input(payload)
         for key in ("invoke_mode", "source", "client_surface"):
             if trusted_context.get(key):
                 payload[key] = trusted_context[key]

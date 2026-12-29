@@ -14,6 +14,7 @@ import uuid
 from dataclasses import dataclass
 
 from sqlalchemy.exc import IntegrityError
+from xcagi_core import QUERY_IDENTITY_FIELDS
 
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -23,22 +24,7 @@ from app.db.models.agent_business_action import validate_ledger_storage
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
-_RESERVED = frozenset(
-    {
-        "user_id",
-        "userId",
-        "actor_id",
-        "tenant_id",
-        "mod_id",
-        "active_mod_id",
-        "_runtime_context",
-        "_actor_authorization",
-        "_mod_authorization",
-        "local_user_id",
-        "authenticated_local_user_id",
-        "business_action_id",
-    }
-)
+_RESERVED = QUERY_IDENTITY_FIELDS.union({"userId", "business_action_id"})
 
 
 class LedgerClaimError(ValueError):
@@ -60,7 +46,7 @@ def _json(value) -> str:
 
 def _reject_overrides(value) -> None:
     if isinstance(value, dict):
-        if _RESERVED.intersection(value):
+        if not _RESERVED.isdisjoint(value):
             raise LedgerClaimError("parameters cannot supply storage identity")
         for child in value.values():
             _reject_overrides(child)
@@ -74,9 +60,13 @@ def _scope(context: dict) -> dict:
     identity = str(context.get("business_action_id") or "").strip()
     if not identity or len(identity) > 256:
         raise LedgerClaimError("stable business_action_id required")
+    return _identity_scope(context, str(actor.id), identity)
+
+
+def _identity_scope(context, user_id, identity) -> dict:
     return {
         "tenant_id": str(context.get("tenant_id") or ""),
-        "user_id": str(actor.id),
+        "user_id": user_id,
         "mod_id": str((context.get("_mod_authorization") or {}).get("mod_id") or ""),
         "business_action_id": identity,
     }
@@ -84,22 +74,16 @@ def _scope(context: dict) -> dict:
 
 def _action_identity(spec, params, context):
     """Pure identity derivation; callers separately validate current/historical authority."""
-    key = canonical_hash(
-        [
-            str(context.get("tenant_id") or ""),
-            str((context.get("_mod_authorization") or {}).get("mod_id") or ""),
-            str(context.get("business_action_id") or ""),
-        ]
+    scope = _identity_scope(
+        context, str(context.get("user_id") or ""), str(context.get("business_action_id") or "")
     )
+    return _storage_identity(spec, params, scope)
+
+
+def _storage_identity(spec, params, scope):
+    key = canonical_hash([scope["tenant_id"], scope["mod_id"], scope["business_action_id"]])
     return key, canonical_hash(
-        [
-            str(context.get("user_id") or ""),
-            spec.owner_mod_id,
-            spec.tool_id,
-            spec.action,
-            spec.version,
-            params,
-        ]
+        [scope["user_id"], spec.owner_mod_id, spec.tool_id, spec.action, spec.version, params]
     )
 
 
@@ -139,10 +123,7 @@ class BusinessActionLedger:
             # Existing host specs only. Owned/dynamic actions need reviewed owner
             # admission; reads never need a durable write claim.
             raise LedgerClaimError("action has no supported host storage claim contract")
-        key = canonical_hash([scope["tenant_id"], scope["mod_id"], scope["business_action_id"]])
-        fingerprint = canonical_hash(
-            [scope["user_id"], spec.owner_mod_id, spec.tool_id, spec.action, spec.version, params]
-        )
+        key, fingerprint = _storage_identity(spec, params, scope)
         claim = StorageClaim(key, uuid.uuid4().hex, fingerprint)
         now = utc_now_iso()
         try:

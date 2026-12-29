@@ -2,12 +2,12 @@
 
 import asyncio
 import json
-import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
+from xcagi_core import gateway_diagnostic
 
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
@@ -90,15 +90,11 @@ async def _gateway_error(response: httpx.Response) -> str:
         raw.extend(chunk)
     else:
         try:
-            body = json.loads(raw)
+            diagnostic: tuple[str, list[str]] | None = gateway_diagnostic(json.loads(raw), False)
         except (ValueError, RecursionError):
-            body = None
-        if isinstance(body, dict):
-            for field in ("error", "detail"):
-                entry = body.get(field)
-                code = entry.get("code") if isinstance(entry, dict) else None
-                if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
-                    return code
+            diagnostic = None
+        if diagnostic:
+            return diagnostic[0]
     return f"model_gateway_http_{response.status_code}"
 
 

@@ -4,6 +4,9 @@ Persistence, source ownership and receipt readback remain with the orchestrator.
 """
 
 import hmac
+import re
+
+from xcagi_core import execution_scope_matches
 
 from app.application.agent_orchestrator.business_action_ledger import _action_identity
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -54,13 +57,11 @@ def fence_identity(claim, run, context):
 def validate_fence(intent, expected):
     if (
         set(intent) != set(expected) | {"resolution_id", "revision"}
-        or any(intent.get(key) != value for key, value in expected.items())
+        or not execution_scope_matches(intent, expected)
         or not isinstance(intent["resolution_id"], str)
-        or len(intent["resolution_id"]) != 32
-        or any(char not in "0123456789abcdef" for char in intent["resolution_id"])
+        or not re.fullmatch(r"[0-9a-f]{32}", intent["resolution_id"])
         or not isinstance(intent["revision"], str)
-        or len(intent["revision"]) != 64
-        or any(char not in "0123456789abcdef" for char in intent["revision"])
+        or not re.fullmatch(r"[0-9a-f]{64}", intent["revision"])
     ):
         raise ValueError("original preclaim finalization identity differs")
     return intent

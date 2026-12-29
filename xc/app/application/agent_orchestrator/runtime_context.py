@@ -1,6 +1,8 @@
 """Merge continuation options without changing persisted data ownership."""
 
-from typing import Any
+from typing import Any, cast
+
+from xcagi_core import execution_scope_matches, tool_context_fields
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.domain.workbook_write_contract import WORKBOOK_WRITE_REVIEW
@@ -15,11 +17,11 @@ EMPLOYEE_AUTHORITY_FIELDS = (
 
 
 # Runtime approval is issued for one action after a host-verified human decision.
-_HUMAN_APPROVAL_FIELDS = ("human_approved", "approved_by", "approver")
+_HUMAN_APPROVAL_FIELDS = frozenset({"human_approved", "approved_by", "approver"})
 
 
 def without_human_approval(context: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in context.items() if key not in _HUMAN_APPROVAL_FIELDS}
+    return cast(dict[str, Any], tool_context_fields(context, _HUMAN_APPROVAL_FIELDS))
 
 
 # All three boundaries share the host-issued grants. Continuations also
@@ -46,7 +48,7 @@ _HOST_FIELDS = frozenset((
 
 def without_runtime_identity(raw: dict[str, Any]) -> dict[str, Any]:
     """Discard caller identity fields before resolving any server principal."""
-    return {key: value for key, value in raw.items() if key not in _HOST_FIELDS}
+    return cast(dict[str, Any], tool_context_fields(raw, _HOST_FIELDS))
 
 
 class RuntimeContextOwnershipError(ValueError):
@@ -63,11 +65,9 @@ CONVERSATION_CONTEXT_FIELDS = (
 
 
 def validate_conversation_context(stored: dict[str, Any], incoming: dict[str, Any]) -> None:
-    for key in (*CONVERSATION_CONTEXT_FIELDS, "enterprise_cognition"):
-        if key in incoming and stored.get(key) != incoming[key]:
-            raise RuntimeContextOwnershipError(
-                "不能更改任务绑定的会话、历史版本、持久用户或经营目标证据"
-            )
+    fields = (*CONVERSATION_CONTEXT_FIELDS, "enterprise_cognition")
+    if not execution_scope_matches(stored, {k: incoming[k] for k in fields if k in incoming}):
+        raise RuntimeContextOwnershipError("不能更改任务绑定的会话、历史版本、持久用户或经营目标证据")
 
 
 def merge_runtime_context(run: AgentRun, updates: dict[str, Any] | None) -> dict[str, Any]:
@@ -79,20 +79,16 @@ def merge_runtime_context(run: AgentRun, updates: dict[str, Any] | None) -> dict
         and updates["attachment_upload_ids"] != context.get("attachment_upload_ids")
     ):
         raise RuntimeContextOwnershipError("不能更改原任务已确认的工作簿附件集合")
-    for key in EMPLOYEE_AUTHORITY_FIELDS:
-        if key in updates and context.get(key) != updates.pop(key):
-            raise RuntimeContextOwnershipError("不能更改任务绑定的员工身份或工具授权")
+    employee = {k: updates.pop(k) for k in EMPLOYEE_AUTHORITY_FIELDS if k in updates}
+    if not execution_scope_matches(context, employee):
+        raise RuntimeContextOwnershipError("不能更改任务绑定的员工身份或工具授权")
     for key in (*CONVERSATION_CONTEXT_FIELDS, *_BOUND_SCOPE, "business_action_id", "task_id"):
-        if key not in updates:
-            continue
-        original, requested = context.get(key), updates.pop(key)
-        matches = (
-            original == requested
-            if key.startswith("_")
-            else str(original or "") == str(requested or "")
-        )
-        if not matches:
-            raise RuntimeContextOwnershipError("不能更改任务的身份、租户或 Mod 授权范围")
+        if key in updates:
+            original, requested = context.get(key), updates.pop(key)
+            if not key.startswith("_"):
+                original, requested = str(original or ""), str(requested or "")
+            if not original == requested:
+                raise RuntimeContextOwnershipError("不能更改任务的身份、租户或 Mod 授权范围")
     return {**context, **updates}
 
 

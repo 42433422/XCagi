@@ -6,8 +6,10 @@ import json
 import logging
 import sys
 from dataclasses import fields
+from typing import cast
 
 from pydantic_core import from_json
+from xcagi_core import RecordLayout, execution_scope_matches
 
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict
 from app.application.agent_orchestrator.task_models import (
@@ -21,22 +23,22 @@ logger = logging.getLogger(__name__)
 
 
 # Mirror the dataclass-to-row projection used on save. Never copy ORM internals.
-_TASK_FIELDS = tuple(f.name for f in fields(AgentTask) if f.name != "metadata")
-_COMMAND_FIELDS = tuple(f.name for f in fields(TaskControlCommand) if f.name != "metadata")
+def _row_projection(model):
+    columns = [(f.name, "", None) for f in fields(model) if f.name != "metadata"]
+    columns.append(("metadata", "computed", lambda row: json.loads(row.metadata_json or "{}")))
+    return RecordLayout.public(columns).dump
 
 
-def _record_data(record, names):
-    data = {name: getattr(record, name) for name in names}
-    data["metadata"] = json.loads(record.metadata_json or "{}")
-    return data
+_task_data = _row_projection(AgentTask)
+_command_data = _row_projection(TaskControlCommand)
 
 
 def _task_record_to_model(record) -> AgentTask:
-    return agent_task_from_dict(_record_data(record, _TASK_FIELDS))
+    return cast(AgentTask, agent_task_from_dict(_task_data(record)))
 
 
 def _command_record_to_model(record) -> TaskControlCommand:
-    return task_control_from_dict(_record_data(record, _COMMAND_FIELDS))
+    return cast(TaskControlCommand, task_control_from_dict(_command_data(record)))
 
 
 def _decode_payload(payload):
@@ -76,11 +78,9 @@ def _record_to_run(
             if metadata_match is not None:
                 key, expected = metadata_match
                 section = metadata.get(key) if isinstance(metadata, dict) else None
-                if isinstance(section, dict) and any(
-                    section.get(field) != value for field, value in expected.items()
-                ):
+                if isinstance(section, dict) and not execution_scope_matches(section, expected):
                     return None
-            return agent_run_from_dict(data)
+            return cast(AgentRun, agent_run_from_dict(data))
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         logger.warning("agent run payload invalid: %s", exc)
     return None

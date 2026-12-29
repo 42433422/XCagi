@@ -7,22 +7,23 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+
 def needs_executor_translation(v2: dict[str, Any]) -> bool:
     return (
-        'identity' in _mapping(v2)
-        or 'collaboration' in _mapping(v2)
-        or 'management' in _mapping(v2)
-        or 'commerce' in _mapping(v2)
-        or 'workflow_employees' in _mapping(v2)
-        or _mapping(v2, 'perception', 'vision').get('enabled') is not None
-        or _mapping(v2, 'perception', 'document').get('enabled') is not None
-        or _mapping(v2, 'perception', 'audio').get('enabled') is not None
-        or _mapping(v2, 'perception', 'data_input').get('enabled') is not None
-        or _mapping(v2, 'perception', 'event_listener').get('enabled') is not None
-        or _mapping(v2, 'cognition', 'agent').get('role') is not None
-        or _mapping(v2, 'cognition', 'agent').get('behavior_rules') is not None
-        or _mapping(v2, 'cognition', 'agent').get('few_shot_examples') is not None
-        or bool(_mapping(v2, 'actions', 'voice_output').get('enabled'))
+        "identity" in _mapping(v2)
+        or "collaboration" in _mapping(v2)
+        or "management" in _mapping(v2)
+        or "commerce" in _mapping(v2)
+        or "workflow_employees" in _mapping(v2)
+        or _mapping(v2, "perception", "vision").get("enabled") is not None
+        or _mapping(v2, "perception", "document").get("enabled") is not None
+        or _mapping(v2, "perception", "audio").get("enabled") is not None
+        or _mapping(v2, "perception", "data_input").get("enabled") is not None
+        or _mapping(v2, "perception", "event_listener").get("enabled") is not None
+        or _mapping(v2, "cognition", "agent").get("role") is not None
+        or _mapping(v2, "cognition", "agent").get("behavior_rules") is not None
+        or _mapping(v2, "cognition", "agent").get("few_shot_examples") is not None
+        or bool(_mapping(v2, "actions", "voice_output").get("enabled"))
     )
 
 
@@ -115,12 +116,9 @@ def _ensure_cognition_agent_shape(cognition: dict[str, Any]) -> dict[str, Any]:
     else:
         model = out.pop("model", None)
         out.pop("reasoning_mode", None)
-        agent = {
-            "system_prompt": out.pop("system_prompt", None),
-            "model": model if isinstance(model, dict) else {
-                "provider": "auto", "model_name": "auto", "max_tokens": 4000,
-            },
-        }
+        if not isinstance(model, dict):
+            model = {"provider": "auto", "model_name": "auto", "max_tokens": 4000}
+        agent = {"system_prompt": out.pop("system_prompt", None), "model": model}
     agent["system_prompt"] = _merge_system_prompt(agent)
     out["agent"] = agent
     return out

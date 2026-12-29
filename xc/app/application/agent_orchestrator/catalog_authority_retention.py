@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from sqlalchemy import inspect, select
+from xcagi_core import catalog_action_matches
 
 from app.application.agent_orchestrator.task_context import task_context_of
 from app.application.workflow.plan_store import (
@@ -22,6 +23,7 @@ from app.application.workflow.plan_store import (
 )
 
 _TOOL = "catalog_products_v1"
+_BINDINGS = ("catalog_price_binding", "catalog_operation_digest")
 
 
 def preserve_catalog_run_authority(db, run, previous) -> bool:
@@ -36,10 +38,7 @@ def preserve_catalog_run_authority(db, run, previous) -> bool:
     def catalog(value):
         return value is not None and (
             any(step.tool_id == _TOOL for step in value.steps)
-            or any(
-                key in value.metadata
-                for key in ("catalog_price_binding", "catalog_operation_digest")
-            )
+            or any(key in value.metadata for key in _BINDINGS)
         )
 
     if not catalog(run) and not catalog(previous):
@@ -68,27 +67,9 @@ def preserve_catalog_run_authority(db, run, previous) -> bool:
     if previous is not None:
         # Validate the merged incoming snapshot below: an approval transaction has
         # already inserted consumption while its previous payload still lacks the token.
-        identity = lambda item: (
-            item.run_id,
-            item.user_id,
-            item.created_at,
-            tuple(
-                getattr(item.steps[0], field)
-                for field in (
-                    "step_id",
-                    "node_id",
-                    "tool_id",
-                    "action",
-                    "params",
-                    "risk",
-                    "idempotent",
-                    "depends_on",
-                )
-            ),
-        )
-        if identity(run) != identity(previous):
+        if not catalog_action_matches(run, previous):
             raise ValueError("catalog run identity cannot be replaced")
-        for field in ("catalog_price_binding", "catalog_operation_digest"):
+        for field in _BINDINGS:
             if field in run.metadata and run.metadata[field] != previous.metadata.get(field):
                 raise ValueError("immutable catalog binding differs")
             run.metadata[field] = deepcopy(previous.metadata[field])

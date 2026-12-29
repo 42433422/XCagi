@@ -7,10 +7,21 @@ import json
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import employee_management_call, tool_context_fields
+
 from app.application.employee_runtime.loader import verify_direct_python_pack_trust
 from app.infrastructure.auth.agent_mod_scope import _bound_actor, employee_admin
 from app.mod_sdk.duty_roster import load_duty_roster_document
 from app.mod_sdk.product_plane import company_duty_session, is_enterprise_client_plane
+
+_HOST_TRANSPORT = frozenset({
+    "source", "invoke_mode", "mode", "client_surface", "root_employee_id",
+    "skip_collaboration", "upstream_outputs",
+})
+
+
+def employee_business_input(data):
+    return tool_context_fields(data, _HOST_TRANSPORT)
 
 
 def load_management_skill(
@@ -91,30 +102,13 @@ def verify_management_call(
     )
     if (
         step is None
-        or active is None
-        or (step.tool_id, step.action) not in {("employee", "execute"), ("employee", "context")}
-        or (active.step_id, active.node_id, active.tool_id, active.action)
-        != (step.step_id, step.node_id, step.tool_id, step.action)
-        or active.status != "running"
-        or step.status != "running"
-        or active.params != step.params
-        or step.params.get("employee_id") != employee_id
+        or not employee_management_call(step, active, employee_id)
         or str(step.params.get("task") or "").strip() != task.strip()
     ):
         raise ValueError("管理端员工与当前执行步骤不匹配")
-    # The workflow adapter sets these transport projections from the host.
-    transport = {
-        "source",
-        "invoke_mode",
-        "mode",
-        "client_surface",
-        "root_employee_id",
-        "skip_collaboration",
-        "upstream_outputs",
-    }
     saved_input = step.params.get("input") or {}
-    expected = {k: v for k, v in saved_input.items() if k not in transport}
-    provided = {k: v for k, v in payload.items() if k not in transport}
+    expected = employee_business_input(saved_input)
+    provided = employee_business_input(payload)
     if "user_message" not in expected:
         provided.pop("user_message", None)
     if expected != provided:

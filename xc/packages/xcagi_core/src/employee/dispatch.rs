@@ -43,6 +43,36 @@ pub fn routes<E>(
         .collect())
 }
 
+/// Codex thread_spawn binds the originating call to the parent turn.
+/// A management assignment also requires a live local step and unchanged parameters.
+pub fn management_call<R: crate::plan::Record>(
+    step: &R,
+    call: &R,
+    employee: &R,
+) -> Result<bool, R::Error> {
+    use crate::plan::required;
+    if step.is_null()
+        || call.is_null()
+        || !required!(step, "tool_id").equals("employee")?
+        || !matches!(
+            required!(step, "action").string(),
+            Some("execute" | "context")
+        )
+        || !required!(step, "status").equals("running")?
+        || !required!(call, "status").equals("running")?
+    {
+        return Ok(false);
+    }
+    for field in ["step_id", "node_id", "tool_id", "action", "params"] {
+        if required!(call, field).different(&required!(step, field))? {
+            return Ok(false);
+        }
+    }
+    required!(step, "params")
+        .field("employee_id")?
+        .same(employee)
+}
+
 #[test]
 fn authorize_before_selecting_a_local_handler() {
     use Route::*;
@@ -80,6 +110,15 @@ mod host {
             .iter()
             .map(|n| n.extract::<&str>().unwrap_or(""))
             .collect()
+    }
+
+    #[pyfunction]
+    fn employee_management_call<'py>(
+        step: &Obj<'py>,
+        call: &Obj<'py>,
+        employee: &Obj<'py>,
+    ) -> PyResult<bool> {
+        management_call(step, call, employee)
     }
 
     #[pyfunction]
@@ -174,6 +213,7 @@ mod host {
         Ok(object!(py; task:task,handlers:handlers,outputs:outputs,summary:summary))
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(employee_management_call, m)?)?;
         m.add_function(wrap_pyfunction!(employee_handlers_conflict, m)?)?;
         m.add_function(wrap_pyfunction!(employee_local_actions, m)?)?;
         m.add_function(wrap_pyfunction!(employee_handler_receipt, m)?)

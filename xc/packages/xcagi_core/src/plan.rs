@@ -299,14 +299,48 @@ macro_rules! required {
 }
 pub(crate) use required;
 
-pub fn same_call<R: Record>(node: &R, step: &R) -> Result<bool, R::Error> {
-    for key in ["tool_id", "action", "params", "depends_on"] {
-        let (a, b) = (required!(node, key), required!(step, key));
-        if !a.identical(&b) && !a.same(&b)? {
+fn same_fields<R: Record>(a: &R, b: &R, fields: &[&'static str]) -> Result<bool, R::Error> {
+    for &key in fields {
+        let (left, right) = (required!(a, key), required!(b, key));
+        if !left.identical(&right) && !left.same(&right)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub fn same_call<R: Record>(node: &R, step: &R) -> Result<bool, R::Error> {
+    same_fields(node, step, &["tool_id", "action", "params", "depends_on"])
+}
+
+/// Like Codex with_cached_approval, all keys must match. XCAGI also binds
+/// the single original ledger step; session renewal is checked separately.
+pub fn same_catalog_action<R: Record>(run: &R, original: &R) -> Result<bool, R::Error> {
+    fn sole_step<R: Record>(run: &R) -> Result<Option<R>, R::Error> {
+        Ok(run.attribute("steps")?.and_then(|steps| {
+            steps
+                .list()
+                .filter(|items| items.len() == 1)
+                .and_then(|mut items| items.next())
+        }))
+    }
+    let (Some(step), Some(prior)) = (sole_step(run)?, sole_step(original)?) else {
+        return Ok(false);
+    };
+    Ok(
+        same_fields(run, original, &["run_id", "user_id", "created_at"])?
+            && same_call(&step, &prior)?
+            && same_fields(&step, &prior, &["step_id", "node_id", "risk", "idempotent"])?,
+    )
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn catalog_action_matches<'py>(
+    run: &Bound<'py, PyAny>,
+    original: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    same_catalog_action(run, original)
 }
 
 #[cfg(feature = "python")]
@@ -802,6 +836,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(continuation_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(preflight::python::plan_preflight, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
+    m.add_function(wrap_pyfunction!(catalog_action_matches, m)?)?;
     attempt::python::register(m)?;
     revision::register(m)?;
     revision_execution::register(m)?;

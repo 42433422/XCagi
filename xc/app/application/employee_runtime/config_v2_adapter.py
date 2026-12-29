@@ -97,12 +97,9 @@ def _ensure_cognition_agent_shape(cognition: dict[str, Any]) -> dict[str, Any]:
     else:
         model = out.pop("model", None)
         out.pop("reasoning_mode", None)
-        agent = {
-            "system_prompt": out.pop("system_prompt", None),
-            "model": model if isinstance(model, dict) else {
-                "provider": "auto", "model_name": "auto", "max_tokens": 4000,
-            },
-        }
+        if not isinstance(model, dict):
+            model = {"provider": "auto", "model_name": "auto", "max_tokens": 4000}
+        agent = {"system_prompt": out.pop("system_prompt", None), "model": model}
     agent["system_prompt"] = _merge_system_prompt(agent)
     out["agent"] = agent
     return out
