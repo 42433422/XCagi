@@ -17,6 +17,7 @@ from app.db.shipment_order_lookup import (
     order_number_digest,
     shipment_order_number,
 )
+from app.utils.records import public_record
 
 if TYPE_CHECKING:
     from app.infrastructure.database.fk_validation import ForeignKeyValidator
@@ -74,26 +75,12 @@ class ShipmentRecord(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, 
             data["_fk_warning"] = f"unit_id={self.unit_id} does not exist in purchase_units"
         return data
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "purchase_unit": self.purchase_unit,
-            "unit_id": self.unit_id,
-            "product_name": self.product_name,
-            "model_number": self.model_number,
-            "quantity_kg": self.quantity_kg,
-            "quantity_tins": self.quantity_tins,
-            "tin_spec": self.tin_spec,
-            "unit_price": self.unit_price,
-            "amount": self.amount,
-            "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "printed_at": self.printed_at.isoformat() if self.printed_at else None,
-            "printer_name": self.printer_name,
-            "raw_text": self.raw_text,
-            "parsed_data": self.parsed_data,
-        }
+    to_dict = public_record(
+        "id purchase_unit unit_id product_name model_number quantity_kg quantity_tins tin_spec "
+        "unit_price amount status created_at updated_at printed_at printer_name raw_text "
+        "parsed_data",
+        dates="created_at updated_at printed_at",
+    )
 
 
 @event.listens_for(ShipmentRecord, "after_update")

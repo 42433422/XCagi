@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 from app.db.mixins import TenantScopedMixin
+from app.utils.records import public_record
 from app.utils.time import utc_now_naive
 
 
@@ -58,24 +59,10 @@ class FinancialTransaction(TenantScopedMixin, Base):
         ),
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "transaction_type": self.transaction_type,
-            "amount": float(self.amount) if self.amount is not None else None,
-            "currency": self.currency,
-            "reference_type": self.reference_type,
-            "reference_id": self.reference_id,
-            "journal_entry_id": self.journal_entry_id,
-            "description": self.description,
-            "transaction_date": (
-                self.transaction_date.isoformat() if self.transaction_date else None
-            ),
-            "due_date": self.due_date.isoformat() if self.due_date else None,
-            "status": self.status,
-            "counterparty_name": self.counterparty_name,
-            "counterparty_id": self.counterparty_id,
-            "created_by": self.created_by,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "id transaction_type amount currency reference_type reference_id journal_entry_id "
+        "description transaction_date due_date status counterparty_name counterparty_id "
+        "created_by created_at updated_at",
+        dates="transaction_date due_date created_at updated_at",
+        amount=lambda row: float(row.amount) if row.amount is not None else None,
+    )

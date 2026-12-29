@@ -260,13 +260,16 @@ mod python {
     };
 
     type Obj<'py> = Bound<'py, PyAny>;
-    type Projection = (
-        Py<PyString>,
-        bool,
-        Option<Py<RecordLayout>>,
-        bool,
-        Option<Py<PyAny>>,
-    );
+    enum Field {
+        Plain,
+        Sequence,
+        Children(Option<Py<RecordLayout>>, bool),
+        Snapshot(Py<PyAny>),
+        Computed(Py<PyAny>),
+        Date,
+        Number,
+        Json(Py<PyAny>, bool),
+    }
     type Column = (Py<PyString>, String, Py<PyAny>);
 
     /// The host binds dataclass defaults and legacy converters once, never
@@ -275,7 +278,7 @@ mod python {
     pub(crate) struct RecordLayout {
         model: Py<PyAny>,
         columns: Vec<Column>,
-        projection: Vec<Projection>,
+        projection: Vec<(Py<PyString>, Field)>,
     }
 
     #[pymethods]
@@ -300,13 +303,17 @@ mod python {
             }
             let mut fields = Vec::with_capacity(projection.len());
             for key in projection {
-                let optional = key.bind(py) == "sequence";
-                let (children, strict) = match nested.get_item(&key)? {
-                    Some(value) => value.extract()?,
-                    None => (None, false),
+                let field = if let Some(value) = nested.get_item(&key)? {
+                    let (layout, strict) = value.extract()?;
+                    Field::Children(Some(layout), strict)
+                } else if let Some(copy) = copy.get_item(&key)? {
+                    Field::Snapshot(copy.unbind())
+                } else if key.bind(py) == "sequence" {
+                    Field::Sequence
+                } else {
+                    Field::Plain
                 };
-                let detach = copy.get_item(&key)?.map(Bound::unbind);
-                fields.push((key, optional, children, strict, detach));
+                fields.push((key, field));
             }
             Ok(Self {
                 model,
@@ -314,36 +321,87 @@ mod python {
                 projection: fields,
             })
         }
+        /// Read-only projections deliberately have no constructor. Column names are an
+        /// allowlist, never discovered from an ORM table or the instance dictionary.
+        #[staticmethod]
+        fn public(py: Python<'_>, columns: Vec<(String, String, Py<PyAny>)>) -> PyResult<Self> {
+            use pyo3::exceptions::PyValueError;
+            let mut projection = Vec::with_capacity(columns.len());
+            for (name, rule, getter) in columns {
+                let field = match rule.as_str() {
+                    "" => Field::Plain,
+                    "date" => Field::Date,
+                    "number" => Field::Number,
+                    "array" | "object" => Field::Json(
+                        py.import("json")?.getattr("loads")?.unbind(),
+                        rule == "array",
+                    ),
+                    "computed" if getter.bind(py).is_callable() => Field::Computed(getter),
+                    "children" => Field::Children(None, false),
+                    _ => return Err(PyValueError::new_err("invalid public record rule")),
+                };
+                projection.push((PyString::intern(py, &name).unbind(), field));
+            }
+            Ok(Self {
+                model: py.None(),
+                columns: vec![],
+                projection,
+            })
+        }
+
         fn dump<'py>(&self, record: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
+            use pyo3::types::PyFloat;
             let py = record.py();
             let row = PyDict::new(py);
-            for (name, optional, children, strict, detach) in &self.projection {
+            for (name, field) in &self.projection {
                 let key = name.bind(py);
-                let value = record.getattr(key)?;
-                if let Some(layout) = children {
-                    let layout = layout.get();
-                    let items = PyList::empty(py);
-                    for child in value.try_iter()? {
-                        let child = child?;
-                        if *strict || child.get_type().is(layout.model.bind(py)) {
-                            items.append(layout.dump(&child)?)?;
+                let value = match field {
+                    Field::Computed(get) => get.bind(py).call1((record,))?,
+                    _ => record.getattr(key)?,
+                };
+                match field {
+                    Field::Plain | Field::Computed(_) => row.set_item(key, value)?,
+                    Field::Sequence if !value.is_truthy()? => continue,
+                    Field::Sequence => row.set_item(key, value)?,
+                    Field::Children(layout, strict) => {
+                        let items = PyList::empty(py);
+                        for child in value.try_iter()? {
+                            let child = child?;
+                            if let Some(target) = layout.as_ref().map(Py::get).filter(|target| {
+                                *strict || child.get_type().is(target.model.bind(py))
+                            }) {
+                                items.append(target.dump(&child)?)?;
+                            } else {
+                                items.append(child.call_method0(intern!(py, "to_dict"))?)?;
+                            }
+                        }
+                        row.set_item(key, items)?;
+                    }
+                    Field::Snapshot(detach) => {
+                        if value.is_exact_instance_of::<PyDict>() && !value.is_truthy()? {
+                            row.set_item(key, PyDict::new(py))?;
                         } else {
-                            items.append(child.call_method0(intern!(py, "to_dict"))?)?;
+                            row.set_item(key, detach.bind(py).call1((value,))?)?;
                         }
                     }
-                    row.set_item(key, items)?;
-                } else if let Some(detach) = detach {
-                    if value.is_exact_instance_of::<PyDict>() && !value.is_truthy()? {
-                        row.set_item(key, PyDict::new(py))?;
-                    } else {
-                        row.set_item(key, detach.bind(py).call1((value,))?)?;
+                    Field::Date if value.is_truthy()? => {
+                        row.set_item(key, value.call_method0(intern!(py, "isoformat"))?)?
                     }
-                } else if !optional || value.is_truthy()? {
-                    row.set_item(key, value)?;
+                    Field::Date => row.set_item(key, py.None())?,
+                    Field::Number if value.is_none() => row.set_item(key, 0.0)?,
+                    Field::Number => {
+                        row.set_item(key, py.get_type::<PyFloat>().call1((value,))?)?
+                    }
+                    Field::Json(load, _) if value.is_truthy()? => {
+                        row.set_item(key, load.bind(py).call1((value,))?)?
+                    }
+                    Field::Json(_, true) => row.set_item(key, PyList::empty(py))?,
+                    Field::Json(_, false) => row.set_item(key, PyDict::new(py))?,
                 }
             }
             Ok(row)
         }
+
         fn restore<'py>(&self, data: &Bound<'py, PyDict>) -> PyResult<Obj<'py>> {
             let py = data.py();
             let mut args = Vec::with_capacity(self.columns.len());
@@ -519,9 +577,12 @@ mod python {
                 let dump = intern!(py, "to_dict");
                 return left.call_method0(dump)?.eq(right.call_method0(dump)?);
             }
-            for (name, optional, _, _, _) in &self.projection {
+            for (name, field) in &self.projection {
                 let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
-                if !a.is(&b) && (!optional || a.is_truthy()? || b.is_truthy()?) && !a.eq(b)? {
+                if !a.is(&b)
+                    && (!matches!(field, Field::Sequence) || a.is_truthy()? || b.is_truthy()?)
+                    && !a.eq(b)?
+                {
                     return Ok(false);
                 }
             }

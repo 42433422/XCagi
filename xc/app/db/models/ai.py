@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.db_base import Base
 from app.domain.conversation.builtin_sessions import BUILTIN_SESSION_IDS
+from app.utils.records import public_record
 
 if TYPE_CHECKING:
     from app.db.models.user import User
@@ -231,16 +232,15 @@ class UserMemory(Base):
 
         self.updated_at = datetime.now()
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "user_id": self.user_id,
-            "preferences": self.preferences_dict,
-            "frequent_actions": self.frequent_actions_list,
-            "historical_contexts": self.historical_contexts_list,
-            "feedback_history": self.feedback_history_list,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "ttl_days": self.ttl_days,
-        }
+    to_dict = public_record(
+        "user_id preferences frequent_actions historical_contexts feedback_history updated_at "
+        "ttl_days",
+        dates="updated_at",
+        preferences=lambda row: row.preferences_dict,
+        frequent_actions=lambda row: row.frequent_actions_list,
+        historical_contexts=lambda row: row.historical_contexts_list,
+        feedback_history=lambda row: row.feedback_history_list,
+    )
 
     @classmethod
     def cleanup_old_records(cls, db_session, days: int = 90) -> int:
