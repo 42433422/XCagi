@@ -1,5 +1,5 @@
 {
-  "lines": 3156574,
+  "lines": 3158525,
   "updated": "2026-12-29",
-  "note": "Verified receipt identity, decision order and child delivery now run independently in Rust. The native port, PyO3 adapters and mismatch tests add 818 governed lines after removing 210 application Python lines."
+  "note": "Main 74de4ee2d1 brought PR 3657 employee execution and project memory changes (+2016/-65). The 1951-line delta is entirely upstream of this candidate. Combined source and tests match compatibility probe b98ae0d77b."
 }
