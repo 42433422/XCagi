@@ -10,15 +10,16 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 from xcagi_core import (
+    bound_queue_turn,
     goal_recovery_decision,
     goal_recovery_review,
     goal_recovery_stop,
     goal_recovery_worker,
+    runtime_request_key,
     stale_checkpoint,
 )
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result, model_unsettled
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 
@@ -81,9 +82,11 @@ def recover_abandoned_goal_verification(
         return False
     pending = observed.run.metadata.get("_xiaox_queued_request") or {}
     requests = observed.run.metadata.get("runtime_requests") or {}
+    if claimed and not bound_queue_turn(observed.run, pending.get("request_key")):
+        return False
     worker_key = goal_recovery_worker(
         requests, pending, metadata, claimed,
-        lambda turn: canonical_digest({"turn_id": turn, "owner": observed.run.user_id}),
+        lambda turn: runtime_request_key(turn, observed.run.user_id),
     )
     if worker_key is None:
         return False

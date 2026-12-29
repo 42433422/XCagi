@@ -391,6 +391,18 @@ pub(crate) fn receipt_agreement<'py>(
     )
 }
 
+/// A verified failure of a write also needs proof that it had no effect.
+pub fn settled_failure<R: Receipt>(
+    state: &str,
+    receipt: &R,
+    read: bool,
+    rejected: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<bool, R::Error> {
+    Ok(matches!(state, "failed" | "not_started" | "not_executed")
+        && receipt.no("success")?
+        && (read || rejected()?))
+}
+
 /// Resume can consume an accepted read without claiming a verified write.
 /// Failed writes still require the original explicit no-effect proof.
 #[cfg(feature = "python")]
@@ -406,16 +418,21 @@ fn settled_receipt<'py>(
     };
     let state = receipt_agreement(row, &receipt, false, Some(steps))?;
     let read = flag(row, "read_only", true)?;
-    match state.as_ref().and_then(|s| s.extract::<&str>().ok()) {
-        Some("failed" | "not_started" | "not_executed") => Ok(flag(&receipt, "success", false)?
-            && (read || rejected.call1((&receipt,))?.is_truthy()?)),
-        _ if !continuation || !read || flag(&receipt, "reconciliation_required", true)? => {
-            Ok(false)
+    let state = state.as_ref().and_then(|s| s.extract::<&str>().ok());
+    match state {
+        Some("cancelled" | "rejected" | "completed") if continuation && read => {
+            if flag(&receipt, "reconciliation_required", true)? {
+                return Ok(false);
+            }
+            if state == Some("completed") {
+                return Ok(flag(&receipt, "success", true)?
+                    && business_completion(&dict_field!(&receipt, "verification"))?);
+            }
+            flag(&receipt, "success", false)
         }
-        Some("cancelled" | "rejected") => flag(&receipt, "success", false),
-        Some("completed") => Ok(flag(&receipt, "success", true)?
-            && business_completion(&dict_field!(&receipt, "verification"))?),
-        _ => Ok(false),
+        _ => settled_failure(state.unwrap_or_default(), receipt.as_any(), read, || {
+            rejected.call1((&receipt,))?.is_truthy()
+        }),
     }
 }
 

@@ -349,7 +349,7 @@ def _automatic_tick(job, configured, original_due, repository, dependencies, can
     # Once SQL admission has been deferred, keep its identity across daily boundaries.
     now = datetime.now(UTC)
     if (
-        (job.monthdays or job.weekdays != _facade().DAILY_WEEKDAYS)
+        job.restricted
         and original_due is not None and original_due > now
     ):
         # A restricted plan must not admit a past slot on an early cron tick.

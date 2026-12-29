@@ -3,34 +3,18 @@
 from __future__ import annotations
 
 from itertools import islice
-from typing import Any, Literal
+from typing import Any
 
-from app.application.agent_orchestrator.run_models import (
-    AgentRun,
-    AgentStep,
-    ToolCall,
-    utc_now_iso,
-)
+from xcagi_core import OBSERVED_CONTEXT_KEYS, step_disposition
+
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall, utc_now_iso
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
-from app.domain.task_lifecycle.results import (
-    execution_result_requires_reconciliation,
-    normalize_execution_result,
-)
+from app.domain.task_lifecycle.results import normalize_execution_result
 
 _MAX_TEXT = 4000
 _MAX_ITEMS = 40
-_TASK_CONTEXT_KEYS = (
-    "tenant_id",
-    "task_id",
-    "conversation_id",
-    "session_id",
-    "task_title",
-    "workspace_id",
-    "workspace_path",
-    "workspace_isolation",
-)
 
 
 def _safe_value(value: Any, *, depth: int = 0) -> Any:
@@ -48,26 +32,6 @@ def _safe_value(value: Any, *, depth: int = 0) -> Any:
             for key, child in islice(value.items(), _MAX_ITEMS)
         }
     return str(value)[:_MAX_TEXT]
-
-
-def _task_runtime_context(
-    runtime_context: dict[str, Any] | None,
-    *,
-    user_id: str,
-) -> dict[str, Any]:
-    source = runtime_context or {}
-    context = {
-        key: str(source.get(key) or "").strip()[:1024]
-        for key in _TASK_CONTEXT_KEYS
-        if source.get(key)
-    }
-    context.update(
-        local_user_id=user_id,
-        actor_id=user_id,
-        trace_mode="desktop_observed_tool",
-        observation_trust="authenticated_client",
-    )
-    return context
 
 
 def create_observed_tool_trace_run(
@@ -89,22 +53,33 @@ def create_observed_tool_trace_run(
     safe_params = _safe_value(params)
     # Classify before the bounded observation view drops deep or late fields.
     projected = normalize_execution_result(output)
-    requires_reconciliation = execution_result_requires_reconciliation(projected)
+    reconcile = projected.get("reconciliation_required") is True
     safe_output = _safe_value(projected)
     assert isinstance(safe_params, dict)
     assert isinstance(safe_output, dict)
     succeeded = projected.get("success") is True
     safe_output["success"] = succeeded
-    if requires_reconciliation:
+    if reconcile:
         safe_output.update(outcome="unknown", retryable=False, reconciliation_required=True)
-    run_status: Literal["completed", "failed"] = "completed" if succeeded else "failed"
+    _, call_status, step_status = step_disposition(reconcile, succeeded, False, "", False)
     cost = int(spec.cost_units or 0)
     finished_at = utc_now_iso()
-    runtime = _task_runtime_context(runtime_context, user_id=user_id)
+    context = runtime_context or {}
+    runtime = {
+        key: str(context.get(key) or "").strip()[:1024]
+        for key in OBSERVED_CONTEXT_KEYS
+        if context.get(key)
+    }
+    runtime.update(
+        local_user_id=user_id,
+        actor_id=user_id,
+        trace_mode="desktop_observed_tool",
+        observation_trust="authenticated_client",
+    )
     run = AgentRun(
         user_id=user_id,
         message=str(message or "")[:_MAX_TEXT],
-        status="blocked" if requires_reconciliation else run_status,
+        status="blocked" if reconcile else step_status,
         intent=f"{spec.tool_id}_{spec.action}",
         metadata={
             "channel": "desktop_observed_tool",
@@ -122,22 +97,22 @@ def create_observed_tool_trace_run(
         tool_id=spec.tool_id,
         action=spec.action,
         params=safe_params,
+        output=safe_output,
+        finished_at=finished_at,
         risk=spec.risk,
         idempotent=spec.idempotent,
         description="桌面快速路径已执行工具调用",
-        status=run_status,
-        output=safe_output,
-        finished_at=finished_at,
+        status=step_status,
     )
+    identity: dict[str, Any] = step_identity(step)
     call = ToolCall(
-        **step_identity(step),
-        params=safe_params,
-        status=run_status,
-        output=safe_output,
-        error="" if succeeded else "observed tool reported failure",
+        **identity,
+        params=step.params,
+        output=step.output,
+        finished_at=step.finished_at,
+        status=call_status,
         cost_units=cost,
         permission=spec.receipt_permission,
-        finished_at=finished_at,
         metadata={"observed": True, "risk": spec.risk, "idempotent": spec.idempotent},
     )
     if call.permission != spec.permission:
@@ -148,7 +123,7 @@ def create_observed_tool_trace_run(
         run.error = step.error = call.error = str(
             projected.get("message") or "工具观察未提供成功回执"
         )[:_MAX_TEXT]
-    if requires_reconciliation:
+    if reconcile:
         run.metadata["recovery"] = {
             "state": "manual_reconciliation_required",
             "step_ids": [step.step_id],
@@ -166,7 +141,7 @@ def create_observed_tool_trace_run(
         {"source": run.metadata["source"], "observed": True},
     )
     run.add_event(
-        "tool.completed" if succeeded else "tool.failed",
+        f"tool.{call_status}",
         f"记录桌面工具 {spec.tool_id}.{spec.action}",
         {"step_id": step.step_id, "call_id": call.call_id, "observed": True},
     )

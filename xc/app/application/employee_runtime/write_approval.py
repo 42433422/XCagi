@@ -13,6 +13,16 @@ logger = logging.getLogger(__name__)
 _GATE_INVOCATION_ERRORS = (TypeError,) + RECOVERABLE_ERRORS
 
 
+def _unknown_receipt(reason: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "reason": reason,
+        "execution_state": "unknown",
+        "retryable": False,
+        "requires_reconciliation": True,
+    }
+
+
 def build_write_approval_gate(
     employee_id: str,
     input_data: dict[str, Any] | None = None,
@@ -124,13 +134,7 @@ def build_write_approval_gate(
             logger.exception(
                 "employee approval receipt unavailable emp=%s tool=%s", employee_id, name
             )
-            return {
-                "ok": False,
-                "reason": "原任务审批回执尚未确认，请核对原任务，勿重复提交。",
-                "execution_state": "unknown",
-                "retryable": False,
-                "requires_reconciliation": True,
-            }
+            return _unknown_receipt("原任务审批回执尚未确认，请核对原任务，勿重复提交。")
 
     return gate
 
@@ -145,17 +149,10 @@ def invoke_employee_gate(
     """Adapt legacy validation gates before invocation, never retry after a call."""
     try:
         signature = inspect.signature(gate)
-        context_param = signature.parameters.get("runtime_context")
-        accepts_context = (
-            context_param is not None
-            and context_param.kind
-            in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            )
-        ) or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
+        accepts_context = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            or (p.name == "runtime_context" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+            for p in signature.parameters.values()
         )
         options: dict[str, Any] = {"runtime_context": runtime_context} if accepts_context else {}
         signature.bind(tool_name, args, **options)
@@ -166,13 +163,7 @@ def invoke_employee_gate(
     except _GATE_INVOCATION_ERRORS:
         # A write gate can already have published an approval. Losing its return
         # value is not evidence that nothing happened and cannot trigger replay.
-        return {
-            "ok": False,
-            "execution_state": "unknown",
-            "retryable": False,
-            "requires_reconciliation": True,
-            "reason": "工具授权回执尚未确认，请核对原任务，勿重复提交。",
-        }
+        return _unknown_receipt("工具授权回执尚未确认，请核对原任务，勿重复提交。")
 
 
 def compose_gates(*gates: Any) -> Any:

@@ -17,6 +17,7 @@ from app.application.agent_orchestrator.worker_repository import (
     TaskStorageMismatch,
     WorkerLeaseLost,
     assert_shared_task_storage,
+    lock_execution_claim,
 )
 from app.db.models.agent import AgentTaskExecutionRecord
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
@@ -401,3 +402,18 @@ def test_worker_rechecks_deadline_after_waiting_for_queue_writer(
     finally:
         event.remove(engine, "before_cursor_execute", observe_update)
     assert queue.get(run.run_id).to_dict() == expected
+
+
+@pytest.mark.parametrize("owner,count", [("", 1), ("a", 0), ("a", True)])
+def test_corrupt_claim_cannot_authorize_a_write(storage_pair, owner, count):
+    with storage_pair.factories[0]() as db:
+        db.query(AgentTaskExecutionRecord).filter_by(run_id=storage_pair.run.run_id).update(
+            {
+                "state": "running", "lease_owner": owner, "execution_count": int(count),
+                "lease_expires_at": "2099-01-01T00:00:00Z",
+            }
+        )
+        with pytest.raises(WorkerLeaseLost):
+            lock_execution_claim(
+                db, run_id=storage_pair.run.run_id, owner_id=owner, execution_count=count
+            )

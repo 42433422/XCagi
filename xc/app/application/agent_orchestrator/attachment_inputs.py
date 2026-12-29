@@ -38,6 +38,25 @@ class _InlineReadBudget:
     text_bytes: int = _CONTEXT_TEXT_BYTES
 
 
+def _line_writer(lines: list[str], remaining: int, coverage: dict[str, Any] | None = None):
+    """Count line breaks, keeping cells atomic and rejecting over-budget full reads."""
+    def append(text: str, *, clip: bool = False) -> bool:
+        nonlocal remaining
+        available = remaining - bool(lines)
+        if len(text) > available:
+            if coverage is None:
+                raise AttachmentInputError("附件解析文本超过安全读取预算")
+            coverage["truncated"] = True
+            if clip and available > 0:
+                lines.append(text[:available])
+            return False
+        lines.append(text)
+        remaining = available - len(text)
+        return True
+
+    return append
+
+
 def _docx_preview(
     raw: bytes, coverage: dict[str, Any], *, budget: _InlineReadBudget | None, paged: bool = False
 ) -> str:
@@ -59,20 +78,7 @@ def _docx_preview(
     )
     paragraph_tag, table_tag, row_tag, cell_tag = map(qn, ("w:p", "w:tbl", "w:tr", "w:tc"))
     lines: list[str] = []
-    remaining = MAX_PAGED_TEXT if paged else MAX_TEXT
-
-    def append(text: str, *, cell: bool = False) -> bool:
-        nonlocal remaining
-        separator = int(bool(lines))
-        if len(text) + separator > remaining:
-            coverage["truncated"] = True
-            if not cell and remaining > separator:
-                lines.append(text[: remaining - separator])
-            return False
-        lines.append(text)
-        remaining -= len(text) + separator
-        return True
-
+    append = _line_writer(lines, MAX_PAGED_TEXT if paged else MAX_TEXT, coverage)
     package = io.BytesIO(raw)
     try:
         with ZipFile(package) as archive:
@@ -101,7 +107,7 @@ def _docx_preview(
         cell_count = 0
         for block in document.element.body:
             if block.tag == paragraph_tag:
-                if not append(Paragraph(block, document).text):
+                if not append(Paragraph(block, document).text, clip=True):
                     break
             elif block.tag == table_tag:
                 table_index += 1
@@ -139,7 +145,6 @@ def _docx_preview(
                                 coverage["truncated"] = True
                             if text and not append(
                                 f"[表格 {table_index} 行 {row_index} 列 {column}] {text[:max_cell_chars]}",
-                                cell=True,
                             ):
                                 return "\n".join(lines)
                         column += span
@@ -151,28 +156,23 @@ def _docx_preview(
     return "\n".join(lines)
 
 
+def _record_parser(coverage: dict[str, Any], method: str, status: Any) -> None:
+    coverage.update(
+        method=method,
+        parser_status=status if status in {"complete", "partial"} else "unknown",
+        truncated=status != "complete",
+    )
+
+
 def _paged_workbook_text(raw: bytes, coverage: dict[str, Any]) -> str:
     """Project the existing native workbook facts, without preview-only limits."""
     from app.application.tabular_workbook import read_workbook_facts
 
     document = read_workbook_facts(raw)
-    status = document.get("status")
-    coverage.update(
-        method="native_workbook",
-        parser_status=status if status in {"complete", "partial"} else "unknown",
-        truncated=status != "complete",
-        sheet_count=len(document["sheets"]),
-    )
+    _record_parser(coverage, "native_workbook", document.get("status"))
+    coverage["sheet_count"] = len(document["sheets"])
     lines: list[str] = []
-    size = 0
-
-    def append(line: str) -> None:
-        nonlocal size
-        size += len(line) + bool(lines)
-        if size > MAX_PAGED_TEXT:
-            raise AttachmentInputError("附件解析文本超过安全读取预算")
-        lines.append(line)
-
+    append = _line_writer(lines, MAX_PAGED_TEXT)
     for sheet in document["sheets"]:
         append("[工作表] " + json.dumps(sheet["sheet"], ensure_ascii=False))
         for cell in sheet["cells"]:
@@ -185,6 +185,38 @@ def _paged_workbook_text(raw: bytes, coverage: dict[str, Any]) -> str:
                 + json.dumps(fact, ensure_ascii=False, default=str, allow_nan=False)
             )
     return "\n".join(lines)
+
+
+def _preview(
+    text: str, coverage: dict[str, Any], limit: int, offset: int | None = None
+) -> tuple[str, dict[str, Any]]:
+    """Describe the exposed range without upgrading a partial or unknown parser."""
+    size = len(text)
+    start = offset or 0
+    end = min(start + limit, size)
+    partial = coverage["truncated"]
+    parser = coverage.setdefault("parser_status", "partial" if partial else "complete")
+    if offset is not None:
+        if size > MAX_PAGED_TEXT:
+            raise AttachmentInputError("附件解析文本超过安全读取预算")
+        if start >= size:
+            raise AttachmentInputError("附件续读位置超出已解析文本范围")
+        coverage.update(
+            parser_partial=partial, start=start, end=end, parsed_chars=size,
+            parsed_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            next_offset=end if end < size else None,
+        )
+    truncated = partial or start != 0 or end < size
+    coverage.update(truncated=truncated, max_text_chars=limit)
+    notice = "已读取此格式支持的文字内容。"
+    if truncated:
+        notice = (
+            "仅核验当前文本范围；继续读取 next_offset，解析缺口不得视为完整。"
+            if offset is not None else "仅提取了部分附件内容，不得据此声称已读完整文件或作全量统计。"
+        )
+    coverage["notice"] = notice
+    coverage["status"] = "unknown" if parser == "unknown" else "partial" if truncated else "complete"
+    return text[start:end], coverage
 
 
 def _decode(
@@ -201,46 +233,7 @@ def _decode(
         raise AttachmentInputError("附件续读位置无效")
 
     def finish(text: str) -> tuple[str, dict[str, Any]]:
-        coverage.setdefault("parser_status", "partial" if coverage["truncated"] else "complete")
-
-        def mark_status() -> None:
-            coverage["status"] = (
-                "unknown" if coverage["parser_status"] == "unknown"
-                else "partial" if coverage["truncated"]
-                else "complete"
-            )
-
-        if offset is not None:
-            if len(text) > MAX_PAGED_TEXT:
-                raise AttachmentInputError("附件解析文本超过安全读取预算")
-            if offset >= len(text):
-                raise AttachmentInputError("附件续读位置超出已解析文本范围")
-            end = min(offset + MAX_TEXT, len(text))
-            parser_partial = coverage["truncated"]
-            coverage.update(
-                parser_partial=parser_partial,
-                start=offset,
-                end=end,
-                parsed_chars=len(text),
-                parsed_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                next_offset=end if end < len(text) else None,
-                truncated=parser_partial or offset != 0 or end < len(text),
-            )
-            coverage["notice"] = (
-                "仅核验当前文本范围；继续读取 next_offset，解析缺口不得视为完整。"
-                if coverage["truncated"]
-                else "已读取此格式支持的文字内容。"
-            )
-            mark_status()
-            return text[offset:end], coverage
-        coverage["truncated"] = coverage["truncated"] or len(text) > MAX_TEXT
-        coverage["notice"] = (
-            "仅提取了部分附件内容，不得据此声称已读完整文件或作全量统计。"
-            if coverage["truncated"]
-            else "已读取此格式支持的文字内容。"
-        )
-        mark_status()
-        return text[:MAX_TEXT], coverage
+        return _preview(text, coverage, MAX_TEXT, offset)
 
     if suffix in {".xlsx", ".xlsm"}:
         if offset is not None:
@@ -257,17 +250,7 @@ def _decode(
         coverage.update(max_sheets=20, max_rows_per_sheet=200, max_columns=40, max_cell_chars=500)
         try:
             lines: list[str] = []
-            length = 0
-
-            def append(line: str) -> bool:
-                nonlocal length
-                length += len(line) + bool(lines)
-                if length > MAX_TEXT:
-                    coverage["truncated"] = True
-                    return False
-                lines.append(line)
-                return True
-
+            append = _line_writer(lines, MAX_TEXT, coverage)
             coverage["truncated"] = len(workbook.worksheets) > 20
             for sheet in workbook.worksheets[:20]:
                 coverage["truncated"] |= (sheet.max_row or 0) > 200 or (sheet.max_column or 0) > 40
@@ -307,12 +290,7 @@ def _decode(
         parsed = parse_document_bytes_with_docling(raw, suffix)
         if parsed is not None and parsed.text.strip():
             facts = parsed.metadata.get("document_facts") or {}
-            status = facts.get("status")
-            coverage.update(
-                method=parsed.parser,
-                parser_status=status if status in {"complete", "partial"} else "unknown",
-                truncated=status != "complete",
-            )
+            _record_parser(coverage, parsed.parser, facts.get("status"))
             return finish(parsed.text)
         if suffix == ".pdf":
             import pdfplumber
@@ -324,16 +302,14 @@ def _decode(
                 coverage.update(method="pdfplumber", page_count=len(pdf.pages))
                 if offset is None:
                     coverage.update(max_pages=20, truncated=len(selected) != len(pdf.pages))
-                pages, size = [], 0
+                pages: list[str] = []
+                add_page = pages.append if offset is None else _line_writer(pages, MAX_PAGED_TEXT)
                 for number, page in enumerate(selected, start=1):
                     content = page.extract_text() or ""
                     # A blank/unreadable page cannot prove complete PDF coverage.
                     coverage["truncated"] |= not content.strip()
                     text = f"[页 {number}]\n{content}" if offset is not None else content
-                    size += len(text) + bool(pages)
-                    if offset is not None and size > MAX_PAGED_TEXT:
-                        raise AttachmentInputError("附件解析文本超过安全读取预算")
-                    pages.append(text)
+                    add_page(text)
                 return finish("\n".join(pages))
         # The original DOCX fallback is intentionally bounded. Its coverage
         # remains partial when it cannot represent the complete document.
@@ -425,31 +401,17 @@ def resolve_attachment_inputs(
             if not text or (offset is None and not text.strip()):
                 raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
             # Preserve complete parser output independently of the display preview.
-            goal_source = (
-                {"text": text, "coverage": dict(coverage)}
-                if include_goal_source
-                and budget is None
-                and offset is None
-                and coverage.get("truncated") is False
-                and coverage.get("method") != "ocr_unverified"
-                else None
-            )
-            if budget is None and limit_prompt_preview and len(text) > 2000:
-                # Bound the per-file prompt preview so 16 bound workbooks do not
-                # overflow the model context; full content stays tool-readable.
-                text = text[:2000]
-                coverage = {
-                    **coverage,
-                    "truncated": True,
-                    "max_text_chars": 2000,
-                    "status": "unknown" if coverage.get("parser_status") == "unknown" else "partial",
-                    "notice": "仅提取了部分附件内容，不得据此声称已读完整文件或作全量统计。",
-                }
+            source = {}
+            if include_goal_source and budget is None and offset is None:
+                if coverage.get("truncated") is False and coverage.get("method") != "ocr_unverified":
+                    source["goal_source"] = {"text": text, "coverage": dict(coverage)}
             if budget is not None:
                 budget.file_bytes -= len(raw)
                 budget.text_bytes -= len(text.encode("utf-8"))
                 if coverage["truncated"] or budget.text_bytes < 0:
                     return []
+            elif limit_prompt_preview and len(text) > 2000:
+                text, coverage = _preview(text, coverage, 2000)
             artifacts.append(
                 {
                     "artifact_type": "file_analysis",
@@ -458,7 +420,7 @@ def resolve_attachment_inputs(
                     "uri": "",
                     "summary": "已验证账户归属的附件",
                     "preview": {"text": text, "coverage": coverage},
-                    **({"goal_source": goal_source} if goal_source is not None else {}),
+                    **source,
                     "metadata": {
                         "upload_id": row.id,
                         "sha256": row.sha256,
@@ -475,21 +437,14 @@ def resolve_attachment_inputs(
 def resolve_attachment_context(context: dict[str, Any]):
     """Shared planning boundary for chat, streaming chat and durable Agent runs."""
     artifacts = resolve_attachment_inputs(context, include_goal_source=True)
-    if not artifacts:
-        return dict(context), artifacts
-    return {
-        **context,
-        "file_context": {
-            "verified_uploads": [
-                {
-                    "name": item["name"],
-                    "upload_id": item["metadata"]["upload_id"],
-                    **item["preview"],
-                }
-                for item in artifacts
-            ]
-        },
-    }, artifacts
+    resolved = dict(context)
+    if artifacts:
+        uploads = [
+            {"name": item["name"], "upload_id": item["metadata"]["upload_id"], **item["preview"]}
+            for item in artifacts
+        ]
+        resolved["file_context"] = {"verified_uploads": uploads}
+    return resolved, artifacts
 
 
 def read_bound_chat_attachment(
@@ -511,18 +466,11 @@ def read_bound_chat_attachment(
             raise AttachmentInputError("附件读取需要原对话任务")
         _, binding, _ = parent
         request = binding.run.metadata["runtime_goal_contract"]["request"]
-        selected, expected = (
-            upload_id,
-            next(
-                (
-                    item["metadata"]["sha256"]
-                    for item in request["attachments"]
-                    if item.get("source") == "owned_elt_upload"
-                    and item["metadata"]["upload_id"] == upload_id
-                ),
-                None,
-            ),
-        )
+        selected, expected = upload_id, None
+        for item in request["attachments"]:
+            if item.get("source") == "owned_elt_upload" and item["metadata"]["upload_id"] == upload_id:
+                expected = item["metadata"]["sha256"]
+                break
     if not expected:
         raise AttachmentInputError("附件未绑定到当前对话任务")
     [artifact] = resolve_attachment_inputs(
@@ -530,9 +478,4 @@ def read_bound_chat_attachment(
     )
     if artifact["metadata"]["sha256"] != expected:
         raise AttachmentInputError("附件内容与原任务凭证不一致")
-    return {
-        "upload_id": upload_id,
-        "name": artifact["name"],
-        "sha256": expected,
-        **artifact["preview"],
-    }
+    return {"upload_id": upload_id, "name": artifact["name"], "sha256": expected, **artifact["preview"]}

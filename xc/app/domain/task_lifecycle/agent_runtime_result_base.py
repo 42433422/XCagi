@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from xcagi_core import interrupted_queue_receipt
 
 QUEUE_NOTICE = "任务已受理，正在等待后台执行。"
 
@@ -59,35 +59,5 @@ def withhold_runtime_output(
 
 def interrupted_queue_result(run: Any, request_key: str) -> dict[str, Any] | None:
     """Use the committed result only for the interrupted worker that owned this queue turn."""
-    pending = run.metadata.get("_xiaox_queued_request") or {}
-    binding = run.metadata.get("xiaox_runtime") or {}
-    requests = run.metadata.get("runtime_requests") or {}
-    generation = pending.get("generation")
-    worker_turn = pending.get("worker_turn_id")
-    if (
-        run.status != "blocked"
-        or pending.get("request_key") != request_key
-        or pending.get("state") != "queued"
-        or (requests.get(request_key) or {}).get("state") != "queued"
-        or type(generation) is not int
-        or binding.get("generation") != generation + 1
-        or binding.get("coordinator_active") is not False
-        or binding.get("revoked") is not True
-        or not isinstance(worker_turn, str)
-        or not worker_turn
-    ):
-        return None
-    worker_key = canonical_digest({"turn_id": worker_turn, "owner": run.user_id})
-    worker = requests.get(worker_key) or {}
-    result = run.final_output.get("xiaox_result")
-    if (
-        worker.get("state") == "interrupted"
-        and worker.get("turn_id") == worker_turn
-        and isinstance(result, dict)
-        and result.get("run_id") == run.run_id
-        and result.get("execution_state") == "unknown"
-        and result.get("reconciliation_required") is True
-        and result.get("ok") is False
-    ):
-        return copy.deepcopy(result)
-    return None
+    receipt: dict[str, Any] | None = interrupted_queue_receipt(run, request_key)
+    return copy.deepcopy(receipt)

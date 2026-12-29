@@ -8,6 +8,66 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+pub enum Observation {
+    Missing,
+    Existing { corrected: bool },
+    Malformed,
+}
+
+/// Historical keys remain reserved. Never resurrect an owner's deleted or
+/// corrected observation just because the active key has changed.
+pub fn observation_revision<V: crate::context::View>(
+    row: &V,
+    key: &V,
+) -> Result<Observation, V::Error> {
+    let mut matched = row.field("key")?.same(key)?;
+    let history = row.field("history")?;
+    if !row.is_object() || !(history.is_null() || history.is_list()) {
+        return Ok(Observation::Malformed);
+    }
+    for event in history.list().into_iter().flatten() {
+        let prior = event.field("previous")?;
+        if !event.is_object() || !(prior.is_null() || prior.is_object()) {
+            return Ok(Observation::Malformed);
+        }
+        if prior.field("key")?.same(key)? {
+            matched = true;
+            if !prior
+                .field("fingerprint")?
+                .same(&row.field("fingerprint")?)?
+            {
+                return Ok(Observation::Existing { corrected: true });
+            }
+        }
+    }
+    Ok(if matched {
+        Observation::Existing { corrected: false }
+    } else {
+        Observation::Missing
+    })
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn prior_observation<'py>(
+    rows: &Bound<'py, PyAny>,
+    key: &Bound<'py, PyAny>,
+) -> PyResult<(Option<Bound<'py, PyAny>>, bool)> {
+    for row in rows.try_iter()? {
+        let row = row?;
+        match observation_revision(&row, key)? {
+            Observation::Missing => continue,
+            Observation::Existing { corrected } => return Ok((Some(row), corrected)),
+            Observation::Malformed => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "invalid memory history",
+                ))
+            }
+        }
+    }
+    Ok((None, false))
+}
+
 // The vector index uses pairs; direct recall also accepts single Han characters.
 fn with_han(text: &str, words: impl Iterator<Item = String>, singles: bool) -> HashSet<String> {
     let mut tokens: HashSet<_> = words.collect();

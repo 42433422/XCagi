@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Optional
 
 from sqlalchemy import (
     Boolean,
@@ -24,7 +24,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func as sql_func
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 
 
@@ -99,22 +99,13 @@ class WorkflowDefinition(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMix
         "WorkflowRun", back_populates="definition", cascade="all, delete-orphan"
     )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "tenant_id": self.tenant_id,
-            "name": self.name,
-            "description": self.description,
-            "trigger_type": self.trigger_type,
-            "trigger_config": json.loads(self.trigger_config) if self.trigger_config else {},
-            "nodes": json.loads(self.nodes) if self.nodes else [],
-            "edges": json.loads(self.edges) if self.edges else [],
-            "version": self.version,
-            "is_active": self.is_active,
-            "created_by": self.created_by,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "id tenant_id name description trigger_type trigger_config nodes edges version "
+        "is_active created_by created_at updated_at",
+        objects="trigger_config",
+        arrays="nodes edges",
+        dates="created_at updated_at",
+    )
 
 
 class WorkflowRun(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):
@@ -157,24 +148,13 @@ class WorkflowRun(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Bas
         "WorkflowRunStep", back_populates="run", cascade="all, delete-orphan"
     )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "definition_id": self.definition_id,
-            "tenant_id": self.tenant_id,
-            "status": self.status,
-            "triggered_by": self.triggered_by,
-            "trigger_payload": json.loads(self.trigger_payload) if self.trigger_payload else {},
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
-            "error": self.error,
-            "steps_snapshot": json.loads(self.steps_snapshot) if self.steps_snapshot else [],
-            "context_checkpoint": (
-                json.loads(self.context_checkpoint) if self.context_checkpoint else {}
-            ),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "id definition_id tenant_id status triggered_by trigger_payload started_at finished_at "
+        "error steps_snapshot context_checkpoint created_at updated_at",
+        objects="trigger_payload context_checkpoint",
+        dates="started_at finished_at created_at updated_at",
+        arrays="steps_snapshot",
+    )
 
 
 class WorkflowRunStep(IntegerPrimaryKeyMixin, Base):
@@ -203,18 +183,11 @@ class WorkflowRunStep(IntegerPrimaryKeyMixin, Base):
 
     run: Mapped[Optional[WorkflowRun]] = relationship("WorkflowRun", back_populates="steps")
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "run_id": self.run_id,
-            "node_id": self.node_id,
-            "status": self.status,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
-            "result": json.loads(self.result) if self.result else {},
-            "error": self.error,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+    to_dict = public_record(
+        "id run_id node_id status started_at finished_at result error created_at",
+        dates="started_at finished_at created_at",
+        objects="result",
+    )
 
 
 class WorkflowCheckpoint(IntegerPrimaryKeyMixin, TimestampMixin, Base):
@@ -240,16 +213,12 @@ class WorkflowCheckpoint(IntegerPrimaryKeyMixin, TimestampMixin, Base):
     # JSON 字符串：条件边屏蔽的分支目标集合
     blocked: Mapped[Optional[str]] = mapped_column(Text)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "plan_id": self.plan_id,
-            "checkpoint_id": self.checkpoint_id,
-            "step_index": self.step_index,
-            "runtime_context": json.loads(self.runtime_context) if self.runtime_context else {},
-            "executed_nodes": json.loads(self.executed_nodes) if self.executed_nodes else [],
-            "blocked": json.loads(self.blocked) if self.blocked else [],
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+    to_dict = public_record(
+        "plan_id checkpoint_id step_index runtime_context executed_nodes blocked created_at",
+        objects="runtime_context",
+        arrays="executed_nodes blocked",
+        dates="created_at",
+    )
 
 
 class WorkflowPlan(IntegerPrimaryKeyMixin, TimestampMixin, Base):
@@ -277,16 +246,10 @@ class WorkflowPlan(IntegerPrimaryKeyMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     message: Mapped[Optional[str]] = mapped_column(Text)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "plan_id": self.plan_id,
-            "session_id": self.session_id,
-            "user_id": self.user_id,
-            "intent": self.intent,
-            "plan": json.loads(self.plan_json) if self.plan_json else {},
-            "runtime_context": json.loads(self.runtime_context) if self.runtime_context else {},
-            "status": self.status,
-            "message": self.message,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "plan_id session_id user_id intent plan runtime_context status message created_at "
+        "updated_at",
+        objects="runtime_context",
+        dates="created_at updated_at",
+        plan=lambda row: json.loads(row.plan_json) if row.plan_json else {},
+    )

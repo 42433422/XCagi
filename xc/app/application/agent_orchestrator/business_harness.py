@@ -12,9 +12,12 @@ import re
 import uuid
 from typing import Any
 
+from xcagi_core import business_result_receipts
+
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.domain.task_lifecycle.agent_runtime_results import withhold_runtime_output
 from app.domain.task_lifecycle.public_step_errors import public_run_error
+from app.utils.scalars import coerce_int
 
 BUSINESS_HARNESS_PROTOCOL = "xcagi.business-harness.v1"
 TERMINAL_RUN_STATUSES = AGENT_TERMINAL_STATES
@@ -40,31 +43,8 @@ _NEGATED_BUSINESS_MUTATIONS_RE = re.compile(
 )
 
 
-_FACT_KEYS = (
-    "id",
-    "customer_id",
-    "product_id",
-    "material_id",
-    "order_id",
-    "record_id",
-    "request_id",
-    "request_no",
-    "order_number",
-    "document_id",
-    "doc_name",
-    "name",
-    "created",
-    "updated",
-    "deleted",
-    "deleted_documents",
-    "deleted_chunks",
-    "deleted_templates",
-    "deleted_memories",
-    "skipped_templates",
-    "count",
-    "total",
-    "row_count",
-)
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _text(value: Any, *, limit: int = 512) -> str:
@@ -100,16 +80,9 @@ def ensure_business_harness_context(
 
 def harness_event_context(run: Any) -> dict[str, Any]:
     """Build the identity envelope attached to every durable run event."""
-    metadata = getattr(run, "metadata", {})
-    metadata = metadata if isinstance(metadata, dict) else {}
-    task = metadata.get("task_context")
-    task = task if isinstance(task, dict) else {}
-    runtime = metadata.get("runtime_context")
-    runtime = runtime if isinstance(runtime, dict) else {}
-    try:
-        attempt = max(1, int(task.get("attempt") or 1))
-    except (TypeError, ValueError):
-        attempt = 1
+    metadata = _mapping(getattr(run, "metadata", None))
+    task = _mapping(metadata.get("task_context"))
+    runtime = _mapping(metadata.get("runtime_context"))
     return {
         "protocol": BUSINESS_HARNESS_PROTOCOL,
         "task_id": _text(
@@ -123,7 +96,7 @@ def harness_event_context(run: Any) -> dict[str, Any]:
             limit=160,
         ),
         "run_id": _text(getattr(run, "run_id", ""), limit=96),
-        "attempt": attempt,
+        "attempt": max(1, coerce_int(task.get("attempt"))),
     }
 
 
@@ -132,8 +105,7 @@ def _iter_result_payloads(run: Any) -> list[dict[str, Any]]:
     from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 
     payloads: list[dict[str, Any]] = []
-    final_output = getattr(run, "final_output", {})
-    final_output = final_output if isinstance(final_output, dict) else {}
+    final_output = _mapping(getattr(run, "final_output", None))
     node_outputs = final_output.get("node_outputs")
     if isinstance(node_outputs, dict):
         payloads.extend(value for value in node_outputs.values() if isinstance(value, dict))
@@ -145,16 +117,13 @@ def _iter_result_payloads(run: Any) -> list[dict[str, Any]]:
         )
         if isinstance(output, dict) and output not in payloads:
             payloads.append(output)
-    chat_payload = final_output.get("chat_payload")
-    if isinstance(chat_payload, dict):
-        payloads.append(chat_payload)
-    xiaox_result = final_output.get("xiaox_result")
-    if isinstance(xiaox_result, dict):
-        payloads.append(xiaox_result)
+    for key in ("chat_payload", "xiaox_result"):
+        if isinstance(value := final_output.get(key), dict):
+            payloads.append(value)
     return payloads
 
 
-def _catalog_historical_summary(run: Any) -> str:
+def _catalog_summary(run: Any) -> str:
     steps = list(getattr(run, "steps", []) or [])
     if len(steps) != 1 or getattr(steps[0], "tool_id", "") != "catalog_products_v1":
         return ""
@@ -181,13 +150,6 @@ def _catalog_historical_summary(run: Any) -> str:
         and (output.get("business_verification") or {}).get("method") == "catalog_price_receipt_v1"
     ):
         return "原修改已核验，但当前已有后续变更；本次未保存"
-    return ""
-
-
-def _catalog_rejection_summary(run: Any) -> str:
-    steps = list(getattr(run, "steps", []) or [])
-    if len(steps) != 1 or getattr(steps[0], "tool_id", "") != "catalog_products_v1":
-        return ""
     step = steps[0]
     output = getattr(step, "output", {}) or {}
     verification = output.get("business_verification")
@@ -215,9 +177,6 @@ def _catalog_rejection_summary(run: Any) -> str:
 def _result_summary(run: Any, payloads: list[dict[str, Any]]) -> str:
     status = _text(getattr(run, "status", ""), limit=32)
     metadata = getattr(run, "metadata", {}) or {}
-    terminal_catalog = _catalog_historical_summary(run) or _catalog_rejection_summary(run)
-    if terminal_catalog:
-        return terminal_catalog
     if status in (AGENT_TERMINAL_STATES - SUCCEEDED_STATES) | {"blocked", "paused"} and (
         metadata.get("non_retryable")
         or (metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -261,49 +220,8 @@ def _result_summary(run: Any, payloads: list[dict[str, Any]]) -> str:
 
 
 def _result_facts(payloads: list[dict[str, Any]]) -> dict[str, Any]:
-    facts: dict[str, Any] = {}
-    for payload in payloads:
-        numeric = payload.get("numeric_summary")
-        amount = numeric.get("total_amount") if isinstance(numeric, dict) else None
-        if isinstance(amount, dict) and isinstance(amount.get("sum"), (int, float)):
-            facts["amount_total"] = amount["sum"]
-        raw_nested = payload.get("data")
-        nested: dict[str, Any] = raw_nested if isinstance(raw_nested, dict) else {}
-        for source in (payload, nested):
-            for key in _FACT_KEYS:
-                value = source.get(key)
-                if isinstance(value, (str, int, float, bool)) and value not in ("", None):
-                    facts[key] = value
+    facts: dict[str, Any] = business_result_receipts(payloads)[0]
     return facts
-
-
-def _pending_approval_signal(payloads: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Return approval facts when any result payload reports a pending approval.
-
-    A pending approval means the business action was NOT executed: the run must not
-    be reported as a success just because the chat turn finished normally.
-    """
-    for payload in reversed(payloads):
-        raw_nested = payload.get("data")
-        nested: dict[str, Any] = raw_nested if isinstance(raw_nested, dict) else {}
-        for source in (payload, nested):
-            if source.get("pending_approval") is True:
-                approval = source.get("approval")
-                approval = approval if isinstance(approval, dict) else {}
-                ids = approval.get("approval_request_ids")
-                return {
-                    "message": _text(source.get("message"), limit=512),
-                    "approval_request_ids": [
-                        _text(item, limit=96) for item in (ids if isinstance(ids, list) else [])
-                    ],
-                }
-    return None
-
-
-def _pending_approval_summary(pending: dict[str, Any]) -> str:
-    return (
-        _text(pending.get("message"), limit=512) or "该业务操作已创建审批请求，审批通过后才会执行"
-    )
 
 
 def order_write_requested(message: str) -> bool:
@@ -408,7 +326,7 @@ def mark_unexecuted_order_run(run: Any, message: str) -> bool:
         )
     ):
         return False
-    if _pending_approval_signal(_iter_result_payloads(run)):
+    if business_result_receipts(_iter_result_payloads(run))[1] is not None:
         return False
     run.status = "failed"
     run.error = UNEXECUTED_ORDER_ERROR
@@ -497,8 +415,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     if status not in TERMINAL_RUN_STATUSES:
         return {}
     status = "completed" if status in SUCCEEDED_STATES else status
-    final_output = getattr(run, "final_output", {})
-    final_output = dict(final_output) if isinstance(final_output, dict) else {}
+    final_output = dict(_mapping(getattr(run, "final_output", None)))
     runtime_key = next(
         (
             key
@@ -509,7 +426,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     )
     runtime_result = final_output.get(runtime_key) if runtime_key else None
     reply_only = runtime_result is not None and runtime_result.get("business_completed") is not True
-    terminal_catalog = _catalog_historical_summary(run) or _catalog_rejection_summary(run)
+    terminal_catalog = _catalog_summary(run)
     if terminal_catalog:
         status = "failed"  # Workflow completion is not success of a rejected/historical save.
     admissions = _verified_task_admissions(run) if status == "completed" else []
@@ -518,7 +435,6 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         not terminal_catalog
         and runtime_result is None
         and not admissions
-        and runtime_result is None
         and isinstance(existing, dict)
         and existing.get("protocol") == BUSINESS_HARNESS_PROTOCOL
     ):
@@ -526,25 +442,29 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     payloads = _iter_result_payloads(run)
     identity = harness_event_context(run)
     artifacts = getattr(run, "artifacts", []) or []
-    pending = _pending_approval_signal(payloads)
-    approval_ids = [
-        item["approval_request_id"]
-        for item in admissions
-        if item.get("source") == "docking_approval" and item.get("approval_request_id")
-    ]
-    if not pending and approval_ids:
-        pending = {"approval_request_ids": approval_ids}
-    if not pending and any(
-        item.get("current_child_status") == "waiting_approval" for item in admissions
-    ):
-        pending = {
-            "message": "任务已接收，子任务仍待独立审批；业务尚未执行。",
-            "approval_request_ids": [],
-        }
+    facts, source = business_result_receipts(payloads)
+    if source is not None:
+        ids = _mapping(source.get("approval")).get("approval_request_ids")
+        approval_ids = [_text(item, limit=96) for item in ids] if isinstance(ids, list) else []
+        approval_message = _text(source.get("message")).rstrip()
+    else:
+        approval_ids = [
+            item["approval_request_id"]
+            for item in admissions
+            if item.get("source") == "docking_approval" and item.get("approval_request_id")
+        ]
+        approval_message = ""
+        if not approval_ids and any(
+            item.get("current_child_status") == "waiting_approval" for item in admissions
+        ):
+            approval_message = "任务已接收，子任务仍待独立审批；业务尚未执行。"
+    pending = source is not None or bool(approval_ids or approval_message)
     # 审批门后的业务动作**未执行**：此处报 success=true 正是界面谎称
     # 「智能任务执行完成」的来源。终态以审批事实为准，而非外层对话是否正常结束。
     unexecuted = (
-        not reply_only and mark_unexecuted_order_run(run, str(getattr(run, "message", "") or ""))
+        not reply_only
+        and source is None
+        and mark_unexecuted_order_run(run, str(getattr(run, "message", "") or ""))
     ) or str(getattr(run, "error", "") or "") == UNEXECUTED_ORDER_ERROR
     if unexecuted:
         status = "failed"
@@ -558,13 +478,13 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         "pending_approval" if pending else "pending" if admissions and not unexecuted else status
     )
     if pending:
-        summary = _pending_approval_summary(pending)
+        summary = approval_message or "该业务操作已创建审批请求，审批通过后才会执行"
     elif unexecuted:
         summary = UNEXECUTED_ORDER_ERROR
     elif admissions:
         summary = "任务已登记并通过原账本核验；子任务的业务结果尚未确认。"
     else:
-        summary = _result_summary(run, payloads)
+        summary = terminal_catalog or _result_summary(run, payloads)
     if runtime_result is not None and reply_only and not pending and status == "completed":
         # Completing a reply or some verified actions cannot prove the user's
         # whole business goal. The reply and business projections stay distinct.
@@ -581,24 +501,20 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
                 result_status = "goal_verification_required"
             summary = _text(runtime_result.get("error"), limit=800) or "本次操作未完成，请查看具体错误。"
     result = {
-        "protocol": BUSINESS_HARNESS_PROTOCOL,
+        "protocol": identity.pop("protocol"),
         "status": result_status,
         "success": result_status == "completed",
-        "pending_approval": bool(pending),
+        "pending_approval": pending,
         "summary": summary,
-        "facts": _result_facts(payloads),
-        "task_id": identity["task_id"],
-        "turn_id": identity["turn_id"],
-        "conversation_id": identity["conversation_id"],
-        "run_id": identity["run_id"],
-        "attempt": identity["attempt"],
+        "facts": facts,
+        **identity,
         "evidence": {
             "event_count": len(getattr(run, "events", []) or []),
             "completed_tool_count": sum(
                 str(getattr(call, "status", "")) == "completed"
                 for call in (getattr(run, "tool_calls", []) or [])
             ),
-            "pending_approval": bool(pending),
+            "pending_approval": pending,
             **(
                 {
                     "scope": "task_admission",
@@ -608,11 +524,10 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
                 if admissions
                 else {}
             ),
-            "approval_request_ids": (list(pending["approval_request_ids"]) if pending else []),
+            "approval_request_ids": approval_ids,
             "artifact_ids": [
-                _text(getattr(artifact, "artifact_id", ""), limit=96)
-                for artifact in artifacts
-                if _text(getattr(artifact, "artifact_id", ""), limit=96)
+                aid for artifact in artifacts
+                if (aid := _text(getattr(artifact, "artifact_id", ""), limit=96))
             ],
         },
         "projection_key": f"{BUSINESS_HARNESS_PROTOCOL}:{identity['run_id']}:{result_status}",
@@ -638,46 +553,6 @@ _VISIBLE_BUSINESS_RESULT_STATUSES = (AGENT_TERMINAL_STATES - SUCCEEDED_STATES) |
 }
 
 
-def _has_visible_business_facts(facts: Any) -> bool:
-    if not isinstance(facts, dict):
-        return False
-    return any(value not in (None, "", [], {}) for value in facts.values())
-
-
-def _result_evidence(result: dict[str, Any]) -> dict[str, Any]:
-    evidence = result.get("evidence")
-    if isinstance(evidence, dict):
-        return evidence
-    return {}
-
-
-def _has_visible_business_artifacts(result: dict[str, Any]) -> bool:
-    artifact_ids = _result_evidence(result).get("artifact_ids")
-    if isinstance(artifact_ids, list) and any(str(item).strip() for item in artifact_ids):
-        return True
-    return bool(result.get("artifacts"))
-
-
-def _completed_tool_count(result: dict[str, Any]) -> int:
-    raw = _result_evidence(result).get("completed_tool_count")
-    try:
-        return int(raw or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _payload_has_business_execution(payload: Any) -> bool:
-    """True when the chat envelope itself recorded a tool or business action."""
-    if not isinstance(payload, dict):
-        return False
-    tool = payload.get("toolCall")
-    if isinstance(tool, dict) and any(
-        str(value).strip() for value in tool.values() if value is not None
-    ):
-        return True
-    return False
-
-
 def _reply_only(result: Any) -> bool:
     return isinstance(result, dict) and result.get("status") == "reply_completed" and not any(
         result.get(key) for key in ("pending_approval", "requires_reconciliation", "reconciliation_required", "error")
@@ -690,11 +565,15 @@ def visible_chat_business_result(
     """Return a UI-visible business result; hide completed casual turns with no facts."""
     if not isinstance(result, dict) or not result or _reply_only(result):
         return None
+    evidence = _mapping(result.get("evidence"))
+    ids = evidence.get("artifact_ids")
+    tool = _mapping(_mapping(payload).get("toolCall"))
     status = _text(result.get("status"), limit=32)
     if (
-        _has_visible_business_facts(result.get("facts"))
-        or _has_visible_business_artifacts(result)
-        or _completed_tool_count(result) > 0
+        any(value not in (None, "", [], {}) for value in _mapping(result.get("facts")).values())
+        or (isinstance(ids, list) and any(str(item).strip() for item in ids))
+        or result.get("artifacts")
+        or coerce_int(evidence.get("completed_tool_count")) > 0
         or result.get("pending_approval")
         or result.get("requires_reconciliation")
         or result.get("verified_operations")
@@ -702,7 +581,7 @@ def visible_chat_business_result(
         or (
             status == "completed"
             and _text(result.get("summary"))
-            and _payload_has_business_execution(payload)
+            and any(str(value).strip() for value in tool.values() if value is not None)
         )
     ):
         return dict(result)
@@ -735,9 +614,7 @@ def _without_reply_receipts(payload: dict, depth: int = 0) -> dict:
 
 
 def _run_id_from_payload(payload: dict[str, Any]) -> str:
-    for source in (payload, payload.get("data") if isinstance(payload.get("data"), dict) else {}):
-        if not isinstance(source, dict):
-            continue
+    for source in (payload, _mapping(payload.get("data"))):
         run_id = _text(source.get("run_id") or source.get("agent_run_id"), limit=96)
         if run_id:
             return run_id

@@ -305,3 +305,35 @@ class TestShipmentRecordModel:
         )
         with pytest.raises(ValueError, match="Must be integer"):
             record.unit_id = "abc"
+
+
+def test_workflow_public_fields_are_explicit_and_defaults_are_isolated():
+    from json import JSONDecodeError
+
+    from app.db.models.workflow import WorkflowDefinition
+
+    workflow = WorkflowDefinition(nodes="", trigger_config=None, edges='[{"to": "采购"}]')
+    workflow.private_note = "internal"
+    first = workflow.to_dict()
+    assert "private_note" not in first and first["edges"] == [{"to": "采购"}]
+    first["nodes"].append(1)
+    first["trigger_config"]["secret"] = True
+    assert workflow.to_dict()["nodes"] == []
+    assert workflow.to_dict()["trigger_config"] == {}
+    workflow.nodes = "["
+    with pytest.raises(JSONDecodeError):
+        workflow.to_dict()
+
+
+def test_public_record_preserves_zero_sequence_and_rejects_ambiguous_layouts():
+    from types import SimpleNamespace
+
+    from app.db.db_base import public_record
+
+    assert public_record("sequence")(SimpleNamespace(sequence=0)) == {"sequence": 0}
+    with pytest.raises(TypeError):
+        public_record("amount", dates="amount", numbers="amount")
+    with pytest.raises(TypeError):
+        public_record("amount", numbers="missing")
+    with pytest.raises(TypeError):
+        public_record("amount amount")

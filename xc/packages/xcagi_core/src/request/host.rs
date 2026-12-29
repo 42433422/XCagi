@@ -797,6 +797,46 @@ fn gateway_rejection(
     Ok((code.map(str::to_owned), definite, retry))
 }
 
+/// A transport code is diagnostic only. Only a host detail from a 422
+/// TurnError can supply qualification facts, never a provider error.
+#[pyfunction]
+fn gateway_diagnostic(
+    envelope: &Obj<'_>,
+    qualification: bool,
+) -> PyResult<Option<(String, Vec<&'static str>)>> {
+    use crate::context::View;
+    if !qualification {
+        for key in ["error", "detail"] {
+            let value = envelope.field(key)?.field("code")?;
+            if let Some(code) = value.string().filter(|s| {
+                (1..=96).contains(&s.len())
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }) {
+                return Ok(Some((code.into(), vec![])));
+            }
+        }
+        return Ok(None);
+    }
+    let detail = envelope.field("detail")?;
+    let value = detail.field("code")?;
+    match value.string() {
+        Some(code @ "qualification_host_changed") => Ok(Some((code.into(), vec![]))),
+        Some(code @ "model_capability_unverified") => {
+            let mut required = std::collections::BTreeSet::new();
+            for item in detail.field("required")?.list().into_iter().flatten() {
+                if let Some(name) = ["context", "schema", "tools", "vision"]
+                    .into_iter()
+                    .find(|&s| item.string() == Some(s))
+                {
+                    required.insert(name);
+                }
+            }
+            Ok(Some((code.into(), required.into_iter().collect())))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[pyfunction]
 fn normal_finish_reason(value: &Obj<'_>) -> bool {
     super::normal_finish(value.extract::<&str>().ok())
@@ -845,6 +885,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gateway_terminal, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_settlement, m)?)?;
     m.add_function(wrap_pyfunction!(gateway_rejection, m)?)?;
+    m.add_function(wrap_pyfunction!(gateway_diagnostic, m)?)?;
     m.add_function(wrap_pyfunction!(model_unsettled, m)?)?;
     m.add_function(wrap_pyfunction!(model_requests_unsettled, m)?)?;
     m.add_function(wrap_pyfunction!(retain_model_response, m)?)?;

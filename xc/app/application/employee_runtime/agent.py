@@ -121,9 +121,7 @@ class EmployeeAgent:
             return None
         try:
             from app.application.employee_runtime.metrics import record_orchestration
-            from app.application.employee_runtime.orchestrator import (
-                EmployeeOrchestrator,
-            )
+            from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
 
             orch = EmployeeOrchestrator()
             skill = (runtime_context or {}).get("_management_skill_id")
@@ -183,14 +181,11 @@ class EmployeeAgent:
         if not suffix:
             return config
         new_cfg = deepcopy(config)
-        cog = new_cfg.get("cognition")
-        if not isinstance(cog, dict):
-            cog = {}
-            new_cfg["cognition"] = cog
-        agent = cog.get("agent")
-        if not isinstance(agent, dict):
-            agent = {}
-            cog["agent"] = agent
+        agent = new_cfg
+        for key in ("cognition", "agent"):
+            if not isinstance(agent.get(key), dict):
+                agent[key] = {}
+            agent = agent[key]
         base = str(agent.get("system_prompt") or "")
         agent["system_prompt"] = (base + "\n\n" + suffix) if base else suffix
         return new_cfg
@@ -210,14 +205,10 @@ class EmployeeAgent:
         employee_id: str,
         runtime_context: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        from app.application.employee_runtime.knowledge_context import (
-            employee_knowledge_context,
-        )
+        from app.application.employee_runtime.knowledge_context import employee_knowledge_context
 
         try:
-            suffix = employee_knowledge_context(
-                employee_id, manifest, task, runtime_context
-            )
+            suffix = employee_knowledge_context(employee_id, manifest, task, runtime_context)
         except RECOVERABLE_ERRORS:
             logger.debug("employee knowledge recall skipped", exc_info=True)
             return config
@@ -266,7 +257,10 @@ class EmployeeAgent:
         if denial := employee_admission_denial(employee_id, trusted_context, payload=payload):
             return denial
 
-        from app.application.employee_runtime.management_skills import management_dispatch_input
+        from app.application.employee_runtime.management_skills import (
+            employee_business_input,
+            management_dispatch_input,
+        )
 
         try:
             management_input = management_dispatch_input(
@@ -284,16 +278,7 @@ class EmployeeAgent:
         solution_task = bool(management_input and reception_action(employee_id, management_input))
         if session_id:
             trusted_context.setdefault("session_id", session_id)
-        for key in (
-            "invoke_mode",
-            "mode",
-            "source",
-            "client_surface",
-            "root_employee_id",
-            "upstream_outputs",
-            "skip_collaboration",
-        ):
-            payload.pop(key, None)
+        payload = employee_business_input(payload)
         for key in ("invoke_mode", "source", "client_surface"):
             if trusted_context.get(key):
                 payload[key] = trusted_context[key]
@@ -346,13 +331,14 @@ class EmployeeAgent:
                     detail = str(exc) if missing else "员工运行失败，请查看服务日志"
                     if missing and (hints := available_pack_summaries(limit=8)):
                         detail += f"。当前可用员工包（ID（名称））：{'、'.join(hints)}"
-                    logger.info("employee pack pre-execution refusal %s: %s", employee_id, exc)
+                    code = "employee_pack_not_found" if missing else "employee_pack_load_failed"
+                    logger.info("employee pack pre-execution refusal %s", code)
                     return PackLookupFailure({
                         "employee_id": employee_id,
                         "duration_ms": round((time.perf_counter() - t0) * 1000, 3),
                         "success": False,
                         "executed_at": datetime.now(UTC).isoformat(),
-                        "error_code": "employee_pack_not_found" if missing else "employee_pack_load_failed",
+                        "error_code": code,
                         "error": detail,
                         "message": detail,
                         "outcome": "failed",
@@ -478,7 +464,7 @@ class EmployeeAgent:
             )
             from app.domain.employee.trigger_binding import event_repair_limits
 
-            def cognition_failure(reasoning):
+            def cognition_failure(reasoning) -> dict[str, Any]:
                 return self._cognition_failed_result(pack, task, handler_list, reasoning, t0)
 
             chat, context_reply = conversation_flags(payload)
@@ -765,6 +751,9 @@ class EmployeeAgent:
                     else "interactive chat reply",
                 }
             else:
+                options: dict[str, Any] = {"pack_request": True} if pack_entry else {}
+                if skill_id:
+                    options.update(skill_owner_root=owner_root, skill_id=skill_id, skill_manifest=manifest)
                 result = _ex._actions_fhd(
                     config,
                     reasoning,
@@ -773,16 +762,7 @@ class EmployeeAgent:
                     pack_root,
                     workspace_root,
                     agent_tools=agent_tools,
-                    **({"pack_request": True} if pack_entry else {}),
-                    **(
-                        {
-                            "skill_owner_root": owner_root,
-                            "skill_id": skill_id,
-                            "skill_manifest": manifest,
-                        }
-                        if skill_id
-                        else {}
-                    ),
+                    **options,
                     agent_gate=agent_gate,
                     runtime_context=trusted_context,
                     on_event=on_event,
@@ -857,16 +837,17 @@ class EmployeeAgent:
                 "executed_at": datetime.now(UTC).isoformat(),
             }
 
-    def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked):
-        return employee_failure(
+    def _failed_result(self, pack, task, handler_list, evidence, t0, *, blocked) -> dict[str, Any]:
+        result: dict[str, Any] = employee_failure(
             self.employee_id, pack, task, handler_list, evidence, blocked,
             (round((time.perf_counter() - t0) * 1000, 3), datetime.now(UTC).isoformat()),
         )
+        return result
 
-    def _blocked_result(self, pack, task, handler_list, gate, t0):
+    def _blocked_result(self, pack, task, handler_list, gate, t0) -> dict[str, Any]:
         return self._failed_result(pack, task, handler_list, gate, t0, blocked=True)
 
-    def _cognition_failed_result(self, pack, task, handler_list, reasoning, t0):
+    def _cognition_failed_result(self, pack, task, handler_list, reasoning, t0) -> dict[str, Any]:
         return self._failed_result(pack, task, handler_list, reasoning, t0, blocked=False)
 
 

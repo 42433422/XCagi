@@ -6,6 +6,8 @@ use crate::{
 };
 
 mod control;
+mod requests;
+pub use requests::{queue_worker_turn, runtime_request_key};
 pub use control::*;
 
 pub const PROTOCOL: &str = "xiaox.lifecycle.v1";
@@ -530,6 +532,14 @@ mod python {
     use pyo3::{intern, prelude::*, types::PyDict};
 
     type Obj<'py> = Bound<'py, PyAny>;
+    #[pyfunction]
+    fn control_conflict(run: &Obj<'_>, action: &str) -> PyResult<Option<&'static str>> {
+        command_conflict(run, action)
+    }
+    #[pyfunction]
+    fn control_stops_execution(command: &Obj<'_>) -> PyResult<bool> {
+        Ok(command.is_truthy()? && active_control(command)?)
+    }
     #[pyfunction(signature=(command,action,command_id=None))]
     fn matches_control<'py>(
         command: &Obj<'py>,
@@ -788,6 +798,9 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        requests::host::register(m)?;
+        m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
+        m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;
         m.add_function(wrap_pyfunction!(control_phase, m)?)?;
         m.add_function(wrap_pyfunction!(control_result, m)?)?;
         m.add_function(wrap_pyfunction!(matches_control, m)?)?;

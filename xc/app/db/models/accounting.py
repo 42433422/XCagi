@@ -17,7 +17,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 
 # 会计科目类型（Odoo account.account 吸收）
@@ -60,15 +60,7 @@ class ChartOfAccount(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, 
     debit_credit: Mapped[str] = mapped_column(String(10), default="debit")
     is_active: Mapped[int] = mapped_column(Integer, default=1)
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "code": self.code,
-            "name": self.name,
-            "type": self.type,
-            "debit_credit": self.debit_credit,
-            "is_active": self.is_active,
-        }
+    to_dict = public_record("id code name type debit_credit is_active")
 
 
 class JournalEntry(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):
@@ -134,24 +126,15 @@ class JournalEntry(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Ba
         self.debit_total = sum((line.debit or Decimal(0) for line in self.lines), Decimal(0))
         self.credit_total = sum((line.credit or Decimal(0) for line in self.lines), Decimal(0))
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "entry_no": self.entry_no,
-            "journal_date": self.journal_date.isoformat() if self.journal_date else None,
-            "status": self.status,
-            "description": self.description,
-            "reference_type": self.reference_type,
-            "reference_id": self.reference_id,
-            "debit_total": float(self.debit_total) if self.debit_total is not None else 0.0,
-            "credit_total": float(self.credit_total) if self.credit_total is not None else 0.0,
-            "reversed_of_id": self.reversed_of_id,
-            "reversed_at": self.reversed_at.isoformat() if self.reversed_at else None,
-            "credit_note_of_id": self.credit_note_of_id,
-            "is_credit_note": self.is_credit_note,
-            "balanced": self.is_balanced(),
-            "lines": [l.to_dict() for l in self.lines],
-        }
+    to_dict = public_record(
+        "id entry_no journal_date status description reference_type reference_id debit_total "
+        "credit_total reversed_of_id reversed_at credit_note_of_id is_credit_note balanced "
+        "lines",
+        dates="journal_date reversed_at",
+        numbers="debit_total credit_total",
+        children="lines",
+        balanced=lambda row: row.is_balanced(),
+    )
 
 
 class JournalEntryLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
@@ -186,16 +169,8 @@ class JournalEntryLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
 
     entry: Mapped[Optional[JournalEntry]] = relationship("JournalEntry", back_populates="lines")
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "entry_id": self.entry_id,
-            "account_id": self.account_id,
-            "account_code": self.account_code,
-            "account_name": self.account_name,
-            "debit": float(self.debit) if self.debit is not None else 0.0,
-            "credit": float(self.credit) if self.credit is not None else 0.0,
-            "partner_id": self.partner_id,
-            "partner_name": self.partner_name,
-            "reference": self.reference,
-        }
+    to_dict = public_record(
+        "id entry_id account_id account_code account_name debit credit partner_id partner_name "
+        "reference",
+        numbers="debit credit",
+    )

@@ -21,7 +21,7 @@ from app.db.models.mobile_notification import MobileNotificationOutbox, notifica
 from app.db.models.task_lifecycle import TaskLifecycleRecord
 from app.db.models.user import Session as UserSession
 from app.db.models.user import User
-from app.domain.employee.cron_failure_notice import failure_receipt_key, result_receipt_key
+from app.domain.employee.cron_failure_notice import notice_receipt_key
 from app.domain.shared_services.user_preference_service import _lock_preference_write
 from app.domain.task_lifecycle.adapters import canonical_execution_state
 from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError
@@ -220,19 +220,12 @@ def _project(repository, snapshot, *, result_ready=False):
             or "effects" not in body
         ):
             return False
-        facts = {
-            "queue": queue,
-            "run": run,
-            "result_state": cron.child_result_state(run),
-            "open_effects": body["effects"],
-            "recipient_scope": scope,
-        }
-        receipt = (
-            result_receipt_key(
-                **facts, verification_state=cron.run_state_dimensions(run)["verification_status"]
-            )
-            if result_ready
-            else failure_receipt_key(**facts)
+        receipt = notice_receipt_key(
+            queue=queue, run=run, result_state=cron.child_result_state(run),
+            open_effects=body["effects"], recipient_scope=scope, result_ready=result_ready,
+            verification_state=(
+                cron.run_state_dimensions(run)["verification_status"] if result_ready else None
+            ),
         )
         if receipt is None:
             return False
@@ -336,93 +329,66 @@ def _management_notice(repository, snapshot):
     return _publish(report)
 
 
-def reconcile_cron_failure_notices(*, repository, stopped, cursor):
-    if stopped():
-        return 0
-    with repository.transaction(read_only=True) as db:
-        rows = list(
-            db.scalars(
-                select(AgentRunRecord.run_id)
-                .where(
-                    AgentRunRecord.status == "failed",
-                    AgentRunRecord.plan_id.startswith("employee-cron-"),
-                    AgentRunRecord.run_id > cursor.get("after", ""),
-                )
-                .order_by(AgentRunRecord.run_id)
-                .limit(8)
-            )
+def _notice_page(db, after, result_ready):
+    if result_ready:
+        # Keep completed legacy queue rows in the page even if their snapshot was removed.
+        run_id = AgentTaskExecutionRecord.run_id
+        state = AgentTaskExecutionRecord.state
+        page = select(run_id).outerjoin(AgentRunRecord, AgentRunRecord.run_id == run_id).where(
+            AgentTaskExecutionRecord.result_notice_pending.is_(True),
+            state.in_(("completed", "succeeded"))
+            | (state.in_(("failed", "unknown")) & (AgentRunRecord.intent == "xiaox.runtime")),
         )
-    if not rows:
-        cursor.pop("after", None)
-    queued = 0
-    for run_id in rows:
-        if stopped():
-            break
-        cursor["after"] = run_id
-        run = repository.get(run_id)
-        if run is None or run.status != "failed":
-            continue
+    else:
+        run_id = AgentRunRecord.run_id
+        page = select(run_id).where(
+            AgentRunRecord.status == "failed", AgentRunRecord.plan_id.startswith("employee-cron-")
+        )
+    return list(db.scalars(page.where(run_id > after).order_by(run_id).limit(8)))
+
+
+def _queue_notice(repository, run, run_id, result_ready):
+    if not result_ready:
         try:
-            queued += _project(repository, run)
-        except OperationalError as error:
-            # A busy failure notice must not starve later results. The next
-            # cursor pass rechecks the original occurrence and its grant.
-            if not is_database_transaction_conflict(error):
-                raise
-            continue
+            return _project(repository, run)
         except (AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-            # An expired/revoked grant or changed enrollment cannot emit a notice.
-            continue
-    return queued + _reconcile_result_notices(repository=repository, stopped=stopped, cursor=cursor)
+            return False
+
+    try:
+        if run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
+            return _management_notice(repository, run)
+        return _project(repository, run, result_ready=True)
+    except (_NoticeRevoked, AgentModAuthorizationError, cron.UnifiedTaskConflictError):
+        _forget_result_notice(repository, run)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        if not run.metadata.get("management_dispatch_sha256"):
+            raise
+        import logging
+
+        logging.getLogger(__name__).exception("无法核验派工通知 run_id=%s", run_id)
+    return False
 
 
-def _reconcile_result_notices(*, repository, stopped, cursor):
-    if stopped():
-        return 0
-    with repository.transaction(read_only=True) as db:
-        rows = list(
-            db.scalars(
-                select(AgentTaskExecutionRecord.run_id)
-                .outerjoin(AgentRunRecord, AgentRunRecord.run_id == AgentTaskExecutionRecord.run_id)
-                .where(
-                    AgentTaskExecutionRecord.result_notice_pending.is_(True),
-                    (AgentTaskExecutionRecord.state.in_(("completed", "succeeded")))
-                    | (AgentTaskExecutionRecord.state.in_(("failed", "unknown"))
-                       & (AgentRunRecord.intent == "xiaox.runtime")),
-                    AgentTaskExecutionRecord.run_id > cursor.get("result_after", ""),
-                )
-                .order_by(AgentTaskExecutionRecord.run_id)
-                .limit(8)
-            )
-        )
-    if not rows:
-        cursor.pop("result_after", None)
+def reconcile_cron_failure_notices(*, repository, stopped, cursor):
     queued = 0
-    for run_id in rows:
+    for result_ready, key in ((False, "after"), (True, "result_after")):
         if stopped():
             break
-        cursor["result_after"] = run_id
-        run = repository.get(run_id)
-        if run is None:
-            continue
-        try:
+        with repository.transaction(read_only=True) as db:
+            rows = _notice_page(db, cursor.get(key, ""), result_ready)
+        if not rows:
+            cursor.pop(key, None)
+        for run_id in rows:
+            if stopped():
+                break
+            cursor[key] = run_id
+            run = repository.get(run_id)
+            if run is None or (not result_ready and run.status != "failed"):
+                continue
             try:
-                if run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256"):
-                    queued += _management_notice(repository, run)
-                else:
-                    queued += _project(repository, run, result_ready=True)
-            except (_NoticeRevoked, AgentModAuthorizationError, cron.UnifiedTaskConflictError):
-                _forget_result_notice(repository, run)
-            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-                if not run.metadata.get("management_dispatch_sha256"):
+                queued += _queue_notice(repository, run, run_id, result_ready)
+            except OperationalError as error:
+                # A contested row waits for the next cursor pass. Never replay execution.
+                if not is_database_transaction_conflict(error):
                     raise
-                import logging
-
-                logging.getLogger(__name__).exception("无法核验派工通知 run_id=%s", run_id)
-        except OperationalError as error:
-            if not is_database_transaction_conflict(error):
-                raise
-            # The failed transaction has rolled back. Keep the original pending
-            # marker for the next bounded observer pass; never replay execution.
-            continue
     return queued

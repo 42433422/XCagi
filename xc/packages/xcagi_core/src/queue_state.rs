@@ -200,6 +200,27 @@ mod python {
         }
         Ok((values, code))
     }
+    // None means unreadable, not delegated. A parked Xiaox parent never
+    // consumes the approval deadline belonging to its child.
+    #[pyfunction]
+    fn queue_owns_approval(metadata: &Value<'_>) -> PyResult<Option<bool>> {
+        use crate::context::View;
+        if !metadata.is_object() {
+            return Ok(None);
+        }
+        for key in ["task_context", "runtime_context"] {
+            let value = metadata.field(key)?;
+            if !value.is_null() && !value.is_object() {
+                return Ok(None);
+            }
+        }
+        let decision = metadata.field("approval_decision")?;
+        if !decision.is_null() && !decision.field("decision")?.is_string() {
+            return Ok(None);
+        }
+        Ok(Some(!metadata.field("runtime_type")?.equals("xiaox")?))
+    }
+
     #[pyfunction]
     fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
         Ok(dict_field!(current, "generation").eq(0)?
@@ -361,6 +382,7 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_record_model, m)?)?;
         m.add_function(wrap_pyfunction!(queue_record_models, m)?)?;
         m.add_function(wrap_pyfunction!(queue_parent_status, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_owns_approval, m)?)?;
         m.add_function(wrap_pyfunction!(queue_initial, m)?)?;
         m.add_function(wrap_pyfunction!(queue_effects_open, m)?)?;
         m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;

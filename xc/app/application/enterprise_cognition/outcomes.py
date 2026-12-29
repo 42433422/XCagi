@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
+from xcagi_core import enterprise_outcome_due, prior_observation, verification_delay
+
 from app.application.agent_orchestrator.approval_grant import _params_hash
 from app.application.agent_orchestrator.business_harness import ensure_terminal_business_result
 from app.application.agent_orchestrator.run_audit_scope import _result_scope
@@ -431,7 +433,7 @@ def decision_feedback(run: AgentRun | None, goal: dict) -> dict:
     return result
 
 
-def skipped_memory_receipt(run, observation):
+def skipped_memory_receipt(run, observation) -> dict[str, Any] | None:
     """A stored opt-out survives retries even when capture is enabled again."""
     from app.application.agent_runtime.pipeline import memory_capture_enabled
 
@@ -665,20 +667,7 @@ def record_outcome_observation(
     # Reuse the authority transaction so a deleted or corrected observation is
     # never resurrected between checking its lifecycle and proposing a retry.
     with service._store.transaction():
-        existing = next(
-            (
-                row
-                for row in service.list_memories(owner)
-                if any(
-                    revision.get("key") == key
-                    for revision in [
-                        row,
-                        *(entry.get("previous") or {} for entry in row.get("history", [])),
-                    ]
-                )
-            ),
-            None,
-        )
+        existing, _ = prior_observation(service.list_memories(owner), key)
         result = (
             {"success": True, "created": False, "candidate": existing}
             if existing
@@ -713,72 +702,37 @@ _LEASE_SECONDS = 120.0
 
 
 def _eligible(run, now: float) -> bool:
-    state = run.metadata.get(_KEY) or {}
-    context = run.metadata.get("runtime_context") or {}
-    return bool(
-        run.status == "completed"
-        and context.get("enterprise_cognition")
-        and not (
-            run.metadata.get("runtime_type") != "xiaox"
-            and context.get("source") == "xiaox_runtime"
-            and context.get("parent_run_id")
-        )
-        and state.get("status") != "recorded"
-        and float(state.get("next_attempt_at") or 0) <= now
-        and float(state.get("lease_until") or 0) <= now
-    )
+    return bool(run.status == "completed" and enterprise_outcome_due(run.metadata, now))
 
 
 def _candidates(repository, now: float, limit: int):
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
         return repository.list_recent(limit=limit, matches=lambda run: _eligible(run, now))
-    from sqlalchemy import JSON, case, cast, func, or_
-    from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy import func, or_
 
+    from app.application.agent_runtime.verification_schedule import RecoveryFields
     from app.db.models.agent import AgentRunRecord
 
     repository._ensure_schema()
     with repository._session_scope(read_only=True) as db:
-        column = AgentRunRecord.payload_json
         dialect = db.get_bind().dialect.name
-        payload: ColumnElement[Any]
-        if dialect == "sqlite":
-            payload = case((func.json_valid(column) == 1, column), else_="{}")
-
-            def field(*path):
-                return func.json_extract(payload, "$." + ".".join(path))
-
-        elif dialect == "postgresql":
-            from sqlalchemy import Float
-
-            payload = cast(
-                case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
-            )
-
-            def field(*path):
-                result = func.json_extract_path_text(payload, *path)
-                return (
-                    cast(result, Float)
-                    if path[-1] in {"next_attempt_at", "lease_until"}
-                    else result
-                )
-
-        else:
-            # The supported persistent runtimes are SQLite and PostgreSQL.
+        if dialect not in ("sqlite", "postgresql"):
             return []
+        fields = RecoveryFields(AgentRunRecord.payload_json, dialect)
+        field = fields.value
         query = (
             db.query(AgentRunRecord)
             .filter(
                 AgentRunRecord.status == "completed",
-                field("metadata", "runtime_context", "enterprise_cognition").is_not(None),
+                field("runtime_context", "enterprise_cognition").is_not(None),
                 or_(
-                    field("metadata", "runtime_type") == "xiaox",
-                    func.coalesce(field("metadata", "runtime_context", "source"), "")
-                    != "xiaox_runtime",
+                    field("runtime_type") == "xiaox",
+                    func.coalesce(field("runtime_context", "source"), "") != "xiaox_runtime",
+                    func.coalesce(field("runtime_context", "parent_run_id"), "") == "",
                 ),
-                func.coalesce(field("metadata", _KEY, "status"), "") != "recorded",
-                func.coalesce(field("metadata", _KEY, "next_attempt_at"), 0) <= now,
-                func.coalesce(field("metadata", _KEY, "lease_until"), 0) <= now,
+                func.coalesce(field(_KEY, "status"), "") != "recorded",
+                fields.due(_KEY, "attempt", now),
+                fields.number(_KEY, "lease_until", missing=0).between(0, now),
             )
             .order_by(AgentRunRecord.updated_at.asc(), AgentRunRecord.run_id.asc())
             .limit(limit)
@@ -806,7 +760,7 @@ def recover_terminal_outcome(
             return None
         previous = copy.deepcopy(run)
         state = dict(run.metadata.get(_KEY) or {})
-        attempt = max(0, int(state.get("attempt") or 0)) + 1
+        attempt = state.get("attempt", 0) + 1
         token = uuid.uuid4().hex
         run.metadata[_KEY] = {
             **state,
@@ -850,7 +804,7 @@ def recover_terminal_outcome(
             "status": "recorded" if recorded else "pending",
             "attempt": attempt,
             "lease_until": 0,
-            "next_attempt_at": 0 if recorded else current_time + min(300, 5 * 2 ** min(attempt, 6)),
+            "next_attempt_at": 0 if recorded else current_time + verification_delay(attempt),
             "reason_code": (
                 "memory_capture_disabled"
                 if memory_skipped

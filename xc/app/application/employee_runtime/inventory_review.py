@@ -8,6 +8,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import select
+from xcagi_core import execution_scope_matches
 
 from app.application.tenant_workspace_prefs import workspace_life_identity
 from app.db.models import User, UserPreference
@@ -86,19 +87,17 @@ def set_inventory_review_duty(context, *, employee_id, review_limit, previous_ge
         actor, tenant = _tenant_owner(db, context)
         row = _record(db, storage, lock=True)
         old = json.loads(row.preference_value) if row is not None else {}
-        if (
-            old
-            and previous_generation == old.get("supersedes")
-            and old.get("owner_id") == actor.id
-            and old.get("employee_id") == employee_id
-            and old.get("enabled") == bool(review_limit)
-            and (
-                not review_limit
-                or (
-                    review_limit == old.get("review_limit")
-                    and old.get("session_row_id")
-                    == context["_actor_authorization"]["session_row_id"]
-                )
+        retry = {
+            "supersedes": previous_generation,
+            "owner_id": actor.id,
+            "employee_id": employee_id,
+            "enabled": bool(review_limit),
+        }
+        if old and execution_scope_matches(old, retry) and (
+            not review_limit
+            or (
+                review_limit == old.get("review_limit")
+                and old.get("session_row_id") == context["_actor_authorization"]["session_row_id"]
             )
         ):
             return _view(old)
@@ -155,14 +154,17 @@ def _live_duty(db, context, marker, *, lock=False):
     mod_id = (context.get("_mod_authorization") or {}).get("mod_id", "")
     row = _record(db, _storage_owner(tenant.id, mod_id), lock=lock)
     duty = json.loads(row.preference_value) if row else {}
+    scope = {
+        "generation": marker.get("generation"),
+        "tenant_id": tenant.id,
+        "mod_id": mod_id,
+        "owner_id": actor.id,
+        "employee_id": context.get("employee_id"),
+        "life_id": marker.get("life_id"),
+    }
     if (
         duty.get("enabled") is not True
-        or duty.get("generation") != marker.get("generation")
-        or duty.get("tenant_id") != tenant.id
-        or duty.get("mod_id") != mod_id
-        or duty.get("owner_id") != actor.id
-        or duty.get("employee_id") != context.get("employee_id")
-        or duty.get("life_id") != marker.get("life_id")
+        or not execution_scope_matches(duty, scope)
         or duty.get("session_row_id") != context["_actor_authorization"]["session_row_id"]
     ):
         raise PermissionError("inventory_duty_changed")

@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from xcagi_core import employee_schedule
+
+from app.application.employee_runtime.config_v2_adapter import _mapping, _stripped_items
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -64,54 +67,28 @@ def _configured_jobs() -> dict[str, EmployeeCronJob]:
 def _employees_root() -> Path | None:
     """定位 _employees 目录：优先环境变量，其次 mod_manager，最后常见路径。"""
     env_root = os.environ.get("MODSTORE_EMPLOYEES_ROOT", "").strip()
-    if env_root:
-        p = Path(env_root)
-        if p.is_dir():
-            return p
+    if env_root and (root := Path(env_root)).is_dir():
+        return root
     try:
         from app.infrastructure.mods.mod_manager import get_mod_manager
 
         mgr = get_mod_manager()
-        roots: list[str] = []
         try:
             roots = list(mgr.all_mods_roots() or [])
         except RECOVERABLE_ERRORS:
-            pass
-        if not roots:
-            primary = getattr(mgr, "mods_root", None)
-            if primary:
-                roots = [primary]
-        for mods_root in roots:
-            if not mods_root:
-                continue
-            cand = Path(mods_root) / "_employees"
-            if cand.is_dir():
-                return cand
+            roots = []
+        for mods_root in roots or [getattr(mgr, "mods_root", "")]:
+            if mods_root and (root := Path(mods_root) / "_employees").is_dir():
+                return root
     except RECOVERABLE_ERRORS:
         pass
     return None
 
 
 def _parse_manifest_schedule(manifest: dict[str, Any]) -> dict[str, Any] | None:
-    """解析 manifest 的 employee_config_v2.metadata.schedule 声明。
-
-    schedule 格式::
-        {"enabled": true, "hour": 9, "minute": 0,
-         "task": "...", "max_retries": 2, "weekdays": [1, 2, 3, 4, 5],
-         "timezone": "Asia/Tokyo"}
-
-    可用 monthdays: [1, 15] 代替 weekdays，短月缺失的日期跳过。
-    timezone 省略时沿用宿主时区，显式非法 IANA 名称拒绝该包。
-    未声明 schedule 或 enabled=false 返回 None。
-    """
-    schedule = manifest
-    for key in ("employee_config_v2", "metadata", "schedule"):
-        if not isinstance(schedule, dict):
-            return None
-        schedule = schedule.get(key)
-    if isinstance(schedule, dict) and _facade()._truthy(schedule.get("enabled"), default=False):
-        return schedule
-    return None
+    """Read the explicit opt-in. Calendar validation is per enabled pack."""
+    schedule = _mapping(manifest, "employee_config_v2", "metadata", "schedule")
+    return schedule if schedule and _facade()._truthy(schedule.get("enabled"), default=False) else None
 
 
 def _job_from_manifest(
@@ -133,42 +110,20 @@ def _job_from_manifest(
     minute = int(schedule.get("minute", 0) if schedule.get("minute") is not None else 0)
     hour = max(0, min(23, hour))
     minute = max(0, min(59, minute))
-    default_task = "每月定时执行" if "monthdays" in schedule else "每日定时执行"
+    monthly = "monthdays" in schedule
+    default_task = "每月定时执行" if monthly else "每日定时执行"
     task = str(schedule.get("task") or manifest.get("description") or f"{default_task} {employee_id}")
     max_retries = max(0, min(5, int(schedule.get("max_retries") or 0)))
-    depends_on_raw = manifest.get("depends_on")
-    depends_on = (
-        [str(x).strip() for x in depends_on_raw if str(x).strip()]
-        if isinstance(depends_on_raw, list)
-        else []
-    )
-    schedule_dependencies = schedule.get("depends_on", [])
-    if not isinstance(schedule_dependencies, list) or any(
-        not isinstance(item, str) or not item.strip() for item in schedule_dependencies
-    ):
-        raise ValueError("invalid scheduled employee dependencies")
-    monthdays = schedule.get("monthdays", [])
-    if "monthdays" in schedule and (
-        "weekdays" in schedule or not isinstance(monthdays, list)
-        or not 1 <= len(monthdays) <= 31
-        or any(type(day) is not int or not 1 <= day <= 31 for day in monthdays)
-        or len(set(monthdays)) != len(monthdays)
-    ):
-        raise ValueError("invalid employee schedule monthdays")
-    weekdays = schedule.get("weekdays", list(_facade().DAILY_WEEKDAYS))
-    if (
-        not isinstance(weekdays, list)
-        or not weekdays
-        or any(type(day) is not int or not 1 <= day <= 7 for day in weekdays)
-        or len(set(weekdays)) != len(weekdays)
-    ):
-        raise ValueError("invalid employee schedule weekdays")
+    dependencies = manifest.get("depends_on")
+    depends_on = _stripped_items(dependencies) if isinstance(dependencies, list) else []
+    schedule_dependencies, days = employee_schedule(schedule, _facade().DAILY_WEEKDAYS)
+    calendar = tuple(days)
     now = datetime.now(tz)
     job = _facade().EmployeeCronJob(
         job_id=employee_id,
         employee_id=employee_id,
         task=task,
-        schedule="monthly" if monthdays else "daily",
+        schedule="monthly" if monthly else "daily",
         hour=hour,
         minute=minute,
         timezone=str(tz.key),
@@ -176,15 +131,13 @@ def _job_from_manifest(
         max_retries=max_retries,
         source="manifest",
         depends_on=depends_on,
-        schedule_depends_on=list(dict.fromkeys(item.strip() for item in schedule_dependencies)),
-        weekdays=() if monthdays else tuple(sorted(weekdays)),
-        monthdays=tuple(sorted(monthdays)),
+        schedule_depends_on=schedule_dependencies,
+        weekdays=() if monthly else calendar,
+        monthdays=calendar if monthly else (),
         timezone_explicit="timezone" in schedule,
     )
     # Validate every plan digest inside the per-pack error boundary.
-    _ = job.schedule_rule
-    if monthdays:
-        _ = job.monthly_rule
+    job.calendar_fields()
     job.next_run_at = _facade()._initial_scheduled_run(now, hour, minute, job.weekdays, job.monthdays)
     return cast("EmployeeCronJob", job)
 
@@ -324,10 +277,7 @@ def _candidate_job_keys(db, records, source):
             return
     for task_pk, payload in records.add_columns(source).yield_per(100):
         try:
-            data = json.loads(payload)
-            metadata = data.get("metadata") if isinstance(data, dict) else None
-            occurrence = metadata.get("cron_occurrence") if isinstance(metadata, dict) else None
-            value = occurrence.get("job_id") if isinstance(occurrence, dict) else None
+            value = _mapping(json.loads(payload), "metadata", "cron_occurrence").get("job_id")
         except (TypeError, ValueError, OverflowError, RecursionError):
             value = None
         yield task_pk, value

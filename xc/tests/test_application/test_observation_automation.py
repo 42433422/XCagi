@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,8 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
+from app.db.models.agent import AgentRunRecord
+from tests.fixtures.task_admission import admission_sessions as admission_sessions
 from tests.test_application.test_task_dispatcher import _stub_recovery_scans
 from tests.test_application.test_verification_recovery import _run
 
@@ -126,9 +129,6 @@ def test_missing_frozen_receipt_retains_durable_retry_window(world):
     run = world.repo.get(world.run.run_id)
     run.tool_calls[0].metadata.pop("verification_contract")
     # Represent an actual legacy persisted row, not a concurrent evidence overwrite.
-    import json
-
-    from app.db.models.agent import AgentRunRecord
 
     with world.repo.transaction() as db:
         db.get(AgentRunRecord, run.run_id).payload_json = json.dumps(run.to_dict())
@@ -143,6 +143,25 @@ def test_missing_frozen_receipt_retains_durable_retry_window(world):
     assert world.repo.get(run.run_id).metadata[recovery.RECOVERY]["attempts"] == 1
     recovery.reconcile_pending_observations(repository=world.repo, now=next_at)
     assert world.repo.get(run.run_id).metadata[recovery.RECOVERY]["attempts"] == 2
+
+
+def test_invalid_observation_retry_never_consumes_the_scan_window(admission_sessions):
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    run = _run()
+    run.metadata[recovery.PENDING] = True
+    run.tool_calls[0].metadata["observation_pending"] = True
+    repo.save(run)
+    damaged = [{"attempts": "bad"}, {"attempts": True}, {"attempts": 2**63 - 1},
+               {"next_attempt_at": "bad"}, {"next_attempt_at": None}, {"next_attempt_at": 10**400}]
+    with repo.transaction() as db:
+        for i, state in enumerate(damaged):
+            payload = {"metadata": {recovery.PENDING: True, recovery.RECOVERY: state}}
+            db.add(AgentRunRecord(run_id=f"bad-{i}", user_id="17", message="", status="blocked",
+                                  created_at="2000", updated_at="2000", payload_json=json.dumps(payload)))
+
+    result = recovery.reconcile_pending_observations(repository=repo, limit=1)
+    assert result["recovered"] == 1 and result["pending"] == len(damaged)
+    assert recovery.PENDING not in repo.get(run.run_id).metadata
 
 
 def test_live_execution_lease_is_not_touched_by_receipt_recovery(world):

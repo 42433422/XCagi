@@ -59,7 +59,6 @@ from app.application.agent_orchestrator.run_state_dimensions import (
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import (
     AgentTask,
-    TaskControlAction,
     TaskControlCommand,
     _project_task,
     acknowledge_task_projection,
@@ -1777,54 +1776,15 @@ class SQLAlchemyAgentRunRepository:
             # before that transaction commits. SQLite needs a real write here.
             record = self._lock_run_record(db, str(run_id or ""))
             run = self._record_to_run(record) if record is not None else None
-            from app.application.agent_orchestrator.task_execution_models import (
-                ExecutionControlConflict,
-            )
-
-            # Recheck after taking the run fence, before superseding earlier commands.
-            if action == "resume" and run is not None and run.status == "queued":
-                pending = run.metadata.get("_xiaox_queued_request")
-                if (
-                    run.metadata.get("runtime_type") == "xiaox"
-                    and isinstance(pending, dict)
-                    and pending.get("state") == "queued"
-                ):
-                    raise ExecutionControlConflict("原任务已在排队，不能覆盖原控制回执")
-            if action == "pause" and run is not None and run.status == "cancelled":
-                raise ExecutionControlConflict("任务已结束，迟到的暂停命令不能覆盖原控制回执")
-            # Timestamp and supersession follow lock acquisition, so a waiter
-            # cannot publish an older intent after a newer command has committed.
-            command = TaskControlCommand(
-                task_id=task_id_of_run(run),
-                run_id=str(run_id or ""),
-                action=cast(TaskControlAction, str(action)),
-                requested_by=str(requested_by or ""),
-            )
-            superseded_at = utc_now_iso()
-            requested = (
-                db.query(AgentTaskCommandRecord)
-                .filter(
-                    AgentTaskCommandRecord.run_id == str(run_id or ""),
-                    AgentTaskCommandRecord.status == "requested",
-                )
-                .all()
-            )
-            for previous in requested:
-                previous.status = "superseded"
-                previous.applied_at = superseded_at
-            db.add(
-                AgentTaskCommandRecord(
-                    command_id=command.command_id,
-                    task_id=command.task_id,
-                    run_id=command.run_id,
-                    action=command.action,
-                    status=command.status,
-                    requested_by=command.requested_by or None,
-                    metadata_json=json.dumps(command.metadata, ensure_ascii=False, default=str),
-                    created_at=command.created_at,
-                    applied_at=command.applied_at or None,
-                )
-            )
+            command = TaskControlCommand.request(run, run_id, action, str(requested_by or ""))
+            db.query(AgentTaskCommandRecord).filter_by(
+                run_id=command.run_id, status="requested"
+            ).update({"status": "superseded", "applied_at": utc_now_iso()}, synchronize_session=False)
+            values = command.to_dict()
+            values["metadata_json"] = json.dumps(values.pop("metadata"), ensure_ascii=False, default=str)
+            values["requested_by"] = command.requested_by or None
+            values["applied_at"] = command.applied_at or None
+            db.add(AgentTaskCommandRecord(**values))
         notify_control(command.run_id)
         return command
 

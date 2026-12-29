@@ -2,13 +2,10 @@
 
 from typing import Any
 
-from app.domain.task_lifecycle.agent_runtime_results import (
-    ACTIVE_STATES,
-    WAITING_STATES,
-    receipt_settled_failure,
-    receipt_state,
-    receipt_verified,
-)
+from xcagi_core import receipt_recovery_choices
+
+from app.domain.task_lifecycle.results import execution_result_proven_not_executed
+from app.domain.task_lifecycle.runtime_receipts import receipt_state, receipt_verified
 
 
 def failure_classification(kind: object) -> dict[str, str]:
@@ -22,20 +19,13 @@ def _empty_or_failed_projection(child: Any) -> bool:
     output = child.final_output
     if not output:
         return True
-    if not isinstance(output, dict) or set(output) != {"business_result"}:
-        return False
-    summary = output["business_result"]
-    if not isinstance(summary, dict):
-        return False
-    evidence = summary.get("evidence")
-    return (
-        summary.get("status") == "failed"
-        and summary.get("success") is False
-        and summary.get("run_id") == child.run_id
-        and isinstance(evidence, dict)
-        and evidence.get("completed_tool_count") == 0
-        and evidence.get("pending_approval") is False
-    )
+    match output:
+        case dict({"business_result": dict({
+            "status": "failed", "success": False,
+            "evidence": dict({"completed_tool_count": 0, "pending_approval": False}),
+        }) as summary}) if len(output) == 1:
+            return bool(summary.get("run_id") == child.run_id)
+    return False
 
 
 def worker_failure(child: Any, call: dict[str, Any]) -> dict[str, str]:
@@ -48,10 +38,8 @@ def worker_failure(child: Any, call: dict[str, Any]) -> dict[str, str]:
     if not failure_id:
         return {}
     event = next((e for e in reversed(child.events) if e.event_type == "task.worker_failed"), None)
-    if event is None or event.event_id != failure_id:
-        return {}
     if (
-        event.run_id != child.run_id
+        event is None or event.event_id != failure_id or event.run_id != child.run_id
         or not isinstance(event.data, dict)
         or event.data.get("error_code") != code
     ):
@@ -83,27 +71,10 @@ def worker_failure(child: Any, call: dict[str, Any]) -> dict[str, str]:
 def recovery_choices(call: dict[str, Any]) -> dict[str, Any]:
     receipt = call.get("receipt") or {}
     state = receipt_state(call)
-    actions = ["task_evidence"]
-    disposition = "reconcile_original"
-    if receipt_verified(call):
-        disposition = "continue_remaining_plan"
-        # This receipt is already independently verified. Do not suggest a
-        # redundant evidence lookup; the original read-only tool remains
-        # available if new facts or a changed result actually need checking.
-        actions = ["capability_search", "execute_action"]
-    elif state in WAITING_STATES:
-        disposition = (
-            "renew_authorization"
-            if state == "waiting_auth"
-            else "await_user_input"
-            if receipt.get("needs_user_input")
-            else "await_approval"
-        )
-    elif state in ACTIVE_STATES or receipt.get("status") == "claimed":
-        disposition = "await_original_result"
-    elif receipt_settled_failure(call):
-        disposition = "replan_remaining"
-        actions.extend(("capability_search", "execute_action"))
+    disposition, actions = receipt_recovery_choices(
+        state, receipt_verified(call), receipt, call.get("read_only") is True,
+        execution_result_proven_not_executed,
+    )
     records = receipt.get("tool_calls") or []
     latest = records[-1] if records and isinstance(records[-1], dict) else {}
     details = latest.get("metadata") or {}

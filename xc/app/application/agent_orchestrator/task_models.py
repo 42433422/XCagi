@@ -9,6 +9,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
+from xcagi_core import control_conflict
+from xcagi_core import control_stops_execution as control_stops_execution
+
 from app.application.agent_orchestrator.run_audit_scope import _step_results
 from app.application.agent_orchestrator.run_model_support import read_result_history, record_layout
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
@@ -30,14 +33,6 @@ TaskAttention = Literal[
 ]
 TaskControlAction = Literal["pause", "cancel", "resume"]
 TaskControlStatus = Literal["requested", "applied", "superseded", "rejected"]
-
-
-def control_stops_execution(command: Any) -> bool:
-    return bool(
-        command
-        and command.action in {"pause", "cancel"}
-        and command.status in {"requested", "applied"}
-    )
 
 
 def attention_for_status(
@@ -169,6 +164,16 @@ class TaskControlCommand:
     created_at: str = field(default_factory=utc_now_iso)
     applied_at: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def request(cls, run: AgentRun | None, run_id: str, action: str, requested_by: str) -> TaskControlCommand:
+        if error := control_conflict(run, action):
+            from app.application.agent_orchestrator.task_execution_models import (
+                ExecutionControlConflict,
+            )
+
+            raise ExecutionControlConflict(error)
+        return cls(task_id_of_run(run), str(run_id or ""), cast(TaskControlAction, str(action)), requested_by)
 
     def to_dict(self) -> dict[str, Any]:
         return _TASKCONTROLCOMMAND.dump(self)

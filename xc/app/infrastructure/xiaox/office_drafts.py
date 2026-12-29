@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from xcagi_core import runtime_request_key
+
 from app.domain.office_draft import (
     DRAFT,
     OFFICE_ACTION,
@@ -49,7 +51,7 @@ def original_scope(parent, request_key=None, *, approval_states=()):
         or type(context.get("_conversation_revision")) is not int
         or not isinstance(turn, str)
         or not turn
-        or canonical_digest({"turn_id": turn, "owner": parent.user_id}) != key
+        or runtime_request_key(turn, parent.user_id) != key
         or (
             request_key is None
             and (

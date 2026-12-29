@@ -10,7 +10,15 @@ from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy.orm import Session
-from xcagi_core import queue_effects_open, queue_initial, queue_parent_status, queue_verdict
+from xcagi_core import (
+    bound_queue_turn,
+    queue_effects_open,
+    queue_initial,
+    queue_parent_status,
+    queue_verdict,
+    queue_worker_turn,
+    runtime_request_key,
+)
 
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
@@ -34,7 +42,6 @@ from app.domain.task_lifecycle.adapters import (
     canonicalize,
     execution_requeue_allowed,
 )
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_result_base import QUEUE_NOTICE
 from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
@@ -57,7 +64,7 @@ def first_queue_claim(run, turn_id):
     queued = run.metadata.get("_xiaox_queued_request") or {}
     state = run.metadata.get("xiaox_runtime") or {}
     return (
-        queued.get("state") == "queued" and queued.get("worker_turn_id") == turn_id
+        bool(turn_id) and turn_id == bound_queue_turn(run, queued.get("request_key"))
         and queue_initial(state, queued)
         and not state.get("runtime_config") and len(run.metadata.get("runtime_requests", {})) == 1
     )
@@ -82,13 +89,7 @@ def admit_runtime_request(run: AgentRun, key: str, digest: str, turn_id: str) ->
     requests = run.metadata.setdefault("runtime_requests", {})
     pending = run.metadata.get("_xiaox_queued_request") or {}
     outer_key = pending.get("request_key")
-    worker = bool(
-        isinstance(outer_key, str)
-        and turn_id == pending.get("worker_turn_id")
-        and turn_id == "queue_" + canonical_digest([run.run_id, outer_key])
-        and pending.get("state") == "queued"
-        and (requests.get(outer_key) or {}).get("state") == "queued"
-    )
+    worker = bool(turn_id) and turn_id == bound_queue_turn(run, outer_key)
     requests[key] = {
         "digest": digest,
         "state": "admitted",
@@ -187,7 +188,7 @@ def stage_queued_request(
     run.metadata["_xiaox_queued_request"] = {
         **copy.deepcopy(payload),
         "request_key": request_key,
-        "worker_turn_id": "queue_" + canonical_digest([run.run_id, request_key]),
+        "worker_turn_id": queue_worker_turn(run.run_id, request_key),
         "generation": run.metadata["xiaox_runtime"].get("generation", 0),
         "state": "queued",
     }
@@ -263,7 +264,7 @@ def recover_interrupted_queue_request(
             return None
         receipt = (current.metadata.get("runtime_requests") or {}).get(key) or {}
         turn = receipt.get("turn_id")
-        if not turn or canonical_digest({"turn_id": turn, "owner": owner}) != key:
+        if not turn or runtime_request_key(turn, owner) != key:
             return None
         if receipt.get("state") == "returned":
             return copy.deepcopy(receipt.get("result"))
@@ -388,13 +389,11 @@ def enqueue_resume(
         if metadata.get("coordinator_active"):
             raise XiaoxBindingError("binding_conflict", "原任务已有待执行或活动的运行请求")
         if pending.get("state") == "queued":
-            worker_key = canonical_digest(
-                {"turn_id": pending.get("worker_turn_id"), "owner": current.user_id}
-            )
+            turn = bound_queue_turn(current, pending.get("request_key"))
             if (
                 metadata.get("close_reason") != "paused"
                 or metadata.get("generation", 0) != pending.get("generation")
-                or worker_key in (current.metadata.get("runtime_requests") or {})
+                or not turn or runtime_request_key(turn, current.user_id) in current.metadata["runtime_requests"]
             ):
                 raise XiaoxBindingError("binding_conflict", "原排队请求尚未安全结束")
             # A pause before worker admission has no runtime turn to reconcile.
@@ -495,7 +494,10 @@ def _execute_queued_runtime(
     original = (run.metadata.get("runtime_requests") or {}).get(pending["request_key"], {})
     if pending.get("state") == "returned" and isinstance(original.get("result"), dict):
         return copy.deepcopy(original["result"])
-    worker_key = canonical_digest({"turn_id": pending["worker_turn_id"], "owner": run.user_id})
+    worker_turn = bound_queue_turn(run, pending["request_key"])
+    if not worker_turn:
+        raise XiaoxBindingError("binding_conflict", "后台轮次与原始请求不一致")
+    worker_key = runtime_request_key(worker_turn, run.user_id)
     previous = (run.metadata.get("runtime_requests") or {}).get(worker_key)
     result: dict[str, Any]
     if previous is not None:
@@ -519,13 +521,10 @@ def _execute_queued_runtime(
         def report_claim(parent: AgentRun, current: dict[str, Any]) -> None:
             from app.application.agent_orchestrator.business_harness import harness_event_context
 
-            queued = parent.metadata.get("_xiaox_queued_request") or {}
             requests = parent.metadata.get("runtime_requests") or {}
             outer = requests.get(pending["request_key"]) or {}
             if (
-                queued.get("request_key") != pending["request_key"]
-                or queued.get("state") != "queued"
-                or outer.get("state") != "queued"
+                bound_queue_turn(parent, pending["request_key"]) != worker_turn
                 or worker_key in requests
                 or current.get("generation", 0) != pending["generation"]
                 or model_unsettled(current)
@@ -548,7 +547,7 @@ def _execute_queued_runtime(
 
         store.update(run.run_id, report_claim)
         context = binding.context
-        context["turn_id"] = pending["worker_turn_id"]
+        context["turn_id"] = worker_turn
         actions = run.metadata.get("runtime_allowed_actions")
         gate = None
         if run.metadata.get("runtime_gate_required"):
@@ -584,8 +583,7 @@ def _execute_queued_runtime(
             result = interrupted
 
     def finish(parent: AgentRun, current: dict[str, Any]) -> None:
-        request = parent.metadata.get("_xiaox_queued_request") or {}
-        if request.get("request_key") != pending["request_key"]:
+        if bound_queue_turn(parent, pending["request_key"]) != worker_turn:
             raise XiaoxBindingError("binding_conflict", "队列请求已变化")
         from app.infrastructure.xiaox.model_checkpoint import pending_model_checkpoint
 

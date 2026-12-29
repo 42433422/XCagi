@@ -45,7 +45,7 @@ _HOST_EXIT = "runtime.xiaox.attempt.interrupted"
 _RECOVERY_COMPACT = "runtime.xiaox.recovery_compaction.completed"
 
 
-def _dispatch_window(metadata: dict, parallel: bool = True, fingerprint: str | None = None):
+def _dispatch_window(metadata: dict, parallel: bool = True, fingerprint: str | None = None) -> tuple[int, int, int, str]:
     """Borrow immutable SQL snapshot references for the duration of the admission check."""
     limit = host_parallel_read_limit()
     active, slots, refusal = core.dispatch_window(
@@ -121,21 +121,12 @@ def _native_gateway_rejection(message: Any) -> dict[str, Any]:
         envelope = strict_json_loads(message[start : start + end])
     except (ValueError, UnicodeDecodeError, RecursionError):
         return {}
-    detail = envelope.get("detail") if isinstance(envelope, dict) else None
-    if isinstance(detail, dict) and detail.get("code") == "qualification_host_changed":
-        return {"native_error_code": "qualification_host_changed"}
-    if not isinstance(detail, dict) or detail.get("code") != "model_capability_unverified":
+    diagnostic = core.gateway_diagnostic(envelope, True)
+    if not diagnostic:
         return {}
-    required = detail.get("required")
-    capabilities = sorted(
-        {
-            item
-            for item in (required if isinstance(required, list) else [])
-            if isinstance(item, str) and item in {"schema", "tools", "vision", "context"}
-        }
-    )
+    code, capabilities = diagnostic
     return {
-        "native_error_code": "model_capability_unverified",
+        "native_error_code": code,
         **({"native_required_capabilities": capabilities} if capabilities else {}),
     }
 
@@ -297,7 +288,8 @@ def reduce_runtime_event(
     fact, native = _event_fact(event)
     target = _advance_lifecycle(metadata, fact, generation=generation, host_attempt=host_attempt)
     arguments = native.get("arguments")
-    call_id = arguments.get("call_id") if isinstance(arguments, dict) else None
+    arguments = arguments if isinstance(arguments, dict) else {}
+    call_id = arguments.get("call_id")
     call = metadata.get("calls", {}).get(call_id) if isinstance(call_id, str) else None
     if call is not None and _matches_action(fact, call, native.get("server"), native.get("tool")):
         operation = {key: arguments.get(key) for key in ("tool_id", "action", "params")}

@@ -11,6 +11,7 @@ import hashlib as hashlib
 import json as json
 import logging
 import os
+import sys
 import uuid
 from collections import defaultdict as defaultdict
 from collections.abc import Callable
@@ -26,11 +27,13 @@ from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, Protocol, Self, TypeVar, cast
 
 from app.application.user_memory.candidates import CandidateMemory, CandidatePorts
-from app.application.user_memory.composition import create_memory_repository, resolve_memory_path
-from app.application.user_memory.feedback import FeedbackMemory, FeedbackPorts
-from app.application.user_memory.patterns import ActionMemory, PatternPorts
-from app.application.user_memory.preferences import PreferenceMemory
-from app.application.user_memory.protocols import MemoryAccess, MemoryStore, late_callback
+from app.application.user_memory.composition import (
+    MemoryOperations,
+    create_memory_repository,
+    memory_operation,
+    resolve_memory_path,
+)
+from app.application.user_memory.protocols import MemoryStore, late_callback
 from app.application.user_memory.queries import MemoryQueries, QueryPorts
 from app.domain.user_memory.policy import MemoryPolicy, PolicyPorts
 from app.domain.user_memory.records import ActionPattern as ActionPattern
@@ -167,7 +170,7 @@ class UserMemoryStore:
         return getattr(object.__getattribute__(self, "_repository"), name)
 
 
-class UserMemoryService(NeuroEventPublisherMixin):
+class UserMemoryService(MemoryOperations, NeuroEventPublisherMixin):
     """Stable user-memory API assembled from independently usable components."""
 
     _instance: UserMemoryService | None = None
@@ -184,13 +187,7 @@ class UserMemoryService(NeuroEventPublisherMixin):
         if getattr(self, "_initialized", False):
             return
         self._store = UserMemoryStore(storage_type=storage_type)
-        access = MemoryAccess(
-            transaction=late_callback(lambda: self._store.transaction),
-            get_memory=late_callback(lambda: self._store.get_memory),
-            save_memory=late_callback(lambda: self._store.save_memory),
-            new_memory=lambda user_id: UserMemory(user_id=user_id),
-            now=lambda: datetime.now().isoformat(),
-        )
+        access = self._bind_memory(sys.modules[__name__], "reassign")
         self._policy = MemoryPolicy(
             PolicyPorts(
                 types=lambda: MEMORY_V2_TYPES,
@@ -199,9 +196,6 @@ class UserMemoryService(NeuroEventPublisherMixin):
                 trusted_sources=lambda: MEMORY_V2_TRUSTED_SOURCES,
                 observed_sources=lambda: MEMORY_V2_OBSERVED_SOURCES,
             )
-        )
-        self._preferences = PreferenceMemory(
-            access, late_callback(lambda: self.get_preference), logger
         )
         self._candidates = CandidateMemory(
             access,
@@ -224,130 +218,27 @@ class UserMemoryService(NeuroEventPublisherMixin):
                 list_memories=late_callback(lambda: self.list_memories),
             ),
         )
-        self._patterns = ActionMemory(
-            access,
-            PatternPorts(
-                action_factory=late_callback(lambda: ActionPattern),
-                context_factory=late_callback(lambda: ContextSummary),
-                pattern_key=late_callback(lambda: self._make_pattern_key),
-                save_context=late_callback(lambda: self._save_context_summary),
-                similarity=late_callback(lambda: self._calculate_similarity),
-                analyze_sequence=late_callback(lambda: self._analyze_action_sequence),
-                max_actions=lambda: MAX_FREQUENT_ACTIONS,
-                max_contexts=lambda: MAX_CONTEXT_SUMMARIES,
-            ),
-            logger,
-        )
-        self._feedback = FeedbackMemory(
-            access,
-            FeedbackPorts(
-                record_factory=late_callback(lambda: FeedbackRecord),
-                adjust_weights=late_callback(lambda: self._adjust_pattern_weights),
-                max_history=lambda: MAX_FEEDBACK_HISTORY,
-            ),
-            logger,
-        )
         self._initialized = True
         logger.info("用户记忆服务已初始化")
 
-    def add_preference(self, user_id: str, key: str, value: Any) -> None:
-        self._preferences.add_preference(user_id, key, value)
-
-    def get_preference(self, user_id: str, key: str, default: Any = None) -> Any:
-        return self._preferences.get_preference(user_id, key, default)
-
-    def get_all_preferences(self, user_id: str) -> dict[str, Any]:
-        return self._preferences.get_all_preferences(user_id)
-
-    def _normalize_memory_v2_type(self, memory_type: str) -> str:
-        return self._policy.normalize_type(memory_type)
-
-    def _normalize_memory_v2_status(self, status: str) -> str:
-        return self._policy.normalize_status(status)
-
-    def _memory_v2_fingerprint(self, memory_type: str, key: str, value: Any) -> str:
-        return self._policy.fingerprint(memory_type, key, value)
-
-    def _govern_memory_v2_candidate(
-        self, *, source: str, confidence: float, evidence: list[dict[str, Any]] | None
-    ) -> dict[str, Any]:
-        return self._policy.govern_candidate(
-            source=source, confidence=confidence, evidence=evidence
-        )
-
-    def _find_memory_v2_record(
-        self, memory: UserMemory, memory_id: str
-    ) -> tuple[int, dict[str, Any] | None]:
-        return self._policy.find_record(memory, memory_id)
-
-    def propose_memory_candidate(
-        self,
-        user_id: str,
-        memory_type: str,
-        key: str,
-        value: Any,
-        *,
-        source: str = "agent_observation",
-        confidence: float = 0.5,
-        evidence: list[dict[str, Any]] | None = None,
-        activate_personal_capture: bool = False,
-        auto_review_capture: bool = False,
-    ) -> dict[str, Any]:
-        return self._candidates.propose(
-            user_id,
-            memory_type,
-            key,
-            value,
-            source=source,
-            confidence=confidence,
-            evidence=evidence,
-            activate_personal_capture=activate_personal_capture,
-            auto_review_capture=auto_review_capture,
-        )
-
-    def confirm_memory_candidate(
-        self, user_id: str, memory_id: str, *, correction: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        return self._candidates.confirm(user_id, memory_id, correction=correction)
-
-    def auto_review_pending_memory(
-        self, user_id: str, memory_id: str, *, expected_revision: int, proof: dict[str, Any]
-    ) -> dict[str, Any]:
-        return self._candidates.auto_review_pending(
-            user_id, memory_id, expected_revision=expected_revision, proof=proof
-        )
-
-    def reject_memory_candidate(
-        self, user_id: str, memory_id: str, *, reason: str = ""
-    ) -> dict[str, Any]:
-        return self._candidates.reject(user_id, memory_id, reason=reason)
-
-    def delete_memory(self, user_id: str, memory_id: str, *, reason: str = "") -> dict[str, Any]:
-        return self._candidates.delete(user_id, memory_id, reason=reason)
+    _normalize_memory_v2_type = memory_operation("_policy", MemoryPolicy.normalize_type, "_normalize_memory_v2_type")
+    _normalize_memory_v2_status = memory_operation("_policy", MemoryPolicy.normalize_status, "_normalize_memory_v2_status")
+    _memory_v2_fingerprint = memory_operation("_policy", MemoryPolicy.fingerprint, "_memory_v2_fingerprint")
+    _govern_memory_v2_candidate = memory_operation("_policy", MemoryPolicy.govern_candidate, "_govern_memory_v2_candidate")
+    _find_memory_v2_record = memory_operation("_policy", MemoryPolicy.find_record, "_find_memory_v2_record")
+    propose_memory_candidate = memory_operation("_candidates", CandidateMemory.propose, "propose_memory_candidate")
+    confirm_memory_candidate = memory_operation("_candidates", CandidateMemory.confirm, "confirm_memory_candidate")
+    auto_review_pending_memory = memory_operation("_candidates", CandidateMemory.auto_review_pending, "auto_review_pending_memory")
+    reject_memory_candidate = memory_operation("_candidates", CandidateMemory.reject, "reject_memory_candidate")
+    delete_memory = memory_operation("_candidates", CandidateMemory.delete, "delete_memory")
+    correct_memory = memory_operation("_candidates", CandidateMemory.correct, "correct_memory")
+    list_memories = memory_operation("_queries", MemoryQueries.list_memories)
+    record_memory_recall = memory_operation("_candidates", CandidateMemory.record_recall, "record_memory_recall")
 
     def _set_memory_v2_status(
         self, user_id: str, memory_id: str, status: str, *, reason: str = ""
     ) -> dict[str, Any]:
         return self._candidates.set_status(user_id, memory_id, status, reason=reason)
-
-    def correct_memory(
-        self,
-        user_id: str,
-        memory_id: str,
-        *,
-        value: Any | None = None,
-        key: str | None = None,
-        reason: str = "",
-    ) -> dict[str, Any]:
-        return self._candidates.correct(user_id, memory_id, value=value, key=key, reason=reason)
-
-    def list_memories(
-        self, user_id: str, *, status: str | None = None, memory_type: str | None = None
-    ) -> list[dict[str, Any]]:
-        return self._queries.list_memories(user_id, status=status, memory_type=memory_type)
-
-    def record_memory_recall(self, user_id: str, memory_id: str) -> dict[str, Any]:
-        return self._candidates.record_recall(user_id, memory_id)
 
     def filter_recalled_memories(
         self, user_id: str, hits: list[dict[str, Any]]
@@ -361,80 +252,9 @@ class UserMemoryService(NeuroEventPublisherMixin):
 
         return rebuild_memory_projections(user_id, memory_service=self)
 
-    def get_memory_v2_summary(self, user_id: str) -> dict[str, Any]:
-        return self._queries.get_memory_v2_summary(user_id)
-
-    def format_memory_v2_for_prompt(
-        self, user_id: str, *, max_items: int = 6, memory_type: str | None = None
-    ) -> str:
-        return self._queries.format_memory_v2_for_prompt(
-            user_id, max_items=max_items, memory_type=memory_type
-        )
-
-    def record_action(
-        self, user_id: str, intent: str, slots: dict[str, Any], message: str = ""
-    ) -> None:
-        self._patterns.record_action(user_id, intent, slots, message)
-
-    def _make_pattern_key(self, intent: str, slots: dict[str, Any]) -> str:
-        return self._patterns.make_pattern_key(intent, slots)
-
-    def _save_context_summary(
-        self, memory: UserMemory, intent: str, slots: dict[str, Any], message: str
-    ) -> None:
-        self._patterns.save_context_summary(memory, intent, slots, message)
-
-    def get_recent_actions(
-        self, user_id: str, limit: int = 5, intent_filter: str | None = None
-    ) -> list[dict[str, Any]]:
-        return self._patterns.get_recent_actions(user_id, limit, intent_filter)
-
-    def get_similar_pattern(
-        self, user_id: str, intent: str, slots: dict[str, Any], threshold: float = 0.2
-    ) -> dict[str, Any] | None:
-        return self._patterns.get_similar_pattern(user_id, intent, slots, threshold)
-
-    def _calculate_similarity(self, slots1: dict[str, Any], slots2: dict[str, Any]) -> float:
-        return self._patterns.calculate_similarity(slots1, slots2)
-
-    def add_feedback(
-        self,
-        user_id: str,
-        message: str,
-        recognized_intent: str,
-        feedback: str,
-        corrected_intent: str | None = None,
-        slots: dict[str, Any] | None = None,
-    ) -> None:
-        self._feedback.add_feedback(
-            user_id, message, recognized_intent, feedback, corrected_intent, slots
-        )
-
-    def _adjust_pattern_weights(
-        self,
-        memory: UserMemory,
-        recognized_intent: str,
-        corrected_intent: str | None,
-        feedback: str,
-    ) -> None:
-        self._feedback.adjust_pattern_weights(memory, recognized_intent, corrected_intent, feedback)
-
-    def get_feedback_stats(self, user_id: str) -> dict[str, Any]:
-        return self._feedback.get_feedback_stats(user_id)
-
-    def get_habit_suggestions(self, user_id: str) -> list[dict[str, Any]]:
-        return self._patterns.get_habit_suggestions(user_id)
-
-    def _analyze_action_sequence(self, memory: UserMemory) -> list[dict[str, Any]]:
-        return self._patterns.analyze_action_sequence(memory)
-
-    def apply_preference_to_slots(
-        self, user_id: str, intent: str, slots: dict[str, Any]
-    ) -> dict[str, Any]:
-        return self._preferences.apply_preference_to_slots(user_id, intent, slots)
-
-    def get_memory_summary(self, user_id: str) -> dict[str, Any]:
-        return self._queries.get_memory_summary(user_id)
+    get_memory_v2_summary = memory_operation("_queries", MemoryQueries.get_memory_v2_summary)
+    format_memory_v2_for_prompt = memory_operation("_queries", MemoryQueries.format_memory_v2_for_prompt)
+    get_memory_summary = memory_operation("_queries", MemoryQueries.get_memory_summary)
 
 
 _user_memory_service: UserMemoryService | None = None

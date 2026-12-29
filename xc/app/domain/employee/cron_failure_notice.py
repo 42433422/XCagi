@@ -1,8 +1,7 @@
-"""Policy for owner-enrolled notices about an original confirmed execution failure."""
+"""Policy for owner-enrolled notices about the original execution."""
 
 from __future__ import annotations
 
-from typing import Any
 from uuid import uuid4
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -18,64 +17,22 @@ def registration_notice_grant(*, enabled, same_enrollment, previous, requested):
     return uuid4().hex if requested is True else None
 
 
-def failure_receipt_key(*, queue, run, result_state, open_effects, recipient_scope):
-    """Return one stable key for the confirmed failure of this attempted execution."""
-    if (
-        run.status != "failed"
-        or result_state != "failed"
-        or queue.state != "failed"
-        or type(queue.execution_count) is not int
-        or queue.execution_count <= 0
-        or not queue.finished_at
-        or queue.lease_owner
-        or queue.lease_expires_at
-        or open_effects
-        or execution_result_outcome_unknown(run.final_output, include_execution=True)
-    ):
-        return None
-    return canonical_digest(
-        [
-            "employee_cron.execution_failed",
-            queue.task_id,
-            run.run_id,
-            queue.execution_count,
-            recipient_scope,
-            run.user_id,
-        ]
-    )
-
-
-def result_receipt_key(
-    *,
-    queue: Any,
-    run: Any,
-    result_state: str,
-    verification_state: str,
-    open_effects: Any,
-    recipient_scope: str,
+def notice_receipt_key(
+    *, queue, run, result_state, open_effects, recipient_scope, result_ready, verification_state
 ) -> str | None:
-    """A settled independently verified result can notify, never imply acceptance."""
+    """Only a settled failure or independently verified completion may notify."""
+    expected = "completed" if result_ready else "failed"
     if (
-        run.status != "completed"
-        or result_state != "completed"
-        or verification_state != "passed"
-        or queue.state not in {"completed", "succeeded"}
-        or type(queue.execution_count) is not int
-        or queue.execution_count <= 0
-        or not queue.finished_at
-        or queue.lease_owner
-        or queue.lease_expires_at
+        run.status != expected or result_state != expected
+        or (result_ready and verification_state != "passed")
+        or queue.state not in (("completed", "succeeded") if result_ready else ("failed",))
+        or type(queue.execution_count) is not int or queue.execution_count <= 0
+        or not queue.finished_at or queue.lease_owner or queue.lease_expires_at
         or open_effects
         or execution_result_outcome_unknown(run.final_output, include_execution=True)
     ):
         return None
-    return canonical_digest(
-        [
-            "employee_cron.result_ready",
-            queue.task_id,
-            run.run_id,
-            queue.execution_count,
-            recipient_scope,
-            run.user_id,
-        ]
-    )
+    event = "employee_cron.result_ready" if result_ready else "employee_cron.execution_failed"
+    return canonical_digest([
+        event, queue.task_id, run.run_id, queue.execution_count, recipient_scope, run.user_id,
+    ])

@@ -7,7 +7,7 @@ from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import and_, case, func
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import contains_eager
 
@@ -22,14 +22,25 @@ logger = logging.getLogger(__name__)
 
 
 def _to_float(v: Any) -> float | None:
-    if v is None:
-        return None
-    if isinstance(v, Decimal):
-        return float(v)
-    return float(v)
+    return None if v is None else float(v)
 
 
 _FINAL_FINANCE_STATUSES = frozenset({"posted", "completed", "paid", "settled", "reconciled"})
+
+_FINANCE_UPDATABLE_FIELDS = frozenset(
+    {
+        "amount",
+        "currency",
+        "description",
+        "status",
+        "due_date",
+        "transaction_date",
+        "counterparty_name",
+        "counterparty_id",
+        "reference_type",
+        "reference_id",
+    }
+)
 
 
 def _valid_finance_amount(value: Any) -> Decimal:
@@ -59,6 +70,11 @@ def _same_financial_posting(
             or posted.counterparty_name == data.get("counterparty_name")
         )
     )
+
+
+def _lock_transaction(db, txn_id):
+    query = db.query(FinancialTransaction).filter(FinancialTransaction.id == txn_id)
+    return query.with_for_update().first()
 
 
 def _posted_financial_transaction(db, transaction_type, reference_type, reference_id):
@@ -438,12 +454,7 @@ class FinanceAppService:
         receipt = None
         try:
             with get_db() as db:
-                txn = (
-                    db.query(FinancialTransaction)
-                    .filter(FinancialTransaction.id == txn_id)
-                    .with_for_update()
-                    .first()
-                )
+                txn = _lock_transaction(db, txn_id)
                 if not txn:
                     return {"success": False, "message": "凭证不存在"}
                 if txn.journal_entry_id is not None or txn.status in _FINAL_FINANCE_STATUSES:
@@ -469,20 +480,8 @@ class FinanceAppService:
                         "message": "财务流水不能直接标记已过账，需原财务记账流程",
                     }
 
-                updatable = {
-                    "amount",
-                    "currency",
-                    "description",
-                    "status",
-                    "due_date",
-                    "transaction_date",
-                    "counterparty_name",
-                    "counterparty_id",
-                    "reference_type",
-                    "reference_id",
-                }
                 for k, v in data.items():
-                    if k in updatable and v is not None:
+                    if k in _FINANCE_UPDATABLE_FIELDS and v is not None:
                         if k == "amount":
                             v = _valid_finance_amount(v)
                         elif k in ("transaction_date", "due_date"):
@@ -503,12 +502,7 @@ class FinanceAppService:
     def delete_transaction(self, txn_id: int) -> dict[str, Any]:
         with get_db() as db:
             try:
-                txn = (
-                    db.query(FinancialTransaction)
-                    .filter(FinancialTransaction.id == txn_id)
-                    .with_for_update()
-                    .first()
-                )
+                txn = _lock_transaction(db, txn_id)
                 if not txn:
                     return {"success": False, "message": "凭证不存在"}
                 if (
@@ -551,51 +545,30 @@ class FinanceAppService:
         import calendar
 
         target_year = year or utc_now_naive().year
-        year_start = date(target_year, 1, 1)
-        year_end = date(target_year, 12, 31)
-        month_bounds = [
+        bounds = [
             (date(target_year, m, 1), date(target_year, m, calendar.monthrange(target_year, m)[1]))
             for m in range(1, 13)
         ]
-        # SQLite date extraction can round the last microsecond into the next
-        # month. Use the original inclusive bounds on both database engines.
-        shipment_month = case(
-            *(
-                (
-                    and_(
-                        ShipmentRecord.created_at >= datetime.combine(start, time.min),
-                        ShipmentRecord.created_at <= datetime.combine(end, time.max),
-                    ),
-                    m,
-                )
-                for m, (start, end) in enumerate(month_bounds, 1)
+
+        def totals(db, column, amount, periods):
+            # Inclusive bounds avoid SQLite rounding the final microsecond into next month.
+            month = case(
+                *((column.between(start, end), m) for m, (start, end) in enumerate(periods, 1))
             )
-        )
-        purchase_month = case(
-            *(
-                (and_(PurchaseOrder.order_date >= start, PurchaseOrder.order_date <= end), m)
-                for m, (start, end) in enumerate(month_bounds, 1)
+            return dict(
+                db.query(month, func.sum(amount))
+                .filter(column.between(periods[0][0], periods[-1][1]))
+                .group_by(month)
+                .all()
             )
-        )
+
         with get_db() as db:
-            revenue_by_month = dict(
-                db.query(shipment_month, func.sum(ShipmentRecord.amount))
-                .filter(
-                    ShipmentRecord.created_at >= datetime.combine(year_start, time.min),
-                    ShipmentRecord.created_at <= datetime.combine(year_end, time.max),
-                )
-                .group_by(shipment_month)
-                .all()
-            )
-            cost_by_month = dict(
-                db.query(purchase_month, func.sum(PurchaseOrder.paid_amount))
-                .filter(
-                    PurchaseOrder.order_date >= year_start,
-                    PurchaseOrder.order_date <= year_end,
-                )
-                .group_by(purchase_month)
-                .all()
-            )
+            timestamps = [
+                (datetime.combine(start, time.min), datetime.combine(end, time.max))
+                for start, end in bounds
+            ]
+            revenue_by_month = totals(db, ShipmentRecord.created_at, ShipmentRecord.amount, timestamps)
+            cost_by_month = totals(db, PurchaseOrder.order_date, PurchaseOrder.paid_amount, bounds)
             months = []
             for m in range(1, 13):
                 revenue = _to_float(revenue_by_month.get(m)) or 0.0

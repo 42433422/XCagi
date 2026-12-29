@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import and_, bindparam, or_, select
 from sqlalchemy.orm import Session
-from xcagi_core import QUEUE_RECORD_FIELDS, queue_release
+from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval, queue_release
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
     intact_approval,
+    observation_unleased,
     unleased_queue_row,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
@@ -150,15 +151,12 @@ def _lock_first_queue_insertion(db: Session, run_id: str) -> None:
 
 def fence_unleased_observation(db: Session, run_id: str) -> bool:
     """Hold the unleased queue row until the original observation CAS commits."""
-    from sqlalchemy import func
-
     from app.db.models.agent import AgentTaskExecutionRecord as Record
 
     query = db.query(Record).filter_by(run_id=run_id)
-    if query.filter(
-        func.coalesce(Record.lease_owner, "") == "",
-        func.coalesce(Record.lease_expires_at, "") == "",
-    ).update({Record.updated_at: Record.updated_at}, synchronize_session=False):
+    if query.filter(observation_unleased()).update(
+        {Record.updated_at: Record.updated_at}, synchronize_session=False
+    ):
         return True
     if query.first() is not None:
         return False
@@ -242,15 +240,15 @@ def _elapsed_approval_rows(
     # and their original clock again under the normal settlement transaction.
     rows = []
     for start in range(0, len(due_ids), 256):
-        rows.extend(
-            db.query(Queue)
-            .filter(
-                Queue.run_id.in_(due_ids[start : start + 256]),
-                intact_approval(db),
-            )
-            .all()
-        )
+        page = Queue.run_id.in_(due_ids[start : start + 256])
+        rows.extend(db.query(Queue).filter(page, intact_approval(db)).all())
     return rows
+
+
+def _locked_run(db: Session, run_id: str, *, nowait: bool = False) -> AgentRunRecord | None:
+    from app.db.models.agent import AgentRunRecord
+
+    return db.query(AgentRunRecord).filter_by(run_id=run_id).with_for_update(nowait=nowait).one_or_none()
 
 
 def _try_lock_expiry_rows(
@@ -259,21 +257,14 @@ def _try_lock_expiry_rows(
     """A background sweep may defer one busy approval, never a direct decision."""
     from sqlalchemy.exc import OperationalError
 
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+    from app.db.models.agent import AgentTaskExecutionRecord
     from app.db.models.task_lifecycle import TaskLifecycleRecord
 
     try:
         # A failed NOWAIT must release locks already taken for this approval
         # without rolling back other expiries in the claim transaction.
         with db.begin_nested():
-            saved = None
-            if has_runs:
-                saved = (
-                    db.query(AgentRunRecord)
-                    .filter_by(run_id=record.run_id)
-                    .with_for_update(nowait=True)
-                    .one_or_none()
-                )
+            saved = _locked_run(db, record.run_id, nowait=True) if has_runs else None
             db.query(AgentTaskExecutionRecord.run_id).filter_by(
                 run_id=record.run_id
             ).with_for_update(nowait=True).one_or_none()
@@ -286,19 +277,6 @@ def _try_lock_expiry_rows(
             raise
         return False, None
     return True, saved
-
-
-def _readable_approval_run(parent: AgentRun | None, record: AgentTaskExecutionRecord) -> bool:
-    if parent is None or not same_execution_run(parent, record):
-        return False
-    for key in ("task_context", "runtime_context"):
-        context = parent.metadata.get(key)
-        if context is not None and not isinstance(context, dict):
-            return False
-    decision = parent.metadata.get("approval_decision")
-    return decision is None or (
-        isinstance(decision, dict) and isinstance(decision.get("decision"), str)
-    )
 
 
 def expire_sql_approvals(
@@ -323,6 +301,7 @@ def expire_sql_approvals(
         rows = _elapsed_approval_rows(db, current, timeout_seconds)
         if not rows:
             return False
+        _begin_poll_write(db)
     else:
         if not (
             db.query(AgentTaskExecutionRecord.run_id)
@@ -331,9 +310,6 @@ def expire_sql_approvals(
         ):
             raise TaskLifecycleError("审批队列记录异常，请核对原任务后再审批")
         rows = [candidate]
-    if candidate is None:
-        _begin_poll_write(db)
-    else:
         _begin_queue_write(db)
     # Standalone queues can precede run storage. Lock run before queue, as
     # approval commits do, and recheck the original clock after acquiring locks.
@@ -357,27 +333,25 @@ def expire_sql_approvals(
         )
         if not due and candidate is None:
             continue
-        # Xiaox parents park on delegated receipts, clarification or a
-        # paused turn. Their child approval owns the human deadline. Read
-        # the original run so rows persisted before this fix are safe too.
         if has_runs and not background_pg:
-            saved = (
-                db.query(AgentRunRecord)
-                .filter_by(run_id=record.run_id)
-                .with_for_update()
-                .one_or_none()
+            saved = _locked_run(db, record.run_id)
+        # A standalone queue owns its deadline. A damaged or mismatched
+        # existing run never grants that authority to a parked parent.
+        parent = None
+        owns = True
+        if saved is not None:
+            parent = _record_to_run(saved, require_object_metadata=True)
+            owns = queue_owns_approval(
+                parent.metadata if parent is not None and same_execution_run(parent, record) else None
             )
-        # Standalone queues can lack run storage. A damaged existing record
-        # cannot establish who owns this deadline or whether a child owns it.
-        parent = _record_to_run(saved, require_object_metadata=True) if saved is not None else None
-        if saved is not None and not _readable_approval_run(parent, record):
-            if candidate is not None:
-                raise TaskLifecycleError("审批关联的原任务无法核实，请核对原件")
-            continue
+            if owns is None:
+                if candidate is not None:
+                    raise TaskLifecycleError("审批关联的原任务无法核实，请核对原件")
+                continue
         if not due:
             continue
         elapsed = True
-        if parent is not None and parent.metadata.get("runtime_type") == "xiaox":
+        if not owns:
             continue
         updated = _approval_timeout_run(parent, record, current=current, requested_at=started)
         previous = str(record.state)
@@ -968,10 +942,7 @@ class SQLAlchemyTaskExecutionRepository:
                 # Keep the existing queue -> run lock order. Standalone queues
                 # may not have run storage, and their effects remain unresolved.
                 saved = (
-                    db.query(AgentRunRecord)
-                    .filter(AgentRunRecord.run_id == existing.run_id)
-                    .with_for_update()
-                    .one_or_none()
+                    _locked_run(db, existing.run_id)
                     if inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
                     else None
                 )

@@ -8,6 +8,8 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
+from xcagi_core import queue_worker_turn, runtime_request_key
+
 from app.application.ai_chat.chat_delivery_validation import (
     _delivery_scope,
     valid_chat_queue_metadata,
@@ -356,21 +358,21 @@ def _current_delivery_request_key(run: AgentRun) -> str:
         key = run.metadata["runtime_current_request_key"]
         return key if isinstance(key, str) else ""
     requests = _mapping(run.metadata.get("runtime_requests"))
-    worker_turns = {"queue_" + canonical_digest([run.run_id, key]) for key in requests}
+    if not 1 <= len(requests) <= 2:
+        return ""
+    worker_turns = {queue_worker_turn(run.run_id, key) for key in requests if isinstance(key, str)}
     candidates = [
         key
         for key, request in requests.items()
         if isinstance(request, dict)
         and isinstance(request.get("turn_id"), str)
         and request["turn_id"] not in worker_turns
-        and key == canonical_digest({"turn_id": request["turn_id"], "owner": run.user_id})
+        and key == runtime_request_key(request["turn_id"], run.user_id)
     ]
     if len(candidates) != 1:
         return ""
     key = candidates[0]
-    worker_key = canonical_digest(
-        {"turn_id": "queue_" + canonical_digest([run.run_id, key]), "owner": run.user_id}
-    )
+    worker_key = runtime_request_key(queue_worker_turn(run.run_id, key), run.user_id)
     if set(requests) - {key, worker_key}:
         return ""
     result = _mapping(_mapping(requests[key]).get("result"))
@@ -400,7 +402,7 @@ def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] 
     if not valid_chat_queue_metadata(run):
         return None, False
     requests = _mapping(run.metadata.get("runtime_requests"))
-    key = canonical_digest({"turn_id": turn_id, "owner": run.user_id})
+    key = runtime_request_key(turn_id, run.user_id)
     receipt = _mapping(requests.get(key))
     result = receipt.get("result")
     pending = _mapping(run.metadata.get("_xiaox_queued_request"))
@@ -420,7 +422,7 @@ def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] 
     same_turn = (
         isinstance(latest.get("turn_id"), str)
         and pending.get("request_key")
-        == canonical_digest({"turn_id": latest["turn_id"], "owner": run.user_id})
+        == runtime_request_key(latest["turn_id"], run.user_id)
     )
     repaired = bool(
         run.status == "completed"
@@ -500,7 +502,7 @@ def queued_delivery_status(run: AgentRun) -> str | None:
         current_turn, result = turn, original_result
     else:
         result, _ = queued_delivery_result(run, current_turn)
-        if current_key != canonical_digest({"turn_id": current_turn, "owner": run.user_id}):
+        if current_key != runtime_request_key(current_turn, run.user_id):
             return None
     if result is None:
         return None
@@ -518,7 +520,7 @@ def queued_delivery_status(run: AgentRun) -> str | None:
             or canonical_digest(candidate_result) != digest
         ):
             continue
-        key = canonical_digest({"turn_id": candidate, "owner": run.user_id})
+        key = runtime_request_key(candidate, run.user_id)
         receipt = _mapping(receipts.get(key))
         if not _delivery_receipt_matches(receipt, run, candidate, digest):
             continue
@@ -648,7 +650,7 @@ def record_queued_chat_delivery(
     scope = _delivery_scope(observed)
     if scope is None:
         return
-    key = canonical_digest({"turn_id": turn_id, "owner": observed.user_id})
+    key = runtime_request_key(turn_id, observed.user_id)
     digest = canonical_digest(result)
     ids = message_ids if valid_message_ids(message_ids) else []
     delivery = {
@@ -792,7 +794,7 @@ def reconcile_queued_chat_reply(
         if not isinstance(repository, SQLAlchemyAgentRunRepository):
             return False
         observed = run
-        key = canonical_digest({"turn_id": turn_id, "owner": str(owner)})
+        key = runtime_request_key(turn_id, str(owner))
         # A page snapshot may skip a settled turn, never authorize a write.
         if sweep is not None and run is not None:
             prior = _mapping(_mapping(run.metadata.get("delivery_receipts")).get(key))
@@ -948,7 +950,7 @@ def reconcile_pending_chat_replies(
                 not isinstance(turn, str)
                 or not turn
                 or turn == (run.metadata.get("_xiaox_queued_request") or {}).get("worker_turn_id")
-                or key != canonical_digest({"turn_id": turn, "owner": run.user_id})
+                or key != runtime_request_key(turn, run.user_id)
                 or receipt.get("state") != "returned"
                 or not isinstance(result, dict)
                 or run.status == "cancelled"

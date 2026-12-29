@@ -3,6 +3,45 @@
 use crate::outcomes::Receipt;
 use std::fmt::Display;
 
+/// Only task labels may come from a desktop observation. The authenticated
+/// host supplies both actor identities and the trust level.
+#[rustfmt::skip]
+pub const OBSERVED_CONTEXT_KEYS: [&str; 8] = [
+    "tenant_id", "task_id", "conversation_id", "session_id", "task_title",
+    "workspace_id", "workspace_path", "workspace_isolation",
+];
+
+/// Codex record_multi_agent_spawn_failure records bounded classifications
+/// alongside correlation IDs. XCAGI also records the persistence fence verdict.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+#[rustfmt::skip]
+pub fn transition_reason<'a>(
+    initial: bool, reconciled: bool, reported: &'a str, cause: Option<&'a str>,
+) -> (&'a str, Option<&'a str>, &'a str) {
+    let event = cause.map(|kind| match kind {
+        "run.created" | "run.started" | "run.completed" | "run.failed" | "run.cancelled"
+        | "run.paused" | "run.clarification_resumed" | "run.retrying" | "run.interrupted"
+        | "run.waiting_user" | "runtime.xiaox.started" | "runtime.xiaox.finished"
+        | "tool.failed" | "tool.completed" | "approval.requested" | "approval.resolved"
+        | "workflow.graph_rejected" | "planner.blocked" => kind,
+        _ => "other",
+    });
+    let code = match reported {
+        "agent_run_internal_error" | "agent_run_failed" | "agent_phase_failed"
+        | "agent_phase_cancelled" | "interrupted_by_restart" if cause.is_some() => reported,
+        _ => "",
+    };
+    let reason = match event {
+        _ if reconciled => "persistence_evidence_reconciled",
+        _ if !code.is_empty() => code,
+        Some("other") => "event_reference",
+        Some(label) => label,
+        None if initial => "initial_persistence",
+        None => "reason_not_recorded",
+    };
+    (reason, event, code)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Missing {
     Field(usize),
@@ -334,6 +373,11 @@ mod python {
         })
     }
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add(
+            "OBSERVED_CONTEXT_KEYS",
+            PyTuple::new(m.py(), super::OBSERVED_CONTEXT_KEYS)?,
+        )?;
+        m.add_function(wrap_pyfunction!(super::transition_reason, m)?)?;
         m.add_function(wrap_pyfunction!(employee_event_recipient, m)?)?;
         m.add_function(wrap_pyfunction!(event_model_budget_remaining, m)?)?;
         m.add_function(wrap_pyfunction!(trigger_limits, m)?)?;

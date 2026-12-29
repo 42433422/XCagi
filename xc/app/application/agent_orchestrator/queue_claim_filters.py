@@ -24,14 +24,19 @@ def claimable_fields(db: Session) -> Any:
     return and_(*checks)
 
 
-def _without_lease() -> Any:
+def observation_unleased() -> Any:
     from app.db.models.agent import AgentTaskExecutionRecord as Row
 
     return and_(
         func.coalesce(Row.lease_owner, "") == "",
         func.coalesce(Row.lease_expires_at, "") == "",
-        func.coalesce(Row.heartbeat_at, "") == "",
     )
+
+
+def _without_lease() -> Any:
+    from app.db.models.agent import AgentTaskExecutionRecord as Row
+
+    return and_(observation_unleased(), func.coalesce(Row.heartbeat_at, "") == "")
 
 
 def unleased_queue_row() -> Any:

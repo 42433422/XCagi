@@ -25,6 +25,7 @@ pub trait View: Clone {
     fn is_null(&self) -> bool;
     fn is_object(&self) -> bool;
     fn is_list(&self) -> bool;
+    fn numeric_scalar(&self) -> bool;
     fn is_string(&self) -> bool;
     fn string(&self) -> Option<&str>;
     fn truthy(&self) -> Result<bool, Self::Error>;
@@ -79,6 +80,9 @@ impl View for &Value {
     }
     fn is_object(&self) -> bool {
         Value::is_object(self)
+    }
+    fn numeric_scalar(&self) -> bool {
+        self.is_number() || self.is_boolean()
     }
     fn is_string(&self) -> bool {
         Value::is_string(self)
@@ -138,6 +142,11 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            customer_id product_id material_id order_id record_id request_no order_number
+            document_id doc_name created updated deleted deleted_documents deleted_chunks
+            deleted_templates deleted_memories skipped_templates total row_count numeric_summary total_amount
+            sum
+            key previous enterprise_outcome_recovery enterprise_cognition
             fingerprint hierarchy_parent_node_id narrowed_allowed_actions draft_scope context_keys committed
             compensation_pending_node_ids plan plan_revision history base_version version
             attempts attempt_id progress_digest proposal_digest limits max_attempts max_without_progress base_fingerprint
@@ -191,6 +200,8 @@ impl View for Obj<'_> {
             function_call tool_call_id errors reason failed pending backlog blocked scope_issues
             blocked_missing_routing_decision blocked_independent_result_unavailable source_error
             thread_id turn_id host_attempt callId dispatch
+            root_run_id task_title title task_attempt workspace workspace_id worktree_path workspace_path cwd isolation workspace_isolation client_request_id
+            verification_recovery next_attempt_at lease_until reason_code para_ack_checked
         )
     }
     fn null(&self) -> Self {
@@ -204,6 +215,9 @@ impl View for Obj<'_> {
     }
     fn is_object(&self) -> bool {
         self.is_instance_of::<PyDict>()
+    }
+    fn numeric_scalar(&self) -> bool {
+        self.is_instance_of::<PyInt>() || self.is_instance_of::<PyFloat>()
     }
     fn is_string(&self) -> bool {
         self.is_instance_of::<PyString>()

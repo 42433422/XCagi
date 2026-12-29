@@ -8,7 +8,7 @@ from sqlalchemy import DateTime, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func as sql_func
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 
 
 class ServiceRequestStatus(str, Enum):
@@ -55,23 +55,11 @@ class ServiceRequest(Base):
         DateTime(timezone=True), server_default=sql_func.now(), onupdate=sql_func.now()
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "source_instance_id": self.source_instance_id,
-            "source_instance_name": self.source_instance_name,
-            "request_type": self.request_type,
-            "title": self.title,
-            "description": self.description,
-            "priority": self.priority,
-            "status": self.status,
-            "response": self.response,
-            "responded_by": self.responded_by,
-            "responded_at": self.responded_at.isoformat() if self.responded_at else None,
-            "extra_data": self.extra_data,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "id source_instance_id source_instance_name request_type title description priority "
+        "status response responded_by responded_at extra_data created_at updated_at",
+        dates="responded_at created_at updated_at",
+    )
 
 
 class ServiceBridgeConfig(Base):
@@ -85,11 +73,7 @@ class ServiceBridgeConfig(Base):
         DateTime(timezone=True), server_default=sql_func.now(), onupdate=sql_func.now()
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "config_key": self.config_key,
-            "config_value": self.config_value,
-            "description": self.description,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
+    to_dict = public_record(
+        "id config_key config_value description updated_at",
+        dates="updated_at",
+    )

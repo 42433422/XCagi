@@ -74,6 +74,46 @@ pub fn task_transition(current: &str, target: &str, retryable: bool) -> bool {
     }
 }
 
+/// Like Codex tools/orchestrator.rs, a new attempt still needs its own authority.
+/// The existing host decides verification, never the submitted status alone.
+#[rustfmt::skip]
+pub fn recovery<R: crate::outcomes::Receipt>(
+    state: &str, verified: bool, receipt: &R, read: bool,
+    rejected: impl FnOnce() -> Result<bool, R::Error>,
+) -> Result<(&'static str, Vec<&'static str>), R::Error> {
+    use crate::agent_turn::{ACTIVE, WAITING};
+    let actions = ["task_evidence", "capability_search", "execute_action"];
+    let disposition = match state {
+        _ if verified => return Ok(("continue_remaining_plan", actions[1..].to_vec())),
+        "waiting_auth" => "renew_authorization",
+        s if WAITING.contains(&s) && receipt.marked("needs_user_input")? => "await_user_input",
+        s if WAITING.contains(&s) => "await_approval",
+        s if ACTIVE.contains(&s) || receipt.field("status")?.equals("claimed")? => "await_original_result",
+        s if crate::runtime_receipts::settled_failure(s, receipt, read, rejected)? =>
+            return Ok(("replan_remaining", actions.to_vec())),
+        _ => "reconcile_original",
+    };
+    Ok((disposition, actions[..1].to_vec()))
+}
+
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+
+#[cfg(feature = "python")]
+#[pyfunction(name = "receipt_recovery_choices")]
+pub(crate) fn receipt_recovery(
+    state: &Bound<'_, PyAny>,
+    verified: bool,
+    receipt: &Bound<'_, PyAny>,
+    read: bool,
+    rejected: &Bound<'_, PyAny>,
+) -> PyResult<(&'static str, Vec<&'static str>)> {
+    let state = state.extract().unwrap_or_default();
+    recovery(state, verified, receipt, read, || {
+        rejected.call1((receipt,))?.is_truthy()
+    })
+}
+
 // Codex codex-client/src/retry.rs::backoff, with the host's configurable
 // ceiling. The caller applies its own seeded jitter exactly once.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]

@@ -8,6 +8,13 @@ import pytest
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 
 
+def test_native_exports_cannot_shadow_an_existing_recovery_function():
+    from xcagi_core import xcagi_core
+
+    names = xcagi_core.__all__
+    assert len(names) == len(set(names))
+
+
 @pytest.mark.parametrize(
     "error,kind,action",
     [

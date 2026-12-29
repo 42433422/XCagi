@@ -306,6 +306,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     request::register(m)?;
     model_tools::register(m)?;
     m.add_function(wrap_pyfunction!(actionable::actionable_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(actionable::step_guidance, m)?)?;
     m.add_class::<hierarchy::GoalTree>()?;
     hierarchy::register(m)?;
     goal_admission::register(m)?;
@@ -366,6 +367,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
     m.add("TASK_WAITING", PyFrozenSet::new(m.py(), task::WAITING)?)?;
     m.add_function(wrap_pyfunction!(task::task_transition, m)?)?;
+    m.add_function(wrap_pyfunction!(task::receipt_recovery, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_backoff, m)?)?;
     m.add_function(wrap_pyfunction!(task::task_state, m)?)?;
     m.add_function(wrap_pyfunction!(task::adapted_task_transition, m)?)?;
@@ -383,6 +385,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(queue::queue_claim, m)?)?;
     m.add_function(wrap_pyfunction!(queue::queue_settle, m)?)?;
     m.add_class::<memory::MemoryQuery>()?;
+    m.add_function(wrap_pyfunction!(memory::prior_observation, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::merge_memory_graph, m)?)?;
     m.add_function(wrap_pyfunction!(memory_graph::persy_strength, m)?)?;

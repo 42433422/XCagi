@@ -1,5 +1,6 @@
 //! Employee configuration decisions. The host retains identity, index hashing and I/O.
 pub mod dispatch;
+pub mod workspace;
 #[cfg(feature = "python")]
 use pyo3::{
     intern,
@@ -249,6 +250,126 @@ pub fn employee_flag(value: &str) -> bool {
     matches!(value, "1" | "true" | "yes" | "on")
 }
 
+/// Presence of a UI section (including null) and an explicit disabled
+/// channel both require translation. An already-executable pack stays intact.
+pub fn needs_translation<V: crate::context::View>(v2: &V) -> Result<bool, V::Error> {
+    #[derive(serde::Deserialize)]
+    enum Marker {
+        Present,
+        NonNull,
+        Truthy,
+    }
+    // The standalone Mod store renders the same field tests at package time.
+    static RULES: std::sync::LazyLock<Vec<(Marker, &str)>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("employee/translation.json"))
+            .expect("employee field rules")
+    });
+    for (marker, path) in RULES.iter() {
+        let mut fields = path.split('.');
+        let name = fields.next_back().expect("field");
+        let mut parent = v2.clone();
+        for field in fields {
+            parent = parent.field(field)?;
+        }
+        if let Some(value) = parent.get(name)? {
+            if match marker {
+                Marker::Present => true,
+                Marker::NonNull => !value.is_null(),
+                Marker::Truthy => value.truthy()?,
+            } {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_needs_translation(v2: &Bound<'_, PyAny>) -> PyResult<bool> {
+    needs_translation(v2)
+}
+
+// Codex agent-roles/src/loader.rs resolves one declaration per name. XCAGI
+// also accepts display names, but a collision across distinct IDs never routes.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_pack_match<'py>(
+    needle: &Bound<'py, PyString>,
+    rows: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let matches = PySet::empty(rows.py())?;
+    for row in rows.try_iter()? {
+        let row = row?;
+        if row.get_item(1)?.eq(needle)? || row.get_item(2)?.eq(needle)? {
+            matches.add(row.get_item(0)?)?;
+        }
+    }
+    Ok(if matches.len() == 1 {
+        matches.iter().next()
+    } else {
+        None
+    })
+}
+
+/// Keep dependency order. Calendar days form a set, with duplicates rejected
+/// before the host computes the plan digest or the first zoned slot.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_schedule<'py>(
+    schedule: &Bound<'py, PyDict>,
+    daily: &Bound<'py, PyTuple>,
+) -> PyResult<(Vec<Bound<'py, PyAny>>, Vec<u16>)> {
+    use pyo3::exceptions::PyValueError;
+    let mut dependencies = Vec::new();
+    if let Some(items) = schedule.get_item("depends_on")? {
+        let invalid = || PyValueError::new_err("invalid scheduled employee dependencies");
+        let seen = PySet::empty(schedule.py())?;
+        for item in items.cast::<PyList>().map_err(|_| invalid())? {
+            let name = item
+                .cast::<PyString>()
+                .map_err(|_| invalid())?
+                .call_method0("strip")?;
+            if !name.is_truthy()? {
+                return Err(invalid());
+            }
+            if !seen.contains(&name)? {
+                seen.add(&name)?;
+                dependencies.push(name);
+            }
+        }
+    }
+    let monthly = schedule.contains("monthdays")?;
+    let (key, limit) = if monthly {
+        ("monthdays", 31)
+    } else {
+        ("weekdays", 7)
+    };
+    let invalid = || PyValueError::new_err(format!("invalid employee schedule {key}"));
+    let Some(value) = schedule.get_item(key)? else {
+        return Ok((dependencies, daily.extract()?));
+    };
+    let days = value.cast::<PyList>().map_err(|_| invalid())?;
+    if monthly && schedule.contains("weekdays")? || !(1..=limit as usize).contains(&days.len()) {
+        return Err(invalid());
+    }
+    let mut mask = 0u32;
+    for day in days {
+        if !day.is_exact_instance_of::<PyInt>() {
+            return Err(invalid());
+        }
+        let d = day.extract::<u16>().map_err(|_| invalid())?;
+        if !(1..=limit).contains(&d) || mask & (1 << d) != 0 {
+            return Err(invalid());
+        }
+        mask |= 1 << d;
+    }
+    Ok((
+        dependencies,
+        (1..=limit).filter(|&d| mask & (1 << d) != 0).collect(),
+    ))
+}
+
 /// Return short-term enabled, long-term enabled and user-scoped.
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn memory_options(kind: &str, scope: &str, long_term: bool) -> (bool, bool, bool) {
@@ -413,6 +534,22 @@ pub fn employee_cron_state(
     }
 }
 
+/// Return (record, notify). A verified original occurrence closes an open
+/// incident even if this tick failed. Missing evidence never closes it.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn employee_cron_incident(
+    open: bool,
+    failed: bool,
+    verified: bool,
+    since_notice_secs: Option<f64>,
+) -> (bool, bool) {
+    if verified {
+        return (open, false);
+    }
+    let due = !open || since_notice_secs.is_none_or(|age| age >= 300.0);
+    (failed, failed && due)
+}
+
 // A confirmed SQL admission releases the slot even on business failure.
 // No admission retries after cancellation or a change in schedule ownership.
 #[cfg_attr(feature = "python", pyfunction)]
@@ -499,6 +636,53 @@ fn employee_memory_matches(
         return Ok(false);
     }
     Ok((long_term && !private) || identity("user_id", viewer)?)
+}
+
+// The registered tool's write policy wins over any observation flags.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn employee_gate_action(write: bool, burn_in: bool, read_only: bool) -> &'static str {
+    match (write, burn_in, read_only) {
+        (true, _, _) => "code_write",
+        (_, true, true) => "employee_read_only_observe",
+        _ => "employee_execute",
+    }
+}
+
+// Like Codex agent-roles, validate the role before dispatch. A tenant-bound
+// card must supply its own identity, never inherit the requested name.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_identity_card<'py>(
+    target: &Bound<'py, PyString>,
+    loaded: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use crate::memory_graph::object;
+    let Ok(row) = loaded.cast::<PyDict>() else {
+        return Ok(None);
+    };
+    let py = row.py();
+    let id = dict_field!(row, "employee_id");
+    let tenant = dict_field!(row, "tenant_id");
+    let strip = intern!(py, "strip");
+    if !id.is_exact_instance_of::<PyString>()
+        || !id.call_method0(strip)?.eq(target)?
+        || !(tenant.is_exact_instance_of::<PyString>() || tenant.is_exact_instance_of::<PyInt>())
+    {
+        return Ok(None);
+    }
+    let tenant = tenant.str()?.call_method0(strip)?;
+    if !tenant.is_truthy()? {
+        return Ok(None);
+    }
+    let card = object!(py; employee_id: target, tenant_id: tenant);
+    for key in ["available", "timeout", "crash", "unrecoverable"] {
+        match row.get_item(key)? {
+            Some(flag) if flag.is_exact_instance_of::<PyBool>() => card.set_item(key, flag)?,
+            Some(_) => return Ok(None),
+            None => card.set_item(key, key == "available")?,
+        }
+    }
+    Ok(Some(card))
 }
 
 pub(crate) const ID_KEYS: [&str; 4] = ["employee_id", "pack_id", "tool_name", "id"];
@@ -795,6 +979,14 @@ fn employee_failure<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dispatch::register(m)?;
+    m.add_class::<workspace::EmployeePathGlob>()?;
+    m.add_function(wrap_pyfunction!(workspace::employee_glob_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(workspace::employee_workspace_paths, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_needs_translation, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_pack_match, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_gate_action, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_identity_card, m)?)?;
     m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
     m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;
@@ -816,6 +1008,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_cron_deadline, m)?)?;
     m.add_function(wrap_pyfunction!(py_cron_window, m)?)?;
     m.add_function(wrap_pyfunction!(employee_cron_admission, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_cron_incident, m)?)?;
     m.add_function(wrap_pyfunction!(requested_employee, m)?)?;
     m.add_function(wrap_pyfunction!(employee_payload, m)?)?;
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
@@ -860,6 +1053,16 @@ fn memory_is_private_by_default_and_modality_order_is_stable() {
         perception_options("image", [true, true, false]),
         ("image", vec!["document", "image", "text"])
     );
+}
+
+#[test]
+fn cron_incident_needs_evidence_and_throttles_only_the_notice() {
+    use employee_cron_incident as decide;
+    assert_eq!(decide(false, true, true, None), (false, false));
+    assert_eq!(decide(true, true, true, None), (true, false));
+    assert_eq!(decide(true, false, false, None), (false, false));
+    assert_eq!(decide(true, true, false, Some(299.999999)), (true, false));
+    assert_eq!(decide(true, true, false, Some(300.0)), (true, true));
 }
 
 #[test]

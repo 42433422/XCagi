@@ -12,6 +12,8 @@ from contextlib import AbstractContextManager
 from itertools import islice
 from typing import TYPE_CHECKING, Any, Protocol
 
+from xcagi_core import bound_queue_turn, runtime_request_key
+
 from app.application.ai_chat.chat_delivery_validation import redact_chat_text
 from app.application.ai_chat.queued_chat_delivery import (
     chat_result_consistent,
@@ -131,7 +133,6 @@ def _stopped_workbook_files(
         _stopped_queue_proof,
     )
     from app.application.agent_orchestrator.verification_workbook import is_workbook_write
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
@@ -142,17 +143,15 @@ def _stopped_workbook_files(
     pending = run.metadata.get("_xiaox_queued_request") or {}
     requests = run.metadata.get("runtime_requests") or {}
     request = requests.get(request_key) or {}
-    worker_turn = "queue_" + canonical_digest([run.run_id, request_key])
-    worker = requests.get(canonical_digest({"turn_id": worker_turn, "owner": run.user_id})) or {}
+    worker_turn = bound_queue_turn(run, request_key)
+    if not worker_turn:
+        return []
+    worker = requests.get(runtime_request_key(worker_turn, run.user_id)) or {}
     generation = pending.get("generation")
     if (
         not isinstance(worker, dict)
         or type(generation) is not int
-        or pending.get("state") != "queued"
-        or pending.get("request_key") != request_key
-        or pending.get("worker_turn_id") != worker_turn
         or request.get("turn_id") != turn_id
-        or request.get("state") != "queued"
         or worker.get("turn_id") != worker_turn
         or worker.get("state") not in {"admitted", "interrupted", "returned"}
     ):
@@ -238,7 +237,6 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
         queued_chat_binding,
         read_chat_metadata,
     )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     revision = context.get("_conversation_revision")
     if type(revision) is not int or not context["tenant_id"]:
@@ -310,7 +308,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
         notes = summaries[run_id].get(turn_id)
         if notes:
             project(thinkingSteps="\n".join(notes))
-        key = canonical_digest({"turn_id": turn_id, "owner": owner})
+        key = runtime_request_key(turn_id, owner)
         request = (run.metadata.get("runtime_requests") or {}).get(key, {})
         if not isinstance(request, dict):
             continue

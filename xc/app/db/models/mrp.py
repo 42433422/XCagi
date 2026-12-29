@@ -25,7 +25,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 from app.utils.time import utc_now_naive
 
@@ -51,16 +51,10 @@ class Bom(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):
         "BomLine", back_populates="bom", cascade="all, delete-orphan", lazy="selectin"
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "code": self.code,
-            "product_id": self.product_id,
-            "product_name": self.product_name,
-            "quantity": self.quantity,
-            "status": self.status,
-            "lines": [line.to_dict() for line in self.lines],
-        }
+    to_dict = public_record(
+        "id code product_id product_name quantity status lines",
+        children="lines",
+    )
 
 
 class BomLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
@@ -76,15 +70,10 @@ class BomLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
 
     bom: Mapped[Optional[Bom]] = relationship("Bom", back_populates="lines")
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "bom_id": self.bom_id,
-            "product_id": self.product_id,
-            "product_name": self.product_name,
-            "quantity": float(self.quantity) if self.quantity is not None else 0.0,
-            "unit": self.unit,
-        }
+    to_dict = public_record(
+        "id bom_id product_id product_name quantity unit",
+        numbers="quantity",
+    )
 
 
 class ManufacturingOrder(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base):
@@ -109,18 +98,10 @@ class ManufacturingOrder(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMix
         lazy="selectin",
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "order_no": self.order_no,
-            "bom_id": self.bom_id,
-            "product_id": self.product_id,
-            "product_name": self.product_name,
-            "quantity": self.quantity,
-            "warehouse_id": self.warehouse_id,
-            "status": self.status,
-            "lines": [line.to_dict() for line in self.lines],
-        }
+    to_dict = public_record(
+        "id order_no bom_id product_id product_name quantity warehouse_id status lines",
+        children="lines",
+    )
 
 
 class ManufacturingOrderLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
@@ -141,18 +122,10 @@ class ManufacturingOrderLine(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
         "ManufacturingOrder", back_populates="lines"
     )
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "order_id": self.order_id,
-            "product_id": self.product_id,
-            "product_name": self.product_name,
-            "quantity": float(self.quantity) if self.quantity is not None else 0.0,
-            "consumed_quantity": (
-                float(self.consumed_quantity) if self.consumed_quantity is not None else 0.0
-            ),
-            "unit": self.unit,
-        }
+    to_dict = public_record(
+        "id order_id product_id product_name quantity consumed_quantity unit",
+        numbers="quantity consumed_quantity",
+    )
 
 
 class ManufacturingWorkReport(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
@@ -175,15 +148,7 @@ class ManufacturingWorkReport(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
     operator: Mapped[str] = mapped_column(String(200), nullable=False)
     reported_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now_naive)
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "order_id": self.order_id,
-            "request_id": self.request_id,
-            "operation": self.operation,
-            "work_center": self.work_center,
-            "shift": self.shift,
-            "good_quantity": self.good_quantity,
-            "operator": self.operator,
-            "reported_at": self.reported_at.isoformat() + "Z",
-        }
+    to_dict = public_record(
+        "id order_id request_id operation work_center shift good_quantity operator reported_at",
+        reported_at=lambda row: row.reported_at.isoformat() + "Z",
+    )

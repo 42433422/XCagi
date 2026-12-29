@@ -7,7 +7,7 @@ from typing import Optional
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 
 RECEIVABLE_STATUS_UNPAID = "unpaid"
@@ -71,20 +71,9 @@ class ReceivableAllocation(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedM
     sales_order: Mapped[Optional[object]] = relationship("SalesOrder")
     journal_entry: Mapped[Optional[object]] = relationship("JournalEntry")
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "sales_order_id": self.sales_order_id,
-            "journal_entry_id": self.journal_entry_id,
-            "line_id": self.line_id,
-            "amount": float(self.amount) if self.amount is not None else 0.0,
-            "allocated_amount": float(self.allocated_amount)
-            if self.allocated_amount is not None
-            else 0.0,
-            "status": self.status,
-            "reference_type": self.reference_type,
-            "reference_id": self.reference_id,
-            "reversed_of_id": self.reversed_of_id,
-            "allocated_at": self.allocated_at.isoformat() if self.allocated_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+    to_dict = public_record(
+        "id sales_order_id journal_entry_id line_id amount allocated_amount status "
+        "reference_type reference_id reversed_of_id allocated_at created_at",
+        numbers="amount allocated_amount",
+        dates="allocated_at created_at",
+    )

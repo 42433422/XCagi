@@ -1,15 +1,4 @@
-"""员工感知管线（PerceptionPipeline）。
-
-此前感知层 ``_perception_real`` 原样透传输入；本管线按 ``perception.type`` 真正处理多模态：
-
-- document → SemanticChunker 切块 + HybridRetriever(BM25, 0 依赖) 按任务抽取要点
-- image   → 复用 OCRService 识别图像文字
-- audio   → 若提供 transcript 则采用，否则声明降级（ASR 可后续接入）
-- text    → 透传
-
-输出为 ``_perception_real`` 的超集：保留 ``normalized_input`` + ``type``，并把抽取产物
-注入 ``normalized_input["_perception"]`` 供认知层 LLM 消费。全部 best-effort，不抛错。
-"""
+"""员工感知管线。沿用 Rust 解析的模态，在宿主工作区内提取文档要点、图像文字与音频转写。"""
 
 from __future__ import annotations
 
@@ -29,19 +18,8 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 _TEXT_EXT = {
-    ".txt",
-    ".md",
-    ".markdown",
-    ".csv",
-    ".tsv",
-    ".json",
-    ".log",
-    ".yaml",
-    ".yml",
-    ".py",
-    ".html",
-    ".xml",
-    ".rst",
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log",
+    ".yaml", ".yml", ".py", ".html", ".xml", ".rst",
 }
 _IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".tif", ".webp"}
 _AUDIO_EXT = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"}
@@ -76,36 +54,23 @@ class PerceptionPipeline:
         ).strip()
         artifacts: dict[str, Any] = {}
 
-        if self.spec.has(PERCEPTION_DOCUMENT):
-            doc = (
-                {"status": "skipped", "reason": "文件路径不在允许工作区", "file": ""}
-                if path_rejected
-                else self._perceive_document(payload, file_path, task_hint)
-            )
-            if doc:
-                artifacts["document"] = doc
-        if self.spec.has(PERCEPTION_IMAGE):
-            vis = (
-                {"status": "skipped", "reason": "文件路径不在允许工作区", "file": ""}
-                if path_rejected
-                else self._perceive_vision(file_path)
-            )
-            if vis:
-                artifacts["vision"] = vis
-        if self.spec.has(PERCEPTION_AUDIO):
-            aud = (
-                {"status": "skipped", "reason": "文件路径不在允许工作区", "file": ""}
-                if path_rejected
-                else self._perceive_audio(payload, file_path)
-            )
-            if aud:
-                artifacts["audio"] = aud
+        for modality, name, perceive in (
+            (PERCEPTION_DOCUMENT, "document",
+             lambda: self._perceive_document(payload, file_path, task_hint)),
+            (PERCEPTION_IMAGE, "vision", lambda: self._perceive_vision(file_path)),
+            (PERCEPTION_AUDIO, "audio", lambda: self._perceive_audio(payload, file_path)),
+        ):
+            if not self.spec.has(modality):
+                continue
+            if path_rejected:
+                artifacts[name] = {"status": "skipped", "reason": "文件路径不在允许工作区", "file": ""}
+            elif artifact := perceive():
+                artifacts[name] = artifact
 
-        normalized = dict(payload)
         if artifacts:
-            normalized["_perception"] = artifacts
+            payload["_perception"] = artifacts
         return {
-            "normalized_input": normalized,
+            "normalized_input": payload,
             "type": self.spec.type,
             "modalities": list(self.spec.modalities),
             "artifacts": artifacts,

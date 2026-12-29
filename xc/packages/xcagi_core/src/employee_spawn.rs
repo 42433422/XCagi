@@ -244,12 +244,52 @@ fn employee_assignment_scope_matches(
             return Ok(false);
         }
     }
-    for (source, expected) in [(saved, lineage), (frozen, required)] {
-        for (key, value) in expected.iter() {
-            let actual = source.get_item(key)?;
-            if actual.as_ref().unwrap_or(&none).ne(value)? {
-                return Ok(false);
-            }
+    Ok(crate::permission::execution_scope_matches(saved, lineage)?
+        && crate::permission::execution_scope_matches(frozen, required)?)
+}
+
+// A queued child is an identity link only. Terminal links must also agree
+// with the original child's status and output before the host reads proof.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_handoff_link<'py>(
+    linked: &Bound<'py, PyAny>,
+    child: &Bound<'py, PyAny>,
+    context: &Row<'py>,
+    expected: &Row<'py>,
+) -> PyResult<bool> {
+    use crate::context::View;
+    if !linked.is_object() {
+        return Ok(false);
+    }
+    let status = linked.field("status")?;
+    status.hash()?; // Preserve refusal of malformed, unhashable state tags.
+    if matches!(
+        status.string(),
+        Some("completed" | "failed" | "cancelled" | "rejected")
+    ) && (status.ne(child.getattr("status")?)?
+        || linked
+            .field("final_output")?
+            .ne(child.getattr("final_output")?)?)
+    {
+        return Ok(false);
+    }
+    for key in [
+        "parent_task_id",
+        "parent_run_id",
+        "tenant_id",
+        "employee_id",
+    ] {
+        if linked.field(key)?.ne(context.as_any().field(key)?)? {
+            return Ok(false);
+        }
+    }
+    for key in scope_keys!(context; tenant_id, user_id, employee_id, parent_task_id) {
+        if identity(context, key)?
+            .as_any()
+            .ne(expected.as_any().get_item(key)?)?
+        {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -301,6 +341,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EmployeeGraph>()?;
     m.add_function(wrap_pyfunction!(employee_request_scope, m)?)?;
     m.add_function(wrap_pyfunction!(employee_assignment_scope_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_handoff_link, m)?)?;
     m.add_function(wrap_pyfunction!(employee_spawn, m)?)
 }
 

@@ -82,7 +82,9 @@ def test_agent_run_resolves_display_name_before_loading(pack_root, monkeypatch):
     assert seen == [["xc-smart-accountant"]]
 
 
-def test_missing_employee_pack_returns_proven_not_executed(pack_root, monkeypatch):
+def test_missing_employee_pack_returns_proven_not_executed(pack_root, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=EmployeeAgent.__module__)
+
     def forbidden_denial(*_a, **_k):
         raise AssertionError("员工包加载失败后不应进入任何权限后/执行阶段")
 
@@ -92,6 +94,7 @@ def test_missing_employee_pack_returns_proven_not_executed(pack_root, monkeypatc
     res = EmployeeAgent("不存在会计XYZ").run("测试任务", {}, user_id=1, runtime_context={})
     assert res["success"] is False
     assert res["error_code"] == "employee_pack_not_found"
+    assert res["error_code"] in caplog.text and "不存在会计XYZ" not in caplog.text
     assert execution_result_proven_not_executed(res) is True
     assert execution_result_outcome_unknown(res, include_execution=True) is False
     assert execution_result_requires_reconciliation(res) is False

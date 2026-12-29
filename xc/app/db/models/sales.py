@@ -18,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.db.db_base import Base
+from app.db.db_base import Base, public_record
 from app.db.mixins import IntegerPrimaryKeyMixin, TenantScopedMixin, TimestampMixin
 
 # 销售订单正交维度状态（Odoo 派生，替代单一线性状态机）
@@ -182,29 +182,14 @@ class SalesOrder(IntegerPrimaryKeyMixin, TimestampMixin, TenantScopedMixin, Base
             return FULFILLMENT_PARTIAL
         return "delivered"
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "order_no": self.order_no,
-            "customer_id": self.customer_id,
-            "customer_name": self.customer_name,
-            "state": self.state,
-            "status": self.status,
-            "invoice_status": self.invoice_status,
-            "payment_state": self.payment_state,
-            "fulfillment": self.fulfillment_state(),
-            "quote_date": self.quote_date.isoformat() if self.quote_date else None,
-            "sent_date": self.sent_date.isoformat() if self.sent_date else None,
-            "confirm_date": self.confirm_date.isoformat() if self.confirm_date else None,
-            "cancel_date": self.cancel_date.isoformat() if self.cancel_date else None,
-            "total_amount": float(self.total_amount) if self.total_amount is not None else 0.0,
-            "paid_amount": float(self.paid_amount) if self.paid_amount is not None else 0.0,
-            "currency": self.currency,
-            "remark": self.remark,
-            "backorder_of_id": self.backorder_of_id,
-            "return_of_id": self.return_of_id,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-        }
+    to_dict = public_record(
+        "id order_no customer_id customer_name state status invoice_status payment_state "
+        "fulfillment quote_date sent_date confirm_date cancel_date total_amount paid_amount "
+        "currency remark backorder_of_id return_of_id created_at",
+        dates="quote_date sent_date confirm_date cancel_date created_at",
+        numbers="total_amount paid_amount",
+        fulfillment=lambda row: row.fulfillment_state(),
+    )
 
 
 class SalesOrderItem(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
@@ -287,34 +272,14 @@ class SalesOrderItem(IntegerPrimaryKeyMixin, TenantScopedMixin, Base):
 
     sales_order: Mapped[Optional[SalesOrder]] = relationship("SalesOrder", back_populates="items")
 
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "order_id": self.order_id,
-            "product_id": self.product_id,
-            "product_name": self.product_name,
-            "specification": self.specification,
-            "quantity": float(self.quantity),
-            "unit": self.unit,
-            "unit_price": float(self.unit_price) if self.unit_price is not None else 0.0,
-            "amount": float(self.amount) if self.amount is not None else 0.0,
-            "ordered_quantity": (
-                float(self.ordered_quantity) if self.ordered_quantity is not None else 0.0
-            ),
-            "reserved_quantity": (
-                float(self.reserved_quantity) if self.reserved_quantity is not None else 0.0
-            ),
-            "delivered_quantity": (
-                float(self.delivered_quantity) if self.delivered_quantity is not None else 0.0
-            ),
-            "returned_quantity": (
-                float(self.returned_quantity) if self.returned_quantity is not None else 0.0
-            ),
-            "invoiced_quantity": (
-                float(self.invoiced_quantity) if self.invoiced_quantity is not None else 0.0
-            ),
-            "status": self.status,
-        }
+    to_dict = public_record(
+        "id order_id product_id product_name specification quantity unit unit_price amount "
+        "ordered_quantity reserved_quantity delivered_quantity returned_quantity "
+        "invoiced_quantity status",
+        numbers="unit_price amount ordered_quantity reserved_quantity delivered_quantity "
+        "returned_quantity invoiced_quantity",
+        quantity=lambda row: float(row.quantity),
+    )
 
 
 def sales_status_predicate(status: str) -> ColumnElement[bool]:

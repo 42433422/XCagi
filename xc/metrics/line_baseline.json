@@ -1,5 +1,5 @@
 {
-  "lines": 3159765,
+  "lines": 3159415,
   "updated": "2026-12-29",
-  "note": "按用户要求将计划复核、员工恢复、控制命令和方案反馈统一到 XCAGI Rust，补上只读员工失败与独立派工的隔离。相对 2a02d0674b，应用 Python 净减188行，Rust 含原生测试净增1340行，SQL及计划回归新增87行，变更记录净增1行，共净增1240行。较 42087a1ef0 的并行交接修复增加173行。"
+  "note": "Share turn identity, approval settlement, employee receipts and memory operations"
 }

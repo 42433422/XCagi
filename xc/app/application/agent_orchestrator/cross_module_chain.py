@@ -13,22 +13,27 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openpyxl import Workbook, load_workbook
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from xcagi_core import execution_scope_matches, product_import_verdict, product_preview_error
 
+from app.application.agent_orchestrator import task_execution_repository
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.task_execution_models import same_execution_run
 from app.application.agent_orchestrator.unified_task import (
     UnifiedTaskError,
     UnifiedTaskResult,
     create_unified_task,
 )
+from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
 from app.application.elt.errors import EltError
 from app.application.elt.parser_structure import clean_cell_text, detect_table_layout
 from app.application.elt.parsers import parse_file
+from app.application.elt.result_export import file_sha256 as _sha256
 from app.application.elt.service_support import MAX_FILE_BYTES, load_json
 from app.application.elt.service_uploads import UploadServiceMixin
 from app.application.elt.targets.products import ProductAdapter
@@ -66,15 +71,6 @@ _HEADER_ALIASES = {
     "价格": "price",
     "单价": "price",
 }
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _source_bytes(
@@ -122,10 +118,7 @@ def _map_row(values: dict[str, Any]) -> dict[str, Any]:
     mapped: dict[str, Any] = {}
     for key, value in values.items():
         target = _HEADER_ALIASES.get(clean_cell_text(key))
-        if not target:
-            continue
-        text_value = clean_cell_text(value)
-        if text_value:
+        if target and (text_value := clean_cell_text(value)):
             mapped[target] = text_value
     return mapped
 
@@ -220,17 +213,9 @@ def write_result_workbook(path: Path, cleaned: dict[str, Any]) -> dict[str, Any]
     qualified = workbook.worksheets[0]
     qualified.title = "合格明细"
     qualified.append(["购买单位", "型号", "产品名称", "规格", "价格"])
+    columns = ("unit", "model_number", "name", "specification", "price")
     for row in cleaned["qualifying"]:
-        data = row["data"]
-        qualified.append(
-            [
-                data.get("unit"),
-                data.get("model_number"),
-                data.get("name"),
-                data.get("specification"),
-                data.get("price"),
-            ]
-        )
+        qualified.append([row["data"].get(key) for key in columns])
     anomaly_sheet = workbook.create_sheet("异常清单")
     anomaly_sheet.append(["行号", "代码", "说明", "原始名称", "原始价格"])
     for row in cleaned["anomalies"]:
@@ -268,20 +253,12 @@ def import_products(db: Session, rows: list[dict[str, Any]]) -> dict[str, Any]:
         decision = adapter.preview(db, data, allowed_update_fields=set(), context={})
         if decision.action != "new":
             raise ValueError(decision.reason or decision.action)
-        result = adapter.execute_row(
-            db,
-            data,
-            action="new",
-            match_ref="",
-            allowed_update_fields=set(),
-            context={},
+        written.append(
+            adapter.execute_row(
+                db, data, action="new", match_ref="", allowed_update_fields=set(), context={}
+            )
         )
-        written.append(result)
-    return {
-        "success": True,
-        "written": written,
-        "count": len(written),
-    }
+    return {"success": True, "written": written, "count": len(written)}
 
 
 def _audit(
@@ -294,7 +271,7 @@ def _audit(
             "trace_id": trace_id,
             "task_id": task_id,
             "tenant_id": tenant_id,
-            "at": _now(),
+            "at": datetime.now(UTC).isoformat(),
             **details,
         },
     )
@@ -330,24 +307,18 @@ def verify_against_data(
     result_sha: str,
     result_path: Path,
 ) -> dict[str, Any]:
-    file_ok = result_path.is_file() and _sha256(result_path) == result_sha
-    counts_ok = stored_count == qualifying_count
-    accepted = bool(file_ok and counts_ok and qualifying_count >= 0)
-    if tool_success and not counts_ok:
-        accepted = False
-    status = "partial" if accepted and anomaly_count else "completed" if accepted else "failed"
+    observed = _sha256(result_path) if result_path.is_file() else None
+    accepted, status, ignored = product_import_verdict(
+        qualifying_count, anomaly_count, stored_count, tool_success, result_sha, observed
+    )
     return {
         "accepted": accepted,
         "status": status,
-        "tool_success_ignored_when_counts_disagree": bool(tool_success and not counts_ok),
+        "tool_success_ignored_when_counts_disagree": ignored,
         "qualifying_count": qualifying_count,
         "anomaly_count": anomaly_count,
         "stored_count": stored_count,
-        "file_sha256": result_sha
-        if file_ok
-        else _sha256(result_path)
-        if result_path.is_file()
-        else "",
+        "file_sha256": observed or "",
         "anomalies_reported": anomaly_count > 0,
     }
 
@@ -404,17 +375,26 @@ def _approved_products(
     return products
 
 
+if TYPE_CHECKING:
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+
+def _approval_repositories(
+    runs: object, queue: object
+) -> tuple[SQLAlchemyAgentRunRepository, task_execution_repository.SQLAlchemyTaskExecutionRepository]:
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+    if not isinstance(runs, SQLAlchemyAgentRunRepository) or not isinstance(
+        queue, task_execution_repository.SQLAlchemyTaskExecutionRepository
+    ):
+        raise UnifiedTaskError("跨模块审批需要同一持久化任务账本和队列")
+    return runs, queue
+
+
 def reject_cross_module_task(run_id: str, reason: str) -> AgentRun | None:
     """Project the original durable rejection, preserving completed work and active claims."""
-    import copy
-
     from app.application.agent_orchestrator.approval_transaction import reserve_approval_queue
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
-    from app.application.agent_orchestrator.task_execution_models import same_execution_run
-    from app.application.agent_orchestrator.task_execution_repository import (
-        get_task_execution_repository,
-    )
-    from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
     from app.application.workflow.approval_persistence_writes import original_import_approval
     from app.db.models.agent import AgentTaskExecutionRecord
 
@@ -427,9 +407,10 @@ def reject_cross_module_task(run_id: str, reason: str) -> AgentRun | None:
         "rejected",
     }:
         return previous
-    queue = get_task_execution_repository()
+    queue = task_execution_repository.get_task_execution_repository()
     if assert_shared_task_storage(runs, queue) is None:
         return previous
+    runs, queue = _approval_repositories(runs, queue)
     with runs.transaction() as db:
         approval = original_import_approval(db, previous)
         if approval is None or approval.status != "rejected":
@@ -500,20 +481,17 @@ def _owned_elt_preview(
         raise UnifiedTaskError("导入需要当前企业账号的单份 ELT 预演编号和确认版本")
     service = get_elt_service()
     run = service._owned_run(db, str(params["run_id"]), actor.id)
-    if (
-        run.target_type != "products"
-        or run.status != "preview_ready"
-        or run.rollback_status
-        or (
-            run.operation_token
-            and run.operation_token != getattr(db.info.get("elt_operation_owner"), "token", None)
-        )
-        or run.update_rows
-        or not run.new_rows
-    ):
-        raise UnifiedTaskError("此产品导入仅接受已就绪的新建行预演，请核对原 ELT 任务")
-    if run.error_rows and params.get("valid_rows_only") is not True:
-        raise UnifiedTaskError("预演包含错误行，必须明确确认仅导入正确行")
+    owner = run.operation_token and getattr(db.info.get("elt_operation_owner"), "token", None)
+    error = product_preview_error(
+        run.target_type,
+        run.status,
+        bool(run.rollback_status),
+        bool(run.operation_token and run.operation_token != owner),
+        (run.new_rows, run.update_rows, run.error_rows),
+        params.get("valid_rows_only") is True,
+    )
+    if error:
+        raise UnifiedTaskError(error)
     if _unconfirmed_mappings(load_json(run.draft_json, {}).get("field_mappings")) and (
         params.get("accept_suggested") is not True
     ):
@@ -570,16 +548,10 @@ def _create_cross_module_task(**request: Any) -> UnifiedTaskResult:
         and not run.tool_calls
         and not any(step.attempt_count for step in run.steps)
     ):
-        from app.application.agent_orchestrator.task_execution_repository import (
-            get_task_execution_repository,
-        )
-
-        queue = get_task_execution_repository()
+        queue = task_execution_repository.get_task_execution_repository()
         execution = queue.get(run.run_id)
         if execution is not None and not run.metadata.get("approval_request_id"):
             # The first run read can precede another process's atomic registration.
-            from app.application.agent_orchestrator.task_execution_models import same_execution_run
-
             current = orchestrator.get_run(run.run_id)
             if (
                 current
@@ -616,30 +588,21 @@ def _workflow_receipt(
     execution_accepted: bool = False,
     **extra: Any,
 ) -> dict[str, Any]:
-    from app.application.workflow.approval_persistence import (
-        WORKFLOW_EXECUTION_FAILED_CODE,
-        WORKFLOW_EXECUTION_SUCCESS_CODE,
-    )
+    from app.application.workflow.approval_persistence import canonical_workflow_outcome
 
-    if execution_accepted and not success:
-        return {
-            "workflow_executed": False,
-            "approval_request_id": request_id,
-            "success": False,
-            "execution_accepted": True,
-            "code": "queued",
-            "message": "审批已通过，执行已交给调度器",
-            "nodes_executed": 0,
-            "nodes_total": 1,
-            "loaded_from_storage": loaded_from_storage,
-            **extra,
-        }
+    queued = execution_accepted and not success
+    code, message = (
+        ("queued", "审批已通过，执行已交给调度器")
+        if queued
+        else canonical_workflow_outcome(success=success)
+    )
     return {
-        "workflow_executed": True,
+        "workflow_executed": not queued,
         "approval_request_id": request_id,
         "success": success,
-        "code": WORKFLOW_EXECUTION_SUCCESS_CODE if success else WORKFLOW_EXECUTION_FAILED_CODE,
-        "message": "AI 工作流执行完成" if success else "AI 工作流执行失败",
+        **({"execution_accepted": True} if queued else {}),
+        "code": code,
+        "message": message,
         "nodes_executed": 1 if success else 0,
         "nodes_total": 1,
         "loaded_from_storage": loaded_from_storage,
@@ -690,9 +653,10 @@ def begin_cross_module_http(
     original_hash = hashlib.sha256(source_body).hexdigest()
     if not cleaned.get("qualifying"):
         raise UnifiedTaskError("没有可导入的合格行，已停止写入")
-    result_path = artifact_path(run.run_id, "cross_module_import")
+    result_path = artifact_path(run.run_id, _DELIVERY_MODULE)
+    anomaly_path = result_path.with_name(result_path.stem + "-anomalies.csv")
     previous = copy.deepcopy(run)
-    checkpoint = {
+    checkpoint: dict[str, Any] = {
         "task_id": str(context.get("task_id") or ""),
         "run_id": run.run_id,
         "user_id": user_text,
@@ -725,27 +689,15 @@ def begin_cross_module_http(
         ],
         risk_level="high",
     )
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_repository import (
-        get_task_execution_repository,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
-    from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
     from app.application.workflow.approval_persistence import SNAPSHOT_KEY
-    from app.application.workflow.approval_service import (
-        get_approval_service,
-    )
+    from app.application.workflow.approval_service import get_approval_service
     from app.db.models.agent import AgentTaskCommandRecord, AgentTaskExecutionRecord
     from app.db.models.approval import ApprovalRequest
     from app.request_active_mod_ctx import reset_request_active_mod_id, set_request_active_mod_id
 
-    runs, queue = orchestrator._repo, get_task_execution_repository()
-    if not isinstance(runs, SQLAlchemyAgentRunRepository) or not isinstance(
-        queue, SQLAlchemyTaskExecutionRepository
-    ):
-        raise UnifiedTaskError("跨模块审批需要同一持久化任务账本和队列")
+    runs, queue = _approval_repositories(
+        orchestrator._repo, task_execution_repository.get_task_execution_repository()
+    )
 
     @contextmanager
     def register(db, request, snapshot_context):
@@ -787,11 +739,10 @@ def begin_cross_module_http(
             if (
                 row.status != "pending"
                 or (bound and bound != row.request_no)
-                or any(saved.get(key) != value for key, value in checkpoint.items())
+                or not execution_scope_matches(saved, checkpoint)
                 or saved.get("result_path") != str(result_path)
-                or saved.get("anomaly_csv")
-                != str(result_path.with_name(result_path.stem + "-anomalies.csv"))
-                or not result_path.with_name(result_path.stem + "-anomalies.csv").is_file()
+                or saved.get("anomaly_csv") != str(anomaly_path)
+                or not anomaly_path.is_file()
                 or not result_path.is_file()
                 or _sha256(result_path) != saved.get("result_sha256")
             ):

@@ -37,7 +37,6 @@ from app.application.employee_runtime.scheduler_discovery import (
 )
 from app.domain.employee.registration_window import (
     registered_schedule_matches,
-    weekdays_match,
     window_state,
 )
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
@@ -343,11 +342,7 @@ def _candidate(
     if managed:
         run.metadata["management_cron_dispatch"] = digest
     run.metadata["cron_occurrence"] = occurrence
-    run.metadata["cron_weekdays"] = list(job.weekdays)
-    run.metadata["cron_schedule_rule"] = job.schedule_rule
-    if job.monthdays:
-        run.metadata["cron_monthdays"] = list(job.monthdays)
-        run.metadata["cron_monthly_rule"] = job.monthly_rule
+    run.metadata.update((f"cron_{key}", value) for key, value in job.calendar_fields().items())
     return run
 
 
@@ -420,15 +415,7 @@ def _slot_advances(
 
 def _legacy_daily_run(run: AgentRun, job: EmployeeCronJob) -> bool:
     """Infer daily opt-in only from an unchanged, digest-bound daily occurrence."""
-    daily = (1, 2, 3, 4, 5, 6, 7)
-    return (
-        not job.monthdays
-        and job.weekdays == daily
-        and "cron_monthdays" not in run.metadata
-        and "cron_monthly_rule" not in run.metadata
-        and weekdays_match(run.metadata.get("cron_weekdays", list(daily)), daily)
-        and run.metadata.get("cron_schedule_rule") == job.schedule_rule
-    )
+    return not job.restricted and registered_schedule_matches(run.metadata, job, prefix="cron_")
 
 
 def _publish_occurrence(
@@ -484,8 +471,7 @@ def _publish_occurrence(
             and (
                 registration_generation
                 or not original_id
-                or job.monthdays
-                or job.weekdays != (1, 2, 3, 4, 5, 6, 7)
+                or job.restricted
             )
         ):
             raise UnifiedTaskConflictError("首次或受限星期、月内日期自动执行需要账号明确登记")

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
 from app.application.employee_runtime import scheduler_canonical as cron
-from app.application.employee_runtime.scheduler_admission import ALERT_INTERVAL
+from app.application.employee_runtime.scheduler_admission import incident_decision
 from app.application.workflow.workflow_types import plan_from_dict
 from app.db.models import NeuroEventLog
 from app.db.models.mobile_notification import MobileNotificationOutbox, notification_recipient_scope
@@ -105,23 +105,25 @@ def observe_scoped(job, context, generation, repository, slot, *, failure: str |
             pending = previous.get("status") == "pending" and previous.get("generation") == generation
             due = previous["scheduled_for"] if pending else slot.astimezone(UTC).isoformat()
             run_id = _original_run(db, job, context, repository, due)
-            if (run_id and not pending) or (not failure and not run_id):
+            instant = datetime.now(UTC)
+            last_notice = previous.get("last_notice_at") if pending else None
+            record, notify = incident_decision(pending, bool(failure), bool(run_id), instant, last_notice)
+            if not record:
                 return "unchanged"
             status = "admitted" if run_id else "pending"
-            now = datetime.now(UTC)
-            last_notice = previous.get("last_notice_at") if pending else None
+            now = instant.isoformat()
             notice_id = previous.get("notification_id") if pending else None
-            if status == "pending" and (not last_notice or now - datetime.fromisoformat(last_notice) >= ALERT_INTERVAL):
+            if notify:
                 notice = MobileNotificationOutbox(user_id=recipient.id, recipient_scope=scope,
                     title="定时任务待核对", body="有定时任务尚未入账，请用原账号查看任务状态。",
                     channel="employee_cron", route="", data_json="{}")
                 db.add(notice)
                 db.flush()
-                notice_id, last_notice = notice.id, now.isoformat()
+                notice_id, last_notice = notice.id, now
             data = {"status": status, "reason": "original_run_verified" if run_id else failure,
                     "scheduled_for": due, "generation": generation,
-                    "first_seen_at": previous["first_seen_at"] if pending else now.isoformat(),
-                    "last_seen_at": now.isoformat(), "last_notice_at": last_notice,
+                    "first_seen_at": previous["first_seen_at"] if pending else now,
+                    "last_seen_at": now, "last_notice_at": last_notice,
                     "notification_id": notice_id}
             if run_id:
                 data["run_digest"] = cron.canonical_hash([key, run_id])

@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast
 
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.task_models import AgentTask, TaskControlCommand
+from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.application.agent_orchestrator.task_models import AgentTask
 from app.application.workflow.workflow_types import PlanGraph, plan_to_dict
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _delegate(
+    method: Callable[Concatenate[AgentRunRepository, _P], _T],
+) -> Callable[Concatenate[UnifiedTaskPlanMixin, _P], _T]:
+    """Share the repository signature and defaults, resolving its actual instance at call time."""
+    @wraps(method)
+    def invoke(self: UnifiedTaskPlanMixin, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        return cast(_T, getattr(self._repo, method.__name__)(*args, **kwargs))
+
+    return invoke
 
 
 class UnifiedTaskPlanMixin:
     if TYPE_CHECKING:
-        _repo: Any
+        _repo: AgentRunRepository
 
         def start_run_from_plan(
             self,
@@ -25,68 +42,21 @@ class UnifiedTaskPlanMixin:
             stage_approval: bool = False,
         ) -> AgentRun: ...
 
+    list_task_runs = _delegate(AgentRunRepository.list_task_runs)
+    list_run_scopes = _delegate(AgentRunRepository.list_run_scopes)
+    recent_task_refs = _delegate(AgentRunRepository.recent_task_refs)
+    task_keys = _delegate(AgentRunRepository.task_keys)
+    get_task = _delegate(AgentRunRepository.get_task)
+    save_task = _delegate(AgentRunRepository.save_task)
+    latest_task_control = _delegate(AgentRunRepository.latest_task_control)
+    list_tasks = _delegate(AgentRunRepository.list_tasks)
+    create_task_run = _delegate(AgentRunRepository.create_task_run)
+
     def get_run(self, run_id: str) -> AgentRun | None:
-        return cast("AgentRun | None", self._repo.get(run_id))
+        return self._repo.get(run_id)
 
-    def list_task_runs(self, *, user_id: str, task_id: str) -> list[AgentRun]:
-        return cast("list[AgentRun]", self._repo.list_task_runs(user_id=user_id, task_id=task_id))
-
-    def list_run_scopes(
-        self, *, user_id: str, task_ids: set[str] | None = None
-    ) -> dict[str, list[tuple[str, str, str]]]:
-        return cast(
-            "dict[str, list[tuple[str, str, str]]]",
-            self._repo.list_run_scopes(user_id=user_id, task_ids=task_ids),
-        )
-
-    def recent_task_refs(
-        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
-    ) -> list[tuple[str, str, str]]:
-        return cast(
-            "list[tuple[str, str, str]]",
-            self._repo.recent_task_refs(user_id=user_id, tenant_id=tenant_id, limit=limit),
-        )
-
-    def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
-        return cast("set[tuple[str, str]]", self._repo.task_keys(user_id=user_id))
-
-    def get_task(
-        self,
-        *,
-        user_id: str,
-        task_id: str,
-        tenant_id: str | None = None,
-    ) -> AgentTask | None:
-        return cast(
-            "AgentTask | None",
-            self._repo.get_task(user_id=user_id, task_id=task_id, tenant_id=tenant_id),
-        )
-
-    def save_task(self, task: AgentTask) -> AgentTask:
-        return cast("AgentTask", self._repo.save_task(task))
-
-    def latest_task_control(self, run_id: str) -> TaskControlCommand | None:
-        return cast("TaskControlCommand | None", self._repo.latest_task_control(run_id))
-
-    def list_tasks(
-        self,
-        *,
-        user_id: str,
-        tenant_id: str | None = None,
-        limit: int = 50,
-        include_archived: bool = False,
-        offset: int = 0,
-    ) -> list[AgentTask]:
-        return cast(
-            "list[AgentTask]",
-            self._repo.list_tasks(
-                user_id=user_id,
-                tenant_id=tenant_id,
-                limit=limit,
-                include_archived=include_archived,
-                offset=offset,
-            ),
-        )
+    def save_run(self, run: AgentRun) -> AgentRun:
+        return self._repo.save(run)
 
     def archive_task(
         self,
@@ -98,26 +68,12 @@ class UnifiedTaskPlanMixin:
     ) -> AgentTask | None:
         from app.application.agent_orchestrator.run_models import utc_now_iso
 
-        return cast(
-            "AgentTask | None",
-            self._repo.archive_task(
-                user_id=user_id,
-                task_id=task_id,
-                archived_at=utc_now_iso(),
-                expected_task=expected_task,
-                tenant_id=tenant_id,
-            ),
-        )
-
-    def save_run(self, run: AgentRun) -> AgentRun:
-        return cast("AgentRun", self._repo.save(run))
-
-    def create_task_run(
-        self, run: AgentRun, *, initial_only: bool = True, queue: Any = None
-    ) -> tuple[AgentRun, bool]:
-        return cast(
-            "tuple[AgentRun, bool]",
-            self._repo.create_task_run(run, initial_only=initial_only, queue=queue),
+        return self._repo.archive_task(
+            user_id=user_id,
+            task_id=task_id,
+            archived_at=utc_now_iso(),
+            expected_task=expected_task,
+            tenant_id=tenant_id,
         )
 
     def start_task_from_plan(

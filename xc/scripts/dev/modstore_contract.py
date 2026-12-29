@@ -24,7 +24,8 @@ STORE_RELATIVE_ROOT = Path("成都修茈科技有限公司/MODstore_deploy")
 PINNED_STORE_TREES = {
     # Independently reviewed #3553/#3592/#3628 and quota migration fabc4db0.
     # Quota review: authenticated owner-only resources; 190 server + 48 host tests.
-    "modstore_server": "9037d91c3cc8893a2441e83f78a57cf003b417fb",
+    # Standalone employee adapter reviewed against 78a2c7428e: 6 isolated tests, 2468 parity cases.
+    "modstore_server": "671986faa08bc5d2cd806ec5984ed6434843fc46",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

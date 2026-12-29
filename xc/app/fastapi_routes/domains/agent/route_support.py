@@ -12,7 +12,7 @@ from typing import Any, TypeVar, cast
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from xcagi_core import model_unsettled
+from xcagi_core import model_unsettled, runtime_request_key
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import issue_approval_grant
@@ -58,7 +58,6 @@ from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
-    canonical_digest,
     prepare_xiaox_resume,
 )
 from app.utils.json_safe import json_safe
@@ -695,7 +694,7 @@ def control_xiaox_run(
             # References are untrusted turn data. The compiler must resolve
             # current ownership, expiry and bytes again before any model request.
             turn_input = {**(original_input or {}), "attachment_upload_ids": upload_ids}
-        request_key = canonical_digest({"turn_id": request_id, "owner": run.user_id})
+        request_key = runtime_request_key(request_id, run.user_id)
         requests = run.metadata.get("runtime_requests", {})
         if not isinstance(requests, dict) or not isinstance(requests.get(request_key, {}), dict):
             raise XiaoxBindingError("reconciliation_required", "原请求记录需要核对")
