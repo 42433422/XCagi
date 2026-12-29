@@ -1,5 +1,5 @@
 {
-  "lines": 3159075,
+  "lines": 3159240,
   "updated": "2026-12-30",
-  "note": "Consolidate durable approval reads, delegation checks, compensation and import receipts in the shared XCAGI core"
+  "note": "Integrate shared hierarchy and trace checks against main after the nightly release and daily archive"
 }
