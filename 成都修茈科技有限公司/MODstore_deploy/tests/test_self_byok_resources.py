@@ -134,6 +134,7 @@ def test_customer_mimo_quota_reuses_owner_only_resolution_and_official_monitor(m
 
 def test_kimi_open_api_money_balance_has_no_membership_percent():
     import pytest
+
     from modstore_server.llm_quota_monitor import parse_moonshot_prepaid_balance
 
     result = parse_moonshot_prepaid_balance(
