@@ -299,7 +299,11 @@ macro_rules! required {
 }
 pub(crate) use required;
 
-fn same_fields<R: Record>(a: &R, b: &R, fields: &[&'static str]) -> Result<bool, R::Error> {
+pub(crate) fn same_fields<R: Record>(
+    a: &R,
+    b: &R,
+    fields: &[&'static str],
+) -> Result<bool, R::Error> {
     for &key in fields {
         let (left, right) = (required!(a, key), required!(b, key));
         if !left.identical(&right) && !left.same(&right)? {

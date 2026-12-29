@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import random
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -42,6 +44,7 @@ from app.domain.task_lifecycle.results import (
 
 if TYPE_CHECKING:
     from sqlalchemy import Table
+    from sqlalchemy.orm import Session
 
 ExecutionState = TaskState | Literal["claimed", "completed"]
 
@@ -377,6 +380,51 @@ def ensure_execution_schema(
             repo._schema_bind = bind
         # DDL on a caller-owned Connection can still be rolled back later.
         repo._schema_ready = isinstance(bind, Engine)
+
+
+class ExecutionStorage:
+    """One host connection per operation, with schema provisioning before use."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], Session] | None = None,
+        auto_create: bool = True,
+    ) -> None:
+        self._session_factory = session_factory
+        self._auto_create = auto_create
+        self._schema_ready = False
+        self._schema_bind: object | None = None
+        self._schema_lock = threading.RLock()
+
+    def _ensure_schema(self) -> None:
+        ensure_execution_schema(self)
+
+    @contextmanager
+    def transaction(self, *, read_only: bool = False) -> Iterator[Session]:
+        self._ensure_schema()
+        with self._session_scope(read_only=read_only) as db:
+            yield db
+
+    @contextmanager
+    def _session_scope(self, *, read_only: bool = False) -> Iterator[Session]:
+        factory = self._session_factory
+        if factory is None:
+            from app.db import HostSessionLocal
+
+            factory = HostSessionLocal
+        with closing(factory()) as db:
+            try:
+                yield db
+                if not read_only:
+                    db.commit()
+            except BaseException as error:
+                self._rollback_failed(db, read_only, error)
+                raise
+
+    def _rollback_failed(self, db: Session, read_only: bool, error: BaseException) -> None:
+        if db.is_active:
+            db.rollback()
 
 
 __all__ = [

@@ -20,6 +20,7 @@ from xcagi_core import (
     runtime_request_key,
 )
 
+from app.application.agent_orchestrator.queue_claim_filters import lock_queue_snapshot
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
@@ -349,21 +350,7 @@ def enqueue_resume(
                 raise XiaoxBindingError("reconciliation_required", "原执行权或业务效果尚未核对")
             if not execution_requeue_allowed(str(execution.state), retryable=True):
                 raise XiaoxBindingError("binding_conflict", "原任务仍有执行权或已经结束")
-            matched = (
-                db.query(AgentTaskExecutionRecord)
-                .filter(
-                    AgentTaskExecutionRecord.run_id == parent.run_id,
-                    AgentTaskExecutionRecord.state == execution.state,
-                    AgentTaskExecutionRecord.execution_count == execution.execution_count,
-                    AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
-                    AgentTaskExecutionRecord.lease_expires_at == execution.lease_expires_at,
-                )
-                .update(
-                    {AgentTaskExecutionRecord.updated_at: execution.updated_at},
-                    synchronize_session=False,
-                )
-            )
-            if matched != 1:
+            if not lock_queue_snapshot(db, parent.run_id, execution):
                 raise XiaoxBindingError("binding_conflict", "任务执行权已变化")
         if current.status == "blocked":
             from app.infrastructure.xiaox.model_checkpoint import settled_model_checkpoint

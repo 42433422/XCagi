@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
     goal_source_spans,
     obligation_mismatches,
+    owned_uploads,
     plan_review_text,
     unique_json_object,
 )
@@ -461,30 +462,11 @@ def goal_source_catalogue(
         "request": {"text": contract["request"]["text"], "role": "user", "allowed_kinds": kinds}
     }
     if reviews_at_delivery(contract):
-        for item in contract["request"].get("attachments") or []:
-            if not isinstance(item, dict) or item.get("source") != "owned_elt_upload":
-                continue
-            metadata, full = item.get("metadata") or {}, item.get("goal_source") or {}
-            coverage = full.get("coverage") or {}
-            upload_id, sha, text = (
-                metadata.get("upload_id"),
-                metadata.get("sha256"),
-                full.get("text"),
+        for upload_id, _, text in owned_uploads(contract["request"].get("attachments"), True):
+            sources.setdefault(
+                f"attachment:{upload_id}",
+                {"text": text, "role": "attachment", "allowed_kinds": ["reply", "constraint"]},
             )
-            if (
-                isinstance(upload_id, str)
-                and 0 < len(upload_id) <= 80
-                and isinstance(sha, str)
-                and re.fullmatch(r"[0-9a-f]{64}", sha)
-                and isinstance(text, str)
-                and text.strip()
-                and coverage.get("truncated") is False
-                and coverage.get("method") != "ocr_unverified"
-            ):
-                sources.setdefault(
-                    f"attachment:{upload_id}",
-                    {"text": text, "role": "attachment", "allowed_kinds": ["reply", "constraint"]},
-                )
     for row in answers:
         identity, text = row.get("source_id"), row.get("answer")
         if (

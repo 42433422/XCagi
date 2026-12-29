@@ -180,6 +180,83 @@ pub fn restart<V: RunData>(
     Ok(Ok(!retry || retryable_run(&status)?))
 }
 
+/// Codex agent/control/resume.rs restores parent ownership before admitting
+/// a child. Only an authenticated parent's task alias can stand in for a session.
+pub fn history_lookup<V: RunData>(
+    run: &V,
+    context: &V,
+    plan: &V,
+    (alias, session): (&str, bool),
+    parent: impl FnOnce(V) -> Result<Option<(V, V)>, V::Error>,
+    cron: impl FnOnce() -> Result<bool, V::Error>,
+    same_task: impl Fn(V, Option<V>) -> Result<bool, V::Error>,
+) -> Result<bool, V::Error> {
+    const REV: &str = "_conversation_revision";
+    let meta = run.attr("metadata")?;
+    let original = meta.field("runtime_context")?;
+    let nodes = if plan.is_null() {
+        plan.null()
+    } else {
+        plan.attr("nodes")?
+    };
+    let history = nodes.any(|n| n.attr("tool_id")?.equals("conversation_history"))?
+        || context.marked("history")?
+        || original.marked("history")?
+        || meta.marked("_xiaox_history")?;
+    let task_plan = |p: &V, m: &V, workspace| -> Result<bool, V::Error> {
+        Ok(!p.is_null()
+            && p.attr("metadata")?
+                .field("source")?
+                .equals("unified_task_api")?
+            && m.marked("task_request")?
+            && same_task(m.field("task_context")?, workspace)?)
+    };
+    let workspace = context.field("workspace_id")?;
+    let task = task_plan(plan, &meta, Some(workspace.clone()))?;
+    if history || context.get(REV)?.is_some() {
+        return Ok(true);
+    }
+    if !session && !plan.is_null() {
+        if task {
+            return Ok(false);
+        }
+        let id = original.field("parent_run_id")?;
+        if run
+            .attr("plan_id")?
+            .string()
+            .is_some_and(|s| s.starts_with("emp-collab-"))
+            && original.yes("employee_collaboration_run")?
+            && id.truthy()?
+            && workspace.matches_id(alias)?
+            && !nodes.any(|n| {
+                Ok(!n.attr("tool_id")?.equals("employee")?
+                    || !n.attr("action")?.equals("context")?)
+            })?
+        {
+            if let Some((owner, graph)) = parent(id)? {
+                let saved = owner.field("runtime_context")?;
+                if task_plan(&graph, &owner, None)?
+                    && saved.field("workspace_id")?.matches_id(alias)?
+                    && !saved.marked("session_id")?
+                    && !saved.marked("history")?
+                    && saved.get(REV)?.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if original.get(REV)?.is_none() && cron()? {
+        return Ok(false);
+    }
+    Ok(meta.marked("checkpoint")?
+        || meta.marked("recovery")?
+        || meta.marked("control")?
+        || run
+            .attr("steps")?
+            .any(|s| s.attr("status")?.equals("completed"))?)
+}
+
 /// Only interrupted work is reopened. Completed steps retain their receipt,
 /// while interrupted tool calls must be closed rather than replayed in place.
 pub fn rewind<V: RunData>(

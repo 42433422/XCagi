@@ -3,6 +3,7 @@
 pub const PROTOCOL: &str = "xcagi.result-verification.v1";
 pub mod binding;
 pub mod capture;
+pub mod delivery;
 pub mod projection;
 pub mod recovery;
 pub mod verdict;
@@ -677,6 +678,7 @@ mod python {
         m.add_function(wrap_pyfunction!(report_sheet_issue, m)?)?;
         super::binding::register(m)?;
         super::capture::register(m)?;
+        super::delivery::host::register(m)?;
         super::projection::register(m)?;
         super::verdict::register(m)?;
         super::recovery::host::register(m)?;

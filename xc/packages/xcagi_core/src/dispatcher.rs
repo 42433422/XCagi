@@ -216,6 +216,7 @@ pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<workers::WorkerSlots>()?;
+    m.add_class::<workers::DeferredHandoffs>()?;
     m.add_function(wrap_pyfunction!(worker_receipt, m)?)?;
     m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
     m.add_function(wrap_pyfunction!(valid_claim, m)?)?;

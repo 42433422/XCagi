@@ -11,13 +11,13 @@ from httpx import TimeoutException
 from openai import APIError
 
 from app.application.ai_chat.compat.models import XcagiCompatChatBody
+from app.domain.task_lifecycle.metric_answer import derived_metrics
 from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .direct_reply_analysis import (
     _ANALYSIS_SYSTEM_PROMPT,
     _OPEN_ANALYSIS_RE,
-    _derived_metrics,
     _deterministic_read_answer,
     _requires_read_answer,
 )
@@ -250,7 +250,7 @@ async def _read_reply(
         ):
             text += "\n\n" + direct_answer
         elif wants_analysis:
-            derived = _derived_metrics(rows)
+            derived = derived_metrics(rows)
             analysis_messages: list[dict[str, str]] = [
                 {"role": "system", "content": _ANALYSIS_SYSTEM_PROMPT},
             ]

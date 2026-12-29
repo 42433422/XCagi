@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from filelock import FileLock
+from xcagi_core import snapshot_record_valid
 
 from app.infrastructure.llm.response_completion import strict_json_loads
 
@@ -95,99 +96,58 @@ def _scope_limits(root: Path) -> dict[str, int]:
     return limits
 
 
-def _snapshot_created_at(meta: Any, expected_id: str) -> datetime:
-    if (
-        not isinstance(meta, dict)
-        or meta.get("snapshot_id") != expected_id
-        or type(meta.get("existed")) is not bool
-        or type(meta.get("pending")) is not bool
-        or not isinstance(meta.get("path"), str)
-        or not meta["path"]
-        or not isinstance(meta.get("before_sha256"), str)
-        or "after_sha256" not in meta
-    ):
+def _read_piece(path: Path, limit: int) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        raise ValueError("invalid snapshot file")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("snapshot file changed")
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError("snapshot size changed")
+    return data
+
+
+def _read_record(root: Path, snapshot_id: str, now: datetime) -> tuple[dict[str, Any], int, float]:
+    raw = _read_piece(root / f"{snapshot_id}.json", 65536)
+    meta = strict_json_loads(raw)
+    if not snapshot_record_valid(meta, snapshot_id):
         raise ValueError("invalid snapshot metadata")
-    before = meta["before_sha256"]
-    after = meta["after_sha256"]
-    if (
-        meta["existed"]
-        and not re.fullmatch(r"[0-9a-f]{64}", before)
-        or not meta["existed"]
-        and before
-        or after is not None
-        and (not isinstance(after, str) or not re.fullmatch(r"[0-9a-f]{64}", after))
-    ):
-        raise ValueError("invalid snapshot hash")
-    policy = meta.get("mode_policy")
-    if policy not in (None, "posix_rwx", "content_only"):
-        raise ValueError("invalid snapshot permission policy")
-    if policy == "posix_rwx":
-        for name, exists in (("before_mode", meta["existed"]), ("after_mode", after is not None)):
-            mode = meta[name]
-            if (
-                mode is not None
-                and (type(mode) is not int or not 0 <= mode <= 0o777)
-                or (mode is not None) != exists
-            ):
-                raise ValueError("invalid snapshot permission evidence")
     created = datetime.fromisoformat(meta["created_at"])
-    if created.tzinfo is None:
-        raise ValueError("snapshot timestamp has no offset")
-    return created
+    if created.tzinfo is None or created > now:
+        raise ValueError("invalid snapshot timestamp")
+    return meta, len(raw), (now - created).total_seconds()
 
 
 def _verified_backup(path: Path, meta: dict[str, Any]) -> bytes:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SNAPSHOT_BYTES:
-        raise ValueError("invalid snapshot backup")
-    with path.open("rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("snapshot backup changed")
-        data = stream.read(_MAX_SNAPSHOT_BYTES + 1)
+    data = _read_piece(path, _MAX_SNAPSHOT_BYTES)
     expected_hash = meta["before_sha256"] if meta["existed"] else _sha256(b"")
-    if len(data) > _MAX_SNAPSHOT_BYTES or _sha256(data) != expected_hash:
+    if _sha256(data) != expected_hash:
         raise ValueError("snapshot backup does not match metadata")
     return data
 
 
 def _snapshot_usage(root: Path, limits: dict[str, int], *, now: datetime) -> dict[str, int]:
     """Count only validated pairs. Unknown ownership or corruption blocks admission."""
-    count = size = overdue = pending = 0
-    candidates: dict[str, set[str]] = {}
+    size = overdue = pending = 0
     try:
         if _snapshot_scope_is_linked(root):
             raise ValueError
-        for path in root.iterdir():
-            match = re.fullmatch(r"([0-9a-f]{32})\.(json|bak)", path.name)
-            if match:
-                if not stat.S_ISREG(path.lstat().st_mode):
-                    raise ValueError
-                candidates.setdefault(match[1], set()).add(match[2])
-        for snapshot_id, extensions in candidates.items():
-            if extensions != {"json", "bak"}:
-                raise ValueError
-            path = root / (snapshot_id + ".json")
-            backup = root / (snapshot_id + ".bak")
-            if path.stat().st_size > 65536:
-                raise ValueError
-            raw = path.read_bytes()
-            meta = strict_json_loads(raw)
-            created = _snapshot_created_at(meta, snapshot_id)
-            data = _verified_backup(backup, meta)
-            if created > now:
-                raise ValueError("invalid snapshot timestamp")
-            count += 1
-            size += len(raw) + len(data)
+        ids = {
+            m[1] for path in root.iterdir()
+            if (m := re.fullmatch(r"([0-9a-f]{32})\.(?:json|bak)", path.name))
+        }
+        for snapshot_id in ids:
+            meta, length, age = _read_record(root, snapshot_id, now)
+            size += length + len(_verified_backup(root / f"{snapshot_id}.bak", meta))
             pending += int(meta["pending"])
-            if (
-                "max_age_seconds" in limits
-                and (now - created).total_seconds() > limits["max_age_seconds"]
-            ):
+            if "max_age_seconds" in limits and age > limits["max_age_seconds"]:
                 overdue += 1
     except (OSError, KeyError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise SnapshotBudgetBlocked("unverifiable_snapshot_scope") from exc
     return {
-        "snapshot_count": count,
+        "snapshot_count": len(ids),
         "snapshot_bytes": size,
         "pending_count": pending,
         "past_retention_window": overdue,
@@ -230,15 +190,19 @@ class SnapshotPublicationUnknown(OSError):
 
     def __init__(self, snapshot_id: str):
         super().__init__("文件写入后快照发布失败，目标状态待核对")
-        self.receipt = {
-            "snapshot_id": snapshot_id,
-            "snapshot_status": "blocked",
-            "snapshot_reason": "snapshot_publication_failed",
-            "retryable": False,
-            "outcome_unknown": True,
-            "reconciliation_required": True,
-            "execution": {"outcome": "unknown", "committed": None},
-        }
+        self.receipt = unknown_write("snapshot_publication_failed", snapshot_id)
+
+
+def unknown_write(reason: str, snapshot_id: str | None) -> dict[str, Any]:
+    return {
+        "snapshot_status": "blocked",
+        "snapshot_reason": reason,
+        "retryable": False,
+        "outcome_unknown": True,
+        "reconciliation_required": True,
+        "execution": {"outcome": "unknown", "committed": None},
+        **({"snapshot_id": snapshot_id} if snapshot_id is not None else {"snapshot_skipped": "文件过大"}),
+    }
 
 
 def single_link_stat(target: Path) -> os.stat_result | None:
@@ -390,21 +354,11 @@ def _snapshot_pair(
     if len(snapshot_id) != 32 or any(char not in "0123456789abcdef" for char in snapshot_id):
         return None
     root = snapshot_root(target, context)
-    meta_path = root / f"{snapshot_id}.json"
     try:
-        if (
-            _snapshot_scope_is_linked(root)
-            or not stat.S_ISREG(meta_path.lstat().st_mode)
-        ):
+        if _snapshot_scope_is_linked(root):
             return None
-        if meta_path.stat().st_size > 65536:
-            return None
-        data = strict_json_loads(meta_path.read_bytes())
-        created = _snapshot_created_at(data, snapshot_id)
-        now = datetime.now(UTC)
-        if created > now:
-            return None
-    except (OSError, TypeError, ValueError, KeyError, RecursionError):
+        data, _, age = _read_record(root, snapshot_id, datetime.now(UTC))
+    except (OSError, TypeError, ValueError, KeyError, RecursionError, OverflowError):
         return None
     try:
         backup = _verified_backup(root / f"{snapshot_id}.bak", data)
@@ -417,9 +371,7 @@ def _snapshot_pair(
     except SnapshotBudgetBlocked:
         return data, backup
     if "max_age_seconds" in limits:
-        data["retention_window_elapsed"] = (now - created).total_seconds() > limits[
-            "max_age_seconds"
-        ]
+        data["retention_window_elapsed"] = age > limits["max_age_seconds"]
     return data, backup
 
 
@@ -488,13 +440,7 @@ def restore_snapshot(snapshot_id: str, target: Path, *, context: dict[str, Any])
             return {
                 "ok": False,
                 "error": "撤销后目标状态待核对，禁止盲目重试",
-                "snapshot_id": snapshot_id,
-                "snapshot_status": "blocked",
-                "snapshot_reason": "undo_target_io_failed",
-                "retryable": False,
-                "outcome_unknown": True,
-                "reconciliation_required": True,
-                "execution": {"outcome": "unknown", "committed": None},
+                **unknown_write("undo_target_io_failed", snapshot_id),
             }
         return {"ok": False, "error": "撤销失败，请检查文件权限或稍后重试"}
     scope = "content_and_posix_mode" if policy == "posix_rwx" else "content_only"

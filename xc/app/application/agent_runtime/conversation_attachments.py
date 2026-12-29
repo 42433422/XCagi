@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any
+
+from xcagi_core import MAX_UPLOADS, owned_uploads
 
 from app.application.agent_orchestrator.run_models import AgentRun, RunContextScope
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, validate_runtime_goal
 
 REFERENCE_PREFIX = "conversation-upload:"
 EVIDENCE_SOURCE = "conversation_uploads"
-_MAX_REFERENCES = 16  # One full selection accepted by resolve_attachment_inputs.
 _MAX_SOURCE_RUNS = 16
 _MAX_GROUP = 4
 
@@ -62,26 +62,10 @@ def original_conversation_uploads(run: AgentRun) -> list[ConversationUpload]:
         attachments = run.metadata["runtime_goal_contract"]["request"]["attachments"]
     except (KeyError, TypeError, ValueError):
         return []
-    entries = []
-    if not isinstance(attachments, list) or len(attachments) > _MAX_REFERENCES:
-        return []
-    for item in attachments:
-        if not isinstance(item, dict) or item.get("source") != "owned_elt_upload":
-            continue
-        metadata = item.get("metadata") or {}
-        if not isinstance(metadata, dict):
-            continue
-        name, upload_id, sha = item.get("name"), metadata.get("upload_id"), metadata.get("sha256")
-        if (
-            isinstance(name, str)
-            and 0 < len(name) <= 255
-            and isinstance(upload_id, str)
-            and 0 < len(upload_id) <= 80
-            and isinstance(sha, str)
-            and re.fullmatch(r"[0-9a-f]{64}", sha)
-        ):
-            entries.append(ConversationUpload(run.run_id, name, upload_id, sha))
-    return entries
+    return [
+        ConversationUpload(run.run_id, name, upload_id, sha)
+        for upload_id, sha, name in owned_uploads(attachments, False)
+    ]
 
 
 def conversation_upload_evidence(request: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +131,7 @@ def conversation_upload_directory(run: AgentRun, context: dict[str, Any]) -> lis
     with tenant_scope(tenant_id), get_db() as db:
         available = dict(live_uploads(db).filter(EltUpload.id.in_(uploads)).all())
     return [ref.descriptor() for key, ref in uploads.items() if available.get(key) == ref.sha256][
-        :_MAX_REFERENCES
+        :MAX_UPLOADS
     ]
 
 

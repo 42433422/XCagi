@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import psutil
-from xcagi_core import worker_disposition
+from xcagi_core import worker_disposition, worker_stream_frame
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -33,6 +33,7 @@ from app.application.agent_orchestrator.worker_process_lifecycle import (
 )
 from app.utils.deployment import env_flag
 
+_PAYLOAD_LIMIT = 8 * 1024 * 1024
 _STREAM_FRAME_LIMIT = 256 * 1024
 _RESOURCE_POLL_SECONDS = 0.1
 
@@ -159,16 +160,12 @@ class _WorkerProcessSupervisor:
         if self._closed:
             return
         self._closed = True
+        observed = self.memory_guard.descendants if self.memory_guard is not None else ()
         if isinstance(self.process, OwnedWorker):
-            observed = self.memory_guard.descendants if self.memory_guard is not None else ()
             self.clean = self.process.close(observed=observed)
         elif self.process.pid is not None:
             try:
-                self.clean = (
-                    _reap(self.process, observed=self.memory_guard.descendants)
-                    if self.memory_guard is not None
-                    else _reap(self.process)
-                )
+                self.clean = _reap(self.process, observed=observed)
                 if self.clean:
                     self.process.close()
             except OSError:
@@ -224,26 +221,19 @@ def _relay_stream(connection, lifetime, drained, failed, stopped, *, keep_connec
     from app.utils.operational_errors import BOUNDARY_ERRORS
 
     publishers = {
-        "note": (str, lifetime.publish_note),
-        "delta": (str, lifetime.publish_delta),
-        "tool": (dict, lifetime.publish_tool_record),
+        "note": lifetime.publish_note,
+        "delta": lifetime.publish_delta,
+        "tool": lifetime.publish_tool_record,
     }
     try:
         while not stopped.is_set():
-            event = json.loads(connection.recv_bytes(_STREAM_FRAME_LIMIT))
-            if isinstance(event, dict) and event.get("kind") == "end":
-                if not isinstance(event.get("value"), bool):
-                    raise ValueError("invalid tool stream completion")
-                if event["value"]:
+            kind, value = worker_stream_frame(json.loads(connection.recv_bytes(_STREAM_FRAME_LIMIT)))
+            if kind == "end":
+                if value:
                     failed.set()
                 break
-            if not isinstance(event, dict) or event.get("kind") not in publishers:
-                raise ValueError("invalid tool stream event")
-            value_type, publish = publishers[event["kind"]]
-            if not isinstance(event.get("value"), value_type):
-                raise ValueError("invalid tool stream value")
             if not stopped.is_set():
-                publish(event["value"])
+                publishers[kind](value)
     except BOUNDARY_ERRORS:
         if not stopped.is_set():
             failed.set()
@@ -253,6 +243,23 @@ def _relay_stream(connection, lifetime, drained, failed, stopped, *, keep_connec
             connection.close()
         lifetime.worker_finished()
         drained.set()
+
+
+def _start_relay(connection, lifetime, drained, failed, stopped, *, keep_connection=False):
+    relay = threading.Thread(
+        target=copy_context().run,
+        args=(_relay_stream, connection, lifetime, drained, failed, stopped),
+        kwargs={"keep_connection": keep_connection},
+        daemon=True,
+        name="browser-tool-stream" if keep_connection else "tool-stream-relay",
+    )
+    lifetime.worker_started()
+    try:
+        relay.start()
+    except RuntimeError:
+        lifetime.worker_finished()
+        raise
+    return relay
 
 
 def dump_tool_output(output: dict) -> str:
@@ -271,14 +278,7 @@ def _json_scalar(value):
 
 
 # 明显敏感的环境键片段：子进程不应继承调用方凭据。
-_SENSITIVE_ENV_MARKERS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "API_KEY",
-    "PRIVATE_KEY",
-    "COOKIE",
-)
+_SENSITIVE_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY", "COOKIE")
 # 子进程自身配置前缀，始终透传。
 _ENV_KEEP_PREFIXES = ("XCAGI_",)
 
@@ -295,12 +295,7 @@ def _scrubbed_env(environ: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def _sandbox_enabled() -> bool:
-    return str(os.environ.get("XCAGI_TOOL_SANDBOX") or "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return os.environ.get("XCAGI_TOOL_SANDBOX", "").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _env_scrub_enabled() -> bool:
@@ -336,19 +331,12 @@ def _apply_resource_limits(
         return None
     previous_as = None
     cpu = _limit_from_env("XCAGI_TOOL_CPU_SECONDS", cpu_seconds or 60)
+    address = ("XCAGI_BROWSER_ADDRESS_MB", 1572864) if browser else ("XCAGI_TOOL_MEMORY_MB", 2048)
     targets = (
         ("RLIMIT_CPU", min(cpu, cpu_seconds) if cpu_seconds else cpu),
         # V8 reserves a large virtual cage; browser RSS is separately bounded
         # across the whole process tree by browser_tool_process's parent watchdog.
-        (
-            "RLIMIT_AS",
-            _limit_from_env(
-                "XCAGI_BROWSER_ADDRESS_MB" if browser else "XCAGI_TOOL_MEMORY_MB",
-                1572864 if browser else 2048,
-            )
-            * 1024
-            * 1024,
-        ),
+        ("RLIMIT_AS", _limit_from_env(*address) * 1024 * 1024),
         ("RLIMIT_NOFILE", _limit_from_env("XCAGI_TOOL_MAX_FILES", 256)),
     )
     for name, value in targets:
@@ -546,7 +534,7 @@ def _worker(
             allow_nan=False,
             default=_json_scalar,
         )
-        if len(encoded.encode()) > 8 * 1024 * 1024:
+        if len(encoded.encode()) > _PAYLOAD_LIMIT:
             raise ValueError("tool result exceeds transport limit")
         failure_stage = "result_delivery"
         Path(folder, "result").write_text(encoded, encoding="utf-8")
@@ -686,6 +674,17 @@ def _ignore_missing_cleanup_entry(_function, _path, error):
         raise error[1]
 
 
+def _finish_cleanup(executor, folder, clean) -> bool:
+    if clean:
+        try:
+            shutil.rmtree(folder, onerror=_ignore_missing_cleanup_entry)
+            return True
+        except OSError:
+            pass
+    executor._tool_cleanup_failed = True
+    return False
+
+
 def _caller_business_db_url() -> str:
     """URL of the caller's customer session. Empty when it cannot be read."""
     from sqlalchemy.exc import SQLAlchemyError
@@ -750,28 +749,55 @@ def _bind_worker_business_db(url: str, *, bind_workflow_db: bool = False) -> boo
     return True
 
 
+def _payload(step, context, business_url, **extra):
+    return json.dumps(
+        {"step": step.to_dict(), "context": context, "business_db_url": business_url, **extra},
+        allow_nan=False,
+    )
+
+
+def _read_result(folder):
+    with Path(folder, "result").open("rb") as stream:
+        raw = stream.read(_PAYLOAD_LIMIT + 1)
+    if len(raw) > _PAYLOAD_LIMIT:
+        raise ValueError("tool result exceeds transport limit")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _accept_result(result, deadline) -> dict[str, Any]:
+    from app.application.tool_execution_deadline import invocation_deadline
+
+    with invocation_deadline(deadline) as budget:
+        budget.uncertain.extend(result["uncertain"])
+    return cast(dict[str, Any], result["output"])
+
+
 def _worker_acknowledged(
-    control, process, marker: bytes, deadline: float, *, renew=None, memory_guard=None
+    control, process, marker: bytes, deadline: float, *, renew=None, memory_guard=None, retained=None
 ) -> tuple[bool, bool]:
     """Wake on an acknowledgement or worker exit without reaping the process."""
     sentinel = process.sentinel
+    interval = 0.2 if retained else _RESOURCE_POLL_SECONDS if memory_guard else math.inf
     while True:
+        if retained and (retained.lost or time.monotonic() >= deadline):
+            raise TimeoutError("browser worker deadline or lifetime ended")
         if memory_guard is not None:
             memory_guard.check()
         remaining = max(0, deadline - time.monotonic())
-        readable = wait(
-            (control, sentinel),
-            timeout=min(remaining, _RESOURCE_POLL_SECONDS) if memory_guard else remaining,
-        )
-        if not readable and memory_guard and time.monotonic() < deadline:
+        readable = wait((control, sentinel), timeout=min(remaining, interval))
+        if retained:
+            retained._check_memory()
+        if not readable and (memory_guard or retained) and time.monotonic() < deadline:
             continue
         exited = sentinel in readable
         # A receipt can already be buffered when the sentinel becomes readable.
-        if control not in readable and not (exited and control.poll()):
+        if control not in readable and not (exited and not retained and control.poll()):
             return False, exited
         try:
             frame = control.recv_bytes(1)
         except EOFError:
+            if retained:
+                raise  # A retained worker must keep the endpoint open across calls.
             # The child's control endpoint can close just before its sentinel fires.
             while not exited and time.monotonic() < deadline:
                 if memory_guard is not None:
@@ -808,15 +834,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         except (PermissionError, HTTPException, ValueError):
             return _worker_failure("mod_unavailable")
     try:
-        payload = json.dumps(
-            {
-                "step": step.to_dict(),
-                "mod_revision": revision,
-                "context": context,
-                "business_db_url": _caller_business_db_url(),
-            },
-            allow_nan=False,
-        )
+        payload = _payload(step, context, _caller_business_db_url(), mod_revision=revision)
     except (ValueError, TypeError):
         return _worker_failure("tool_context_not_serializable")
     if getattr(executor, "_tool_cleanup_failed", False):
@@ -899,9 +917,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         ),
         (control_out, sender),
     )
-    armed = False
-    early_exit = False
-    clean = True
+    armed = early_exit = False
     result = {}
     resource_error = None
     supervisor = _WorkerProcessSupervisor(process, memory_limit_bytes=memory_limit)
@@ -918,19 +934,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         control_out.close()
         if sender is not None and lifetime is not None:
             sender.close()  # Only the spawned child may keep the write endpoint alive.
-            lifetime.worker_started()
-            relay = threading.Thread(
-                target=copy_context().run,
-                args=(_relay_stream, receiver, lifetime, drained, failed, stopped),
-                daemon=True,
-                name="tool-stream-relay",
-            )
-            try:
-                relay.start()
-            except RuntimeError:
-                relay = None
-                lifetime.worker_finished()
-                raise
+            relay = _start_relay(receiver, lifetime, drained, failed, stopped)
         ready, exited = (
             supervisor.wait_ack(control_in, b"r", deadline)
             if process.wait_ready(deadline, check=supervisor.check)
@@ -940,15 +944,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             supervisor.check()
             supervisor.release(start)
             armed = True
-            done, exited = supervisor.wait_ack(
-                control_in,
-                b"d",
-                deadline,
-                renew=renew_file_deadline if file_deadlines else None,
-            )
+            renew = renew_file_deadline if file_deadlines else None
+            done, exited = supervisor.wait_ack(control_in, b"d", deadline, renew=renew)
             early_exit = not done and exited and process.exited() and time.monotonic() < deadline
             if done:
-                result = json.loads(Path(folder, "result").read_text(encoding="utf-8"))
+                result = _read_result(folder)
                 if (
                     relay is not None and not supervisor.wait_event(drained, deadline)
                 ) or failed.is_set():
@@ -980,25 +980,14 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         if receiver is not None and relay is None:
             receiver.close()
         supervisor.close()
-        clean = supervisor.clean
-        if clean:
-            try:
-                shutil.rmtree(folder, onerror=_ignore_missing_cleanup_entry)
-            except OSError:
-                clean = False
-        if not clean:
-            executor._tool_cleanup_failed = True
+        clean = _finish_cleanup(executor, folder, supervisor.clean)
     if result:
         record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
     status = worker_disposition(clean, early_exit, resource_error is not None, bool(result), armed)
     if status == "resource":
         return cast(dict[str, Any], resource_error)
     if status == "receipt":
-        from app.application.tool_execution_deadline import invocation_deadline
-
-        with invocation_deadline(deadline) as budget:
-            budget.uncertain.extend(result["uncertain"])
-        return cast(dict[str, Any], result["output"])
+        return _accept_result(result, deadline)
     if status == "tool_worker_not_started":
         return _worker_failure(status)
     failure = {"outcome": "unknown", "error_code": status, "retryable": False}

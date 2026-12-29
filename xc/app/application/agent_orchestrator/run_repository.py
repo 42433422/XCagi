@@ -8,6 +8,8 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, Protocol, cast
 
+from xcagi_core import recent_run_refs, task_run_scopes
+
 from app.application.agent_orchestrator.run_events import (
     events_after,
     notify_control,
@@ -22,6 +24,7 @@ from app.application.agent_orchestrator.run_models import (
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
     preserve_run_evidence,
+    run_identity,
     valid_stream_interruption_update,
     valid_stream_tool_audit_update,
     validate_preserved_result,
@@ -470,21 +473,9 @@ class InMemoryAgentRunRepository:
         if task_ids is not None and not task_ids:
             return {}
         wanted_user = str(user_id or "")
-        scopes: dict[str, list[tuple[str, str, str]]] = {}
         with self._lock:
-            for run in self._runs.values():
-                if run.user_id != wanted_user:
-                    continue
-                context = run.metadata.get("task_context")
-                if not isinstance(context, dict):
-                    continue
-                task_id = str(context.get("task_id") or "")
-                if not task_id or (task_ids is not None and task_id not in task_ids):
-                    continue
-                scopes.setdefault(task_id, []).append(
-                    (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
-                )
-        return scopes
+            rows = (run_identity(run) for run in self._runs.values() if run.user_id == wanted_user)
+            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
 
     def storage_identity(self) -> object:
         return self
@@ -497,16 +488,9 @@ class InMemoryAgentRunRepository:
             runs = list(self._runs.values())
         if user_id is not None:
             runs = [run for run in runs if run.user_id == user_id]
-        if tenant_id is not None:
-            runs = [run for run in runs if tenant_id_of_run(run) == tenant_id]
         runs.sort(key=lambda run: run.updated_at, reverse=True)
-        refs: list[tuple[str, str, str]] = []
-        for run in runs[: max(0, int(limit))]:
-            context = run.metadata.get("task_context")
-            task_id = str(context.get("task_id") or "") if isinstance(context, dict) else ""
-            if task_id:
-                refs.append((run.run_id, task_id, tenant_id_of_run(run)))
-        return refs
+        rows = (run_identity(run, recent=True) for run in runs)
+        return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, max(0, int(limit))))
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
         with self._lock:

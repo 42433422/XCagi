@@ -189,6 +189,54 @@ mod python {
             |id| Ok(id.str()?.into_any()),
         )
     }
+    /// As in Codex completion delivery, a late live snapshot cannot replace
+    /// an already captured terminal turn. Validate the full batch before publishing.
+    #[pyfunction]
+    fn child_receipt_updates<'py>(
+        parent: &Value<'py>,
+        tenant: &Value<'py>,
+        previous: &Row<'py>,
+        incoming: &Row<'py>,
+        terminal: &Value<'py>,
+    ) -> PyResult<Row<'py>> {
+        use crate::context::View;
+        use pyo3::exceptions::PyValueError;
+        let updates = PyDict::new(parent.py());
+        for (key, value) in incoming {
+            let invalid =
+                || PyValueError::new_err("child result does not belong to this parent run");
+            let receipt = value.cast::<PyDict>().map_err(|_| invalid())?;
+            if dict_field!(receipt, "parent_run_id").ne(parent)?
+                || dict_field!(receipt, "tenant_id").ne(tenant)?
+            {
+                return Err(invalid());
+            }
+            if let Some(prior) = previous.get_item(&key)?.filter(|v| !v.is_none()) {
+                let old = prior.cast::<PyDict>()?;
+                for field in [
+                    "parent_task_id",
+                    "parent_run_id",
+                    "tenant_id",
+                    "employee_id",
+                ] {
+                    if prior.field(field)?.ne(value.field(field)?)? {
+                        return Err(PyValueError::new_err("child result identity cannot change"));
+                    }
+                }
+                if terminal.contains(dict_field!(old, "status"))? {
+                    if !terminal.contains(dict_field!(receipt, "status"))? {
+                        continue;
+                    }
+                    if prior.ne(&value)? {
+                        return Err(PyValueError::new_err("terminal child result cannot change"));
+                    }
+                }
+            }
+            updates.set_item(key, receipt)?;
+        }
+        Ok(updates)
+    }
+
     #[pyfunction]
     fn project_children<'py>(
         parent: &Value<'py>,
@@ -309,6 +357,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(result_scope, m)?)?;
+        m.add_function(wrap_pyfunction!(child_receipt_updates, m)?)?;
         m.add_function(wrap_pyfunction!(project_children, m)?)?;
         m.add_function(wrap_pyfunction!(audit_evidence, m)?)
     }

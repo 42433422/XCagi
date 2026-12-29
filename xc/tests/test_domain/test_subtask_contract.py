@@ -201,6 +201,24 @@ def test_frozen_instance_and_deep_mutation_are_both_rechecked():
     _rejects(validate_contract_output, frozen, {}, match="摘要")
 
 
+@pytest.mark.parametrize(
+    "field", ["parent_task_id", "parent_run_id", "root_run_id", "owner_id", "tenant_id", "mod_id", "relation"]
+)
+def test_stored_revision_cannot_change_ancestry_with_a_valid_digest(field):
+    from types import SimpleNamespace
+
+    from app.application.agent_orchestrator.subtask_contract_sql import _history
+
+    first = _frozen()
+    updated = {k: v for k, v in first.items() if k != "digest"}
+    updated.update(revision=2, previous_digest=first["digest"])
+    updated[field] = "handoff" if field == "relation" else "another"
+    _rejects(freeze_contract, updated, previous=first, code="contract_revision_invalid")
+    saved = {**updated, "digest": canonical_digest(updated)}
+    run = SimpleNamespace(metadata={"subtask_contract": saved, "subtask_contract_history": [first]})
+    _rejects(_history, run, code="subtask_revision_invalid")
+
+
 def test_revisions_revalidate_and_keep_the_original_identity_and_digest_chain():
     original = _frozen()
     updated = copy.deepcopy(original)

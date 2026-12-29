@@ -16,6 +16,8 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
+from xcagi_core import worker_session_id
+
 from app.domain.autonomy.browser_policy import (
     BROWSER_OBSERVATIONS,
     browser_action_allowed,
@@ -379,15 +381,8 @@ def call_mcp_tool(
                 "execution_status": "not_started",
                 "retryable": False,
             }
-        generations = {
-            value["session_id"]
-            for value in outputs
-            if isinstance(value, dict)
-            and value.get("server") == config.name
-            and isinstance(value.get("session_id"), str)
-            and value["session_id"]
-        }
-        if len(generations) > 1:
+        original_session = worker_session_id(outputs, config.name)
+        if original_session is None:
             return {
                 "success": False,
                 "error_code": "mcp_session_lost",
@@ -395,8 +390,8 @@ def call_mcp_tool(
                 "retryable": False,
                 "reconciliation_required": True,
             }
-        if generations:
-            options["expected_session_id"] = next(iter(generations))
+        if original_session:
+            options["expected_session_id"] = original_session
     result = call_tool(config, str(action), arguments, **options)
     structured = result.get("structured_content", result.get("structuredContent"))
     if action in RESOURCE_ACTIONS or not isinstance(structured, dict):

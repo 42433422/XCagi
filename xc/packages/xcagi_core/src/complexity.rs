@@ -532,12 +532,202 @@ fn complexity_evaluation<'py>(
     )
 }
 
+pub const MAX_ASSESSMENTS: usize = 32;
+
+// The goal id in Codex state/runtime/goals.rs is a write precondition.
+// XCAGI also binds the revision to the original run and its committed event.
+pub fn assessment_revision<V: Meter>(
+    old: &V,
+    current: &V,
+    events: usize,
+) -> Result<Option<usize>, V::Error> {
+    let Some(n) = current.field("revision")?.bounded(MAX_ASSESSMENTS) else {
+        return Ok(None);
+    };
+    let valid = if n == 0 {
+        old.is_null()
+            && events == 0
+            && current.field("status")?.equals("unknown")?
+            && current.field("level")?.is_null()
+            && current.field("source")?.equals("awaiting_sdk_semantics")?
+            && current.get("assessment_id")?.is_none()
+    } else {
+        events == 1
+            && old
+                .get("revision")?
+                .map_or(Some(0), |v| v.bounded(MAX_ASSESSMENTS))
+                == Some(n - 1)
+    };
+    Ok(valid.then_some(n))
+}
+
+#[cfg(feature = "python")]
+fn valid_config(config: &Value<'_>, protocol: &Value<'_>) -> PyResult<bool> {
+    let Ok(row) = config.cast::<PyDict>() else {
+        return Ok(false);
+    };
+    if !config.field("enabled")?.is_exact_instance_of::<PyBool>()
+        || config.field("protocol")?.ne(protocol)?
+    {
+        return Ok(false);
+    }
+    let caps = config.get("model_capacities")?;
+    if row.len() != 2 + usize::from(caps.is_some()) {
+        return Ok(false);
+    }
+    if let Some(caps) = caps {
+        let Ok(capacities) = caps.cast::<PyDict>() else {
+            return Ok(false);
+        };
+        for (name, amount) in capacities {
+            if !matches!(name.string(), Some("context_window" | "max_output_tokens"))
+                || !matches!(amount.bounded(10_000_000), Some(1..))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn check_complexity_commit<'py>(
+    run: &Value<'py>,
+    previous: &Value<'py>,
+    added: &Bound<'py, PyList>,
+    protocol: &Value<'py>,
+    goal: &Value<'py>,
+    digest: &Value<'py>,
+) -> PyResult<()> {
+    let meta = attr!(run, "metadata");
+    let prior = attr!(previous, "metadata");
+    let config = meta.field("task_complexity_config")?;
+    let saved = prior.field("task_complexity_config")?;
+    // Python compares True == 1. Preserve legacy configurations verbatim but
+    // never accept a change of scalar type as an unchanged frozen setting.
+    let invalid_config = if saved.is_none() {
+        !config.is_none() && !valid_config(&config, protocol)?
+    } else {
+        config.ne(&saved)?
+            || (!(config.is(&saved)
+                || valid_config(&config, protocol)? && valid_config(&saved, protocol)?)
+                && digest.call1((&config,))?.ne(digest.call1((&saved,))?)?)
+    };
+    if invalid_config {
+        return Err(PyValueError::new_err(
+            "task complexity configuration is frozen",
+        ));
+    }
+    let (mut assessments, mut feedbacks) = (Vec::new(), Vec::new());
+    for e in added.iter() {
+        match attr!(e, "event_type").string() {
+            Some("runtime.complexity.assessed") => assessments.push(e),
+            Some("runtime.complexity.feedback") => feedbacks.push(e),
+            _ => return Err(PyValueError::new_err("unknown task complexity observation")),
+        }
+    }
+    let current = meta.field("task_complexity")?;
+    let old = prior.field("task_complexity")?;
+    let id = attr!(run, "run_id");
+    let data = |e: &Value<'py>| -> PyResult<_> {
+        Ok(if attr!(e, "run_id").eq(&id)? {
+            attr!(e, "data")
+        } else {
+            e.null()
+        })
+    };
+    let without = |row: &Value<'py>, key: &str| -> PyResult<_> {
+        let body = row.cast::<PyDict>()?.copy()?;
+        if body.contains(key)? {
+            body.del_item(key)?;
+        }
+        Ok(body)
+    };
+    if current.ne(&old)?
+        || !current
+            .field("revision")?
+            .get_type()
+            .is(old.field("revision")?.get_type())
+    {
+        let identity = goal.call1((run,))?;
+        if !current.is_object()
+            || current.field("protocol")?.ne(protocol)?
+            || current.field("run_id")?.ne(&id)?
+            || current.field("goal_digest")?.ne(&identity)?
+            || (!prior.field("runtime_goal_contract")?.is_none()
+                && goal.call1((previous,))?.ne(&identity)?)
+            || !current.field("revision")?.integer()
+            || !config.field("enabled")?.is_true()
+        {
+            return Err(PyValueError::new_err(
+                "task complexity assessment identity is invalid",
+            ));
+        }
+        let bad = || {
+            PyValueError::new_err("task complexity revision requires its original assessment event")
+        };
+        let revision = assessment_revision(&old, &current, assessments.len())?.ok_or_else(bad)?;
+        if revision > 0 {
+            let submitted = data(&assessments[0])?.field("assessment")?;
+            let body = (&id, identity, revision, without(&current, "assessment_id")?);
+            if submitted.ne(&current)?
+                || !submitted.field("revision")?.integer()
+                || current.field("assessment_id")?.ne(digest.call1((body,))?)?
+            {
+                return Err(bad());
+            }
+        }
+    } else if !assessments.is_empty() {
+        return Err(PyValueError::new_err(
+            "task complexity event has no new assessment",
+        ));
+    }
+    let feedback = meta.field("task_complexity_feedback")?;
+    let previous_feedback = prior.field("task_complexity_feedback")?;
+    if feedback.ne(&previous_feedback)?
+        || feedback.field("exported")?.is_true() != previous_feedback.field("exported")?.is_true()
+    {
+        let bad = || {
+            PyValueError::new_err("task complexity feedback requires its original evidence event")
+        };
+        if feedbacks.len() != 1
+            || !current.is_object()
+            || !feedback.field("status")?.eq("observed")?
+            || !feedback.field("exported")?.is_true()
+        {
+            return Err(bad());
+        }
+        let event = data(&feedbacks[0])?;
+        for key in ["run_id", "goal_digest", "assessment_id"] {
+            if feedback.field(key)?.ne(current.field(key)?)? {
+                return Err(bad());
+            }
+        }
+        if !event.is_object()
+            || event.field("sample_id")?.ne(feedback.field("sample_id")?)?
+            || event
+                .field("evidence_digest")?
+                .ne(digest.call1((without(&feedback, "exported")?,))?)?
+        {
+            return Err(bad());
+        }
+    } else if !feedbacks.is_empty() {
+        return Err(PyValueError::new_err(
+            "task complexity event has no new feedback",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "COMPLEXITY_STRATEGIES",
         pyo3::types::PyTuple::new(m.py(), STRATEGIES)?,
     )?;
+    m.add("MAX_ASSESSMENTS", MAX_ASSESSMENTS)?;
+    m.add_function(wrap_pyfunction!(check_complexity_commit, m)?)?;
     m.add_function(wrap_pyfunction!(routing_level, m)?)?;
     m.add_function(wrap_pyfunction!(previous_complexity, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_receipts, m)?)?;

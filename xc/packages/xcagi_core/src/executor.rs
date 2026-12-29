@@ -1,5 +1,6 @@
 //! Codex tools/parallel.rs separates admission from interruption. Here the
 //! original worker and I/O evidence also fence retries of business mutations.
+pub mod process;
 use crate::execution::{tool_return, tool_settlement};
 
 /// Cleanup has precedence unless the worker exited early. Never turn a
@@ -115,6 +116,46 @@ pub fn deadline<E>(
     Ok(Some(((started + timeout).min(ceiling), ceiling)))
 }
 
+/// Rebind an employee action to exactly one persisted node before dispatch.
+/// Codex resume also uses the original parent. A matching node alone cannot
+/// confer the authority of another step, employee, or workspace.
+pub fn employee_call<R: crate::plan::Record>(
+    run: &R,
+    ctx: &R,
+    source: &R,
+    validate: impl FnOnce(&R) -> Result<bool, R::Error>,
+    digest: impl FnOnce(&R) -> Result<R, R::Error>,
+) -> Result<bool, R::Error> {
+    use crate::plan::required;
+    let metadata = required!(run, "metadata");
+    let plan = metadata.field("plan")?;
+    let binding = plan.field("metadata")?;
+    let (id, node) = (ctx.field("step_id")?, ctx.field("node_id")?);
+    let steps = required!(run, "steps");
+    let Some(rows) = steps.list() else {
+        return Ok(false);
+    };
+    let mut bound = None;
+    for step in rows {
+        let matches = required!(step, "step_id").same(&id)?;
+        if matches != required!(step, "node_id").same(&node)?
+            || (matches && bound.replace(step).is_some())
+        {
+            return Ok(false);
+        }
+    }
+    let Some(step) = bound else { return Ok(false) };
+    Ok(validate(&step)?
+        && binding.field("source")?.same(source)?
+        && metadata.field("plan_sha256")?.same(&digest(&plan)?)?
+        && binding
+            .field("employee_id")?
+            .same(&ctx.field("employee_id")?)?
+        && binding
+            .field("employee_gate_contract")?
+            .same(&ctx.field("_employee_gate_contract")?)?)
+}
+
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 
@@ -131,6 +172,39 @@ mod python {
         prelude::*,
         types::{PyBool, PyDict, PyFloat, PyInt, PyList},
     };
+
+    #[pyfunction]
+    fn executor_employee_call<'py>(
+        run: &Value<'py>,
+        ctx: &Value<'py>,
+        source: &Value<'py>,
+        request: (Value<'py>, Value<'py>, Value<'py>),
+        validate: &Value<'py>,
+        digest: &Value<'py>,
+    ) -> PyResult<bool> {
+        use crate::runtime_receipts::attr;
+        let (tool, action, params) = &request;
+        employee_call(
+            run,
+            ctx,
+            source,
+            |step| {
+                let raw = attr!(step, "params");
+                let call = validate.call1((attr!(step, "tool_id"), attr!(step, "action"), &raw))?;
+                let normalized = attr!(call, "normalized_params");
+                Ok(attr!(call, "ok").is_truthy()?
+                    && attr!(call, "tool_id").eq(tool)?
+                    && attr!(call, "action").eq(action)?
+                    && (if normalized.is_truthy()? {
+                        normalized
+                    } else {
+                        raw
+                    })
+                    .eq(params)?)
+            },
+            |plan| digest.call1((plan,)),
+        )
+    }
 
     #[pyfunction]
     fn executor_deadline(
@@ -297,6 +371,8 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::process::register(m)?;
+        m.add_function(wrap_pyfunction!(executor_employee_call, m)?)?;
         m.add_function(wrap_pyfunction!(executor_deadline, m)?)?;
         m.add_function(wrap_pyfunction!(executor_unknown, m)?)?;
         m.add_function(wrap_pyfunction!(executor_settlement, m)?)?;

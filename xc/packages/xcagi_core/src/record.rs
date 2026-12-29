@@ -682,7 +682,58 @@ mod python {
         Ok(())
     }
 
+    // Keep the mapper’s original identifiers, including legacy non-UTF8 Python
+    // strings. All attempts contribute to authority, even a previously denied Mod.
+    type Identity<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
+
+    #[pyfunction]
+    fn task_run_scopes<'py>(rows: &Obj<'py>, wanted: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let scopes = PyDict::new(rows.py());
+        for item in rows.try_iter()? {
+            let (_, task, tenant, user, module): Identity = item?.extract()?;
+            if !task.is_truthy()? || (!wanted.is_none() && !wanted.contains(&task)?) {
+                continue;
+            }
+            let scope = (user, tenant, module);
+            if let Some(attempts) = scopes.get_item(&task)? {
+                attempts.cast::<PyList>()?.append(scope)?;
+            } else {
+                scopes.set_item(task, PyList::new(rows.py(), [scope])?)?;
+            }
+        }
+        Ok(scopes)
+    }
+
+    // Like Codex list_threads_matching, apply scope before the page boundary.
+    // A matching historical run without an explicit task still consumes a slot.
+    #[pyfunction]
+    fn recent_run_refs<'py>(
+        rows: &Obj<'py>,
+        tenant_id: &Obj<'py>,
+        mut limit: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let refs = PyList::empty(rows.py());
+        if limit != 0 {
+            for item in rows.try_iter()? {
+                let (id, task, tenant, _, _): Identity = item?.extract()?;
+                if !tenant_id.is_none() && tenant.ne(tenant_id)? {
+                    continue;
+                }
+                if task.is_truthy()? {
+                    refs.append((id, task, tenant))?;
+                }
+                limit -= 1;
+                if limit == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(refs)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(task_run_scopes, m)?)?;
+        m.add_function(wrap_pyfunction!(recent_run_refs, m)?)?;
         m.add_class::<RecordLayout>()?;
         m.add_function(wrap_pyfunction!(merge_actions, m)?)?;
         m.add_function(wrap_pyfunction!(request_merge_allowed, m)?)?;

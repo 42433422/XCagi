@@ -1,5 +1,6 @@
 //! Ordered workbook functions and their action-specific input schemas.
 //! The host binds the active header rule, employee contracts and authorized actions.
+pub mod attachments;
 use crate::schema::object;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -168,6 +169,22 @@ pub fn schemas() -> Value {
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use std::sync::LazyLock;
+    #[pyfunction]
+    fn valid_upload_ids(ids: &Bound<'_, PyAny>) -> bool {
+        attachments::selection(ids)
+    }
+    #[pyfunction]
+    fn owned_uploads<'py>(
+        items: &Bound<'py, PyAny>,
+        goals: bool,
+    ) -> PyResult<Vec<attachments::Upload<Bound<'py, PyAny>>>> {
+        attachments::records(items, goals)
+    }
+    m.add("MAX_UPLOADS", attachments::MAX_UPLOADS)?;
+    m.add("MAX_ATTACHMENT_BYTES", attachments::MAX_ATTACHMENT_BYTES)?;
+    m.add_function(wrap_pyfunction!(attachments::upload_read_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(valid_upload_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(owned_uploads, m)?)?;
     #[pyfunction]
     fn workbook_tools() -> &'static str {
         static TOOLS: LazyLock<String> = LazyLock::new(|| tools().to_string());

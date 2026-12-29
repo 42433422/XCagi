@@ -598,6 +598,39 @@ fn employee_run_source(metadata: &Bound<'_, PyDict>) -> PyResult<bool> {
     Ok(false)
 }
 
+#[cfg(feature = "python")]
+fn employee_execution(meta: &Bound<'_, PyDict>, long_term: bool) -> PyResult<bool> {
+    let status = dict_field!(meta, "execution_status");
+    Ok(status.is_instance_of::<PyString>()
+        && (status.eq("completed")? || status.eq("failed")?)
+        && (!long_term
+            || (dict_field!(meta, "provenance_status").eq("linked_run")?
+                && employee_run_source(meta)?)))
+}
+
+/// Projection and recall share one execution and provenance check. The host
+/// recomputes the owner with MemoryScope before accepting a private/shared row.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_observation_scope(meta: &Bound<'_, PyDict>) -> PyResult<Option<bool>> {
+    if !dict_field!(meta, "scope_version").eq(2)? {
+        return Ok(None);
+    }
+    let scope = dict_field!(meta, "memory_scope");
+    // Preserve the authority's set-membership errors for malformed containers.
+    scope.hash()?;
+    let private = scope.eq("user")?;
+    if !private && !scope.eq("tenant")? {
+        return Ok(None);
+    }
+    dict_field!(meta, "execution_status").hash()?;
+    Ok(
+        (dict_field!(meta, "verified_business_result").is(PyBool::new(meta.py(), false))
+            && employee_execution(meta, true)?)
+        .then_some(private),
+    )
+}
+
 /// Codex memory citations retain the originating thread. Employee observations
 /// additionally require a tenant and worker match, even when shared.
 #[cfg(feature = "python")]
@@ -616,26 +649,12 @@ fn employee_memory_matches(
         };
         Ok(value.is_truthy()? && value.str()?.as_any().eq(expected)?)
     };
-    let matches = |key: &str, expected: &str| match meta.get_item(key)? {
-        Some(actual) => actual.eq(expected),
-        None => Ok(false),
-    };
-    let Some(status) = meta.get_item("execution_status")? else {
-        return Ok(false);
-    };
     let expected = if private { "user" } else { "tenant" };
-    if !status.is_instance_of::<PyString>()
-        || !(status.eq("completed")? || status.eq("failed")?)
-        || !identity("employee_id", employee)?
-        || !identity("tenant_id", tenant)?
-        || !matches("memory_scope", expected)?
-    {
-        return Ok(false);
-    }
-    if long_term && (!matches("provenance_status", "linked_run")? || !employee_run_source(meta)?) {
-        return Ok(false);
-    }
-    Ok((long_term && !private) || identity("user_id", viewer)?)
+    Ok(employee_execution(meta, long_term)?
+        && identity("employee_id", employee)?
+        && identity("tenant_id", tenant)?
+        && dict_field!(meta, "memory_scope").eq(expected)?
+        && ((long_term && !private) || identity("user_id", viewer)?))
 }
 
 // The registered tool's write policy wins over any observation flags.
@@ -1015,6 +1034,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_memory_owner, m)?)?;
     m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
     m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_observation_scope, m)?)?;
     m.add_function(wrap_pyfunction!(employee_handoff_actions, m)?)?;
     m.add_function(wrap_pyfunction!(employee_handoff_pending, m)?)?;
     m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;

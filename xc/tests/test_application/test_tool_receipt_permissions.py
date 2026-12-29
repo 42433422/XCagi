@@ -148,3 +148,14 @@ def test_excel_vector_contract_requires_owner_scope_and_action_permission(truste
     denial = actor_tool_denial(tool, action, unprivileged.context)
     assert denial["error_code"] == "tool_permission_denied"
     assert denial["reason"] == "permission_denied"
+
+
+def test_catalog_snapshot_never_grants_execution(trusted_actor):
+    from app.application.agent_orchestrator.tool_permission import catalog_listing
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+
+    context = trusted_actor(role="viewer", permissions=[]).context
+    snapshot = {"resolved_actor": _bound_actor(context), "catalog_permissions": frozenset({"material.view"})}
+    with catalog_listing():
+        assert actor_tool_denial("materials", "query", context, **snapshot) is None
+    assert actor_tool_denial("materials", "query", context, **snapshot)["reason"] == "permission_denied"

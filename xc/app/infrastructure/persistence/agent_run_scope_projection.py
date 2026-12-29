@@ -1,139 +1,98 @@
-"""PostgreSQL identity projections shared by task list reads."""
+"""Stream one transaction's task identities without retaining authorization across reads."""
 
 from __future__ import annotations
 
-import weakref
-from typing import Any
+import json
 
-from sqlalchemy import text
-from sqlalchemy.engine import Connection
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, or_, text
 
-_SCOPE_CACHE: weakref.WeakKeyDictionary[Connection, dict[str, list[tuple[str, str, str]]]] = (
-    weakref.WeakKeyDictionary()
-)
-
-_SCOPE_SQL = """
-WITH parsed AS MATERIALIZED (
-    SELECT run_id, payload_json,
-           CASE WHEN pg_input_is_valid(payload_json, 'jsonb')
-                THEN payload_json::jsonb END AS doc
-    FROM agent_runs
-    WHERE user_id = :uid
-)
-SELECT run_id,
-       doc #>> '{user_id}' AS raw_user,
-       doc #>> '{metadata,task_context,task_id}' AS raw_task,
-       doc #>> '{metadata,runtime_context,tenant_id}' AS raw_tenant,
-       doc #>> '{metadata,runtime_context,_mod_authorization,mod_id}' AS raw_mod,
-       CASE WHEN doc IS NULL THEN payload_json END AS payload_json
-FROM parsed
-"""
-
-_RECENT_REFS_SQL = """
-WITH parsed AS MATERIALIZED (
-    SELECT run_id, updated_at, payload_json,
-           CASE WHEN pg_input_is_valid(payload_json, 'jsonb')
-                THEN payload_json::jsonb END AS doc
-    FROM agent_runs
-    WHERE (:all_users OR user_id = :uid)
-)
-SELECT run_id,
-       doc #>> '{metadata,task_context,task_id}' AS raw_task,
-       doc #>> '{metadata,runtime_context,tenant_id}' AS raw_tenant,
-       CASE WHEN doc IS NULL THEN payload_json END AS payload_json
-FROM parsed
-ORDER BY updated_at DESC
-"""
+_TENANT = "$.metadata.runtime_context.tenant_id"
+_MOD = "$.metadata.runtime_context._mod_authorization.mod_id"
 
 
-def postgres_run_scopes(
-    db: Session,
-    *,
-    user_id: str,
-    task_ids: set[str] | None,
-    hydrate: Any,
-) -> dict[str, list[tuple[str, str, str]]]:
-    from app.db.models.agent import AgentRunRecord
-
-    bind = db.get_bind()
-    cache = _SCOPE_CACHE.setdefault(bind, {}) if isinstance(bind, Connection) else None
-    scopes = cache.get(user_id) if cache is not None else None
-    if scopes is None:
-        scopes = {}
-        rows = db.execute(text(_SCOPE_SQL), {"uid": user_id})
-        for row in rows.yield_per(100):
-            values = row._mapping
-            if values["payload_json"] is not None:
-                record = db.get(AgentRunRecord, values["run_id"])
-                run = hydrate(record) if record is not None else None
-                if run is None:
-                    continue
-                context = run.metadata.get("task_context")
-                task_id = str(context.get("task_id") or "") if isinstance(context, dict) else ""
-                runtime = run.metadata.get("runtime_context") or {}
-                binding = (
-                    (runtime.get("_mod_authorization") or {}) if isinstance(runtime, dict) else {}
-                )
-                scope = (
-                    run.user_id,
-                    str(runtime.get("tenant_id") or "") if isinstance(runtime, dict) else "",
-                    str(binding.get("mod_id") or ""),
-                )
-            else:
-                task_id = str(values["raw_task"] or "")
-                scope = (
-                    str(values["raw_user"] or ""),
-                    str(values["raw_tenant"] or ""),
-                    str(values["raw_mod"] or ""),
-                )
-            if task_id:
-                scopes.setdefault(task_id, []).append(scope)
-        if cache is not None:
-            cache[user_id] = scopes
-    return {
-        task_id: list(items)
-        for task_id, items in scopes.items()
-        if task_ids is None or task_id in task_ids
-    }
+def postgres_text_ids(ids):
+    # Unencodable JSON scalar identities stay on the legacy path.
+    return [s for s in sorted(ids) if "\x00" not in s and not any("\ud800" <= c <= "\udfff" for c in s)]
 
 
-def postgres_recent_task_refs(
-    db: Session,
-    *,
-    user_id: str | None,
-    tenant_id: str | None,
-    limit: int,
-    hydrate: Any,
-) -> list[tuple[str, str, str]]:
-    from app.db.models.agent import AgentRunRecord
-
-    rows = db.execute(
-        text(_RECENT_REFS_SQL),
-        {"uid": str(user_id or ""), "all_users": user_id is None},
+def _sqlite_identity_candidates(column, path: str, expected: str):
+    # Only reject definite mismatches in SQL. The mapper compares uncommon
+    # non-string identities using the same conversion as existing task records.
+    return case(
+        (
+            func.json_valid(column) == 1,
+            or_(
+                func.coalesce(func.json_extract(column, path), "") == expected,
+                func.json_type(column, path).not_in(("text", "null")),
+            ),
+        ),
+        else_=True,
     )
-    refs: list[tuple[str, str, str]] = []
-    matched = 0
+
+
+def identity_rows(db, user, legacy_identity, *, task_ids=None, tenant=None, limit=None):
+    from app.db.models.agent import TASK_ID_PATH, sqlite_task_candidates
+    from app.db.models.agent import AgentRunRecord as Run
+
+    payload = Run.payload_json
+    query = db.query(Run.run_id)
+    if user is not None:
+        query = query.filter(Run.user_id == str(user))
+    if limit is not None:
+        query = query.order_by(Run.updated_at.desc())
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        valid = func.json_valid(payload) == 1
+        paths = (TASK_ID_PATH, _TENANT) if limit else (TASK_ID_PATH, _TENANT, "$.user_id", _MOD)
+        projected = func.json_extract(payload, *paths)
+        if task_ids is not None:
+            query = query.filter(sqlite_task_candidates(task_ids))
+        if tenant is not None:
+            query = query.filter(_sqlite_identity_candidates(payload, _TENANT, tenant))
+        elif limit:
+            query = query.limit(limit)
+        rows = query.add_columns(
+            case((valid, projected)), case((valid, None), else_=payload).label("payload_json")
+        )
+    elif dialect == "postgresql":
+        # Materialize once. Keep non-string identifiers on the original mapper:
+        # JSONB decimal spelling and textual booleans differ from Python.
+        ids = task_ids if task_ids is not None else ({tenant} if tenant is not None else None)
+        params = {"uid": str(user or ""), "all_users": user is None, "recent": bool(limit),
+                  "ids": postgres_text_ids(ids) if ids is not None else None}
+        sql = """
+            WITH parsed AS MATERIALIZED (
+                SELECT run_id, updated_at, payload_json,
+                       CASE WHEN pg_input_is_valid(payload_json, 'jsonb')
+                            THEN payload_json::jsonb END AS doc
+                FROM agent_runs WHERE (:all_users OR user_id = :uid)
+            ), fields AS (
+                SELECT *, doc #> '{metadata,task_context,task_id}' AS task,
+                       doc #> '{metadata,runtime_context,tenant_id}' AS tenant,
+                       CASE WHEN NOT :recent THEN doc -> 'user_id' END AS owner,
+                       CASE WHEN NOT :recent THEN doc #> '{metadata,runtime_context,_mod_authorization,mod_id}' END AS module
+                FROM parsed
+            )
+            SELECT run_id, CASE WHEN doc IS NULL OR jsonb_typeof(task) NOT IN ('string','null')
+                       OR jsonb_typeof(tenant) NOT IN ('string','null')
+                       OR jsonb_typeof(owner) NOT IN ('string','null')
+                       OR jsonb_typeof(module) NOT IN ('string','null')
+                    THEN payload_json END AS payload_json,
+                   task #>> '{}', tenant #>> '{}', owner #>> '{}', module #>> '{}'
+            FROM fields WHERE CAST(:ids AS text[]) IS NULL OR
+                jsonb_typeof(CASE WHEN :recent THEN tenant ELSE task END) IS DISTINCT FROM 'string'
+                OR (CASE WHEN :recent THEN tenant ELSE task END) #>> '{}' = ANY(CAST(:ids AS text[]))
+        """
+        if limit:
+            sql += " ORDER BY updated_at DESC"
+        rows = db.execute(text(sql), params)
+    else:
+        rows = query.add_columns(payload)
     for row in rows.yield_per(100):
-        values = row._mapping
-        if values["payload_json"] is not None:
-            record = db.get(AgentRunRecord, values["run_id"])
-            run = hydrate(record) if record is not None else None
-            if run is None:
-                continue
-            context = run.metadata.get("task_context")
-            task_id = str(context.get("task_id") or "") if isinstance(context, dict) else ""
-            runtime = run.metadata.get("runtime_context")
-            runtime = runtime if isinstance(runtime, dict) else {}
-            run_tenant = str(runtime.get("tenant_id") or "")
+        if row.payload_json is not None:
+            if (identity := legacy_identity(row)) is not None:
+                yield identity
         else:
-            task_id = str(values["raw_task"] or "")
-            run_tenant = str(values["raw_tenant"] or "")
-        if tenant_id is not None and run_tenant != tenant_id:
-            continue
-        if task_id:
-            refs.append((values["run_id"], task_id, run_tenant))
-        matched += 1
-        if matched >= limit:
-            break
-    return refs
+            task, tenant_id, *scope = json.loads(row[1]) if dialect == "sqlite" else row[2:]
+            user_id, mod = scope or ("", "")
+            yield row[0], str(task or ""), str(tenant_id or ""), str(user_id or ""), str(mod or "")

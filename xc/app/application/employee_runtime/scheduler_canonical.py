@@ -299,12 +299,9 @@ def _candidate(
         "trigger",
     ):
         inputs.pop(reserved, None)
-    from app.application.admin_control.duty_dispatch import (
-        management_dispatch_target,
-        platform_employee_actor,
-    )
+    from app.application.employee_runtime.tool_scope import platform_dispatch
 
-    managed = management_dispatch_target(job.employee_id) and platform_employee_actor(context)
+    managed = platform_dispatch(job.employee_id, context)
     if managed:
         context.pop("session_id", None)
         context.pop("conversation_id", None)

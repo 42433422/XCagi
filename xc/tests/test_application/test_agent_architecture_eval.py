@@ -143,51 +143,25 @@ def test_capability_manifest_detects_unsupported_sources(question: str, should_r
         assert refusal is None
 
 
-@pytest.mark.parametrize(
-    ("question", "obs", "expected_substrings"),
-    [
-        (
-            "在架和下架哪个多，多多少",
-            {"market": {"counts": {"total": 198, "listed": 140, "delisted": 58}}},
-            ("在架更多", "多 82 个", "140 - 58 = 82"),
-        ),
-        (
-            "在架和下架哪个少，少多少",
-            {"market": {"counts": {"total": 198, "listed": 140, "delisted": 58}}},
-            ("下架更少", "少 82 个"),
-        ),
-        (
-            "在架和下架差多少",
-            {"market": {"counts": {"total": 200, "listed": 100, "delisted": 100}}},
-            ("一样多", "100 个", "差值 0"),
-        ),
-        (
-            "下架占比是多少",
-            {"market": {"counts": {"total": 198, "listed": 140, "delisted": 58}}},
-            ("下架 58 个", "198", "29.29%"),
-        ),
-        (
-            "下架占比是多少",
-            {"market": {"counts": {"total": 0, "listed": 0, "delisted": 0}}},
-            ("总数为 0",),
-        ),
-        (
-            "购买交付和体验交付哪个多，多多少",
-            {"delivery": {"standard": {"total": 30}, "trial": {"total": 12}}},
-            ("购买交付更多", "多 18 单"),
-        ),
-        (
-            "最近任务失败率是多少",
-            {"tasks": {"checked": 8, "failed": [{"task_id": "t1"}, {"task_id": "t2"}]}},
-            ("失败 2 个", "25%"),
-        ),
-        (
-            "最近任务成功率是多少",
-            {"tasks": {"checked": 8, "failed": [{"task_id": "t1"}, {"task_id": "t2"}]}},
-            ("成功率未知", "非失败 6 个", "75%"),
-        ),
-    ],
-)
+def _market(listed, delisted):
+    return {"market": {"counts": {"total": listed + delisted, "listed": listed, "delisted": delisted}}}
+
+
+_RECENT = {"tasks": {"checked": 8, "failed": [{"task_id": "t1"}, {"task_id": "t2"}]}}
+_ORDERS = {"delivery": {"standard": {"total": 30}, "trial": {"total": 12}}}
+
+
+@pytest.mark.parametrize(("question", "obs", "expected_substrings"), [
+    ("在架和下架哪个多，多多少", _market(140, 58), ("在架更多", "多 82 个", "140 - 58 = 82")),
+    ("在架和下架哪个少，少多少", _market(140, 58), ("下架更少", "少 82 个")),
+    ("在架和下架差多少", _market(100, 100), ("一样多", "100 个", "差值 0")),
+    ("下架占比是多少", _market(140, 58), ("下架 58 个", "198", "29.29%")),
+    ("下架占比是多少", _market(0, 0), ("总数为 0",)),
+    ("购买交付和体验交付哪个多，多多少", _ORDERS, ("购买交付更多", "多 18 单")),
+    ("最近任务失败率是多少", _RECENT, ("失败 2 个", "25%")),
+    ("最近任务成功率是多少", _RECENT, ("成功率未知", "非失败 6 个", "75%")),
+    ("上架和下架分别占比，哪个多", _market(2**66, 2**65), ("在架更多", "66.67%", "33.33%")),
+])
 def test_compute_metric_answer_eval(
     question: str, obs: dict, expected_substrings: tuple[str, ...]
 ) -> None:

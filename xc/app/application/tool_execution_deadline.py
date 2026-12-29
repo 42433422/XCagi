@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from xcagi_core import io_seconds
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -27,13 +29,12 @@ _DEADLINE: ContextVar[InvocationBudget | None] = ContextVar("tool_execution_dead
 def remaining_invocation_seconds(limit: float) -> float:
     """Clamp an I/O timeout to the inherited trusted invocation budget."""
     budget = _DEADLINE.get()
-    return max(0.0, min(limit, budget.deadline - time.monotonic())) if budget else max(0.0, limit)
+    return float(io_seconds(limit, budget.deadline - time.monotonic() if budget else math.inf))
 
 
 def check_invocation_deadline() -> None:
     """Check only the trusted invocation scope, never a caller's context fields."""
-    budget = _DEADLINE.get()
-    if budget is not None and time.monotonic() >= budget.deadline:
+    if not remaining_invocation_seconds(math.inf):
         raise TimeoutError("invocation deadline expired before dispatch")
 
 
@@ -66,10 +67,20 @@ def build_http_request(
 
     async def request(method: str, url: str, **kw: Any) -> dict[str, Any]:
         owners = [owner for owner in (invocation, _DEADLINE.get()) if owner is not None]
-        budget = min(owner.deadline for owner in owners) - time.monotonic() if owners else None
+        budget = None
+        if owners:
+            budget = io_seconds(math.inf, min(owner.deadline for owner in owners) - time.monotonic())
         if budget is not None and budget <= 0:
             return {"ok": False, "error": "invocation deadline expired", "outcome": "not_started"}
         dispatched = False
+
+        def uncertain(kind: str) -> None:
+            # Once dispatched, a transport failure cannot prove rollback.
+            marker = {"kind": kind, "method": method}
+            for owner in owners if dispatched else ():
+                if marker not in owner.uncertain:
+                    owner.uncertain.append(marker)
+
         try:
             async with asyncio.timeout(budget):
                 async with (client_factory or httpx.AsyncClient)(
@@ -89,20 +100,11 @@ def build_http_request(
                     if method.upper() not in {"GET", "HEAD", "OPTIONS"} and (
                         resp.status_code >= 500 or resp.status_code in {408, 429}
                     ):
-                        # A proxy/server failure after dispatch does not prove that
-                        # the remote mutation was rolled back. Keep that knowledge
-                        # outside the employee-controlled result envelope.
-                        for owner in owners:
-                            marker = {"kind": "http_failure", "method": method}
-                            if marker not in owner.uncertain:
-                                owner.uncertain.append(marker)
+                        uncertain("http_failure")
                         result.update(outcome="unknown", retryable=False)
                     return result
         except asyncio.CancelledError:
-            for owner in owners if dispatched else ():
-                marker = {"kind": "http_cancelled", "method": method}
-                if marker not in owner.uncertain:
-                    owner.uncertain.append(marker)
+            uncertain("http_cancelled")
             raise
         except RECOVERABLE_ERRORS as exc:
             timed_out = isinstance(exc, (TimeoutError, httpx.TimeoutException))
@@ -113,16 +115,7 @@ def build_http_request(
                 if isinstance(exc, (httpx.TransportError, OSError))
                 else "http_response_error"
             )
-            # HTTP decoding/redirect/status errors and response-processing errors
-            # can follow a committed remote write just like a lost connection.
-            # Only failures before entering request() prove it was not dispatched.
-            for owner in owners if dispatched else ():
-                marker = {
-                    "kind": kind,
-                    "method": method,
-                }
-                if marker not in owner.uncertain:
-                    owner.uncertain.append(marker)
+            uncertain(kind)
             return {
                 "ok": False,
                 "error": (

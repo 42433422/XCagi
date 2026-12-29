@@ -228,6 +228,86 @@ fn memory_owner_matches(actor: &Bound<'_, PyAny>, claims: &Bound<'_, PyList>) ->
     Ok(true)
 }
 
+/// Match Codex tools/orchestrator.rs: reject scope violations before any
+/// discretionary grant. Live tenant checks and role reads stay host-owned.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn actor_access_denial<'py>(
+    ctx: &Fields<'py>,
+    actor: &Bound<'py, PyAny>,
+    request: (Bound<'py, PyAny>, Bound<'py, PyAny>),
+    spec: &Bound<'py, PyAny>,
+    params: &Bound<'py, PyAny>,
+    entities: &Fields<'py>,
+    checks: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
+) -> PyResult<Option<(&'static str, Bound<'py, PyString>)>> {
+    let py = ctx.py();
+    let (tool, action) = request;
+    let (business, session, allowed) = checks;
+    let deny = |reason, message: &str| Ok(Some((reason, PyString::new(py, message))));
+    let get = |key: &str| params.call_method1("get", (key,));
+    let database = tool.eq("business_db")?;
+    let read = database && action.eq("read")?;
+    if read || (database && action.eq("write")?) {
+        let tenant = actor.getattr_opt("tenant_id")?;
+        if !matches!(tenant, Some(id) if id.is_exact_instance_of::<pyo3::types::PyInt>() && id.gt(0)?)
+        {
+            return deny("owned_tenant_required", "业务读写需要已认证企业归属");
+        }
+    }
+    let grant = if read {
+        reviewed_query_policy("business_db", "read", get("entity")?.eq("products")?).1
+    } else {
+        None
+    };
+    let scope = spec
+        .getattr("policy")?
+        .call_method1("get", ("data_scope",))?;
+    let legacy = scope.eq("legacy_global")?;
+    for (required, code, reason) in [
+        (grant.is_some(), grant, "owned_business_permission_denied"),
+        (legacy, None, "legacy_store_not_scoped"),
+    ] {
+        if required {
+            let detail = business.call1((code,))?;
+            if !detail.is_none() {
+                return Ok(Some((reason, detail.cast_into()?)));
+            }
+        }
+    }
+    if tool.eq("memory_v2")? {
+        let mut owner = intern!(py, "").clone();
+        for (row, key) in [
+            (params, "user_id"),
+            (params, "userId"),
+            (ctx.as_any(), "user_id"),
+        ] {
+            let value = row.call_method1("get", (key,))?;
+            if value.is_truthy()? {
+                owner = value.str()?;
+                break;
+            }
+        }
+        if !memory_owner_matches(actor, &PyList::new(py, [owner])?)? {
+            return deny("memory_owner_mismatch", "只能操作当前账户的记忆");
+        }
+    }
+    if session.call0()?.is_truthy()? {
+        return Ok(None);
+    }
+    let mut permission = spec.getattr("permission")?;
+    if read {
+        let entity = get("entity")?;
+        if entity.is_truthy()? {
+            permission = entities.get_item(entity.str()?)?.unwrap_or(permission);
+        }
+    }
+    if permission.is_truthy()? && !allowed.call1((permission,))?.is_truthy()? {
+        return deny("permission_denied", "权限不足，已拒绝执行工具");
+    }
+    Ok(None)
+}
+
 /// A local platform overview does not promote the mirrored ERP role.
 /// Desktop operations have their own host consent, never a full-chat grant.
 #[cfg(feature = "python")]
@@ -871,6 +951,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(retained_tool_result, m)?)?;
     m.add_function(wrap_pyfunction!(approval_subject_denial, m)?)?;
     m.add_function(wrap_pyfunction!(memory_owner_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(actor_access_denial, m)?)?;
     m.add_function(wrap_pyfunction!(tool_session_granted, m)?)?;
     m.add_function(wrap_pyfunction!(tool_effect_summary, m)?)?;
     m.add_function(wrap_pyfunction!(execution_scope_matches, m)?)?;

@@ -389,12 +389,9 @@ class EmployeeOrchestrator:
         current_tenant = current_tenant_id()
         declared_tenant = ctx.get("tenant_id")
         if current_tenant is None and not declared_tenant:
-            from app.application.admin_control.duty_dispatch import (
-                management_dispatch_target,
-                platform_employee_actor,
-            )
+            from app.application.employee_runtime.tool_scope import platform_dispatch
 
-            if not (management_dispatch_target(employee_id) and platform_employee_actor(ctx)):
+            if not platform_dispatch(employee_id, ctx):
                 return failed("employee_tenant_scope_invalid", "员工协作必须绑定原租户或平台管理员")
             ctx["tenant_id"] = ""
         if isinstance(declared_tenant, bool) or (

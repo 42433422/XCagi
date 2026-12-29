@@ -1,4 +1,4 @@
-//! Merge the original measured intervals before charging uncovered pending time.
+//! Tool and review budgets scoped to the original invocation.
 #[cfg(feature = "python")]
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -9,6 +9,69 @@ use pyo3::{
 type Intervals = Vec<[f64; 2]>;
 
 const INVALID: &str = "original active time budget is invalid";
+
+pub const DEFAULT_TOOL_TIMEOUT_SECONDS: f64 = 60.;
+
+/// Startup is separate from file-stage renewal. A malformed or empty batch
+/// still gets its startup floor, but only a bound input permits renewal.
+pub fn tool_budget<V: crate::context::View>(
+    tool: &str,
+    action: &str,
+    params: &V,
+    default: f64,
+) -> Result<(f64, bool), V::Error> {
+    let base = if default > 0. {
+        default
+    } else {
+        DEFAULT_TOOL_TIMEOUT_SECONDS
+    };
+    if tool != "elt_import" || !matches!(action, "preview" | "execute") {
+        return Ok((base, false));
+    }
+    let paths = params.field("file_paths")?;
+    let extra = paths
+        .list()
+        .map_or(0, |files| files.len().saturating_sub(1));
+    let renew = paths.truthy()?
+        || if action == "preview" {
+            params.field("file_path")?.truthy()?
+        } else {
+            params.field("run_ids")?.truthy()? || params.field("run_id")?.truthy()?
+        };
+    Ok((base.max(90. + 15. * extra as f64), renew))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction(name = "tool_budget")]
+fn py_tool_budget(
+    tool: &str,
+    action: &str,
+    params: &Bound<'_, PyAny>,
+    default: f64,
+) -> PyResult<(f64, bool)> {
+    tool_budget(tool, action, params, default)
+}
+
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn named_tool_timeout_seconds(name: &str) -> Option<f64> {
+    let file = name.starts_with("elt_")
+        || matches!(
+            name,
+            "parse_office_file" | "office_parse_elt" | "data_docking"
+        );
+    (!file).then_some(8.)
+}
+
+/// Like Codex ExecExpiration, a local timeout cannot displace an inherited
+/// stop. Infinity means no local limit, never a reset of the parent budget.
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn io_seconds(limit: f64, inherited: f64) -> f64 {
+    if limit > 0. && inherited > 0. {
+        limit.min(inherited)
+    } else {
+        0.
+    }
+}
 
 pub const REVIEW_MAX_SECONDS: f64 = 90.0;
 
@@ -265,6 +328,10 @@ fn active_time_remaining(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("DEFAULT_TOOL_TIMEOUT_SECONDS", DEFAULT_TOOL_TIMEOUT_SECONDS)?;
+    m.add_function(wrap_pyfunction!(py_tool_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(named_tool_timeout_seconds, m)?)?;
+    m.add_function(wrap_pyfunction!(io_seconds, m)?)?;
     m.add("REVIEW_MAX_SECONDS", REVIEW_MAX_SECONDS)?;
     m.add_function(wrap_pyfunction!(verification_time_seconds, m)?)?;
     m.add_function(wrap_pyfunction!(review_envelope, m)?)?;

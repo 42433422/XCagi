@@ -8,12 +8,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from xcagi_core import employee_cron_admission
+from xcagi_core import employee_cron_admission, employee_pending_result
 
-from app.domain.task_lifecycle.results import (
-    execution_result_envelopes,
-    execution_result_pending_state,
-)
+from app.domain.task_lifecycle.results import StepOutputs
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -27,10 +24,21 @@ def _facade() -> Any:
     return scheduler
 
 
-def _admission_refusal(error: str, **fields: Any) -> tuple[bool, dict[str, Any], str]:
-    payload = {"success": False, "error": error, "retryable": False}
-    payload.update(fields)
+def _admission_refusal(error: str, code: str | None = None, *, blocked: bool = False) -> tuple[bool, dict[str, Any], str]:
+    payload: dict[str, Any] = {"success": False, "error": error, "retryable": False}
+    if code is None:
+        payload.update(execution_state="unknown", reconciliation_required=True)
+    else:
+        payload["error_code"] = code
+        if blocked:
+            payload["execution_state"] = "blocked"
+        payload["execution"] = {"outcome": "not_executed", "committed": False}
     return False, payload, error
+
+
+def _admission_result(result: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
+    ok = bool(result["success"])
+    return ok, result, "" if ok else "请读取或处理原定时任务"
 
 
 def _manual_session_context(
@@ -136,27 +144,15 @@ def _execute_job_task(
         except RECOVERABLE_ERRORS:
             logger.warning("employee cron actor unavailable job_id=%s", job.job_id, exc_info=True)
             error = f"定时任务的原账号无法核验，任务尚未开始：{reason}"
-            return _admission_refusal(
-                error,
-                error_code="scheduled_actor_unavailable",
-                execution={"outcome": "not_executed", "committed": False},
-            )
-    from app.application.admin_control.duty_dispatch import (
-        management_dispatch_target,
-        platform_employee_actor,
-    )
+            return _admission_refusal(error, "scheduled_actor_unavailable")
+    from app.application.employee_runtime.tool_scope import platform_dispatch
 
-    platform_job = management_dispatch_target(job.employee_id) and platform_employee_actor(context)
+    platform_job = platform_dispatch(job.employee_id, context)
     if str(context.get("user_id") or "") != str(user_id) or (
         not context.get("tenant_id") and not platform_job
     ):
         error = "定时任务缺少可信账号与租户绑定，任务尚未执行"
-        return _admission_refusal(
-            error,
-            error_code="employee_cron_identity_required",
-            execution_state="blocked",
-            execution={"outcome": "not_executed", "committed": False},
-        )
+        return _admission_refusal(error, "employee_cron_identity_required", blocked=True)
     try:
         if workspace_root:
             if context.get("workspace_root") not in {None, "", workspace_root}:
@@ -175,18 +171,12 @@ def _execute_job_task(
         if source == "cron":
             original = read_occurrence(job, context, repository)
             if original and _slot_admitted({"result": original}, scheduled_for):
-                return (
-                    bool(original["success"]),
-                    original,
-                    "" if original["success"] else "请读取或处理原定时任务",
-                )
+                return _admission_result(original)
             if getattr(job, "schedule_depends_on", ()) and not _dependencies_ready(
                 _scheduled_dependencies(job), context, repository, scheduled_for
             ):
                 return _admission_refusal(
-                    "定时前置任务未完成，等待同账号的权威回执",
-                    error_code="employee_cron_dependency_pending",
-                    execution={"outcome": "not_executed", "committed": False},
+                    "定时前置任务未完成，等待同账号的权威回执", "employee_cron_dependency_pending"
                 )
         result = submit_occurrence(
             job,
@@ -199,22 +189,13 @@ def _execute_job_task(
             automatic=source == "cron",
             registration_generation=registration_generation,
         )
-        return (
-            bool(result["success"]),
-            result,
-            "" if result["success"] else "请读取或处理原定时任务",
-        )
+        return _admission_result(result)
     except UnifiedTaskConflictError as exc:
-        return _admission_refusal(
-            str(exc),
-            error_code="employee_cron_scope_conflict",
-            execution_state="blocked",
-            execution={"outcome": "not_executed", "committed": False},
-        )
+        return _admission_refusal(str(exc), "employee_cron_scope_conflict", blocked=True)
     except RECOVERABLE_ERRORS:
         logger.exception("employee cron admission unavailable")
         error = "定时任务状态暂不可核对，请读取原任务，勿重新派发"
-        return _admission_refusal(error, execution_state="unknown", reconciliation_required=True)
+        return _admission_refusal(error)
 
 
 def _apply_job_outcome(
@@ -231,20 +212,14 @@ def _apply_job_outcome(
     job.runs_total += 1
     job.last_run_at = finished
     job.last_duration_ms = duration_ms
-    pending = execution_result_pending_state(result or {})
+    pending = employee_pending_result(result or {}, StepOutputs, cron=True)
     job.retry_count = 0
     job.next_retry_at = None
-    job.pending_execution = {}
+    job.pending_execution = pending
     if pending:
-        job.last_status = pending
+        job.last_status = pending["execution_state"]
         job.last_error = "原任务尚未完成或结果待核对，请处理原任务，不可重新派发。"
         job.next_run_at = None
-        job.pending_execution = {"execution_state": pending}
-        for envelope in execution_result_envelopes(result or {}):
-            for key in ("run_id", "agent_run_id", "task_id", "execution_id"):
-                value = envelope.get(key)
-                if isinstance(value, (str, int)) and not isinstance(value, bool) and value:
-                    job.pending_execution.setdefault(key, str(value))
     elif ok:
         job.success_count += 1
         job.last_status = "success"
@@ -558,7 +533,7 @@ def run_employee_cron_job(
         result=result,
     )
     output = {"success": ok, "job": job.to_dict(), "result": result}
-    if execution_result_pending_state(result):
+    if job.pending_execution:
         output["error_code"] = "employee_cron_pending_execution"
     if source == "manual" and result.get("deduplicated") is True:
         output["message"] = "当前定时轮次已存在，返回原任务回执；未启动新的执行"

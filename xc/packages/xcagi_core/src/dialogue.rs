@@ -15,6 +15,8 @@ macro_rules! grammar {
     )*};
 }
 
+pub mod metrics;
+
 grammar! {
     QUOTE = r#"“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)|```(?s:.*?)(?:```|$)|`[^`]*(?:`|$)"#;
     DOCUMENT = r"(做|制定|起草|写|整理|列|出|给|设计|规划).{0,8}(方案|计划|草案|规划|思路)";
@@ -311,6 +313,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        metrics::register(m)?;
         m.add_function(wrap_pyfunction!(requests_plan_document, m)?)?;
         m.add_function(wrap_pyfunction!(requested_mode_from_text, m)?)?;
         m.add_function(wrap_pyfunction!(dialogue_mode, m)?)?;

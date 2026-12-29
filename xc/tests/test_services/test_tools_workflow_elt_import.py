@@ -135,6 +135,17 @@ def test_wait_timeout_does_not_invent_completion_or_orphan_nodes(monkeypatch):
     assert notes == ["正在写入业务数据"]  # No percent or success without persisted evidence.
 
 
+def test_wait_sleep_cannot_overrun_remaining_stage_budget(elt_tools, monkeypatch):
+    elt, service = elt_tools
+    service.get_run.return_value = _run("previewing")
+    ticks = iter([10.0, 10.125, 10.25])
+    sleeps = []
+    monkeypatch.setattr(elt, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleeps.append))
+    result = elt._wait_preview(service, "run-1", 7, {"_wait_timeout": 0.25}, {})
+    assert sleeps == [0.125]
+    assert result["status"] == "previewing" and service.get_run.call_count == 2
+
+
 def test_preview_returns_run_id_for_execute(elt_preview):
     elt, service = elt_preview
     with patch.object(elt, "_wait", return_value=_run()):
@@ -308,9 +319,8 @@ def test_preview_batch_publishes_progress_and_result_per_file():
     assert result["results"][0]["file_name"] == "a.xlsx"
 
 
-def test_preview_accept_suggested_unblocks_low_confidence_mappings():
-    service = MagicMock()
-    service.create_preview.return_value = {"id": "run-1"}
+def test_preview_accept_suggested_unblocks_low_confidence_mappings(elt_preview):
+    elt, service = elt_preview
     run = _run(
         draft={
             "field_mappings": [
@@ -319,27 +329,7 @@ def test_preview_accept_suggested_unblocks_low_confidence_mappings():
             ]
         }
     )
-    with (
-        patch("app.domain.shared_services.tools_workflow_elt._elt_enabled", return_value=True),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._bound_actor",
-            return_value=MagicMock(id=7),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._owned_upload",
-            return_value={"id": "upload-1", "storage_path": "/tmp/x.xlsx", "suffix": ".xlsx"},
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._resolve_template",
-            return_value=("products", {}),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt.get_db",
-            return_value=MagicMock(__enter__=MagicMock(), __exit__=MagicMock()),
-        ),
-        patch("app.domain.shared_services.tools_workflow_elt._wait", return_value=run),
-        patch("app.application.elt.service.get_elt_service", return_value=service),
-    ):
+    with patch.object(elt, "_wait", return_value=run):
         result = _registered_router_elt_import(
             "preview",
             {"file_path": "宗南.xlsx", "accept_suggested": True},
@@ -351,9 +341,8 @@ def test_preview_accept_suggested_unblocks_low_confidence_mappings():
     assert result["requires_user_decision"] is False
 
 
-def test_preview_ignores_auto_confirmed_mappings():
-    service = MagicMock()
-    service.create_preview.return_value = {"id": "run-1"}
+def test_preview_ignores_auto_confirmed_mappings(elt_preview):
+    elt, service = elt_preview
     run = _run(
         draft={
             "field_mappings": [
@@ -362,27 +351,7 @@ def test_preview_ignores_auto_confirmed_mappings():
             ]
         }
     )
-    with (
-        patch("app.domain.shared_services.tools_workflow_elt._elt_enabled", return_value=True),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._bound_actor",
-            return_value=MagicMock(id=7),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._owned_upload",
-            return_value={"id": "upload-1", "storage_path": "/tmp/x.xlsx", "suffix": ".xlsx"},
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._resolve_template",
-            return_value=("products", {}),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt.get_db",
-            return_value=MagicMock(__enter__=MagicMock(), __exit__=MagicMock()),
-        ),
-        patch("app.domain.shared_services.tools_workflow_elt._wait", return_value=run),
-        patch("app.application.elt.service.get_elt_service", return_value=service),
-    ):
+    with patch.object(elt, "_wait", return_value=run):
         result = _registered_router_elt_import(
             "preview", {"file_path": "宗南.xlsx"}, _context(), "normal", "导入"
         )
@@ -390,34 +359,16 @@ def test_preview_ignores_auto_confirmed_mappings():
     assert result["data"]["executable"] is True
 
 
-def test_preview_reports_error_rows_as_not_executable():
-    service = MagicMock()
-    service.create_preview.return_value = {"id": "run-1"}
+def test_preview_reports_error_rows_as_not_executable(elt_preview):
+    elt, service = elt_preview
     run = _run(summary={"new": 10, "update": 0, "skip": 0, "error": 1, "executed": 0})
     with (
-        patch("app.domain.shared_services.tools_workflow_elt._elt_enabled", return_value=True),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._bound_actor",
-            return_value=MagicMock(id=7),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._owned_upload",
-            return_value={"id": "upload-1", "storage_path": "/tmp/x.xlsx", "suffix": ".xlsx"},
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._resolve_template",
-            return_value=("shipment_records", {}),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt.get_db",
-            return_value=MagicMock(__enter__=MagicMock(), __exit__=MagicMock()),
-        ),
-        patch("app.domain.shared_services.tools_workflow_elt._wait", return_value=run),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._error_row_details",
+        patch.object(elt, "_resolve_template", return_value=("shipment_records", {})),
+        patch.object(elt, "_wait", return_value=run),
+        patch.object(
+            elt, "_error_row_details",
             return_value=[{"sheet": "宗南", "row": 18, "message": "公斤数或桶数至少填写一项"}],
         ),
-        patch("app.application.elt.service.get_elt_service", return_value=service),
     ):
         result = _registered_router_elt_import(
             "preview", {"file_path": "宗南.xlsx"}, _context(), "normal", "导入"
@@ -433,34 +384,16 @@ def test_preview_reports_error_rows_as_not_executable():
     assert result["question"] == result["message"]
 
 
-def test_preview_accepts_valid_rows_only_by_user_request():
-    service = MagicMock()
-    service.create_preview.return_value = {"id": "run-1"}
+def test_preview_accepts_valid_rows_only_by_user_request(elt_preview):
+    elt, service = elt_preview
     run = _run(summary={"new": 10, "update": 0, "skip": 0, "error": 1, "executed": 0})
     with (
-        patch("app.domain.shared_services.tools_workflow_elt._elt_enabled", return_value=True),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._bound_actor",
-            return_value=MagicMock(id=7),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._owned_upload",
-            return_value={"id": "upload-1", "storage_path": "/tmp/x.xlsx", "suffix": ".xlsx"},
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._resolve_template",
-            return_value=("shipment_records", {}),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt.get_db",
-            return_value=MagicMock(__enter__=MagicMock(), __exit__=MagicMock()),
-        ),
-        patch("app.domain.shared_services.tools_workflow_elt._wait", return_value=run),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._error_row_details",
+        patch.object(elt, "_resolve_template", return_value=("shipment_records", {})),
+        patch.object(elt, "_wait", return_value=run),
+        patch.object(
+            elt, "_error_row_details",
             return_value=[{"sheet": "宗南", "row": 18, "message": "公斤数或桶数至少填写一项"}],
         ),
-        patch("app.application.elt.service.get_elt_service", return_value=service),
     ):
         result = _registered_router_elt_import(
             "preview",
@@ -522,32 +455,14 @@ def test_resolve_template_skips_ambiguous_candidates():
     assert template == {}
 
 
-def test_preview_passes_selected_template_to_create_preview():
-    service = MagicMock()
-    service.create_preview.return_value = {"id": "run-1"}
+def test_preview_passes_selected_template_to_create_preview(elt_preview):
+    elt, service = elt_preview
     with (
-        patch("app.domain.shared_services.tools_workflow_elt._elt_enabled", return_value=True),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._bound_actor",
-            return_value=MagicMock(id=7),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._owned_upload",
-            return_value={"id": "upload-1", "storage_path": "/tmp/x.xlsx", "suffix": ".xlsx"},
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._resolve_template",
+        patch.object(
+            elt, "_resolve_template",
             return_value=("shipment_records", {"id": "tpl-1", "name": "送货单模板"}),
         ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt.get_db",
-            return_value=MagicMock(__enter__=MagicMock(), __exit__=MagicMock()),
-        ),
-        patch(
-            "app.domain.shared_services.tools_workflow_elt._wait",
-            return_value=_run(target_type="shipment_records"),
-        ),
-        patch("app.application.elt.service.get_elt_service", return_value=service),
+        patch.object(elt, "_wait", return_value=_run(target_type="shipment_records")),
     ):
         result = _registered_router_elt_import(
             "preview", {"file_path": "宗南.xlsx"}, _context(), "normal", "导入"

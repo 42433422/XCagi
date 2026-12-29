@@ -8,7 +8,7 @@ from functools import wraps
 from logging import Logger
 from pathlib import Path
 from types import ModuleType
-from typing import Concatenate, Literal, ParamSpec, TypeVar, cast
+from typing import ClassVar, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
 
 from app.application.user_memory.feedback import FeedbackMemory, FeedbackPorts
 from app.application.user_memory.patterns import ActionMemory, PatternPorts
@@ -72,6 +72,19 @@ def memory_operation(
     return call
 
 
+class MemorySingleton:
+    """Cache one instance per public store or service. The two APIs stay isolated."""
+
+    _instance: ClassVar[MemorySingleton | None] = None
+    _initialized: bool
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cast(Self, cls._instance)
+
+
 class MemoryOperations:
     """Both entry points share these operations, never their mutable stores."""
 
@@ -99,6 +112,10 @@ class MemoryOperations:
                 pattern_key=late_callback(lambda: self._make_pattern_key),
                 save_context=late_callback(lambda: self._save_context_summary),
                 similarity=late_callback(lambda: self._calculate_similarity),
+                native_similarity=lambda: (
+                    getattr(self._calculate_similarity, "__func__", None) is _DEFAULT_SIMILARITY
+                    and getattr(self._patterns.calculate_similarity, "__func__", None) is _DEFAULT_SLOT_SCORE
+                ),
                 analyze_sequence=late_callback(lambda: self._analyze_action_sequence),
                 max_actions=lambda: api.MAX_FREQUENT_ACTIONS,
                 max_contexts=lambda: api.MAX_CONTEXT_SUMMARIES,
@@ -132,3 +149,8 @@ class MemoryOperations:
     add_feedback = memory_operation("_feedback", FeedbackMemory.add_feedback)
     _adjust_pattern_weights = memory_operation("_feedback", FeedbackMemory.adjust_pattern_weights, "_adjust_pattern_weights")
     get_feedback_stats = memory_operation("_feedback", FeedbackMemory.get_feedback_stats)
+
+
+# A customized service or component still receives each candidate in order.
+_DEFAULT_SIMILARITY = MemoryOperations._calculate_similarity
+_DEFAULT_SLOT_SCORE = ActionMemory.calculate_similarity

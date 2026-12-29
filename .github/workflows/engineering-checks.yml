@@ -439,10 +439,13 @@ jobs:
             tests/test_application/test_admin_duty_dispatch.py::test_solution_reception_reads_scoped_original_employee_calls \
             tests/test_routes/test_enterprise_solution_handoff.py \
             tests/integration/test_enterprise_solution_chain.py
-      - name: Install the distribution sandbox for native workspace tools
+      - name: Verify resource-limited workbook execution and tool budgets
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap libreoffice-calc
+          command -v prlimit
+          command -v soffice
+          uv run --no-sync pytest -q tests/test_application/test_{agent_tool_timeouts,workbook_recalculation,continuity_elt_availability}.py
       - name: Verify standalone Rust kernel and host turn receipts
         run: |
           cargo test --locked --manifest-path packages/xcagi_core/Cargo.toml

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-import threading
-from collections.abc import Callable, Hashable, Iterator
-from contextlib import ExitStack, closing, contextmanager
+from collections.abc import Callable, Hashable
 from dataclasses import asdict
 from typing import Any, cast
 
@@ -18,14 +16,19 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from xcagi_core import (
+    check_complexity_commit,
+    child_receipt_updates,
     event_delta,
     merge_actions,
     merge_run_events,
     preserve_llm_receipts,
     queue_enqueue,
+    recent_run_refs,
+    task_run_scopes,
 )
 
 from app.application.agent_orchestrator import run_terminal_metrics
+from app.application.agent_orchestrator.queue_claim_filters import lock_queue_snapshot
 from app.application.agent_orchestrator.run_events import (
     _RUNEVENT,
     events_after,
@@ -57,6 +60,7 @@ from app.application.agent_orchestrator.run_state_dimensions import (
     valid_stream_tool_audit_update as valid_stream_tool_audit_update,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
+from app.application.agent_orchestrator.task_execution_models import ExecutionStorage
 from app.application.agent_orchestrator.task_models import (
     AgentTask,
     TaskControlCommand,
@@ -75,43 +79,15 @@ from app.domain.task_lifecycle.adapters import (
     canonicalize,
 )
 from app.infrastructure.persistence.agent_run_scope_projection import (
-    postgres_recent_task_refs,
-    postgres_run_scopes,
+    identity_rows,
+    postgres_text_ids,
 )
-
-_TENANT_PATH = "$.metadata.runtime_context.tenant_id"
-_MOD_PATH = "$.metadata.runtime_context._mod_authorization.mod_id"
 
 
 def _validate_run_status(status: str) -> None:
     if not isinstance(status, str) or status != status.strip().lower():
         raise LegacyTransitionError(f"AgentRun 状态必须使用标准拼写: {status!r}")
     canonicalize("agent", status)
-
-
-def _sqlite_identity_columns(column, *paths: str):
-    strict_json = func.json_valid(column) == 1
-    # Multi-path JSON1 extraction preserves scalar types. Non-strict rows use
-    # the existing mapper, which accepts Python JSON values such as NaN.
-    return (
-        case((strict_json, func.json_extract(column, *paths))).label("identity_json"),
-        case((~strict_json, column)).label("payload_json"),
-    )
-
-
-def _sqlite_identity_candidates(column, path: str, expected: str):
-    # Only reject definite mismatches in SQL. The mapper compares uncommon
-    # non-string identities using the same conversion as existing task records.
-    return case(
-        (
-            func.json_valid(column) == 1,
-            or_(
-                func.coalesce(func.json_extract(column, path), "") == expected,
-                func.json_type(column, path).not_in(("text", "null")),
-            ),
-        ),
-        else_=True,
-    )
 
 
 def _postgres_task_candidates(column, task_ids: set[str]):
@@ -124,14 +100,7 @@ def _postgres_task_candidates(column, task_ids: set[str]):
     path = ("metadata", "task_context", "task_id")
     value = func.json_extract_path_text(document, *path)
     kind = func.json_typeof(func.json_extract_path(document, *path))
-    # PostgreSQL text parameters cannot encode these identities.
-    # Such JSON strings fail JSONB validity and use the fallback.
-    text_ids = [
-        task_id
-        for task_id in sorted(task_ids)
-        if "\x00" not in task_id
-        and not any("\ud800" <= character <= "\udfff" for character in task_id)
-    ]
+    text_ids = postgres_text_ids(task_ids)
     return case(
         (valid, or_(func.coalesce(value, "").in_(text_ids), kind.not_in(("string", "null")))),
         else_=True,
@@ -240,6 +209,11 @@ def _use_total_cost_cursor_plan(db: Session) -> None:
 def _explicit_task_id(run: AgentRun) -> str:
     context = run.metadata.get("task_context")
     return str(context.get("task_id") or "") if isinstance(context, dict) else ""
+
+
+def run_identity(run: AgentRun, *, recent=False):
+    return (run.run_id, _explicit_task_id(run), tenant_id_of_run(run), run.user_id,
+            "" if recent else mod_id_of_run(run))
 
 
 def same_run_generation(run: AgentRun, previous: AgentRun) -> bool:
@@ -450,103 +424,9 @@ def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -
             else:
                 run.metadata.pop(key, None)
         return
-    config = run.metadata.get("task_complexity_config")
-    old_config = previous.metadata.get("task_complexity_config")
-    if config != old_config and (
-        old_config is not None
-        or not isinstance(config, dict)
-        or set(config) - {"enabled", "protocol", "model_capacities"}
-        or type(config.get("enabled")) is not bool
-        or config.get("protocol") != TASK_COMPLEXITY_PROTOCOL
-        or not isinstance(config.get("model_capacities", {}), dict)
-        or any(
-            key not in {"context_window", "max_output_tokens"}
-            or type(value) is not int
-            or not 0 < value <= 10_000_000
-            for key, value in (config.get("model_capacities") or {}).items()
-        )
-    ):
-        raise ValueError("task complexity configuration is frozen")
-    current, old = run.metadata.get("task_complexity"), previous.metadata.get("task_complexity")
-    assessments = [event for event in added if event.event_type == "runtime.complexity.assessed"]
-    if current != old:
-        revision = current.get("revision") if isinstance(current, dict) else None
-        old_revision = old.get("revision", 0) if isinstance(old, dict) else 0
-        goal_digest = validate_runtime_goal(run)
-        if (
-            not isinstance(current, dict)
-            or current.get("protocol") != TASK_COMPLEXITY_PROTOCOL
-            or current.get("run_id") != run.run_id
-            or current.get("goal_digest") != goal_digest
-            or (
-                previous.metadata.get("runtime_goal_contract") is not None
-                and validate_runtime_goal(previous) != goal_digest
-            )
-            or type(revision) is not int
-            or type(old_revision) is not int
-            or not isinstance(config, dict)
-            or config.get("enabled") is not True
-        ):
-            raise ValueError("task complexity assessment identity is invalid")
-        initial = (
-            old is None
-            and revision == 0
-            and current.get("status") == "unknown"
-            and current.get("level") is None
-            and current.get("source") == "awaiting_sdk_semantics"
-            and "assessment_id" not in current
-            and not assessments
-        )
-        if not initial and (
-            revision != old_revision + 1
-            or not 1 <= revision <= 32
-            or len(assessments) != 1
-            or assessments[0].run_id != run.run_id
-            or assessments[0].data.get("assessment") != current
-            or current.get("assessment_id")
-            != canonical_digest(
-                [
-                    run.run_id,
-                    current["goal_digest"],
-                    revision,
-                    {key: value for key, value in current.items() if key != "assessment_id"},
-                ]
-            )
-        ):
-            raise ValueError("task complexity revision requires its original assessment event")
-    elif assessments:
-        raise ValueError("task complexity event has no new assessment")
-    feedback_events = [
-        event for event in added if event.event_type == "runtime.complexity.feedback"
-    ]
-    feedback = run.metadata.get("task_complexity_feedback")
-    if feedback != previous.metadata.get("task_complexity_feedback"):
-        if (
-            not isinstance(feedback, dict)
-            or not isinstance(current, dict)
-            or feedback.get("status") != "observed"
-            or feedback.get("exported") is not True
-            or any(
-                feedback.get(key) != current.get(key)
-                for key in (
-                    "run_id",
-                    "goal_digest",
-                    "assessment_id",
-                )
-            )
-            or len(feedback_events) != 1
-            or feedback_events[0].run_id != run.run_id
-            or feedback_events[0].data.get("sample_id") != feedback.get("sample_id")
-            or feedback_events[0].data.get("evidence_digest")
-            != canonical_digest(
-                {key: value for key, value in feedback.items() if key != "exported"}
-            )
-        ):
-            raise ValueError("task complexity feedback requires its original evidence event")
-    elif feedback_events:
-        raise ValueError("task complexity event has no new feedback")
-    if len(added) != len(assessments) + len(feedback_events):
-        raise ValueError("unknown task complexity observation")
+    check_complexity_commit(
+        run, previous, added, TASK_COMPLEXITY_PROTOCOL, validate_runtime_goal, canonical_digest
+    )
 
 
 def validate_preserved_result(run, previous, requested_status, require_requested_status):
@@ -707,29 +587,10 @@ def preserve_run_evidence(
     if "receipt" in previous.final_output:
         run.final_output.setdefault("receipt", copy.deepcopy(previous.final_output["receipt"]))
     originals = old.get("child_results") or {}
-    children = {}
-    tenant = tenant_id_of_run(run)
-    terminal = AGENT_TERMINAL_STATES
-    for child_id, receipt in (run.metadata.get("child_results") or {}).items():
-        if (
-            not isinstance(receipt, dict)
-            or receipt.get("parent_run_id") != run.run_id
-            or receipt.get("tenant_id") != tenant
-        ):
-            raise ValueError("child result does not belong to this parent run")
-        prior = originals.get(child_id)
-        if prior is not None:
-            if any(
-                prior.get(key) != receipt.get(key)
-                for key in ("parent_task_id", "parent_run_id", "tenant_id", "employee_id")
-            ):
-                raise ValueError("child result identity cannot change")
-            if prior.get("status") in terminal:
-                if receipt.get("status") not in terminal:
-                    continue
-                if prior != receipt:
-                    raise ValueError("terminal child result cannot change")
-        children[child_id] = receipt
+    incoming = run.metadata.get("child_results")
+    children = child_receipt_updates(
+        run.run_id, tenant_id_of_run(run), originals, incoming, AGENT_TERMINAL_STATES
+    ) if incoming else {}
     if originals and children:
         # Keep SQL order and shared references, copying only retained evidence.
         merged = {**originals, **children}
@@ -740,7 +601,7 @@ def preserve_run_evidence(
         children = merged
     if originals or children:
         run.metadata["child_results"] = children or copy.deepcopy(originals)
-    if not allow_safe_retry and previous.status in terminal and "control" in old:
+    if not allow_safe_retry and previous.status in AGENT_TERMINAL_STATES and "control" in old:
         # A delayed whole-run save may contribute receipts, but it cannot erase
         # or replace the command that permanently stopped the original run.
         run.metadata["control"] = copy.deepcopy(old["control"])
@@ -764,7 +625,7 @@ def preserve_run_evidence(
                   settled=settled_para, preview=preview_continuation_params, restore=restore)
     run.events = merge_run_events(previous.events, run.events, copy.deepcopy)
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
-        (previous.status in terminal and run.status != previous.status)
+        (previous.status in AGENT_TERMINAL_STATES and run.status != previous.status)
         or (previous.status == "unknown" and run.status != previous.status)
         or (
             previous.status in {"paused", "blocked"}
@@ -828,19 +689,7 @@ def _sqlite_writer(db, model):
             return conn.get_nested_transaction() or conn.get_transaction()
 
 
-class SQLAlchemyAgentRunRepository:
-    def __init__(
-        self,
-        *,
-        session_factory: Callable[[], Session] | None = None,
-        auto_create: bool = True,
-    ) -> None:
-        self._session_factory = session_factory
-        self._auto_create = auto_create
-        self._schema_ready = False
-        self._schema_bind: object | None = None
-        self._schema_lock = threading.RLock()
-
+class SQLAlchemyAgentRunRepository(ExecutionStorage):
     @property
     def allows_schema_setup(self) -> bool:
         """Native checkpoints share the repository's explicit provisioning policy."""
@@ -1034,21 +883,7 @@ class SQLAlchemyAgentRunRepository:
                         or record.lease_expires_at
                     ):
                         raise RevisionConflict("original queue is not stopped and replay-safe")
-                    matched = (
-                        db.query(AgentTaskExecutionRecord)
-                        .filter(
-                            AgentTaskExecutionRecord.run_id == previous.run_id,
-                            AgentTaskExecutionRecord.state == record.state,
-                            AgentTaskExecutionRecord.execution_count == record.execution_count,
-                            AgentTaskExecutionRecord.lease_owner == record.lease_owner,
-                            AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
-                        )
-                        .update(
-                            {AgentTaskExecutionRecord.updated_at: record.updated_at},
-                            synchronize_session=False,
-                        )
-                    )
-                    if matched != 1:
+                    if not lock_queue_snapshot(db, previous.run_id, record):
                         raise RevisionConflict("original execution lease changed")
                 settled = settle_revision_no_effects(db, previous, run)
                 if record is not None and record.state == "unknown" and not settled:
@@ -1496,114 +1331,33 @@ class SQLAlchemyAgentRunRepository:
         with self._session_scope(read_only=True) as db:
             return db.get_bind()
 
+    def _identities(self, db, user, **filters):
+        def legacy(row):
+            run = self._record_to_run(row)
+            return run_identity(run, recent="limit" in filters) if run is not None else None
+
+        return identity_rows(db, user, legacy, **filters)
+
     def list_run_scopes(
         self, *, user_id: str, task_ids: set[str] | None = None
     ) -> dict[str, list[tuple[str, str, str]]]:
-        """Read authorization scopes, including all attempts of each requested task."""
         if task_ids is not None and not task_ids:
             return {}
-        user_id = str(user_id or "")
         self._ensure_schema()
-        scopes: dict[str, list[tuple[str, str, str]]] = {}
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import TASK_ID_PATH, AgentRunRecord, sqlite_task_candidates
-
-            if db.get_bind().dialect.name == "sqlite":
-                # 只解析任务归属字段，避免构建每条运行的完整对象。
-                column = AgentRunRecord.payload_json
-                query = db.query(
-                    AgentRunRecord.run_id,
-                    *_sqlite_identity_columns(
-                        column, "$.user_id", TASK_ID_PATH, _TENANT_PATH, _MOD_PATH
-                    ),
-                ).filter(AgentRunRecord.user_id == user_id)
-                if task_ids is not None:
-                    query = query.filter(sqlite_task_candidates(task_ids))
-                for row in query.yield_per(100):
-                    if row.identity_json is None:
-                        run = self._record_to_run(row)
-                        if run is None or not (task_id := _explicit_task_id(run)):
-                            continue
-                        scope = (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
-                    else:
-                        raw_user, raw_task, raw_tenant, raw_mod = json.loads(row.identity_json)
-                        task_id = str(raw_task or "")
-                        scope = (str(raw_user or ""), str(raw_tenant or ""), str(raw_mod or ""))
-                    if task_id and (task_ids is None or task_id in task_ids):
-                        scopes.setdefault(task_id, []).append(scope)
-                return scopes
-            if db.get_bind().dialect.name == "postgresql":
-                return postgres_run_scopes(
-                    db, user_id=user_id, task_ids=task_ids, hydrate=self._record_to_run
-                )
-            records = db.query(AgentRunRecord).filter(AgentRunRecord.user_id == user_id)
-            for record in records.yield_per(100):
-                run = self._record_to_run(record)
-                if run is None or not (task_id := _explicit_task_id(run)):
-                    continue
-                if task_ids is None or task_id in task_ids:
-                    scopes.setdefault(task_id, []).append(
-                        (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
-                    )
-        return scopes
+            rows = self._identities(db, str(user_id or ""), task_ids=task_ids)
+            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
 
     def recent_task_refs(
         self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
     ) -> list[tuple[str, str, str]]:
-        """Read recent (run_id, task_id, tenant_id) with SQLite projections."""
         limit = max(0, int(limit))
         if not limit:
             return []
         self._ensure_schema()
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import TASK_ID_PATH, AgentRunRecord
-
-            if db.get_bind().dialect.name == "sqlite":
-                query = db.query(
-                    AgentRunRecord.run_id,
-                    *_sqlite_identity_columns(
-                        AgentRunRecord.payload_json, TASK_ID_PATH, _TENANT_PATH
-                    ),
-                )
-                if user_id is not None:
-                    query = query.filter(AgentRunRecord.user_id == str(user_id))
-                query = query.order_by(AgentRunRecord.updated_at.desc())
-                if tenant_id is not None:
-                    query = query.filter(
-                        _sqlite_identity_candidates(
-                            AgentRunRecord.payload_json, _TENANT_PATH, tenant_id
-                        )
-                    )
-                else:
-                    query = query.limit(limit)
-                refs: list[tuple[str, str, str]] = []
-                matched = 0
-                for row in query.yield_per(100):
-                    if row.identity_json is None:
-                        run = self._record_to_run(row)
-                        if run is None:
-                            continue
-                        task_id, run_tenant = _explicit_task_id(run), tenant_id_of_run(run)
-                    else:
-                        raw_task, raw_tenant = json.loads(row.identity_json)
-                        task_id, run_tenant = str(raw_task or ""), str(raw_tenant or "")
-                    if tenant_id is not None and run_tenant != tenant_id:
-                        continue
-                    if task_id:
-                        refs.append((row.run_id, task_id, run_tenant))
-                    matched += 1
-                    if matched >= limit:
-                        break
-                return refs
-            if db.get_bind().dialect.name == "postgresql":
-                return postgres_recent_task_refs(
-                    db, user_id=user_id, tenant_id=tenant_id, limit=limit, hydrate=self._record_to_run
-                )
-        return [
-            (run.run_id, task_id, tenant_id_of_run(run))
-            for run in self.list_recent(user_id=user_id, tenant_id=tenant_id, limit=limit)
-            if (task_id := _explicit_task_id(run))
-        ]
+            rows = self._identities(db, user_id, tenant=tenant_id, limit=limit)
+            return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, limit))
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
         """Existing (tenant_id, task_id) pairs so callers need no per-run lookup."""
@@ -1831,36 +1585,26 @@ class SQLAlchemyAgentRunRepository:
         """
         self._ensure_schema()
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord
-
-            run = db.get(AgentRunRecord, str(run_id or ""))
-            if run is None or run.status != "cancelled":
-                record = self._latest_control_record(db, run_id)
-            else:
-                record = (
-                    db.query(AgentTaskCommandRecord)
-                    .filter_by(run_id=str(run_id or ""), action="cancel")
-                    .filter(AgentTaskCommandRecord.status.in_(("requested", "applied")))
-                    .order_by(
-                        AgentTaskCommandRecord.created_at.desc(),
-                        AgentTaskCommandRecord.command_id.desc(),
-                    )
-                    .first()
-                )
+            record = self._latest_cancel_record(db, run_id)
             return self._command_record_to_model(record) if record is not None else None
 
     @staticmethod
-    def _latest_control_record(db: Session, run_id: str):
-        from app.db.models.agent import AgentTaskCommandRecord
+    def _latest_cancel_record(db: Session, run_id: str):
+        from app.db.models.agent import AgentRunRecord
 
-        return (
-            db.query(AgentTaskCommandRecord)
-            .filter_by(run_id=str(run_id or ""))
-            .order_by(
-                AgentTaskCommandRecord.created_at.desc(), AgentTaskCommandRecord.command_id.desc()
-            )
-            .first()
+        run = db.get(AgentRunRecord, str(run_id or ""))
+        return SQLAlchemyAgentRunRepository._latest_control_record(
+            db, run_id, cancel_only=run is not None and run.status == "cancelled"
         )
+
+    @staticmethod
+    def _latest_control_record(db: Session, run_id: str, *, cancel_only: bool = False):
+        from app.db.models.agent import AgentTaskCommandRecord as Command
+
+        query = db.query(Command).filter_by(run_id=str(run_id or ""))
+        if cancel_only:
+            query = query.filter_by(action="cancel").filter(Command.status.in_(("requested", "applied")))
+        return query.order_by(Command.created_at.desc(), Command.command_id.desc()).first()
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""
@@ -1921,33 +1665,6 @@ class SQLAlchemyAgentRunRepository:
             db.query(AgentRunRecord).filter(AgentRunRecord.run_id.not_in(retained.run_ids)).delete(
                 synchronize_session=False
             )
-
-    @contextmanager
-    def transaction(self, *, read_only: bool = False) -> Iterator[Session]:
-        """Own one initialized storage transaction for cross-repository operations.
-
-        The caller may use session-bound writes but must not commit or close the
-        session. Successful writes commit once on exit; failures roll back.
-        """
-        self._ensure_schema()
-        with self._session_scope(read_only=read_only) as db:
-            yield db
-
-    @contextmanager
-    def _session_scope(self, *, read_only: bool = False) -> Iterator[Session]:
-        session_factory = self._session_factory
-        if session_factory is None:
-            from app.db import HostSessionLocal
-
-            # Scheduling state must be visible outside the originating Mod request.
-            session_factory = HostSessionLocal
-        with closing(session_factory()) as db, ExitStack() as rollback:
-            # Failed reads also roll back; inactive sessions only need closing.
-            rollback.callback(lambda: db.rollback() if db.is_active else None)
-            yield db
-            if not read_only:
-                db.commit()
-            rollback.pop_all()
 
     def _ensure_schema(self) -> None:
         from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema

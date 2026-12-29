@@ -166,3 +166,32 @@ def test_native_message_receipt_freezes_the_scope_of_the_new_row(
         assert digest != canonical_digest(
             {**evidence, "content": context["request"]["content_preview"]}
         )
+
+
+def test_only_context_children_inherit_the_same_scoped_task_workspace(monkeypatch):
+    from app.application.agent_orchestrator import run_repository
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+
+    context = {"tenant_id": "t", "workspace_id": "w", "conversation_id": "w"}
+    parent = AgentRun("u", "parent")
+    parent.metadata.update(
+        plan=PlanGraph("p", "", metadata={"source": "unified_task_api"}),
+        task_request={"message": "task"}, task_context={"task_id": "w"}, runtime_context=context,
+    )
+    monkeypatch.setattr(run_repository, "get_agent_run_repository", lambda: {parent.run_id: parent})
+    child = AgentRun("u", "child", plan_id="emp-collab-1")
+    node = WorkflowNode("e", "employee", "context")
+    child.metadata.update(
+        runtime_context=dict(context, employee_collaboration_run=True, parent_run_id=parent.run_id),
+        plan=PlanGraph(child.plan_id, "", nodes=[node]), checkpoint={"version": 1},
+    )
+    assert not continuation_conversation_error(child, context)
+    assert "缺少原会话版本" in continuation_conversation_error(child, dict(context, history=["old"]))
+    node.action = "execute"
+    assert "缺少原会话版本" in continuation_conversation_error(child, context)
+    node.action = "context"
+    parent.metadata["runtime_context"] = dict(context, tenant_id="other")
+    assert "缺少原会话版本" in continuation_conversation_error(child, context)
+    parent.metadata["task_context"] = ["invalid"]
+    with pytest.raises(AttributeError, match="get"):
+        continuation_conversation_error(parent, context)

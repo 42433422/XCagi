@@ -22,6 +22,7 @@ from app.application.workflow.multimodal_user_content import (
     messages_have_image_parts,
 )
 from app.domain.task_lifecycle.agent_runtime_result_base import QUEUE_NOTICE
+from app.infrastructure.llm.response_completion import unique_model_pairs
 from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -390,19 +391,8 @@ def _cleaned_text(raw: str) -> str:
     return " ".join(part for part in parts if part).strip() or raw.strip()
 
 
-def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON object key")
-    return result
-
-
-def _reject_constant(value: str) -> Any:
-    raise ValueError(f"Non-finite number: {value}")
-
-
 def _json_objects(text: str):
-    decoder = json.JSONDecoder(object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
+    decoder = json.JSONDecoder(object_pairs_hook=unique_model_pairs)
     pos = 0
     while (start := text.find("{", pos)) >= 0:
         try:
@@ -484,7 +474,7 @@ def _module_choice(response, choices):
         index = item.get("choice")
         if type(index) is int and 1 <= index <= len(choices) and isinstance(item.get("params", {}), dict):
             tool, operation = choices[index - 1]
-            return dict(action="module_read", tool_id=tool, operation=operation, params=item.get("params", {}))
+            return {"action": "module_read", "tool_id": tool, "operation": operation, "params": item.get("params", {})}
         if index in ("mutation", "multi_step", "other_tool"):
             return {"action": "enterprise"}
         if index in ("clarify", "usage") and isinstance(item.get("reply"), str):

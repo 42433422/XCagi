@@ -133,6 +133,16 @@ def _steps():
     ]
 
 
+@pytest.mark.parametrize("duplicate", [{}, {"step_id": "other"}, {"node_id": "other"}])
+def test_ambiguous_employee_step_refused_before_tool_validation(duplicate):
+    from xcagi_core import executor_employee_call
+
+    ctx = {"step_id": "step", "node_id": "node"}
+    steps = [SimpleNamespace(**ctx), SimpleNamespace(**{**ctx, **duplicate})]
+    run = SimpleNamespace(metadata={"plan": {}}, steps=steps)
+    assert not executor_employee_call(run, ctx, "employee", ("t", "a", {}), pytest.fail, pytest.fail)
+
+
 def test_registered_plan_persists_one_original_run_without_json_ledger(continuity_case):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 

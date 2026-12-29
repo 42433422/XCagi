@@ -180,7 +180,12 @@ def test_complexity_reassessment_marker_and_feedback_survive_stale_save(complexi
     )
     candidate.metadata["task_complexity_reassessment"] = {"reason": "environment_changed"}
     assert repo.save_if_unchanged(candidate, before)
-    expected = copy.deepcopy(repo.get(identity).metadata)
+    current = repo.get(identity)
+    expected = copy.deepcopy(current.metadata)
+    changed = copy.deepcopy(current)
+    changed.metadata["task_complexity_feedback"]["exported"] = 1
+    with pytest.raises(ValueError, match="task complexity feedback"):
+        repo.save_if_unchanged(changed, current)
     repo.save(before)
     restored = repo.get(identity)
     for key in (
@@ -207,3 +212,19 @@ def test_stale_event_keeps_original_assessment_and_gets_next_sql_slot(complexity
     assert restored.events[-1].event_id == delayed.event_id
     assert restored.events[-1].sequence == len(restored.events)
     assert restored.metadata["task_complexity"] == committed.metadata["task_complexity"]
+
+
+@pytest.mark.parametrize("field", ["enabled", "revision", "event_revision"])
+def test_frozen_complexity_rejects_equal_but_retyped_values(complexity_repository, field):
+    repo, identity, original = complexity_repository
+    candidate = copy.deepcopy(original)
+    if field == "enabled":
+        candidate.metadata["task_complexity_config"]["enabled"] = 1
+    elif field == "revision":
+        candidate.metadata["task_complexity"]["revision"] = False
+    else:
+        candidate = _complexity_candidate(original)
+        candidate.events[-1].data["assessment"]["revision"] = True
+    with pytest.raises(ValueError, match="task complexity"):
+        repo.save_if_unchanged(candidate, original)
+    assert repo.get(identity).to_dict() == original.to_dict()

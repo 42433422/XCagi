@@ -22,6 +22,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xcagi_core import (
+    RecordLayout,
     employee_cron_dates,
     employee_cron_deadline,
     employee_cron_state,
@@ -139,6 +140,15 @@ def _is_non_retryable_configuration_error(error: str) -> bool:
     )
 
 
+# Public scalar fields only. Never publish the transient timer cache or future private fields.
+_JOB_CONFIG = RecordLayout.public([(k, "", None) for k in (
+    "employee_id", "task", "schedule", "hour", "minute", "timezone",
+)]).dump
+_JOB_PROGRESS = RecordLayout.public([(k, "", None) for k in (
+    "last_status", "last_error", "last_duration_ms", "runs_total", "success_count", "failure_count", "max_retries",
+)]).dump
+
+
 @dataclass
 class EmployeeCronJob:
     job_id: str
@@ -197,7 +207,7 @@ class EmployeeCronJob:
         return bool(self.monthdays) or self.weekdays != DAILY_WEEKDAYS
 
     def calendar_fields(self) -> dict[str, Any]:
-        fields = {"weekdays": list(self.weekdays), "schedule_rule": self.schedule_rule}
+        fields = {"schedule_rule": self.schedule_rule, "weekdays": list(self.weekdays)}
         if self.monthdays:
             fields.update(monthdays=list(self.monthdays), monthly_rule=self.monthly_rule)
         return fields
@@ -223,32 +233,15 @@ class EmployeeCronJob:
         return {
             "job_id": self.job_id,
             "id": self.job_id,
-            "employee_id": self.employee_id,
-            "task": self.task,
-            "schedule": self.schedule,
-            "hour": self.hour,
-            "minute": self.minute,
-            "timezone": self.timezone,
-            "schedule_rule": self.schedule_rule,
-            "weekdays": list(self.weekdays),
-            **(
-                {"monthdays": list(self.monthdays), "monthly_rule": self.monthly_rule}
-                if self.monthdays
-                else {}
-            ),
+            **_JOB_CONFIG(self),
+            **self.calendar_fields(),
             "enabled": enabled,
             "running": self.running,
             "state": state,
             "next_run_at": next_run,
             "next_run_time": next_run,
             "last_run_at": last_run,
-            "last_status": self.last_status,
-            "last_error": self.last_error,
-            "last_duration_ms": self.last_duration_ms,
-            "runs_total": self.runs_total,
-            "success_count": self.success_count,
-            "failure_count": self.failure_count,
-            "max_retries": self.max_retries,
+            **_JOB_PROGRESS(self),
             "execution_retry_policy": "canonical_agent_run_only",
             "admission_recheck_policy": "bounded_backoff",
             "retry_count": self.retry_count,

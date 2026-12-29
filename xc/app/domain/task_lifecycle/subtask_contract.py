@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from referencing import Registry, Resource
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
 from referencing.jsonschema import DRAFT202012
-from xcagi_core import dependency_order, unique_json_object
+from xcagi_core import dependency_order, subtask_contract_link, unique_json_object
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -30,14 +30,6 @@ _MAX_JSON_BYTES = 1_048_576
 _MAX_JSON_DEPTH = 32
 _MAX_JSON_NODES = 16_384
 _MISSING = object()
-_SCOPE_FIELDS = (
-    "parent_task_id",
-    "parent_run_id",
-    "root_run_id",
-    "owner_id",
-    "tenant_id",
-    "mod_id",
-)
 Identity = Annotated[str, Field(min_length=1, max_length=160)]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Boundary = Annotated[str, Field(min_length=1, max_length=4000)]
@@ -376,12 +368,7 @@ def freeze_contract(payload: Any, *, previous: Any = None) -> dict[str, Any]:
             raise SubtaskContractError("contract_revision_missing", "修订必须提供原冻结合同")
     else:
         original = validate_contract(previous)
-        identity = ("task_id", "run_id", *_SCOPE_FIELDS, "relation")
-        if (
-            contract.revision != original.revision + 1
-            or contract.previous_digest != original.digest
-            or any(getattr(contract, key) != getattr(original, key) for key in identity)
-        ):
+        if not subtask_contract_link(original, contract, False):
             raise SubtaskContractError(
                 "contract_revision_invalid", "修订必须保留原任务身份并引用原合同"
             )
@@ -455,9 +442,8 @@ def validate_contract_set(
     ids = {value.task_id for value in contracts}
     if len(ids) != len(contracts) or len({value.run_id for value in contracts}) != len(contracts):
         raise SubtaskContractError("contract_identity_duplicate", "子任务或运行身份重复")
-    sibling = (*_SCOPE_FIELDS, "parent_goal_digest")
     first, *others = contracts
-    if any(getattr(value, key) != getattr(first, key) for value in others for key in sibling):
+    if not all(subtask_contract_link(first, other, True) for other in others):
         raise SubtaskContractError(
             "contract_scope_mismatch", "合同集合不属于同一父任务目标及授权范围"
         )

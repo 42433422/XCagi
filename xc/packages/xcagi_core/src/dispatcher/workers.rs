@@ -110,6 +110,80 @@ impl<H> Slots<H> {
     }
 }
 
+// Codex backfill keeps the original boundary across interrupted passes.
+// Each XCAGI handoff also has its own SQL witness. Unbounded LRU is an
+// ordered map here: a failed preflight moves to the back, never evicts.
+#[cfg_attr(feature = "python", pyclass)]
+pub struct DeferredHandoffs {
+    cutoff: Option<String>,
+    pending: lru::LruCache<String, String>,
+}
+
+#[cfg(feature = "python")]
+use pyo3::{pyclass, pymethods};
+
+#[cfg_attr(feature = "python", pymethods)]
+impl DeferredHandoffs {
+    #[cfg(feature = "python")]
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+    pub fn __bool__(&self) -> bool {
+        self.cutoff.is_some() || !self.pending.is_empty()
+    }
+    #[cfg(feature = "python")]
+    #[getter]
+    fn cutoff(&self) -> Option<&str> {
+        self.cutoff.as_deref()
+    }
+    pub fn retry_startup(&mut self, cutoff: String) {
+        self.cutoff.get_or_insert(cutoff);
+    }
+    pub fn remember(&mut self, rows: Vec<(String, String)>, cutoff: Option<&str>) {
+        if cutoff.is_some() {
+            if self.cutoff.as_deref() != cutoff {
+                return;
+            }
+            self.cutoff = None;
+        }
+        for (id, witness) in rows {
+            match self.pending.peek_mut(&id) {
+                None => {
+                    self.pending.put(id, witness);
+                }
+                Some(old) if cutoff.is_none() => *old = witness,
+                _ => {}
+            }
+        }
+    }
+    pub fn batch(&self) -> Vec<(String, String)> {
+        self.pending
+            .iter()
+            .rev()
+            .take(8)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+    pub fn rotate(&mut self, id: &str, witness: &str) -> bool {
+        self.pending.peek(id).is_some_and(|w| w == witness) && self.pending.promote(id)
+    }
+    pub fn settle(&mut self, id: &str, witness: &str) {
+        if self.pending.peek(id).is_some_and(|w| w == witness) {
+            self.pending.pop(id);
+        }
+    }
+}
+
+impl Default for DeferredHandoffs {
+    fn default() -> Self {
+        Self {
+            cutoff: None,
+            pending: lru::LruCache::unbounded(),
+        }
+    }
+}
+
 #[cfg(feature = "python")]
 mod host {
     use super::*;
@@ -179,6 +253,26 @@ mod host {
                 }
             }
             Ok(due)
+        }
+        // Bound launches even when a worker releases its slot inline.
+        // Renew earlier claims before paying for another SQL preflight.
+        fn admission(
+            &self,
+            py: Python<'_>,
+            stopped: bool,
+            limit: usize,
+            admitted: usize,
+            now: f64,
+        ) -> PyResult<&'static str> {
+            Ok(if stopped || self.occupied() >= limit {
+                "wait"
+            } else if admitted >= limit {
+                "wake"
+            } else if self.earliest(py)?.is_some_and(|t| t <= now) {
+                "renew"
+            } else {
+                "claim"
+            })
         }
         fn due(&mut self, py: Python<'_>, now: f64) -> PyResult<Vec<(String, Handle)>> {
             Ok(self

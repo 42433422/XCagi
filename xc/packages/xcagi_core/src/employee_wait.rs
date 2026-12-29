@@ -212,8 +212,78 @@ pub fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, us
     )
 }
 
+/// A pending child keeps its first published identities. As in Codex's
+/// completion path, notification never dispatches the child again.
+#[cfg(feature = "python")]
+#[pyfunction(signature=(data, steps, *, cron=false))]
+fn employee_pending_result<'py>(
+    data: &Bound<'py, PyDict>,
+    steps: &Bound<'py, pyo3::types::PyType>,
+    cron: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::types::{PyBool, PyInt, PyString};
+    let out = PyDict::new(data.py());
+    let mut rows = crate::envelopes::python_rows(data, steps, false);
+    // Keep the visited prefix. An early unknown verdict must still include
+    // identity fields from later envelopes, without a second graph walk.
+    let mut seen = Vec::new();
+    let observed = rows.by_ref().inspect(|row| {
+        if let Ok(row) = row {
+            seen.push(row.clone());
+        }
+    });
+    let state = crate::outcomes::Outcome::scan(observed, true, true)?
+        .project()
+        .1;
+    let flag = match state {
+        "" => return Ok(out),
+        "unknown" => "reconciliation_required",
+        "waiting_approval" => "pending_approval",
+        "waiting_input" => "needs_user_input",
+        "waiting_auth" => "requires_token",
+        _ => "",
+    };
+    out.set_item("execution_state", state)?;
+    let fields = if cron {
+        "run_id agent_run_id task_id execution_id"
+    } else {
+        out.set_item("retryable", false)?;
+        if !flag.is_empty() {
+            out.set_item(flag, true)?;
+        }
+        "agent_run_id run_id task_id turn_id plan_id approval_request_id approval_request_ids"
+    };
+    for row in seen.into_iter().map(Ok).chain(rows) {
+        let row = row?.cast_into::<PyDict>()?;
+        for key in fields.split_ascii_whitespace() {
+            let Some(value) = row.get_item(key)? else {
+                continue;
+            };
+            if out.contains(key)? || !value.is_truthy()? {
+                continue;
+            }
+            if cron {
+                // The scheduler records distinct textual IDs, never aliases or booleans.
+                if value.is_instance_of::<PyString>()
+                    || (value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>())
+                {
+                    out.set_item(key, value.str()?)?;
+                }
+            } else if matches!(key, "agent_run_id" | "run_id") {
+                let id = value.str()?;
+                out.set_item("agent_run_id", &id)?;
+                out.set_item("run_id", id)?;
+            } else {
+                out.set_item(key, value)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(employee_pending_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait, m)?)

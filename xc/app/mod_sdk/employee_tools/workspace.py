@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from filelock import Timeout
+from xcagi_core import patch_changes_mode, patch_git_args
 
 from .employee_tool_ports import Payload, WorkspacePorts
 from .results import _err, _ok
@@ -23,6 +24,7 @@ from .write_preview import (
     single_link_stat,
     snapshot_payload,
     snapshot_write_lock,
+    unknown_write,
     write_snapshot_bytes,
 )
 
@@ -114,12 +116,24 @@ async def write_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Pa
     """
     if "_development_contract" in ctx:
         return await _development_file(ports, params, ctx, writing=True)
+    return await _edit_file(ports, params, ctx, patching=False)
+
+
+async def patch_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Payload:
+    """Apply a unified diff with the same lock and undo path as write_file."""
+    if params.get("undo_snapshot_id"):
+        return await write_file(ports, params, ctx)
+    return await _edit_file(ports, params, ctx, patching=True)
+
+
+async def _edit_file(ports: WorkspacePorts, params: Payload, ctx: Payload, *, patching: bool) -> Payload:
     if not params.get("confirm"):
-        return _err("write_file 需 params.confirm=True 二次确认")
+        action = "patch_file" if patching else "write_file"
+        return _err(f"{action} 需 params.confirm=True 二次确认")
     rel_path = str(params.get("path") or "").strip()
-    content = str(params.get("content") or "")
-    if not rel_path:
-        return _err("缺少 params.path")
+    content = str(params.get("patch" if patching else "content") or "")
+    if not rel_path or (patching and not content):
+        return _err("缺少 params.path 或 params.patch" if patching else "缺少 params.path")
     workspace_root = str(ctx.get("workspace_root") or os.getcwd())
     root = Path(workspace_root).resolve()
     target = root / rel_path
@@ -134,19 +148,19 @@ async def write_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Pa
     try:
         single_link_stat(target)
         with snapshot_write_lock(target, ctx):
+            if patching:
+                return await _patch_locked(ports, ctx, root, target, rel_path, content)
             return _write_locked(
                 rel_path, content, target, ctx, str(params.get("undo_snapshot_id") or "").strip()
             )
-    except SnapshotPublicationUnknown as exc:
-        return _err(str(exc), **exc.receipt)
-    except (SnapshotBudgetBlocked, SnapshotTargetBlocked) as exc:
+    except (SnapshotPublicationUnknown, SnapshotBudgetBlocked, SnapshotTargetBlocked) as exc:
         return _err(str(exc), **exc.receipt)
     except Timeout:
         return _err(
             "文件正在写入或撤销", snapshot_status="blocked", snapshot_reason="snapshot_busy"
         )
     except OSError as exc:
-        return _err(f"写入失败: {exc!r}")
+        return _err(f"patch 快照或文件操作失败: {exc}" if patching else f"写入失败: {exc!r}")
 
 
 def _write_locked(rel_path: str, content: str, target: Path, ctx: Payload, undo_id: str) -> Payload:
@@ -199,7 +213,7 @@ def _write_locked(rel_path: str, content: str, target: Path, ctx: Payload, undo_
     return _ok(
         f"已写入 {rel_path}（{len(content)} 字符）",
         path=rel_path,
-        bytes_written=len(content.encode()),
+        bytes_written=len(after),
         **preview,
     )
 
@@ -209,17 +223,7 @@ def _target_write_io_unknown(
 ) -> Payload:
     return _err(
         "文件写入发生 I/O 异常，目标状态待核对，禁止盲目重试",
-        snapshot_status="blocked",
-        snapshot_reason=reason,
-        retryable=False,
-        outcome_unknown=True,
-        reconciliation_required=True,
-        execution={"outcome": "unknown", "committed": None},
-        **(
-            {"snapshot_id": prepared["snapshot_id"]}
-            if prepared is not None
-            else {"snapshot_skipped": "文件过大"}
-        ),
+        **unknown_write(reason, prepared["snapshot_id"] if prepared is not None else None),
     )
 
 
@@ -314,47 +318,10 @@ async def _development_file(
         )
 
 
-async def patch_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Payload:
-    """应用 unified diff patch 到文件（受 scope_globs 约束，需 confirm=True）。"""
-    if params.get("undo_snapshot_id"):
-        return await write_file(ports, params, ctx)
-    if not params.get("confirm"):
-        return _err("patch_file 需 params.confirm=True 二次确认")
-    rel_path = str(params.get("path") or "").strip()
-    patch = str(params.get("patch") or "")
-    if not rel_path or not patch:
-        return _err("缺少 params.path 或 params.patch")
-    workspace_root = str(ctx.get("workspace_root") or os.getcwd())
-    root = Path(workspace_root).resolve()
-    target = root / rel_path
-    try:
-        target.resolve().relative_to(root)
-    except (OSError, RuntimeError):
-        return _err(
-            "文件身份无法核验", snapshot_status="blocked", snapshot_reason="unsupported_link_target"
-        )
-    except ValueError:
-        return _err(f"路径 {rel_path} 越出 workspace_root")
-    try:
-        single_link_stat(target)
-        with snapshot_write_lock(target, ctx):
-            return await _patch_locked(ports, ctx, root, target, rel_path, patch)
-    except SnapshotPublicationUnknown as exc:
-        return _err(str(exc), **exc.receipt)
-    except (SnapshotBudgetBlocked, SnapshotTargetBlocked) as exc:
-        return _err(str(exc), **exc.receipt)
-    except Timeout:
-        return _err(
-            "文件正在写入或撤销", snapshot_status="blocked", snapshot_reason="snapshot_busy"
-        )
-    except OSError as exc:
-        return _err(f"patch 快照或文件操作失败: {exc}")
-
-
 async def _patch_locked(
     ports: WorkspacePorts, ctx: Payload, root: Path, target: Path, rel_path: str, patch: str
 ) -> Payload:
-    if re.search(r"^(?:old|new) mode[ \t]+[0-7]+[ \t]*\r?$", patch, re.MULTILINE):
+    if patch_changes_mode(patch):
         return _err("可撤销补丁不支持修改文件权限")
     expected = single_link_stat(target)
     if expected is None:
@@ -392,12 +359,16 @@ async def _patch_locked(
             staged.write_bytes(before)
             if os.name == "posix":
                 staged.chmod(stat.S_IMODE(expected.st_mode))
-            check = await ports.run(
-                [*_patch_git_args(before), "apply", "--check", "--numstat", "-z", str(patch_tmp)],
-                cwd=directory,
-                timeout=15,
-                env={"GIT_CEILING_DIRECTORIES": str(directory.parent)},
-            )
+            git = patch_git_args(before)
+
+            async def apply_patch(*options: str) -> Payload:
+                return await ports.run(
+                    [*git, "apply", *options, str(patch_tmp)],
+                    cwd=directory, timeout=15,
+                    env={"GIT_CEILING_DIRECTORIES": str(directory.parent)},
+                )
+
+            check = await apply_patch("--check", "--numstat", "-z")
             if not check.get("ok"):
                 return _err(f"patch 校验失败: {check.get('stderr', '')[:500]}")
             if not _patch_targets_requested_file(str(check.get("stdout") or ""), root, target):
@@ -405,7 +376,7 @@ async def _patch_locked(
             require_same_target(expected, single_link_stat(target))
             prepared = prepare_snapshot(rel_path, before, target=target, context=ctx)
             apply = await _apply_private_patch(
-                ports, directory, staged, target, before, patch_tmp, expected
+                apply_patch, directory, staged, target, before, expected
             )
             if not apply.get("ok"):
                 return _err(f"patch 应用失败: {apply.get('stderr', '')[:500]}")
@@ -437,32 +408,17 @@ async def _patch_locked(
     return _ok(f"已应用 patch 到 {rel_path}", path=rel_path, **preview)
 
 
-def _patch_git_args(before: bytes) -> list[str]:
-    # Preserve the original newline policy in both preflight and private apply.
-    crlf = before.count(b"\r\n")
-    only_crlf = crlf > 0 and crlf == before.count(b"\n")
-    return ["git"] if only_crlf else ["git", "-c", "core.autocrlf=false"]
-
-
 async def _apply_private_patch(
-    ports: WorkspacePorts,
+    apply_patch: Callable[[], Awaitable[Payload]],
     directory: Path,
     staged: Path,
     target: Path,
     before: bytes,
-    patch_file: Path,
     original: os.stat_result,
 ) -> Payload:
     """Apply the preflighted private copy and publish only the approved file mode."""
     require_same_target(original, single_link_stat(target))
-    # A global autocrlf=true must not change an LF source into CRLF on checkout.
-    git = _patch_git_args(before)
-    result = await ports.run(
-        [*git, "apply", str(patch_file)],
-        cwd=directory,
-        timeout=15,
-        env={"GIT_CEILING_DIRECTORIES": str(directory.parent)},
-    )
+    result = await apply_patch()
     if not result.get("ok"):
         return result
     require_same_target(original, single_link_stat(target))

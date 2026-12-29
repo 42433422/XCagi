@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Callable
 
 from xcagi_core import (
+    queue_recovery_admission,
     queue_release,
     stale_approval,
     stale_checkpoint,
@@ -31,6 +32,7 @@ from xcagi_core import (
     stale_parked,
 )
 
+from app.application.agent_orchestrator.queue_claim_filters import queue_snapshot
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
 from app.application.agent_orchestrator.stale_handoff_authority import (
     _declares_handoff,
@@ -55,22 +57,18 @@ logger = logging.getLogger(__name__)
 
 INTERRUPTED_ERROR_CODE = "interrupted_by_restart"
 INTERRUPTED_MESSAGE = "运行被中断：后端进程在任务结束前退出，已由启动对账标记为失败"
-_DISPATCHABLE_STATES = LEASED_STATES | {"queued"}
 IN_FLIGHT_RUN_STATUSES = ("planning", "running", "retrying")
 DEFAULT_STALE_AFTER_SECONDS = 60.0
 
 
 def _parse_timestamp(value: str) -> datetime | None:
+    from app.application.agent_orchestrator.task_execution_models import _parse_timestamp as parse
+
     text = str(value or "").strip()
-    if not text:
-        return None
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parse(text) if text else None
     except RECOVERABLE_ERRORS:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed
 
 
 def _stale_cutoff(now: str, stale_after_seconds: float) -> str:
@@ -203,7 +201,7 @@ def _checkpoint_recovery_steps(
         _approved_unsubmitted_step(db, run)
         if not effects
         and execution is not None
-        and execution.state in _DISPATCHABLE_STATES
+        and queue_recovery_admission(execution)
         else ""
     )
     if (
@@ -212,8 +210,7 @@ def _checkpoint_recovery_steps(
         and not safe_continuation_error(
             run, approved_unsubmitted_step_id=approved, elt_checkpoint_step_id=checkpoint_id
         )
-        and (execution is None or execution.state in _DISPATCHABLE_STATES)
-        and (execution is None or int(execution.execution_count or 0) < DEFAULT_MAX_ATTEMPTS)
+        and (execution is None or queue_recovery_admission(execution, limit=DEFAULT_MAX_ATTEMPTS))
     ):
         return approved, checkpoint_id
     return None
@@ -231,8 +228,7 @@ def _park_checkpoint_readback(
 ) -> bool:
     """Release only the fenced dead reader; the existing observer performs I/O."""
     from app.application.agent_orchestrator.result_verification import project_verification
-    from app.application.agent_orchestrator.task_context import task_id_of_run
-    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.application.agent_orchestrator.task_execution_models import same_execution_run
     from app.application.agent_orchestrator.verification_recovery import checkpoint_readback_source
     from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 
@@ -240,10 +236,8 @@ def _park_checkpoint_readback(
         not owned
         or effects
         or execution is None
-        or execution.state not in _DISPATCHABLE_STATES
-        or int(execution.execution_count or 0) >= DEFAULT_MAX_ATTEMPTS
-        or (execution.task_id, execution.user_id, str(execution.tenant_id or ""))
-        != (task_id_of_run(run), run.user_id, tenant_id_of_run(run))
+        or not queue_recovery_admission(execution, limit=DEFAULT_MAX_ATTEMPTS)
+        or not same_execution_run(run, execution)
         or not any(
             (call.metadata.get("verification") or {}).get("code") == "awaiting_independent_readback"
             and (call.metadata.get("verification") or {}).get("status") == "pending"
@@ -276,12 +270,9 @@ def _fence_recovery(db: Any, run_id: str, execution: Any, now: str, *, desktop: 
     """Fence the observed owner and generation before changing either projection."""
     from app.db.models.agent import AgentTaskExecutionRecord as Row
 
-    fence = db.query(Row).filter(
-        Row.run_id == run_id,
-        Row.state == execution.state,
-        Row.execution_count == execution.execution_count,
-        Row.lease_owner == execution.lease_owner,
-    )
+    if run_id != execution.run_id:
+        return False
+    fence = queue_snapshot(db, execution)
     if not desktop and execution.state in LEASED_STATES:
         fence = fence.filter(Row.lease_expires_at <= now)
     return fence.update({Row.updated_at: execution.updated_at}, synchronize_session=False) == 1
@@ -328,7 +319,7 @@ def validate_checkpoint_recovery(
             task.task_id,
             previous.user_id,
             task.tenant_id,
-        ) or execution.state not in _DISPATCHABLE_STATES:
+        ) or not queue_recovery_admission(execution):
             raise ValueError("启动检查点恢复的原队列身份或状态已变化")
         if not _fence_recovery(db, previous.run_id, execution, now, desktop=env_flag("XCAGI_DESKTOP_MODE")):
             raise ValueError("启动检查点恢复不能覆盖有效或已变化的执行租约")
@@ -533,12 +524,10 @@ def reconcile_stale_running_runs(
                 # The coordinator has exited intentionally; receipt reconciliation
                 # owns the next transition, independently of this process restart.
                 continue
-            if (
-                (not desktop or retry_handoff is not None)
-                and execution is not None
-                and execution.state in LEASED_STATES
-                and str(execution.lease_expires_at or "") > current
-            ):
+            dispatchable = execution is not None and queue_recovery_admission(
+                execution, now=None if desktop and retry_handoff is None else current
+            )
+            if dispatchable is None:
                 if retry_handoff is not None and deferred_handoffs is not None:
                     deferred_handoffs[record.run_id] = retry_handoff[1]
                 # 服务端租约仍有效：交由既有重认领机制处理，启动对账不越权改写。
@@ -547,7 +536,6 @@ def reconcile_stale_running_runs(
                 # A second process can start while the original caller or child
                 # still owns its delivery. No background execution was published.
                 continue
-            dispatchable = execution is not None and execution.state in _DISPATCHABLE_STATES
             if stale_checkpoint(
                 metadata, JOB_KEY, INVENTORY_KEY, now=current_time.timestamp(),
                 dispatchable=dispatchable if execution is not None else None,

@@ -2,21 +2,35 @@
 
 from __future__ import annotations
 
+import copy
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from xcagi_core import subtask_context_matches, subtask_contract_link
 
 from app.application.agent_orchestrator.subtask_contracts import (
     CONTRACT_KEY,
+    _plan_input,
     allocated_child_budget,
     check_subtask_execution,
     prepare_subtask_contract,
     reservation_aliases,
     validate_subtask_binding,
 )
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.budget import extract_ai_cost_budget_units
-from app.domain.task_lifecycle.subtask_contract import SubtaskContractError, validate_contract
+from app.domain.task_lifecycle.subtask_contract import (
+    SubtaskContractError,
+    freeze_contract,
+    validate_contract,
+    validate_contract_input,
+)
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
+
+
+HISTORY_KEY = "subtask_contract_history"
 
 
 def lock_subtask_parent(db: Any, run: Any) -> None:
@@ -31,22 +45,13 @@ def lock_subtask_parent(db: Any, run: Any) -> None:
 
 
 def _read_control(db: Any, identity: str) -> Any:
-    from app.db.models.agent import AgentTaskCommandRecord
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 
-    return (
-        db.query(AgentTaskCommandRecord)
-        .filter_by(run_id=identity)
-        .order_by(
-            AgentTaskCommandRecord.created_at.desc(), AgentTaskCommandRecord.command_id.desc()
-        )
-        .first()
-    )
+    return SQLAlchemyAgentRunRepository._latest_control_record(db, identity)
 
 
 def _parent_reconciliation_required(db: Any, parent: Any) -> bool:
     """Separate a first delegation's no-replay policy from unknown original effects."""
-    from datetime import UTC, datetime
-
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
@@ -82,8 +87,7 @@ def _parent_reconciliation_required(db: Any, parent: Any) -> bool:
                 return True
         except (TypeError, ValueError):
             return True
-    # Keep the parent's original non_retryable flag: this admission does not
-    # authorize retry, takeover, or replay of the parent's existing operation.
+    # Delegation leaves the parent's no-replay policy intact.
     return False
 
 
@@ -139,9 +143,7 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
     parent = read(parent_id)
     if parent is None:
         if CONTRACT_KEY not in (run.metadata or {}):
-            # Legacy or imported child rows may reference a parent that the
-            # current ledger no longer holds. Readable history stays readable;
-            # only a genuinely new uncontracted child is admitted here.
+            # Legacy uncontracted children may outlive their parents.
             return
         raise SubtaskContractError("subtask_parent_unavailable", "子任务发布前原父任务必须已持久化")
     if _parent_reconciliation_required(db, parent):
@@ -277,35 +279,14 @@ def preserve_subtask_contract(run: Any, previous: Any, *, allow_revision: bool =
     validate_contract(original)
     revised = validate_contract_revision(run, previous) if allow_revision else False
     if (incoming != original and not revised) or (
-        not allow_revision
-        and run.metadata.get("subtask_contract_history", [])
-        != previous.metadata.get("subtask_contract_history", [])
+        not allow_revision and run.metadata.get(HISTORY_KEY, []) != previous.metadata.get(HISTORY_KEY, [])
     ):
         raise SubtaskContractError(
             "subtask_contract_changed", "已冻结合同不能通过普通保存修改或删除"
         )
     before = previous.metadata.get("runtime_context") or {}
     after = run.metadata.get("runtime_context") or {}
-    if (
-        any(
-            before.get(key) != after.get(key)
-            for key in (
-                "task_id",
-                "parent_task_id",
-                "parent_run_id",
-                "root_run_id",
-                "employee_id",
-                "workspace_root",
-                "workspace_path",
-                "workspace_id",
-                "worktree_path",
-                "cwd",
-                "workspace_isolation",
-                "workspace",
-            )
-        )
-        or run.message != previous.message
-    ):
+    if not subtask_context_matches(before, after) or run.message != previous.message:
         raise SubtaskContractError(
             "subtask_binding_changed", "普通保存不能修改冻结子任务身份或目标"
         )
@@ -375,18 +356,6 @@ def check_subtask_write(db: Any, repository: Any, run_id: str) -> AgentRun:
     return run
 
 
-import copy
-from datetime import datetime
-
-from app.application.agent_orchestrator.subtask_contracts import _plan_input
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-from app.domain.task_lifecycle.subtask_contract import (
-    freeze_contract,
-    validate_contract_input,
-)
-
-HISTORY_KEY = "subtask_contract_history"
-
 
 def _invalid() -> SubtaskContractError:
     return SubtaskContractError(
@@ -401,17 +370,11 @@ def _history(run: Any) -> list[dict[str, Any]]:
     current = validate_contract(run.metadata[CONTRACT_KEY])
     if len(history) != current.revision - 1:
         raise _invalid()
-    prior = None
-    for raw in [*history, run.metadata[CONTRACT_KEY]]:
-        contract = validate_contract(raw)
-        if (
-            contract.run_id != current.run_id
-            or contract.task_id != current.task_id
-            or contract.revision != (prior.revision + 1 if prior else 1)
-            or contract.previous_digest != (prior.digest if prior else None)
-        ):
+    for raw in reversed(history):
+        prior = validate_contract(raw)
+        if not subtask_contract_link(prior, current, False):
             raise _invalid()
-        prior = contract
+        current = prior
     return copy.deepcopy(history)
 
 
@@ -465,21 +428,8 @@ def _answer_transition(run: Any, previous: Any) -> Any:
     except (KeyError, TypeError, ValueError) as exc:
         raise _invalid() from exc
     reproduced = replay.events[-1]
-    for key in (
-        "step_id",
-        "target_node_id",
-        "fields",
-        "plan_sha256",
-        "answered_by",
-        "control_receipts",
-        "answer",
-    ):
-        if event.data.get(key) != reproduced.data.get(key):
-            raise _invalid()
-    # Reproduce 009's observation from the already validated original answer.
-    # A fresh event UUID/time would otherwise change the source proof and every
-    # step observation on each SQL CAS replay. No caller-authored observation
-    # grants authority or replaces the original answer validator.
+    # Reuse original source identity only after replaying the complete answer;
+    # generated UUID/time would otherwise change every observation on SQL CAS.
     if event.data != reproduced.data or event.sequence not in (0, len(prefix) + 1):
         raise _invalid()
     reproduced.event_id = event.event_id
@@ -501,9 +451,7 @@ def _answer_transition(run: Any, previous: Any) -> Any:
             raise _invalid()
     except (KeyError, TypeError, ValueError) as exc:
         raise _invalid() from exc
-    # Only the host recording clock differs when projecting the same source
-    # again. Retain it after checking the complete freshly derived projection;
-    # all step fields and all observation content remain compared below.
+    # Normalize the host recording clock before comparing both projections.
     expected_observation.data["recorded_at"] = recorded_at
     answered_step.observations[-1]["recorded_at"] = recorded_at
     if (
@@ -516,9 +464,7 @@ def _answer_transition(run: Any, previous: Any) -> Any:
         raise _invalid()
     if observation.sequence:
         answered_step.observations[-1]["sequence"] = observation.sequence
-    # Host queue/status fields and resume notes are handled by their existing
-    # repository guards. A clarification cannot add tools, replace results or
-    # alter any original step beyond what the original answer validator allows.
+    # The repository guards scheduler state; replay must match every business field.
     excluded = {"metadata", "events", "updated_at", "status"}
     if {key: value for key, value in run.to_dict().items() if key not in excluded} != {
         key: value for key, value in replay.to_dict().items() if key not in excluded
@@ -530,7 +476,10 @@ def _answer_transition(run: Any, previous: Any) -> Any:
     return replay
 
 
-def _revised_contract(replay: Any, previous: Any) -> dict[str, Any]:
+def _revision(run: Any, previous: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Preparation and SQL validation replay the same answer against the same history."""
+    history = _history(previous)
+    replay = _answer_transition(run, previous)
     original = validate_contract(previous.metadata[CONTRACT_KEY])
     payload = original.model_dump(mode="json", exclude={"digest"})
     payload["input_data"] = _plan_input(replay)
@@ -541,7 +490,17 @@ def _revised_contract(replay: Any, previous: Any) -> dict[str, Any]:
             source["digest"] = canonical_digest(payload["input_data"])
     frozen = freeze_contract(payload, previous=previous.metadata[CONTRACT_KEY])
     validate_contract_input(frozen)
-    return frozen
+    return [*history, copy.deepcopy(previous.metadata[CONTRACT_KEY])], frozen
+
+
+def _revision_receipt(run: Any, previous: Any, revised: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "reason": "clarification_answer",
+        "revision": revised["revision"],
+        "previous_digest": revised["previous_digest"],
+        "contract_digest": revised["digest"],
+        "source_event_id": run.events[len(previous.events)].event_id,
+    }
 
 
 def prepare_clarification_revision(run: Any, previous: Any) -> None:
@@ -550,21 +509,13 @@ def prepare_clarification_revision(run: Any, previous: Any) -> None:
         return
     if run.metadata.get(CONTRACT_KEY) != previous.metadata[CONTRACT_KEY]:
         raise _invalid()
-    history = _history(previous)
-    replay = _answer_transition(run, previous)
-    revised = _revised_contract(replay, previous)
-    run.metadata[HISTORY_KEY] = [*history, copy.deepcopy(previous.metadata[CONTRACT_KEY])]
+    history, revised = _revision(run, previous)
+    run.metadata[HISTORY_KEY] = history
     run.metadata[CONTRACT_KEY] = revised
     run.add_event(
         "task.contract_revised",
         "原澄清答复已形成待持久化的子任务合同修订",
-        {
-            "reason": "clarification_answer",
-            "revision": revised["revision"],
-            "previous_digest": revised["previous_digest"],
-            "contract_digest": revised["digest"],
-            "source_event_id": run.events[len(previous.events)].event_id,
-        },
+        _revision_receipt(run, previous, revised),
     )
 
 
@@ -578,30 +529,15 @@ def validate_contract_revision(run: Any, previous: Any) -> bool:
         return False
     if not original or not incoming:
         raise _invalid()
-    history = _history(previous)
-    replay = _answer_transition(run, previous)
-    if incoming != _revised_contract(replay, previous) or run.metadata.get(HISTORY_KEY) != [
-        *history,
-        original,
-    ]:
+    history, revised = _revision(run, previous)
+    if incoming != revised or run.metadata.get(HISTORY_KEY) != history:
         raise _invalid()
-    revisions = [
-        event
-        for event in run.events[len(previous.events) :]
-        if event.event_type == "task.contract_revised"
-    ]
+    additions = run.events[len(previous.events) :]
+    revisions = [event for event in additions if event.event_type == "task.contract_revised"]
     if len(revisions) != 1:
         raise _invalid()
     event = revisions[0]
-    if event.run_id != run.run_id or any(
-        event.data.get(key) != value
-        for key, value in {
-            "reason": "clarification_answer",
-            "revision": incoming["revision"],
-            "previous_digest": original["digest"],
-            "contract_digest": incoming["digest"],
-            "source_event_id": run.events[len(previous.events)].event_id,
-        }.items()
-    ):
+    receipt = _revision_receipt(run, previous, incoming)
+    if event.run_id != run.run_id or any(event.data.get(k) != v for k, v in receipt.items()):
         raise _invalid()
     return True

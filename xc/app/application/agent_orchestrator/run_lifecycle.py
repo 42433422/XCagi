@@ -10,6 +10,7 @@ from xcagi_core import (
 from xcagi_core import (
     cancellation_cursor,
     continuation_blocked,
+    continuation_requires_history,
     continuation_steps,
     control_phase,
     control_result,
@@ -43,7 +44,7 @@ def reconcile_cancelled_subtasks(
     """Continue original SQL cancellation commands on the existing recovery worker."""
     import logging
 
-    from sqlalchemy import and_, case, func, or_
+    from sqlalchemy import case, func, tuple_
     from sqlalchemy.orm import aliased
 
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -65,7 +66,10 @@ def reconcile_cancelled_subtasks(
         state = RecoveryFields(column, dialect, root=()).value(_CANCEL_PROPAGATION_KEY, "state")
         newer = aliased(Command)
         query = (
-            db.query(Command)
+            db.query(
+                Command.run_id, func.coalesce(Command.requested_by, ""),
+                Command.created_at, Command.command_id,
+            )
             .join(AgentRunRecord, AgentRunRecord.run_id == Command.run_id)
             .filter(
                 Command.action == "cancel",
@@ -73,14 +77,10 @@ def reconcile_cancelled_subtasks(
                 func.coalesce(state, "") != "complete",
             )
         )
-        newer_than_command = or_(
-            newer.created_at > Command.created_at,
-            and_(
-                newer.created_at == Command.created_at,
-                newer.command_id > Command.command_id,
-            ),
+        position = tuple_(Command.created_at, Command.command_id)
+        later = db.query(newer.command_id).filter(
+            newer.run_id == Command.run_id, tuple_(newer.created_at, newer.command_id) > position
         )
-        later = db.query(newer.command_id).filter(newer.run_id == Command.run_id, newer_than_command)
         later_cancel = later.filter(newer.action == "cancel", newer.status.in_(("requested", "applied")))
         query = query.filter(
             case(
@@ -89,23 +89,9 @@ def reconcile_cancelled_subtasks(
             )
         )
         if cursor.get("created_at") and cursor.get("command_id"):
-            query = query.filter(
-                or_(
-                    Command.created_at > cursor["created_at"],
-                    and_(
-                        Command.created_at == cursor["created_at"],
-                        Command.command_id > cursor["command_id"],
-                    ),
-                )
-            )
-        rows = (
-            query.order_by(Command.created_at, Command.command_id)
-            .limit(max(1, min(limit, 64)))
-            .all()
-        )
-        commands = [
-            (row.run_id, row.requested_by or "", row.created_at, row.command_id) for row in rows
-        ]
+            query = query.filter(position > (cursor["created_at"], cursor["command_id"]))
+        ordered = query.order_by(Command.created_at, Command.command_id)
+        commands = ordered.limit(max(1, min(limit, 64))).all()
     if not commands:
         cursor.clear()
         return 0
@@ -154,88 +140,36 @@ def continuation_conversation_error(
     from app.application.workflow.workflow_types import plan_from_dict
 
     original = run.metadata.get("runtime_context")
-    if original is None:
-        original = {}
-    elif not isinstance(original, dict):
+    if original is not None and not isinstance(original, dict):
         return "原任务冻结的会话范围无法读取，拒绝恢复旧上下文"
+    original = original or {}
     plan = plan_from_dict(run.metadata.get("plan"))
-    history_required = bool(
-        (plan and any(node.tool_id == "conversation_history" for node in plan.nodes))
-        or context.get("history")
-        or original.get("history")
-        or run.metadata.get("_xiaox_history")
-    )
-    task = run.metadata.get("task_context") or {}
-    # Server-owned plan and request distinguish task workspaces from conversations.
-    task_workspace = (
-        plan is not None
-        and plan.metadata.get("source") == "unified_task_api"
-        and bool(run.metadata.get("task_request"))
-        and bool(task.get("task_id"))
-        and str(task["task_id"]) == str(context.get("workspace_id") or "")
-    )
-    # Employee context plans inherit their parent's task workspace alias. Its
-    # synthetic conversation_id has no conversation/history revision of its own.
-    if (
-        not task_workspace
-        and plan
-        and run.plan_id.startswith("emp-collab-")
-        and original.get("employee_collaboration_run") is True
-        and original.get("parent_run_id")
-        and conversation == context.get("workspace_id")
-        and not session
-        and not history_required
-        and "_conversation_revision" not in context
-        and all((node.tool_id, node.action) == ("employee", "context") for node in plan.nodes)
-    ):
+
+    def read_parent(parent_id):
         from app.application.agent_orchestrator.run_repository import get_agent_run_repository
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
-        parent = get_agent_run_repository().get(str(original["parent_run_id"]))
+        parent = get_agent_run_repository().get(str(parent_id))
         if (
             parent
             and parent.user_id == run.user_id
             and tenant_id_of_run(parent) == tenant_id_of_run(run)
             and mod_id_of_run(parent) == mod_id_of_run(run)
         ):
-            parent_plan = plan_from_dict(parent.metadata.get("plan"))
-            parent_task = parent.metadata.get("task_context") or {}
-            parent_context = parent.metadata.get("runtime_context") or {}
-            task_workspace = bool(
-                parent_plan
-                and parent_plan.metadata.get("source") == "unified_task_api"
-                and parent.metadata.get("task_request")
-                and conversation == parent_task.get("task_id") == parent_context.get("workspace_id")
-                and not parent_context.get("session_id")
-                and not parent_context.get("history")
-                and "_conversation_revision" not in parent_context
-            )
-    if task_workspace and not (session or history_required or "_conversation_revision" in context):
-        return ""
+            return parent.metadata, plan_from_dict(parent.metadata.get("plan"))
+        return None
+
     from app.application.employee_runtime.scheduler_canonical import cron_task_correlation
 
-    if (
-        not history_required
-        and "_conversation_revision" not in context
-        and "_conversation_revision" not in (run.metadata.get("runtime_context") or {})
-        and cron_task_correlation(run, context, plan)
-    ):
-        return ""
-    if not (
-        "_conversation_revision" in context
-        or history_required
-        or run.metadata.get("checkpoint")
-        or run.metadata.get("recovery")
-        or run.metadata.get("control")
-        or any(step.status == "completed" for step in run.steps)
+    if not continuation_requires_history(
+        run, context, plan, conversation, bool(session), read_parent, cron_task_correlation
     ):
         return ""
     revision = context.get("_conversation_revision")
     if type(revision) is not int or revision < 0:
         return "恢复任务缺少原会话版本，不能使用旧上下文"
-    original_session = str(original.get("session_id") or "")
-    original_conversation = str(original.get("conversation_id") or "")
-    if "_conversation_revision" in original and (original_session or original_conversation):
+    aliases = {str(original.get(key) or "") for key in ("session_id", "conversation_id")} - {""}
+    if "_conversation_revision" in original and aliases:
         from app.application.agent_orchestrator.run_models import RunContextScope
 
         incoming = RunContextScope(
@@ -244,15 +178,7 @@ def continuation_conversation_error(
             conversation or session,
             revision,
         )
-        if (
-            type(original["_conversation_revision"]) is not int
-            or (
-                original_session
-                and original_conversation
-                and original_session != original_conversation
-            )
-            or not incoming.matches(run)
-        ):
+        if type(original["_conversation_revision"]) is not int or len(aliases) > 1 or not incoming.matches(run):
             return "与原任务冻结的会话范围或版本不符，拒绝恢复旧上下文"
     from app.application.agent_orchestrator.business_write_guard import _same_database
     from app.application.task_conversation_store import durable_user_id
@@ -362,11 +288,7 @@ def prepare_safe_continuation(
     run.add_event(
         "run.continuation_queued",
         "保留已完成步骤，等待继续执行剩余安全步骤",
-        {
-            "requested_by": requested_by,
-            "reason": reason,
-            "completed_step_ids": completed,
-        },
+        {"requested_by": requested_by, "reason": reason, "completed_step_ids": completed},
     )
 
 
@@ -374,6 +296,23 @@ def validate_safe_retry_update(run: AgentRun, previous: AgentRun) -> None:
     """Dedicated terminal-to-queued transition; ordinary saves remain monotonic."""
     if error := safe_retry_error(run, previous, safe_continuation_error):
         raise ValueError(error)
+
+
+def project_resume(
+    run: AgentRun, command: Any, context: dict[str, Any], *, queued: bool, now: str = ""
+) -> None:
+    """Keep the original command identity and dispatch only a runnable resume."""
+    actor = {"requested_by": command.requested_by, "command_id": command.command_id}
+    run.metadata["runtime_context"] = context
+    run.metadata["control"] = {"state": "queued" if queued else "running", **actor}
+    if queued and run.status == "queued":
+        run.metadata["dispatch"] = {
+            "state": "queued",
+            "approved_step_id": "",
+            "requested_by": command.requested_by,
+            "queued_at": now or utc_now_iso(),
+        }
+    run.add_event("run.resumed", "Agent run 已恢复", actor)
 
 
 class RunLifecycleMixin(DurableExecutionLeaseMixin):
@@ -483,10 +422,8 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 return False
             if "subtask_contract" in child.metadata:
                 try:
-                    return (
-                        contracted_child_identity(parent, child, check_goal=False).cancel_policy
-                        == "propagate"
-                    )
+                    contract = contracted_child_identity(parent, child, check_goal=False)
+                    return contract.cancel_policy == "propagate"
                 except ValueError:
                     return False
             return True
@@ -515,22 +452,13 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
 
     def _save_cancel_progress(self, command: Any, stack: list[dict[str, str]]) -> bool:
         """CAS only original command metadata, under its existing run fence."""
-        from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord
+        from app.db.models.agent import AgentRunRecord
 
         with self._repo.transaction() as db:
             db.query(AgentRunRecord).filter_by(run_id=command.run_id).update(
                 {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
             )
-            run_record = db.get(AgentRunRecord, command.run_id)
-            candidates = db.query(AgentTaskCommandRecord).filter_by(run_id=command.run_id)
-            if run_record is not None and run_record.status == "cancelled":
-                candidates = candidates.filter_by(action="cancel").filter(
-                    AgentTaskCommandRecord.status.in_(("requested", "applied"))
-                )
-            latest = candidates.order_by(
-                AgentTaskCommandRecord.created_at.desc(),
-                AgentTaskCommandRecord.command_id.desc(),
-            ).first()
+            latest = self._repo._latest_cancel_record(db, command.run_id)
             if not _matches_control(latest, "cancel", command.command_id) or (
                 json.loads(latest.metadata_json or "{}") != command.metadata
             ):
@@ -604,95 +532,95 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         authenticated_binding: dict[str, Any] | None = None,
         authenticated_actor_binding: dict[str, Any] | None = None,
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
-        if run is None:
-            return None
-        if not restart_allowed(run, False, requires_retry_reconciliation):
-            return cast("AgentRun | None", run)
+        return self._restart_run(
+            run_id, requested_by, runtime_context, execution_queue,
+            authenticated_binding, authenticated_actor_binding, retry=False,
+        )
+
+    def retry_run(
+        self,
+        run_id: str,
+        *,
+        requested_by: str = "",
+        runtime_context: dict[str, Any] | None = None,
+        auto_execute: bool = True,
+        execution_queue: Any = None,
+        authenticated_binding: dict[str, Any] | None = None,
+        authenticated_actor_binding: dict[str, Any] | None = None,
+    ) -> AgentRun | None:
+        return self._restart_run(
+            run_id, requested_by, runtime_context, execution_queue, authenticated_binding,
+            authenticated_actor_binding, retry=True, auto_execute=auto_execute,
+        )
+
+    def _restart_run(
+        self, run_id: str, requested_by: str, runtime_context: dict[str, Any] | None,
+        execution_queue: Any, authenticated_binding: dict[str, Any] | None,
+        authenticated_actor_binding: dict[str, Any] | None, *, retry: bool, auto_execute: bool = True,
+    ) -> AgentRun | None:
+        previous = self._repo.get(run_id)
+        if previous is None or not restart_allowed(previous, retry, requires_retry_reconciliation):
+            return cast("AgentRun | None", previous)
         from app.application.agent_orchestrator.approval_grant import ApprovalGrantStorageError
         from app.application.agent_orchestrator.run_sql_repository import (
             SQLAlchemyAgentRunRepository,
         )
-        from app.application.agent_orchestrator.task_execution_sql_repository import (
-            SQLAlchemyTaskExecutionRepository,
+        from app.application.agent_orchestrator.worker_repository import (
+            TaskStorageMismatch,
+            execution_queue_for_runs,
         )
 
-        if isinstance(self._repo, SQLAlchemyAgentRunRepository):
-            from app.application.agent_orchestrator.resume_transaction import resume_and_enqueue
+        durable = isinstance(self._repo, SQLAlchemyAgentRunRepository)
+        if execution_queue is not None and (retry or not durable):
+            try:
+                execution_queue = execution_queue_for_runs(self._repo, execution_queue=execution_queue)
+            except TaskStorageMismatch as exc:
+                if retry:
+                    raise
+                raise ApprovalGrantStorageError("内存恢复需要绑定原任务的执行队列") from exc
+        authority: dict[str, Any] = {
+            "principal_id": requested_by,
+            "authenticated_binding": authenticated_binding,
+            "authenticated_actor_binding": authenticated_actor_binding,
+        }
+        if durable:
+            from app.application.agent_orchestrator import resume_transaction as transaction
+            from app.application.agent_orchestrator.task_execution_sql_repository import (
+                SQLAlchemyTaskExecutionRepository,
+            )
 
+            request = dict(authority, run_id=run_id, runtime_context=runtime_context or {})
+            if retry:
+                return transaction.retry_and_enqueue(self._repo, **request)
             if execution_queue is None:
-                execution_queue = SQLAlchemyTaskExecutionRepository(
-                    session_factory=self._repo._session_factory,
-                    auto_create=self._repo.allows_schema_setup,
-                )
+                execution_queue = execution_queue_for_runs(self._repo)
             if not isinstance(execution_queue, SQLAlchemyTaskExecutionRepository):
                 raise ApprovalGrantStorageError("持久化恢复需要持久化队列")
-            return resume_and_enqueue(
-                self._repo,
-                execution_queue,
-                run_id=run_id,
-                principal_id=requested_by,
-                runtime_context=runtime_context or {},
-                authenticated_binding=authenticated_binding,
-                authenticated_actor_binding=authenticated_actor_binding,
-            )
-        if execution_queue is not None:
-            from app.application.agent_orchestrator.worker_repository import (
-                TaskStorageMismatch,
-                execution_queue_for_runs,
-            )
-
-            try:
-                execution_queue = execution_queue_for_runs(
-                    self._repo, execution_queue=execution_queue
-                )
-            except TaskStorageMismatch as exc:
-                raise ApprovalGrantStorageError("内存恢复需要绑定原任务的执行队列") from exc
+            return transaction.resume_and_enqueue(self._repo, execution_queue, **request)
         from app.application.agent_orchestrator.session_renewal import renew_approval_session
 
-        previous = copy.deepcopy(run)
-        next_status = resumed_run_status(run)
-        renew_approval_session(
-            run,
-            principal_id=requested_by,
-            authenticated_binding=authenticated_binding,
-            authenticated_actor_binding=authenticated_actor_binding,
-            operation="resume",
-        )
+        run = copy.deepcopy(previous)
+        next_status = None if retry else resumed_run_status(run)
+        renew_approval_session(run, operation="retry" if retry else "resume", **authority)
         context = merge_runtime_context(run, runtime_context)
+        if retry:
+            run.metadata["runtime_context"] = context
+            prepare_safe_continuation(run, requested_by=requested_by, reason="explicit_retry")
+            options = {} if execution_queue is None else {"queue": execution_queue}
+            if not self._repo.save_retry_if_unchanged(run, previous, **options):
+                raise ValueError("任务状态已变化，请刷新后重试")
+            if auto_execute and execution_queue is None:
+                return cast("AgentRun | None", self.execute_dispatched_run(run_id))
+            return cast("AgentRun", self._repo.get(run_id))
         if execution_queue is not None:
-            from app.application.agent_orchestrator.task_context import task_id_of_run
             from app.application.agent_orchestrator.task_models import TaskControlCommand
 
-            command = TaskControlCommand(
-                task_id=task_id_of_run(run),
-                run_id=run_id,
-                action="resume",
-                requested_by=requested_by,
-                status="applied",
-                applied_at=utc_now_iso(),
-            )
+            command = TaskControlCommand.request(run, run_id, "resume", requested_by)
+            command.status, command.applied_at = "applied", utc_now_iso()
         else:
             command = self._repo.request_task_control(run_id, "resume", requested_by=requested_by)
-        run.metadata["runtime_context"] = context
-        run.metadata["control"] = {
-            "state": "queued" if execution_queue is not None else "running",
-            "requested_by": requested_by,
-            "command_id": command.command_id,
-        }
         run.status = next_status
-        if execution_queue is not None and run.status == "queued":
-            run.metadata["dispatch"] = {
-                "state": "queued",
-                "approved_step_id": "",
-                "requested_by": requested_by,
-                "queued_at": utc_now_iso(),
-            }
-        run.add_event(
-            "run.resumed",
-            "Agent run 已恢复",
-            {"requested_by": requested_by, "command_id": command.command_id},
-        )
+        project_resume(run, command, context, queued=execution_queue is not None)
         if execution_queue is not None:
             from app.application.agent_orchestrator.approval_grant import ApprovalGrantError
             from app.domain.task_lifecycle.adapters import LegacyTransitionError
@@ -711,64 +639,6 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         if saved and run.status == "queued":
             self._execute_with_durable_lease(run, runtime_context=context)
         return cast("AgentRun | None", self._repo.get(run_id))
-
-    def retry_run(
-        self,
-        run_id: str,
-        *,
-        requested_by: str = "",
-        runtime_context: dict[str, Any] | None = None,
-        auto_execute: bool = True,
-        execution_queue: Any = None,
-        authenticated_binding: dict[str, Any] | None = None,
-        authenticated_actor_binding: dict[str, Any] | None = None,
-    ) -> AgentRun | None:
-        previous = self._repo.get(run_id)
-        if previous is None:
-            return None
-        if not restart_allowed(previous, True, requires_retry_reconciliation):
-            return cast("AgentRun | None", previous)
-        from app.application.agent_orchestrator.resume_transaction import retry_and_enqueue
-        from app.application.agent_orchestrator.run_sql_repository import (
-            SQLAlchemyAgentRunRepository,
-        )
-
-        if execution_queue is not None:
-            from app.application.agent_orchestrator.worker_repository import (
-                execution_queue_for_runs,
-            )
-
-            execution_queue = execution_queue_for_runs(self._repo, execution_queue=execution_queue)
-        if isinstance(self._repo, SQLAlchemyAgentRunRepository):
-            return retry_and_enqueue(
-                self._repo,
-                run_id=run_id,
-                principal_id=requested_by,
-                runtime_context=runtime_context or {},
-                authenticated_binding=authenticated_binding,
-                authenticated_actor_binding=authenticated_actor_binding,
-            )
-        run = copy.deepcopy(previous)
-        from app.application.agent_orchestrator.session_renewal import renew_approval_session
-
-        renew_approval_session(
-            run,
-            principal_id=requested_by,
-            authenticated_binding=authenticated_binding,
-            authenticated_actor_binding=authenticated_actor_binding,
-            operation="retry",
-        )
-        run.metadata["runtime_context"] = merge_runtime_context(run, runtime_context)
-        prepare_safe_continuation(run, requested_by=requested_by, reason="explicit_retry")
-        if execution_queue is not None:
-            saved = self._repo.save_retry_if_unchanged(run, previous, queue=execution_queue)
-        else:
-            saved = self._repo.save_retry_if_unchanged(run, previous)
-        if not saved:
-            raise ValueError("任务状态已变化，请刷新后重试")
-        if auto_execute and execution_queue is None:
-            return cast("AgentRun | None", self.execute_dispatched_run(run_id))
-        return cast("AgentRun", self._repo.get(run_id))
 
     def _apply_requested_control(self, run: AgentRun) -> bool:
         command = self._repo.latest_task_control(run.run_id)

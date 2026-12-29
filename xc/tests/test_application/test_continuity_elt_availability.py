@@ -140,3 +140,18 @@ def test_timeout_reaps_descendants_even_after_parent_exits(tmp_path):
         run_process([sys.executable, "-c", script], input="", cwd=tmp_path, timeout=0.15)
     time.sleep(0.6)
     assert not (tmp_path / "escaped").exists()
+
+
+def test_expiration_during_limit_setup_prevents_spawn(tmp_path, monkeypatch):
+    from app.application.employee_runtime import continuity_tool_wait as worker
+    from app.application.tool_execution_deadline import invocation_deadline
+
+    with invocation_deadline(time.monotonic() + 30) as budget:
+        def prepare(command, limits):
+            budget.deadline = time.monotonic() - 1
+            return command
+
+        monkeypatch.setattr(worker, "_limited_command", prepare)
+        monkeypatch.setattr(worker.subprocess, "Popen", pytest.fail)
+        with pytest.raises(worker.ToolNotStarted):
+            worker.run_process([], input="", cwd=tmp_path, timeout=None, limits=worker.ProcessLimits(1, 2, 3))

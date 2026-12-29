@@ -7,6 +7,58 @@ use serde_json::{json, Value};
 mod history;
 pub use history::History;
 
+// Codex tools/orchestrator checks the effective workspace profile for each
+// attempt. A resumed XCAGI turn must also retain exactly its original grant.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn wire_workspace(
+    context: &Bound<'_, PyDict>,
+    platform: &str,
+    eligible: bool,
+    market_admin: &Bound<'_, PyAny>,
+    previous: Option<bool>,
+) -> PyResult<Option<bool>> {
+    use crate::context::View;
+    let authorized = || -> PyResult<bool> {
+        if !eligible || !matches!(platform, "darwin" | "linux") {
+            return Ok(false);
+        }
+        for key in ["employee_id", "parent_run_id", "mod_id", "active_mod_id"] {
+            if context.as_any().field(key)?.is_truthy()? {
+                return Ok(false);
+            }
+        }
+        for key in [
+            "_credential_authorization",
+            "_mod_authorization",
+            "_employee_gate_contract",
+        ] {
+            if context.contains(key)? {
+                return Ok(false);
+            }
+        }
+        let actor = context.as_any().get_item("_actor_authorization")?;
+        if market_admin.call1((context,))?.is_truthy()? {
+            return Ok(true);
+        }
+        let role = actor.get_item("role")?;
+        let tier = actor.get_item("tier")?;
+        if !role.eq(&tier)?
+            || !tier.eq("admin")?
+            || actor.get_item("tenant_id")?.is_truthy()?
+            || actor.get_item("execution_tenant_id")?.is_truthy()?
+        {
+            return Ok(false);
+        }
+        let market = actor.get_item("market_authorization")?;
+        Ok(market.get_item("account_owner_id")?.is_none()
+            && market.get_item("session_owner_id")?.is_none()
+            && market.get_item("impersonating_owner_id")?.is_none())
+    };
+    let live = authorized()?;
+    Ok((live || previous != Some(true)).then_some(previous.unwrap_or(live)))
+}
+
 pub(crate) fn denial(method: &str) -> Value {
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -556,6 +608,7 @@ fn py_wire_config(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
+    m.add_function(wrap_pyfunction!(wire_workspace, m)?)?;
     m.add_function(wrap_pyfunction!(py_wire_config, m)?)?;
     m.add_function(wrap_pyfunction!(py_linux_reexec, m)?)?;
     m.add_function(wrap_pyfunction!(thread_binding, m)?)?;

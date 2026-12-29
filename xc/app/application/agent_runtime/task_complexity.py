@@ -12,6 +12,7 @@ import logging
 import os
 from typing import Any
 
+from xcagi_core import MAX_ASSESSMENTS as _MAX_ASSESSMENTS
 from xcagi_core import complexity_receipts
 
 from app.application.desktop_consent import local_input_session
@@ -36,7 +37,6 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 KEY = "task_complexity"
 CONFIG_KEY = "task_complexity_config"
 EVENT = "runtime.complexity.assessed"
-_MAX_ASSESSMENTS = 32
 _HOST_BRIDGE_TOOLS = frozenset(
     {
         "execute_action",

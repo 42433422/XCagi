@@ -60,13 +60,13 @@ def _limited_command(command, limits: ProcessLimits):
 
 def run_process(command, *, input, cwd, timeout, env=None, limits: ProcessLimits | None = None):
     """Reap the process group on timeout/interruption; effects remain unknown."""
-    # Reuse the server-bound budget, never a client-supplied duration. No new
-    # arbitrary ceiling for legitimate large ELT files when no budget exists.
-    budget = remaining_invocation_seconds(timeout if timeout is not None else math.inf)
+    budget = remaining_invocation_seconds(math.inf if timeout is None else timeout)
     if budget <= 0:
         raise ToolNotStarted("invocation budget expired before process start")
     if limits is not None:
         command = _limited_command(command, limits)
+        if not remaining_invocation_seconds(budget):
+            raise ToolNotStarted("invocation budget expired while preparing process limits")
     with subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -79,9 +79,10 @@ def run_process(command, *, input, cwd, timeout, env=None, limits: ProcessLimits
     ) as process:
         completed = False
         try:
+            # Charge setup and spawn time to the same trusted parent deadline.
+            budget = remaining_invocation_seconds(budget)
             stdout, stderr = process.communicate(
-                input=input,
-                timeout=budget if math.isfinite(budget) else None,
+                input=input, timeout=budget if math.isfinite(budget) else None
             )
             completed = True
             return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)

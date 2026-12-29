@@ -18,9 +18,19 @@ from app.application.agent_orchestrator.verification_recovery import reverify_ru
 from app.application.tools.kellai import delivery_request_id
 from app.domain.shared_services import kellai_binding_store as binding
 from app.domain.task_lifecycle.results import normalize_execution_result
+from app.infrastructure import kellai_client
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.kellai_credentials import kellai_keyring as kellai_keyring
 from tests.test_application.test_verification_readback import invocation
+
+
+def _pair(user_id, tenant_id, scopes, team):
+    binding.start_pairing(actor=user_id, tenant_id=str(tenant_id), requested_scopes=scopes)
+    pending = binding.pending_for_kellai()
+    binding.approve_pairing(
+        request_id=pending["request_id"], authorization_secret=pending["authorization_secret"],
+        accepted_scopes=scopes, access_token=team + "-token-" + "x" * 40, authorized_by={"id": team},
+    )
 
 
 @pytest.fixture
@@ -35,17 +45,7 @@ def delivery(trusted_actor, monkeypatch, tmp_path, kellai_keyring):
     case = invocation(actor, tool="kellai", action="send", params=params)
     monkeypatch.setattr(binding, "_store_path", lambda: tmp_path / "binding.json")
     scopes = ["messages.send", "customer_profiles.read", "customer_conversations.read"]
-    binding.start_pairing(
-        actor=actor.user_id, tenant_id=str(actor.tenant_id), requested_scopes=scopes
-    )
-    pending = binding.pending_for_kellai()
-    binding.approve_pairing(
-        request_id=pending["request_id"],
-        authorization_secret=pending["authorization_secret"],
-        accepted_scopes=scopes,
-        access_token="synthetic-local-token-" + "x" * 40,
-        authorized_by={"id": "synthetic-kellai-owner"},
-    )
+    _pair(actor.user_id, actor.tenant_id, scopes, "synthetic-kellai-owner")
     request_id = delivery_request_id(case.run.run_id, case.step.step_id)
     case.run.metadata["approval_receipt"] = {"approval_request_id": "workflow-approval-1"}
     receipt = {
@@ -139,10 +139,7 @@ def test_accepted_waits_for_original_delivery_then_recovers_without_resending(de
         f"messages/requests/{receipt['request_id']}",
         "customers/17/conversations?message_id=delivery-original&limit=1",
         f"messages/requests/{receipt['request_id']}/provider-message",
-        f"messages/requests/{receipt['request_id']}",
-        "customers/17/conversations?message_id=delivery-original&limit=1",
-        f"messages/requests/{receipt['request_id']}/provider-message",
-    ]
+    ] * 2
 
 
 @pytest.mark.parametrize("state", ["accepted", "sent", "unknown", "failed"])
@@ -177,30 +174,39 @@ def test_revocation_blocks_even_delivered_receipt_readback(delivery):
 
 
 @pytest.mark.parametrize("when", ["before_receipt", "between_reads"])
-def test_personal_plan_blocks_original_delivery_reads(delivery, monkeypatch, when):
+@pytest.mark.parametrize("change", ["downgrade", "rebind"])
+def test_authority_changes_block_original_delivery_reads(delivery, monkeypatch, when, change):
     from app.db import HostSessionLocal
     from app.db.models.user import User
-    from app.infrastructure import kellai_client
 
     case, receipt, _message, calls = delivery
     receipt["provider_state"] = "delivered"
+    original = copy.deepcopy(case.call.output)
+    old = binding.connection_credentials()
 
-    def downgrade():
-        with HostSessionLocal.begin() as db:
-            db.get(User, int(case.run.user_id)).account_tier = "personal"
+    def revoke():
+        if change == "downgrade":
+            with HostSessionLocal.begin() as db:
+                db.get(User, int(case.run.user_id)).account_tier = "personal"
+        else:
+            _pair(old["xcmax_user_id"], old["xcmax_tenant_id"], old["authorized_scopes"], "another-team-owner")
 
     if when == "before_receipt":
-        downgrade()
+        revoke()
     else:
         original_read = kellai_client.request_kellai
 
-        def read_then_downgrade(*args, **kwargs):
+        def read_then_revoke(*args, **kwargs):
             result = original_read(*args, **kwargs)
-            downgrade()
+            revoke()
             return result
 
-        monkeypatch.setattr(kellai_client, "request_kellai", read_then_downgrade)
-    assert verify(delivery)["accepted"] is False
+        monkeypatch.setattr(kellai_client, "request_kellai", read_then_revoke)
+    report = verify(delivery)
+    assert report["accepted"] is False
+    if change == "rebind":
+        assert report["code"] == "result_delivery_connection_changed"
+    assert case.call.output == original
     assert len(calls) == (0 if when == "before_receipt" else 1)
 
 
@@ -210,44 +216,11 @@ def test_missing_original_message_keeps_delivery_unverified(delivery):
     assert verify(delivery)["code"] == "result_delivery_message_unavailable"
 
 
-@pytest.mark.parametrize("when", ["before_receipt", "between_reads"])
-def test_repairing_to_another_team_cannot_rebind_original_evidence(delivery, monkeypatch, when):
-    from app.infrastructure import kellai_client
-
-    case, receipt, _message, calls = delivery
-    receipt["provider_state"] = "delivered"
-    original = copy.deepcopy(case.call.output)
-    old = binding.connection_credentials()
-
-    def rebind():
-        binding.start_pairing(
-            actor=old["xcmax_user_id"],
-            tenant_id=old["xcmax_tenant_id"],
-            requested_scopes=old["authorized_scopes"],
-        )
-        pending = binding.pending_for_kellai()
-        binding.approve_pairing(
-            request_id=pending["request_id"],
-            authorization_secret=pending["authorization_secret"],
-            accepted_scopes=old["authorized_scopes"],
-            access_token="another-team-token-" + "x" * 40,
-            authorized_by={"id": "another-team-owner"},
-        )
-
-    if when == "before_receipt":
-        rebind()
-    else:
-        original_read = kellai_client.request_kellai
-
-        def read_then_rebind(*args, **kwargs):
-            result = original_read(*args, **kwargs)
-            rebind()
-            return result
-
-        monkeypatch.setattr(kellai_client, "request_kellai", read_then_rebind)
-    assert verify(delivery)["code"] == "result_delivery_connection_changed"
-    assert case.call.output == original
-    assert len(calls) == (0 if when == "before_receipt" else 1)
+@pytest.mark.parametrize("field", ["message_id", "provider_message_id"])
+def test_boolean_id_cannot_authorize_message_read(delivery, field):
+    delivery[1][field] = True
+    assert verify(delivery)["code"] == "result_delivery_confirmation_pending"
+    assert len(delivery[3]) == 1
 
 
 @pytest.mark.parametrize("deadline_wrapper", [False, True])
@@ -257,27 +230,15 @@ def test_lost_ack_can_observe_delivery_without_accepting_or_replaying_unknown(
     from app.application.agent_orchestrator.verification_recovery import verification_can_finalize
 
     case, receipt, _message, calls = delivery
+    flags = {"success": False, "outcome": "unknown", "retryable": False, "reconciliation_required": True}
+    request_id = receipt["request_id"]
     unknown = {
-        "success": False,
-        "outcome": "unknown",
-        "retryable": False,
-        "reconciliation_required": True,
-        "data": {
-            "request_id": receipt["request_id"],
-            "delivery_receipt": {"request_id": receipt["request_id"], "status": "unknown"},
-        },
+        **flags,
+        "data": {"request_id": request_id, "delivery_receipt": {"request_id": request_id, "status": "unknown"}},
     }
     case.step.output = (
-        {
-            "success": False,
-            "outcome": "unknown",
-            "error_code": "tool_timeout_unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-            "reconciliation_evidence": unknown,
-        }
-        if deadline_wrapper
-        else unknown
+        dict(flags, error_code="tool_timeout_unknown", reconciliation_evidence=unknown)
+        if deadline_wrapper else unknown
     )
     case.call.output = copy.deepcopy(case.step.output)
     original = copy.deepcopy(case.call.output)
@@ -299,21 +260,11 @@ def test_lost_ack_can_observe_delivery_without_accepting_or_replaying_unknown(
 @pytest.mark.parametrize(
     "field",
     [
-        "request_id",
-        "provider_message_id",
-        "channel_type",
-        "contact_id",
-        "content",
-        "account_id",
-        "inbox_id",
-        "conversation_id",
-        "direction",
-        "gateway_id",
+        "request_id", "provider_message_id", "channel_type", "contact_id", "content",
+        "account_id", "inbox_id", "conversation_id", "direction", "gateway_id",
     ],
 )
 def test_local_delivered_cannot_override_other_platform_message(delivery, monkeypatch, field):
-    from app.infrastructure import kellai_client
-
     delivery[1]["provider_state"] = "delivered"
     original = kellai_client.request_kellai
 
@@ -336,8 +287,6 @@ def test_another_host_origin_cannot_complete_this_delivery(delivery, field):
 
 @pytest.mark.parametrize("status", [403, 404, 409, 502])
 def test_platform_read_unavailable_stays_pending(delivery, monkeypatch, status):
-    from app.infrastructure import kellai_client
-
     delivery[1]["provider_state"] = "delivered"
     original = kellai_client.request_kellai
 

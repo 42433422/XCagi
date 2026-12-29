@@ -8,15 +8,11 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
-from xcagi_core import memory_position
+from xcagi_core import employee_observation_scope, memory_position
 
 from app.application.ai_feature_isolation import memory_channel
 from app.application.user_memory.protocols import MemoryOperation
-from app.domain.employee.memory_scope import (
-    MemoryScope,
-    has_employee_run_source,
-    is_employee_memory_owner,
-)
+from app.domain.employee.memory_scope import MemoryScope, is_employee_memory_owner
 from app.domain.user_memory.policy import (
     is_erp_bound_memory,
     is_recallable_memory,
@@ -121,18 +117,13 @@ def employee_observation_metadata(
             not isinstance(item, dict)
             or item.get("kind") != "employee_execution_summary"
             or not is_employee_memory(item)
-            or item.get("scope_version") != 2
-            or item.get("memory_scope") not in {"user", "tenant"}
-            or item.get("execution_status") not in {"completed", "failed"}
-            or item.get("provenance_status") != "linked_run"
-            or item.get("verified_business_result") is not False
-            or not has_employee_run_source(item)
+            or (private := employee_observation_scope(item)) is None
         ):
             continue
         scope = MemoryScope(
             employee_id=str(item.get("employee_id") or ""),
             tenant_id=item.get("tenant_id"),
-            user_scoped=item["memory_scope"] == "user",
+            user_scoped=private,
         )
         if scope.long_term_index(item.get("user_id")) == owner:
             return {key: value for key, value in item.items() if key != "kind"}
@@ -167,7 +158,7 @@ def sync_memory_projection(
             list_records = get_user_memory_service().list_memories
 
         def current_record() -> dict[str, Any] | None:
-            return memory_position(list_records(user_id), source_id, True)[1]
+            return cast(dict[str, Any] | None, memory_position(list_records(user_id), source_id, True)[1])
 
         current = current_record()
         for _ in range(2):
