@@ -1,5 +1,5 @@
 {
-  "lines": 3159607,
+  "lines": 3159603,
   "updated": "2026-12-29",
-  "note": "Reuse recovery checks and tenant ledger readers across receipt paths"
+  "note": "Unify task authority, receipts, learning lineage and employee handoff policy in Rust"
 }
