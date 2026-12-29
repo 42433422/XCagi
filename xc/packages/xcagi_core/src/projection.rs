@@ -240,6 +240,14 @@ pub fn project_runtime(root: &Value, private: &HashSet<String>, draft: &str) -> 
 }
 
 #[cfg(feature = "python")]
+mod artifacts;
+#[cfg(feature = "python")]
+mod calls;
+#[cfg(feature = "python")]
+mod events;
+#[cfg(feature = "python")]
+mod usage;
+#[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
@@ -451,6 +459,10 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        super::artifacts::register(m)?;
+        super::calls::register(m)?;
+        super::events::register(m)?;
+        super::usage::register(m)?;
         m.add_function(wrap_pyfunction!(tool_receipt_state, m)?)?;
         m.add_function(wrap_pyfunction!(native_compaction_counts, m)?)?;
         m.add_function(wrap_pyfunction!(unique_json_object, m)?)?;

@@ -10,8 +10,10 @@ from typing import Any
 
 from xcagi_core import (
     native_compaction_counts,
+    project_model_receipts,
     request_context_capacity,
     tool_receipt_state,
+    trace_rows,
     trace_status,
 )
 
@@ -63,18 +65,9 @@ def _trace_safe_value(value: Any, *, depth: int = 0) -> Any:
 
 def _resolved_user_id(*, runtime_context: dict[str, Any] | None, user_id: str | None) -> str:
     context = runtime_context or {}
-    candidates = (
-        context.get("local_user_id"),
-        context.get("actor_id"),
-        user_id,
-        context.get("user_id"),
-        context.get("userId"),
-        context.get("uid"),
-        context.get("username"),
-    )
-    for candidate in candidates:
-        text = str(candidate or "").strip()
-        if text:
+    for candidate in (context.get("local_user_id"), context.get("actor_id"), user_id,
+                      context.get("user_id"), context.get("userId"), context.get("uid"), context.get("username")):
+        if text := str(candidate or "").strip():
             return text
     return "anonymous"
 
@@ -91,31 +84,11 @@ def _payload_status(payload: dict[str, Any]) -> RunStatus:
 
 def _payload_error_message(payload: dict[str, Any]) -> str:
     data = _payload_data(payload)
-    return str(
-        payload.get("message")
-        or payload.get("error")
-        or data.get("message")
-        or data.get("error")
-        or "Chat run failed"
-    )
+    return str(payload.get("message") or payload.get("error") or data.get("message") or data.get("error") or "Chat run failed")
 
 
 def _iter_payload_dicts(payload: dict[str, Any], *, max_depth: int = 3) -> Iterator[dict[str, Any]]:
-    stack: list[tuple[dict[str, Any], int]] = [(payload, 0)]
-    seen: set[int] = set()
-    while stack:
-        item, depth = stack.pop(0)
-        item_id = id(item)
-        if item_id in seen:
-            continue
-        seen.add(item_id)
-        yield item
-        if depth >= max_depth:
-            continue
-        for key in ("data", "payload", "result"):
-            nested = item.get(key)
-            if isinstance(nested, dict):
-                stack.append((nested, depth + 1))
+    return iter(trace_rows(payload, max_depth))
 
 
 def _attach_run_id(payload: dict[str, Any], run_id: str) -> dict[str, Any]:
@@ -182,13 +155,8 @@ def agent_node_output(run: Any, node_id: str, *, include_run_error: bool = True)
                 outcome="unknown",
             )
         break
-    if (
-        include_run_error
-        and not output.get("success")
-        and getattr(run, "error", False)
-        and not output.get("message")
-    ):
-        output["message"] = getattr(run, "error", False)
+    if include_run_error and not (output.get("success") or output.get("message")) and getattr(run, "error", False):
+        output["message"] = run.error
     run_id = str(getattr(run, "run_id", "") or "")
     if run_id:
         output["run_id"] = run_id
@@ -202,8 +170,7 @@ def agent_node_output(run: Any, node_id: str, *, include_run_error: bool = True)
             **dict.fromkeys(STATE_DIMENSION_FIELDS, "unknown"),
         }
     )
-    metadata = getattr(run, "metadata", {})
-    metadata = metadata if isinstance(metadata, dict) else {}
+    metadata = _dict(getattr(run, "metadata", None))
     context = metadata.get("task_context") or {}
     runtime = metadata.get("runtime_context") or {}
     output["task_id"] = str(context.get("task_id") or runtime.get("task_id") or run_id)
@@ -227,9 +194,9 @@ def _dict(value: Any) -> dict[str, Any]:
 
 
 def _number(value: Any) -> int | float | None:
-    if type(value) is int:
-        return value if value >= 0 else None
-    return value if type(value) is float and math.isfinite(value) and value >= 0 else None
+    if type(value) is float and math.isfinite(value) and value >= 0:
+        return value
+    return _count(value)
 
 
 def _count(value: Any) -> int | None:
@@ -467,21 +434,9 @@ def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
         report = reports.get(call.step_id, {}) if latest[call.step_id] == call.call_id else {}
         receipts.append(_tool_receipt(identity, call, report))
     models = {call.call_id: call for call in run.llm_calls}
-    aliases: dict[str, list[str]] = {}
-    request_ids = {}
-    ambiguous = set()
-    for call in models.values():
-        key = call.call_id
-        trace = _dict(call.metadata.get("raw_trace"))
-        request_ids[key] = str(call.metadata.get("request_id") or trace.get("request_id") or "")
-        matches = {candidate for candidate in (key, request_ids[key]) if candidate in requests}
-        if len(matches) > 1:
-            ambiguous.add(key)
-        for candidate in matches:
-            aliases.setdefault(candidate, []).append(key)
 
-    def append(request_id, request, call, conflict):
-        row = _model_receipt(identity, request_id, request, call)
+    def emit(request_id, request, model_call, conflict):
+        row = _model_receipt(identity, request_id, request, model_call)
         if conflict:
             row["execution"].update(status="unknown", error_code="model_receipt_identity_conflict")
             row["reconciliation_required"] = True
@@ -489,19 +444,7 @@ def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
                 row["evidence"]["conflicting_call_ids"] = conflict
         receipts.append(row)
 
-    conflicted = set()
-    for key, request in requests.items():
-        if not isinstance(request, dict):
-            continue
-        candidates = aliases.get(str(key), [])
-        if len(candidates) == 1 and candidates[0] not in ambiguous:
-            append(str(key), request, models[candidates[0]], None)
-            request_ids.pop(candidates[0], None)
-        else:
-            conflicted.update(candidates)
-            append(str(key), request, None, candidates)
-    for key, request_id in request_ids.items():
-        append(request_id, None, models[key], key in conflicted)
+    project_model_receipts(requests, models, emit)
     return receipts
 
 
@@ -515,7 +458,6 @@ def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
         key=lambda pair: _number(pair[1].get("started_at")) or 0,
         default=("", {}),
     )
-    call = {call.call_id: call for call in run.llm_calls}.get(request_id)
     verified = request.get("model_identity_verified") is True
     provider = str(request.get("provider_id") or "")
     model = str(request.get("observed_model") or "") if verified else ""
@@ -527,7 +469,7 @@ def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
         "display_only": True,
         "run_id": run.run_id,
         "request_id": request_id,
-        "call_id": call.call_id if call is not None else request_id,
+        "call_id": request_id,
         "provider_id": provider,
         "provider": provider,
         "model": model,

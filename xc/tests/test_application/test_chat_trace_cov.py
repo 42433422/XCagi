@@ -321,38 +321,6 @@ def test_usage_entry_preserves_wallet_and_event(identity, status, source, debit)
         assert any(e.event_type == "billing.recorded" for e in run.events)
 
 
-class TestRetrievalCallFromPayload:
-    def test_no_chunks_citations_error_returns_none(self):
-        result = ct._retrieval_call_from_payload({}, default_query="q")
-        assert result is None
-
-    def test_with_error_creates_failed_call(self):
-        item = {"rag_error": "retrieval failed"}
-        result = ct._retrieval_call_from_payload(item, default_query="query")
-        assert result is not None
-        assert result.status == "failed"
-        assert result.error == "retrieval failed"
-
-    def test_with_chunks(self):
-        item = {"chunks": [{"text": "chunk1", "chunk_index": 0}]}
-        result = ct._retrieval_call_from_payload(item, default_query="find something")
-        assert result is not None
-        assert result.status == "completed"
-        assert len(result.chunks) == 1
-
-    def test_with_citations(self):
-        item = {"citations": [{"source": "doc.pdf", "text": "ref"}]}
-        result = ct._retrieval_call_from_payload(item, default_query="q")
-        assert result is not None
-        assert len(result.citations) == 1
-
-    def test_top_k_from_item(self):
-        item = {"chunks": [{"text": "c"}], "top_k": 5}
-        result = ct._retrieval_call_from_payload(item, default_query="q")
-        assert result is not None
-        assert result.top_k == 5
-
-
 class TestMemoryReferenceFromPayload:
     def test_no_marker_no_hits_returns_none(self):
         result = ct._memory_reference_from_payload({}, default_query="q")
@@ -423,45 +391,23 @@ class TestArtifactFromOcrPayload:
         assert result.artifact_type == "ocr_text"
 
 
+@pytest.mark.parametrize("item,kind", [
+    ({"other": True}, None), ({"parser_used": "", "extension": ""}, None),
+    ({"parser_used": "sqlite_db", "saved_name": "test.db"}, "database_file"),
+    ({"extension": ".xlsx", "saved_name": "data.xlsx"}, "excel_file"),
+    ({"extension": ".pdf", "saved_name": "doc.pdf"}, "pdf_document"),
+    ({"extension": ".docx", "saved_name": "report.docx"}, "office_document"),
+    ({"parser_used": "custom_parser", "saved_name": "file.custom"}, "file_analysis"),
+])
+def test_file_evidence_kind(item, kind):
+    artifact = ct._artifact_from_file_analysis_payload(item)
+    if kind is None:
+        assert artifact is None
+    else:
+        assert artifact is not None and artifact.artifact_type == kind
+
+
 class TestArtifactFromFileAnalysisPayload:
-    def test_no_required_keys_returns_none(self):
-        result = ct._artifact_from_file_analysis_payload({"other": True})
-        assert result is None
-
-    def test_empty_values_returns_none(self):
-        result = ct._artifact_from_file_analysis_payload({"parser_used": "", "extension": ""})
-        assert result is None
-
-    def test_sqlite_db_type(self):
-        item = {"parser_used": "sqlite_db", "saved_name": "test.db"}
-        result = ct._artifact_from_file_analysis_payload(item)
-        assert result is not None
-        assert result.artifact_type == "database_file"
-
-    def test_excel_extension(self):
-        item = {"extension": ".xlsx", "saved_name": "data.xlsx"}
-        result = ct._artifact_from_file_analysis_payload(item)
-        assert result is not None
-        assert result.artifact_type == "excel_file"
-
-    def test_pdf_extension(self):
-        item = {"extension": ".pdf", "saved_name": "doc.pdf"}
-        result = ct._artifact_from_file_analysis_payload(item)
-        assert result is not None
-        assert result.artifact_type == "pdf_document"
-
-    def test_office_doc_extension(self):
-        item = {"extension": ".docx", "saved_name": "report.docx"}
-        result = ct._artifact_from_file_analysis_payload(item)
-        assert result is not None
-        assert result.artifact_type == "office_document"
-
-    def test_fallback_type(self):
-        item = {"parser_used": "custom_parser", "saved_name": "file.custom"}
-        result = ct._artifact_from_file_analysis_payload(item)
-        assert result is not None
-        assert result.artifact_type == "file_analysis"
-
     def test_with_db_meta_table_columns(self):
         item = {
             "parser_used": "sqlite_db",
