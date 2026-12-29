@@ -104,28 +104,18 @@ def test_plan_verifies_only_original_child_admission_and_preserves_business_appr
     child = repository.get(output["data"]["run_id"])
     assert child.status == "queued" and not child.tool_calls
     assert not output["pending_approval"] and output["execution_state"] == "queued"
-    forged = copy.deepcopy(output)
-    forged["data"]["task_id"] = "another-task"
-    assert verify(case, forged)["accepted"] is False
-    forged = copy.deepcopy(output)
-    forged["pending_approval"] = False
-    forged["execution_state"] = "completed"
-    assert verify(case, forged)["accepted"] is False
+    for changed in ({"execution_state": "completed"}, {"pending_approval": 0}, {"extra": True}):
+        assert verify(case, {**output, **changed})["accepted"] is False
     for signals in (
-        {"execution_state": "unknown"},
-        {"pending_approval": True},
-        {"error": "denied"},
+        {"task_id": "another-task"}, {"execution_state": "unknown"},
+        {"pending_approval": True}, {"error": "denied"},
     ):
-        forged = copy.deepcopy(output)
-        forged["data"].update(signals)
+        forged = {**output, "data": {**output["data"], **signals}}
         assert verify(case, forged)["accepted"] is False
     assert (
         len(repository.list_task_runs(user_id=str(actor.user_id), task_id=evidence["task_id"])) == 1
     )
-    # The admission remains inspectable after the real child advances. Rechecking
-    # its admission neither completes the pending business nor changes the child.
-    # A fresh read of the same admitted task can now say queued. Generic
-    # execution normalization must not turn that known admission into unknown.
+    # A repeat read must preserve the admitted task without completing its business effect.
     from app.application.agent_orchestrator.tool_executor import execute_with_tool_deadline
     from app.application.agent_orchestrator.verification_recovery import (
         reverify_run,
@@ -205,24 +195,9 @@ def test_original_executor_deadline_step_and_verifier_preserve_only_child_admiss
 
     actor, repository, definition = cognition
     assert execute_enterprise_cognition("bind_goal", definition, actor.context)["success"]
-    plan = PlanGraph(
-        plan_id="admission-through-original-step",
-        intent="propose_operating_plan",
-        nodes=[
-            WorkflowNode(
-                "propose",
-                "enterprise_cognition",
-                "plan",
-                {
-                    "goal_id": definition["goal_id"],
-                    "request_id": "actual-parent-step",
-                    "message": "审批交付方案",
-                },
-                risk="low",
-                idempotent=True,
-            )
-        ],
-    )
+    params = {"goal_id": definition["goal_id"], "request_id": "actual-parent-step", "message": "审批交付方案"}
+    node = WorkflowNode("propose", "enterprise_cognition", "plan", params, risk="low", idempotent=True)
+    plan = PlanGraph(plan_id="admission-through-original-step", intent="propose_operating_plan", nodes=[node])
     parent = AgentOrchestrator(
         repository=repository,
         tool_executor=SimpleNamespace(execute=AgentToolExecutor().execute),
@@ -246,17 +221,40 @@ def test_original_executor_deadline_step_and_verifier_preserve_only_child_admiss
     assert not parent.final_output.get("business_result", {}).get("success")
 
 
+def test_employee_wait_requires_one_consistent_receiver():
+    from xcagi_core import employee_delegation_id
+
+    from app.domain.task_lifecycle.results import StepOutputs
+
+    receipt = {"execution_state": "queued", "agent_run_id": "child"}
+    assert employee_delegation_id({**receipt, "data": receipt}, StepOutputs) == "child"
+    for nested in ({"agent_run_id": "other"}, {"error": "failed"}, {"outcome": "unknown"}):
+        assert employee_delegation_id({**receipt, "data": nested}, StepOutputs) is None
+
+
+def test_employee_wait_binds_the_original_call_and_child_task():
+    from xcagi_core import employee_delegation_bound
+
+    step = SimpleNamespace(step_id="s", node_id="n", tool_id="employee", action="execute",
+                           params={"employee_id": "e"})
+    meta = {"admin_employee_key": "key", "task_context": {"task_id": "t"}, "admin_employee_id": "e"}
+    parent = SimpleNamespace(run_id="p", metadata=meta, steps=[step], tool_calls=[copy.copy(step)])
+    saved = {"parent_run_id": "p", "parent_task_id": "t", "employee_id": "e"}
+    child = SimpleNamespace(run_id="c", metadata={"runtime_context": saved})
+    assert employee_delegation_bound(parent, child, step, "t")
+    for key in saved:
+        child.metadata["runtime_context"] = {**saved, key: "foreign"}
+        assert not employee_delegation_bound(parent, child, step, "t")
+    child.metadata["runtime_context"] = saved
+    parent.tool_calls[0].node_id = "foreign"
+    assert not employee_delegation_bound(parent, child, step, "t")
+
+
 @pytest.mark.parametrize(
     "changed",
     [
-        "missing_child",
-        "foreign_scope",
-        "other_action",
-        "unknown",
-        "nested_unknown",
-        "rejected",
-        "source_unavailable",
-        "unknown_io",
+        "missing_child", "foreign_scope", "other_action", "other_node", "unknown",
+        "nested_unknown", "rejected", "source_unavailable", "unknown_io",
     ],
 )
 def test_admission_normalization_never_accepts_unproven_or_uncertain_execution(
@@ -288,6 +286,8 @@ def test_admission_normalization_never_accepts_unproven_or_uncertain_execution(
         context["tenant_id"] = str(actor.tenant_id + 1)
     elif changed == "other_action":
         case.step.tool_id, case.step.action = "employee", "execute"
+    elif changed == "other_node":
+        case.step.node_id = "another-node"
     elif changed == "unknown":
         output.update(outcome="unknown", reconciliation_required=True)
     elif changed == "nested_unknown":

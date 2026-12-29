@@ -1,5 +1,5 @@
 {
-  "lines": 3159099,
+  "lines": 3159075,
   "updated": "2026-12-30",
-  "note": "Unify queue admission, original task budgets, dispatch and result scanning in XCAGI Rust"
+  "note": "Consolidate durable approval reads, delegation checks, compensation and import receipts in the shared XCAGI core"
 }

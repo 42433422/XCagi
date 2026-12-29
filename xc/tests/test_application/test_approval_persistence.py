@@ -1,22 +1,4 @@
-"""Real-persistence tests for ``app.application.workflow.approval_persistence``.
-
-These tests prove the durable workflow snapshot guards against a **real** SQLite
-database (file-backed, bound to the actual ORM ``Base``). They do **not** mock
-``load_durable_workflow_snapshot`` / ``mark_durable_request_approved_and_load``;
-they exercise the real loader against genuinely persisted ``approval_requests``
-rows, so the tenant / plan_id / params / terminal / replay guards are verified
-end-to-end.
-
-Covered per the review:
-- Snapshot tenant guard: valid current tenant + valid snapshot tenant equality;
-  snapshot tenant ``null`` / invalid / mismatch → fail-closed.
-- Restored ``plan_id`` equality and exact ``dict`` params.
-- ``mark_durable_request_approved_and_load``: pending → approved (no ``NameError``
-  from ``datetime``), terminal status → fail-closed.
-- ``mark_durable_outcome``: success → ``approved``; failure → ``cancelled``,
-  bounded ``workflow_execution_failed`` code, no raw exception leak.
-- Terminal / no-replay semantics for both statuses.
-"""
+"""Durable workflow approval, tenant binding, concurrency and replay on real databases."""
 
 from __future__ import annotations
 
@@ -381,6 +363,12 @@ def test_batch_approval_deduplicates_across_service_restarts(trusted_actor, monk
 
 def _valid_business_data(tenant_id=1, plan_id="plan-1", params=None):
     params = dict(params or {"unit_name": "Acme"})
+    call = {
+        "node_id": "write_customer",
+        "tool_id": "business_db",
+        "action": "write",
+        "params": params,
+    }
     plan = {
         "plan_id": plan_id,
         "intent": "business_db_write",
@@ -388,18 +376,15 @@ def _valid_business_data(tenant_id=1, plan_id="plan-1", params=None):
         "risk_level": "low",
         "metadata": {},
         "nodes": [
-            {
-                "node_id": "write_customer",
-                "tool_id": "business_db",
-                "action": "write",
-                "params": params,
-                "risk": "low",
-                "idempotent": False,
-                "description": "",
-                "depends_on": [],
-                "next": None,
-                "branches": [],
-            }
+            dict(
+                call,
+                risk="low",
+                idempotent=False,
+                description="",
+                depends_on=[],
+                next=None,
+                branches=[],
+            )
         ],
     }
     restored_plan = plan_from_dict(plan)
@@ -407,12 +392,7 @@ def _valid_business_data(tenant_id=1, plan_id="plan-1", params=None):
         "version": SNAPSHOT_VERSION,
         "plan_id": plan_id,
         "tenant_id": tenant_id,
-        "node": {
-            "node_id": "write_customer",
-            "tool_id": "business_db",
-            "action": "write",
-            "params": params,
-        },
+        "node": dict(call),
         "plan": plan,
         "plan_sha256": plan_fingerprint(restored_plan),
         "contract_sha256": _contract_digest(restored_plan),
@@ -420,14 +400,7 @@ def _valid_business_data(tenant_id=1, plan_id="plan-1", params=None):
         "agent_run_id": "",
         "approved_step_id": "",
     }
-    return {
-        "plan_id": plan_id,
-        "node_id": "write_customer",
-        "tool_id": "business_db",
-        "action": "write",
-        "params": params,
-        SNAPSHOT_KEY: snapshot,
-    }
+    return {"plan_id": plan_id, **call, SNAPSHOT_KEY: snapshot}
 
 
 @pytest.fixture
@@ -483,23 +456,15 @@ def _insert_request(
         status=status,
         priority="normal",
     )
-    session = db()
-    try:
+    with db() as session:
         session.add(row)
         session.commit()
         return row.id
-    finally:
-        session.close()
 
 
 def _read_status(db, request_no):
-    session = db()
-    try:
-        return (
-            session.query(ApprovalRequest).filter(ApprovalRequest.request_no == request_no).first()
-        )
-    finally:
-        session.close()
+    with db() as session:
+        return session.query(ApprovalRequest).filter_by(request_no=request_no).first()
 
 
 @pytest.mark.parametrize("drift", [None, "owner", "tenant", "plan", "claim"])
@@ -1146,7 +1111,7 @@ def test_full_plan_survives_restart_between_two_approvals(
             assert calls == ["first", "second", "third"]
 
 
-@pytest.mark.parametrize("preapproved", [False, True])
+@pytest.mark.parametrize("preapproved", [False, True, "replaced"])
 def test_only_one_concurrent_reviewer_can_claim_approval(locking_engine, monkeypatch, preapproved):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -1187,6 +1152,24 @@ def test_only_one_concurrent_reviewer_can_claim_approval(locking_engine, monkeyp
         assert service.attach_pending_agent_run(
             request.request_id, agent_run_id="run-test", approved_step_id="first"
         )
+        if preapproved == "replaced":
+            # Another transaction replaces the reviewed payload just before the UPDATE.
+            replaced = []
+
+            def replace(_conn, _cursor, statement, *_):
+                if not replaced and statement.lstrip().upper().startswith("UPDATE"):
+                    replaced.append(True)
+                    with factory.begin() as writer:
+                        writer.query(ApprovalRequest).filter_by(
+                            request_no=request.request_id
+                        ).update({"business_data": "{}"})
+
+            event.listen(locking_engine, "before_cursor_execute", replace)
+            assert mark_durable_request_approved_and_load(request.request_id) is None
+            event.remove(locking_engine, "before_cursor_execute", replace)
+            row = _read_status(factory, request.request_id)
+            assert row.status == "pending" and row.business_data == "{}"
+            return
         if preapproved:
             assert mark_durable_request_approved_and_load(request.request_id)
             assert load_workflow_snapshot_for_execution(request.request_id) is None

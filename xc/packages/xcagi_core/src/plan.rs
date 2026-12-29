@@ -1,4 +1,6 @@
 //! Ordered workflow scheduling. Match graphlib's discovery order for diagnostics.
+#[cfg(feature = "python")]
+mod approval;
 pub mod attempt;
 pub mod clarification;
 pub mod preflight;
@@ -841,6 +843,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preflight::python::plan_preflight, m)?)?;
     m.add_function(wrap_pyfunction!(same_planned_call, m)?)?;
     m.add_function(wrap_pyfunction!(catalog_action_matches, m)?)?;
+    approval::register(m)?;
     attempt::python::register(m)?;
     revision::register(m)?;
     revision_execution::register(m)?;

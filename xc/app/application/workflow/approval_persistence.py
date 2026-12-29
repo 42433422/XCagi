@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy import text as text
 from sqlalchemy.exc import SQLAlchemyError
+from xcagi_core import approval_claim_matches
 
 from app.application.workflow.approval_persistence_writes import (
     mark_durable_outcome as mark_durable_outcome,
@@ -289,10 +290,10 @@ def persist_agent_run_link(
                 or not str(approved_step_id).strip()
             ):
                 return False
-            if _validated_snapshot(persisted) is None:
-                return False
             previous_data = persisted.business_data
-            business_data = json.loads(persisted.business_data) if persisted.business_data else {}
+            business_data = _business_data(persisted)
+            if _reviewed_snapshot(persisted, business_data) is None:
+                return False
             prior_run = str(business_data.get("agent_run_id") or "").strip()
             prior_step = str(business_data.get("approved_step_id") or "").strip()
             if str(persisted.status) != "pending" or (
@@ -303,15 +304,12 @@ def persist_agent_run_link(
                 )
             ):
                 return False
-            business_data["agent_run_id"] = str(agent_run_id or "").strip()
-            business_data["approved_step_id"] = str(approved_step_id or "").strip()
-            snapshot = business_data.get(SNAPSHOT_KEY)
-            if not isinstance(snapshot, dict):
-                return False
-            if isinstance(snapshot, dict):
-                snapshot["agent_run_id"] = str(agent_run_id or "").strip()
-                snapshot["approved_step_id"] = str(approved_step_id or "").strip()
-            business_data[SNAPSHOT_KEY] = snapshot
+            binding = {
+                "agent_run_id": str(agent_run_id or "").strip(),
+                "approved_step_id": str(approved_step_id or "").strip(),
+            }
+            business_data.update(binding)
+            business_data[SNAPSHOT_KEY].update(binding)
             changed = (
                 db.query(ApprovalRequestModel)
                 .filter(
@@ -374,40 +372,36 @@ def _safe_plan_from_snapshot(plan_data: Any) -> PlanGraph | None:
 
 
 def _validated_snapshot(persisted) -> dict[str, Any] | None:
-    """对已加载的审批请求做快照结构/匹配/租户校验，返回可执行快照或 ``None``（fail-closed）。
+    """Callers inspecting historical rows may also need terminal snapshots."""
+    return _reviewed_snapshot(persisted, _business_data(persisted))
 
-    校验：非 ``workflow_tool`` / 快照缺失 / 畸形 / 版本不符 / 计划不完整 / 计划无匹配节点
-    / 租户错配 / 跨请求替换 → ``None``。调用方负责状态与重放守卫。
-    """
+
+def _business_data(row) -> dict[str, Any]:
+    try:
+        data = json.loads(row.business_data or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _reviewed_snapshot(persisted, business_data: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate exactly the decoded payload used for replay checks and CAS."""
     from app.infrastructure.tenant_scope import current_tenant_id
 
     if str(persisted.business_type or "").strip() != "workflow_tool":
         return None
-    try:
-        business_data = json.loads(persisted.business_data) if persisted.business_data else {}
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(business_data, dict):
-        return None
     snapshot = business_data.get(SNAPSHOT_KEY)
-    if not isinstance(snapshot, dict):
-        return None
-    if snapshot.get("version") != SNAPSHOT_VERSION:
+    if not isinstance(snapshot, dict) or snapshot.get("version") != SNAPSHOT_VERSION:
         return None
     plan_id = str(snapshot.get("plan_id") or "")
-    if not plan_id:
-        return None
     node = snapshot.get("node")
-    if (
-        not isinstance(node, dict)
-        or not str(node.get("node_id") or "")
-        or not str(node.get("tool_id") or "")
-        or not str(node.get("action") or "")
-    ):
+    if not plan_id or not isinstance(node, dict):
         return None
     node_id = str(node.get("node_id") or "")
     node_tool = str(node.get("tool_id") or "")
     node_action = str(node.get("action") or "")
+    if not (node_id and node_tool and node_action):
+        return None
     # 跨请求替换守卫：快照的 plan_id/node_id/tool_id/action/params 必须与
     # 请求编码的 business_data 顶层精确一致；快照与请求 params 都必须是真实 dict。
     biz_params = business_data.get("params")
@@ -457,17 +451,10 @@ def _validated_snapshot(persisted) -> dict[str, Any] | None:
     # 租户绑定守卫：快照必须记录有效整数租户，且当前租户必须存在并与之相等；
     # 任一缺失/非法/不匹配一律 fail-closed（绝不放行 tenant_id=null 或无租户快照）。
     try:
-        snapshot_tenant_int = int(snapshot.get("tenant_id") or 0)
+        current = current_tenant_id()
+        if current is None or int(current) != int(snapshot.get("tenant_id") or 0):
+            return None
     except (TypeError, ValueError):
-        return None
-    current = current_tenant_id()
-    if current is None:
-        return None
-    try:
-        current_int = int(current)
-    except (TypeError, ValueError):
-        return None
-    if current_int != snapshot_tenant_int:
         return None
     runtime_context = snapshot.get("runtime_context")
     if not isinstance(runtime_context, dict):
@@ -492,38 +479,42 @@ def load_durable_workflow_snapshot(
 
     校验快照、租户和状态；存在执行结果时拒绝加载。批量写入还须取得持久执行声明。
     """
-    from app.db.models.approval import (
-        ApprovalRequest as ApprovalRequestModel,
-    )
+    required = "approved" if allow_terminal else "pending"
+    return _load_unexecuted(request_id, required, raise_storage_errors)
+
+
+def _unexecuted(row, required: str | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    status = str(row.status or "").strip()
+    if status not in ((required,) if required else ("pending", "in_progress", "approved")):
+        return None
+    data = _business_data(row)
+    if "workflow_execution" in data:
+        return None
+    snapshot = _reviewed_snapshot(row, data)
+    # Agent resume requires proof of the claim. Batch dispatch claims separately.
+    if required is None and status == "approved":
+        claim = data.get("agent_execution_claim")
+        if (
+            not snapshot
+            or not isinstance(claim, dict)
+            or any(claim.get(key) != snapshot[key] for key in ("agent_run_id", "approved_step_id"))
+        ):
+            return None
+    return snapshot
+
+
+def _load_unexecuted(
+    request_id: str, required: str | None, raise_storage_errors: bool = False
+) -> dict[str, Any] | None:
+    from app.db.models.approval import ApprovalRequest as ApprovalRequestModel
     from app.db.session import get_db
 
     try:
         with get_db() as db:
-            persisted = (
-                db.query(ApprovalRequestModel)
-                .filter(ApprovalRequestModel.request_no == request_id)
-                .first()
-            )
-            if persisted is None:
-                return None
-            status = str(persisted.status or "").strip()
-            # 精确状态守卫：预审批仅 pending；执行恢复仅 approved。
-            required = "approved" if allow_terminal else "pending"
-            if status != required:
-                return None
-            try:
-                business_data = (
-                    json.loads(persisted.business_data) if persisted.business_data else {}
-                )
-            except (TypeError, ValueError, json.JSONDecodeError):
-                return None
-            if not isinstance(business_data, dict):
-                return None
-            # 重放守卫：一旦写入 ``workflow_execution``，说明该请求的工作流已被执行过
-            # （无论成/败）并落为终态；后续任何恢复调用都必须拒绝，杜绝重复审批重放业务。
-            if "workflow_execution" in business_data:
-                return None
-            return _validated_snapshot(persisted)
+            row = db.query(ApprovalRequestModel).filter_by(request_no=request_id).first()
+            return _unexecuted(row, required)
     except _APPROVAL_STORAGE_ERRORS:
         logger.warning("load durable workflow snapshot failed")
         if raise_storage_errors:
@@ -648,11 +639,11 @@ def find_pending_approval_for_run(
             matches = []
             for row in rows:
                 data = json.loads(row.business_data or "{}")
-                snapshot = _validated_snapshot(row)
+                if not isinstance(data, dict) or "workflow_execution" in data:
+                    continue
+                snapshot = _reviewed_snapshot(row, data)
                 if (
-                    not isinstance(data, dict)
-                    or "workflow_execution" in data
-                    or not snapshot
+                    not snapshot
                     or snapshot["agent_run_id"] != run.run_id
                     or snapshot["approved_step_id"] != approved_step_id
                     or _plan_digest(snapshot["plan"]) != _plan_digest(plan)
@@ -678,56 +669,8 @@ def find_pending_approval_for_run(
 
 
 def load_workflow_snapshot_for_execution(request_id: str) -> dict[str, Any] | None:
-    """获批后恢复执行专用的严格加载器（fail-closed，绝不重放）。
-
-    状态守卫：接受审批中的请求，或已获批且带有精确 AgentRun 领取记录的请求。
-    取消、失败和已记录执行结果的请求一律拒绝。
-    重放守卫：一旦写入 ``workflow_execution``（无论成/败）即已执行过，一律拒绝。
-    """
-    from app.db.models.approval import (
-        ApprovalRequest as ApprovalRequestModel,
-    )
-    from app.db.session import get_db
-
-    try:
-        with get_db() as db:
-            persisted = (
-                db.query(ApprovalRequestModel)
-                .filter(ApprovalRequestModel.request_no == request_id)
-                .first()
-            )
-            if persisted is None:
-                return None
-            status = str(persisted.status or "").strip()
-            if status not in ("pending", "in_progress", "approved"):
-                return None
-            try:
-                business_data = (
-                    json.loads(persisted.business_data) if persisted.business_data else {}
-                )
-            except (TypeError, ValueError, json.JSONDecodeError):
-                return None
-            if not isinstance(business_data, dict):
-                return None
-            # 重放守卫：已经执行过（workflow_execution 已落）→ 拒绝再现，杜绝重放。
-            if "workflow_execution" in business_data:
-                return None
-            snapshot = _validated_snapshot(persisted)
-            if status == "approved":
-                claim = business_data.get("agent_execution_claim")
-                if (
-                    not isinstance(claim, dict)
-                    or not snapshot
-                    or (
-                        claim.get("agent_run_id") != snapshot.get("agent_run_id")
-                        or claim.get("approved_step_id") != snapshot.get("approved_step_id")
-                    )
-                ):
-                    return None
-            return snapshot
-    except _APPROVAL_STORAGE_ERRORS:
-        logger.warning("load workflow snapshot for execution failed request_no=%s", request_id)
-        return None
+    """Resume a pending request or the exact approved AgentRun claim once."""
+    return _load_unexecuted(request_id, None)
 
 
 def mark_durable_request_approved_and_load(request_id: str) -> dict[str, Any] | None:
@@ -743,24 +686,18 @@ def mark_durable_request_approved_and_load(request_id: str) -> dict[str, Any] | 
     )
     from app.db.session import get_db
 
-    # 先按预审批（pending）严格校验并取得快照；失败即返回 None（不写任何状态）。
-    snapshot = load_durable_workflow_snapshot(request_id, allow_terminal=False)
-    if snapshot is None:
-        return None
-
     try:
         with get_db() as db:
-            persisted = (
-                db.query(ApprovalRequestModel)
-                .filter(ApprovalRequestModel.request_no == request_id)
-                .first()
-            )
-            if persisted is None:
+            persisted = db.query(ApprovalRequestModel).filter_by(request_no=request_id).first()
+            snapshot = _unexecuted(persisted, "pending")
+            if snapshot is None:
                 return None
             updated = (
                 db.query(ApprovalRequestModel)
                 .filter(
+                    ApprovalRequestModel.id == persisted.id,
                     ApprovalRequestModel.request_no == request_id,
+                    ApprovalRequestModel.business_data == persisted.business_data,
                     ApprovalRequestModel.status == "pending",
                     ApprovalRequestModel.business_type == "workflow_tool",
                 )
@@ -794,7 +731,8 @@ def claim_batch_dispatch(request_id: str, plan: PlanGraph, context: dict[str, An
             row = db.query(ApprovalRequestModel).filter_by(request_no=request_id).first()
             if row is None or row.status != "approved":
                 return False
-            snapshot = _validated_snapshot(row)
+            data = _business_data(row)
+            snapshot = _reviewed_snapshot(row, data)
             if (
                 snapshot is None
                 or plan_to_dict(snapshot["plan"]) != plan_to_dict(plan)
@@ -802,7 +740,6 @@ def claim_batch_dispatch(request_id: str, plan: PlanGraph, context: dict[str, An
             ):
                 return False
             previous = row.business_data
-            data = json.loads(previous or "{}")
             if "workflow_dispatch_claim" in data or "workflow_execution" in data:
                 return False
             data["workflow_dispatch_claim"] = {"state": "unknown"}
@@ -855,37 +792,19 @@ def claim_agent_approval(
             if row is None or str(row.status) not in {"pending", "in_progress", "approved"}:
                 return False
             saved = row.business_data or "{}"
-            data = json.loads(saved)
-            if (
-                not isinstance(data, dict)
-                or "agent_execution_claim" in data
-                or "workflow_execution" in data
+            data = _business_data(row)
+            if "agent_execution_claim" in data or "workflow_execution" in data:
+                return False
+            snapshot = _reviewed_snapshot(row, data)
+            if not snapshot or not approval_claim_matches(
+                snapshot,
+                agent_run_id,
+                approved_step_id,
+                row,
+                session is not None and bool(approved_by),
+                cross_module_checkpoint,
             ):
                 return False
-            snapshot = _validated_snapshot(row)
-            if not snapshot:
-                return False
-            if cross_module_checkpoint is None:
-                if (snapshot["agent_run_id"], snapshot["approved_step_id"]) != (
-                    agent_run_id,
-                    approved_step_id,
-                ):
-                    return False
-            else:
-                context = snapshot["runtime_context"]
-                if (
-                    session is None
-                    or not approved_by
-                    or context.get("cross_module_http") is not True
-                    or context.get("cross_module_checkpoint") != cross_module_checkpoint
-                    or cross_module_checkpoint.get("run_id") != agent_run_id
-                    or str(row.applicant_id) != cross_module_checkpoint.get("user_id")
-                    or str(row.tenant_id) != cross_module_checkpoint.get("tenant_id")
-                    or len(snapshot["plan"].nodes) != 1
-                    or snapshot["plan"].nodes[0].node_id != approved_step_id
-                    or (data.get("tool_id"), data.get("action")) != ("elt_import", "execute")
-                ):
-                    return False
             data["agent_execution_claim"] = {
                 "agent_run_id": agent_run_id,
                 "approved_step_id": approved_step_id,

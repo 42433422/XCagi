@@ -6,11 +6,16 @@ import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 
 import pytest
 from sqlalchemy import create_engine
 
+from app.application.agent_orchestrator import cross_module_execution as execution
+from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+from app.db.models.elt import EltRun, EltRunRow
+from app.db.models.permission import Role
 from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycleRecord
 from tests.fixtures.cross_module_business import (
     _reset_agent_repositories as _reset_agent_repositories,
@@ -39,44 +44,29 @@ def _dialects():
 
 @contextmanager
 def _execution_database(tmp_path, monkeypatch, dialect: str):
-    admin = None
-    schema = ""
-    engine = None
-    env = None
-    if dialect == "postgresql":
-        url = os.environ["XCAGI_TEST_AGENT_POSTGRES_URL"]
-        schema = "agent_xmod_" + uuid.uuid4().hex
-        admin = create_engine(url)
-        with admin.begin() as db:
-            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        engine = create_engine(
-            url,
-            connect_args={
-                "options": (
-                    f"-csearch_path={schema} -clock_timeout=3000 -cstatement_timeout=60000"
-                ),
-            },
-        )
-    try:
+    with ExitStack() as stack:
+        engine = None
+        if dialect == "postgresql":
+            url = os.environ["XCAGI_TEST_AGENT_POSTGRES_URL"]
+            schema = "agent_xmod_" + uuid.uuid4().hex
+            admin = create_engine(url)
+            stack.callback(admin.dispose)
+            with admin.begin() as db:
+                db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+            @stack.callback
+            def drop_schema():
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+            options = f"-csearch_path={schema} -clock_timeout=3000 -cstatement_timeout=60000"
+            engine = create_engine(url, connect_args={"options": options})
+            stack.callback(engine.dispose)
         env = _client(tmp_path, monkeypatch, engine=engine)
+        if env["engine"] is not engine:
+            stack.callback(env["engine"].dispose)
+        stack.callback(env["client"].close)
         yield env
-    finally:
-        try:
-            if env is not None:
-                client = env.get("client")
-                close = getattr(client, "close", None)
-                if callable(close):
-                    close()
-                env["engine"].dispose()
-            elif engine is not None:
-                engine.dispose()
-        finally:
-            if admin is not None:
-                try:
-                    with admin.begin() as db:
-                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-                finally:
-                    admin.dispose()
 
 
 def _queue_for_execution(env, created: dict):
@@ -93,37 +83,27 @@ def _queue_for_execution(env, created: dict):
 
 
 def _lifecycle_counts(env) -> tuple[int, int]:
-    session = env["factory"]()
-    try:
+    with env["factory"]() as session:
         return (
             session.query(TaskLifecycleRecord).count(),
             session.query(TaskLifecycleIdempotency).count(),
         )
-    finally:
-        session.close()
 
 
 def _business_lifecycle(env) -> tuple[list[str], int]:
     """Import and HTTP-response rows only. The queue log is a separate module."""
-    session = env["factory"]()
-    try:
+    with env["factory"]() as session:
         modules = sorted(
             row.module
             for row in session.query(TaskLifecycleRecord).all()
             if str(row.module).startswith("cross_module_")
         )
         return modules, session.query(TaskLifecycleIdempotency).count()
-    finally:
-        session.close()
 
 
 def _execute_claim(env, run, claim, *, owner):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        execute_claimed_cross_module,
-    )
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
-    return execute_claimed_cross_module(
+    return execution.execute_claimed_cross_module(
         AgentOrchestrator(),
         run,
         owner=owner,
@@ -178,11 +158,7 @@ def test_stale_cross_module_claim_cannot_reach_business_writes(tmp_path, monkeyp
     ],
 )
 def test_owned_import_requires_live_grants_and_exact_elt_preview(tmp_path, monkeypatch, damage):
-    from copy import deepcopy
-
     from app.db.models.agent import AgentRunRecord
-    from app.db.models.elt import EltRun, EltRunRow
-    from app.db.models.permission import Role
 
     with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
         body = deepcopy(_task_body(env, "guarded-import"))
@@ -216,8 +192,6 @@ def test_owned_import_requires_live_grants_and_exact_elt_preview(tmp_path, monke
 
 
 def test_product_import_message_cannot_replace_another_admitted_tool(tmp_path, monkeypatch):
-    from copy import deepcopy
-
     with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
         body = deepcopy(_task_body(env, "unrelated-tool"))
         body.update(tool_id="business_db", action="read")
@@ -246,8 +220,6 @@ def test_product_import_message_cannot_replace_another_admitted_tool(tmp_path, m
 @pytest.mark.parametrize("damage", ["revoked", "changed_preview"])
 def test_owned_import_rechecks_authority_before_first_write(tmp_path, monkeypatch, damage):
     from app.application.elt.errors import EltError
-    from app.db.models.elt import EltRunRow
-    from app.db.models.permission import Role
 
     with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
         created = _post_task(env, "revoked-before-write")
@@ -278,7 +250,6 @@ def test_owned_import_rechecks_authority_before_first_write(tmp_path, monkeypatc
 @pytest.mark.parametrize("after_commit", [False, True])
 def test_unclassified_import_error_preserves_the_claim(tmp_path, monkeypatch, after_commit):
     from app.application.agent_orchestrator import cross_module_chain as chain
-    from app.application.agent_orchestrator import cross_module_execution as execution
 
     with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
         created = _post_task(env, "unclassified-import", _models("UNKNOWN"))
@@ -308,7 +279,6 @@ def test_unclassified_import_error_preserves_the_claim(tmp_path, monkeypatch, af
 
 
 def test_known_import_error_keeps_open_effect_unresolved(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator import cross_module_execution as execution
     from app.application.elt.errors import EltConflict
 
     with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
@@ -344,9 +314,7 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
     from starlette.requests import Request
 
     from app import db as db_module
-    from app.application.agent_orchestrator import cross_module_execution as execution
     from app.application.agent_orchestrator.cross_module_chain import project_rejected_approval
-    from app.db.models.elt import EltRun, EltRunRow
     from app.db.models.user import Session as UserSession
     from app.domain.task_lifecycle.control import SessionBook
     from app.http.request_context import (
@@ -550,8 +518,6 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
 def test_concurrent_task_admission_persists_one_complete_run_and_replays_it(
     tmp_path, monkeypatch, dialect
 ):
-    import copy
-
     from app.application.agent_orchestrator import AgentRun, SQLAlchemyAgentRunRepository
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
@@ -585,7 +551,7 @@ def test_concurrent_task_admission_persists_one_complete_run_and_replays_it(
 
         # Exact-run admission must discard both a stale snapshot and the task
         # identity tentatively inserted for it, without publishing another run.
-        stale = copy.deepcopy(before)
+        stale = deepcopy(before)
         stale.message = "must not replace the persisted winner"
         stale.metadata["task_context"]["task_id"] = "losing-task"
         replayed, created = env["runs"].create_task_run(stale, initial_only=False)
@@ -600,10 +566,6 @@ def test_concurrent_task_admission_persists_one_complete_run_and_replays_it(
 
 @pytest.mark.parametrize("dialect", _dialects())
 def test_drive_parks_when_dispatcher_already_owns_the_queue(tmp_path, monkeypatch, dialect):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        drive_cross_module_execution,
-    )
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.task_dispatcher import (
         AgentTaskDispatcher,
         set_agent_task_dispatcher_for_tests,
@@ -629,7 +591,7 @@ def test_drive_parks_when_dispatcher_already_owns_the_queue(tmp_path, monkeypatc
         dispatcher.start()
         try:
             assert dispatcher.snapshot()["running"] is True
-            receipt = drive_cross_module_execution(
+            receipt = execution.drive_cross_module_execution(
                 AgentOrchestrator(),
                 run,
                 env["queue"],
@@ -654,11 +616,6 @@ def test_drive_parks_when_dispatcher_already_owns_the_queue(tmp_path, monkeypatc
 def test_rejected_approval_finishes_the_claim_without_import(
     tmp_path, monkeypatch, dialect, background
 ):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        execute_claimed_cross_module,
-    )
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     with _execution_database(tmp_path, monkeypatch, dialect) as env:
         created = _post_task(env, "task-exec-reject", _models("REJX"))
         run = _queue_for_execution(env, created)
@@ -675,14 +632,8 @@ def test_rejected_approval_finishes_the_claim_without_import(
             )
             dispatcher._execute_claim(claimed, "worker-reject")
         else:
-            receipt = execute_claimed_cross_module(
-                AgentOrchestrator(),
-                env["runs"].get(run.run_id),
-                owner="worker-reject",
-                queue=env["queue"],
-                request_id=str(run.metadata["approval_request_id"]),
-                finish=True,
-                execution=claimed,
+            receipt = _execute_claim(
+                env, env["runs"].get(run.run_id), claimed, owner="worker-reject"
             )
             assert receipt["success"] is False
             assert receipt["loaded_from_storage"] is True
@@ -698,11 +649,6 @@ def test_rejected_approval_finishes_the_claim_without_import(
 
 @pytest.mark.parametrize("dialect", _dialects())
 def test_http_result_persists_and_reload_ignores_a_later_body(tmp_path, monkeypatch, dialect):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        _persist_http_result,
-        load_cross_module_http_result,
-    )
-
     with _execution_database(tmp_path, monkeypatch, dialect) as env:
         checkpoint = {
             "tenant_id": "1",
@@ -712,42 +658,29 @@ def test_http_result_persists_and_reload_ignores_a_later_body(tmp_path, monkeypa
             "idempotency_key": "task-exec-body-key",
             "approval_fingerprint": "b" * 64,
         }
-        body = {
-            "success": True,
-            "idempotency_key": checkpoint["idempotency_key"],
-            "request_digest": checkpoint["approval_fingerprint"],
-            "execution_status": "committed",
-            "data": {"run_id": "run-exec-body", "stored_count": 2, "replayed": False},
-        }
-        with env["factory"].begin() as db:
-            _persist_http_result(
-                db,
-                checkpoint,
-                http_status=200,
-                execution_status="committed",
-                body=body,
-                overwrite=False,
-            )
-        stored = load_cross_module_http_result("1", checkpoint["idempotency_key"])
+
+        def persist(count, status, phase, replayed):
+            data = {"run_id": checkpoint["run_id"], "stored_count": count, "replayed": replayed}
+            with env["factory"].begin() as db:
+                execution._persist_http_result(
+                    db,
+                    checkpoint,
+                    http_status=status,
+                    execution_status=phase,
+                    body={"success": True, "data": data},
+                    overwrite=False,
+                )
+            return execution.load_cross_module_http_result("1", checkpoint["idempotency_key"])
+
+        stored = persist(2, 200, "committed", False)
         assert stored is not None
         assert stored["http_status"] == 200
         assert stored["execution_status"] == "committed"
         assert stored["request_digest"] == checkpoint["approval_fingerprint"]
         assert stored["body"]["data"]["stored_count"] == 2
-        replaced = {
-            **body,
-            "data": {"run_id": "run-exec-body", "stored_count": 9, "replayed": True},
-        }
-        with env["factory"].begin() as db:
-            _persist_http_result(
-                db,
-                checkpoint,
-                http_status=500,
-                execution_status="failed",
-                body=replaced,
-                overwrite=False,
-            )
-        again = load_cross_module_http_result("1", checkpoint["idempotency_key"])
+        for key in ("business_result_ref", "execution_status", "idempotency_key", "request_digest"):
+            assert stored["body"][key] == stored[key]
+        again = persist(9, 500, "failed", True)
         assert again is not None
         assert again["http_status"] == 200
         assert again["body"]["data"]["stored_count"] == 2
@@ -757,61 +690,48 @@ def test_http_result_persists_and_reload_ignores_a_later_body(tmp_path, monkeypa
         assert keys == 0
 
 
+def _interrupt_claim(env, monkeypatch, created, fault):
+
+    run = _queue_for_execution(env, created)
+    claimed = env["queue"].claim("worker-a", lease_seconds=60, run_id=run.run_id)
+    assert claimed is not None and claimed.execution_count == 1
+    with monkeypatch.context() as patch:
+        patch.setenv("XCAGI_TX_FAULT", fault)
+        with pytest.raises(execution.InjectedTransactionFault):
+            _execute_claim(env, run, claimed, owner="worker-a")
+    assert env["queue"].get(run.run_id).state == "running"
+    assert env["runs"].get(run.run_id).status == "running"
+    return run
+
+
+def _recover_claim(env, run, *, replayed):
+    recovered = env["queue"].claim(
+        "worker-b",
+        lease_seconds=60,
+        run_id=run.run_id,
+        now="2099-01-01T00:00:00+00:00",
+    )
+    assert recovered is not None and recovered.recovery_count == 1
+    assert recovered.lease_owner == "worker-b"
+    receipt = _execute_claim(env, env["runs"].get(run.run_id), recovered, owner="worker-b")
+    assert receipt["success"] is True
+    assert receipt["replayed"] is replayed
+    assert receipt["stored_count"] == 2
+    finished = env["queue"].get(run.run_id)
+    assert finished.state == "succeeded" and finished.execution_count == 2
+
+
 @pytest.mark.parametrize("dialect", _dialects())
 def test_rollback_before_commit_leaves_no_rows_and_recovery_inserts_once(
     tmp_path, monkeypatch, dialect
 ):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        InjectedTransactionFault,
-        execute_claimed_cross_module,
-    )
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     with _execution_database(tmp_path, monkeypatch, dialect) as env:
         created = _post_task(env, "task-exec-rollback", _models("ROLL"))
-        run = _queue_for_execution(env, created)
-        claimed = env["queue"].claim("worker-a", lease_seconds=60, run_id=run.run_id)
-        assert claimed is not None and claimed.execution_count == 1
-        monkeypatch.setenv("XCAGI_TX_FAULT", "rollback_before_commit")
-        with pytest.raises(InjectedTransactionFault):
-            execute_claimed_cross_module(
-                AgentOrchestrator(),
-                run,
-                owner="worker-a",
-                queue=env["queue"],
-                request_id=str(run.metadata["approval_request_id"]),
-                finish=True,
-                execution=claimed,
-            )
+        run = _interrupt_claim(env, monkeypatch, created, "rollback_before_commit")
         assert _product_models(env) == []
         assert _business_lifecycle(env) == ([], 0)
-        assert env["queue"].get(run.run_id).state == "running"
-        assert env["runs"].get(run.run_id).status == "running"
-        monkeypatch.delenv("XCAGI_TX_FAULT")
-        recovered = env["queue"].claim(
-            "worker-b",
-            lease_seconds=60,
-            run_id=run.run_id,
-            now="2099-01-01T00:00:00+00:00",
-        )
-        assert recovered is not None
-        assert recovered.lease_owner == "worker-b"
-        assert recovered.recovery_count == 1
-        receipt = execute_claimed_cross_module(
-            AgentOrchestrator(),
-            env["runs"].get(run.run_id),
-            owner="worker-b",
-            queue=env["queue"],
-            request_id=str(run.metadata["approval_request_id"]),
-            finish=True,
-            execution=recovered,
-        )
-        assert receipt["success"] is True
-        assert receipt["replayed"] is False
-        assert receipt["stored_count"] == 2
+        _recover_claim(env, run, replayed=False)
         assert _product_models(env) == ["ROLL-1", "ROLL-2"]
-        assert env["queue"].get(run.run_id).state == "succeeded"
-        assert env["queue"].get(run.run_id).execution_count == 2
         assert _business_lifecycle(env) == (
             ["cross_module_http_response", "cross_module_import"],
             1,
@@ -820,36 +740,15 @@ def test_rollback_before_commit_leaves_no_rows_and_recovery_inserts_once(
 
 @pytest.mark.parametrize("dialect", _dialects())
 def test_crash_after_commit_replays_the_stored_response(tmp_path, monkeypatch, dialect):
-    from app.application.agent_orchestrator.cross_module_execution import (
-        InjectedTransactionFault,
-        execute_claimed_cross_module,
-        load_cross_module_http_result,
-    )
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     with _execution_database(tmp_path, monkeypatch, dialect) as env:
         created = _post_task(env, "task-exec-crash", _models("CRASH"))
-        run = _queue_for_execution(env, created)
-        claimed = env["queue"].claim("worker-a", lease_seconds=60, run_id=run.run_id)
-        assert claimed is not None
-        monkeypatch.setenv("XCAGI_TX_FAULT", "crash_after_commit")
-        with pytest.raises(InjectedTransactionFault):
-            execute_claimed_cross_module(
-                AgentOrchestrator(),
-                run,
-                owner="worker-a",
-                queue=env["queue"],
-                request_id=str(run.metadata["approval_request_id"]),
-                finish=True,
-                execution=claimed,
-            )
+        run = _interrupt_claim(env, monkeypatch, created, "crash_after_commit")
         assert _product_models(env) == ["CRASH-1", "CRASH-2"]
-        assert env["runs"].get(run.run_id).status == "running"
         committed_records, committed_keys = _lifecycle_counts(env)
         assert committed_records >= 1
         assert committed_keys == 1
         checkpoint = run.metadata["runtime_context"]["cross_module_checkpoint"]
-        stored = load_cross_module_http_result(
+        stored = execution.load_cross_module_http_result(
             checkpoint["tenant_id"], checkpoint["idempotency_key"]
         )
         assert stored is not None
@@ -859,28 +758,9 @@ def test_crash_after_commit_replays_the_stored_response(tmp_path, monkeypatch, d
         assert stored["business_result_ref"]["task_id"] == "task-exec-crash"
         assert stored["body"]["data"]["stored_count"] == 2
         assert stored["body"]["data"]["replayed"] is False
-        monkeypatch.delenv("XCAGI_TX_FAULT")
-        recovered = env["queue"].claim(
-            "worker-b",
-            lease_seconds=60,
-            run_id=run.run_id,
-            now="2099-01-01T00:00:00+00:00",
-        )
-        assert recovered is not None and recovered.recovery_count == 1
-        receipt = execute_claimed_cross_module(
-            AgentOrchestrator(),
-            env["runs"].get(run.run_id),
-            owner="worker-b",
-            queue=env["queue"],
-            request_id=str(run.metadata["approval_request_id"]),
-            finish=True,
-            execution=recovered,
-        )
-        assert receipt["success"] is True
-        assert receipt["replayed"] is True
-        assert receipt["stored_count"] == 2
+        _recover_claim(env, run, replayed=True)
         assert _product_models(env) == ["CRASH-1", "CRASH-2"]
-        replayed = load_cross_module_http_result(
+        replayed = execution.load_cross_module_http_result(
             checkpoint["tenant_id"], checkpoint["idempotency_key"]
         )
         assert replayed is not None

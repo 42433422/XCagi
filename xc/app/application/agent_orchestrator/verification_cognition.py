@@ -5,6 +5,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from sqlalchemy import select
+from xcagi_core import (
+    DELEGATION_WAIT,
+    admission_invocation,
+    employee_delegation_bound,
+    employee_delegation_id,
+    execution_scope_matches,
+    plan_admission_receipt,
+)
 
 from app.application.agent_orchestrator.run_audit_scope import _result_scope
 from app.application.agent_orchestrator.verification_readback import _report
@@ -12,46 +20,17 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.json_records import canonical_digest as canonical_hash
 
 
-def plan_admission_receipt(output: dict) -> bool:
-    """An admitted child can still await approval; its business effect is not complete."""
-    if set(output) - {"success", "pending_approval", "execution_state", "message", "data"}:
-        return False
-    data = output.get("data")
-    if (
-        not isinstance(data, dict)
-        or set(data)
-        - {"protocol", "task_id", "turn_id", "conversation_id", "run_id", "attempt", "status"}
-        or data.get("status")
-        not in {
-            "waiting_user",
-            "queued",
-            "planning",
-            "running",
-            "retrying",
-            "completed",
-        }
-    ):
-        return False
-    state = "waiting_approval" if data["status"] == "waiting_user" else data["status"]
+def _owner(context, mod=None):
     return (
-        output.get("success") is True
-        and output.get("execution_state") == state
-        and (output.get("pending_approval") is (data["status"] == "waiting_user"))
+        str(context.get("user_id") or ""),
+        str(context.get("tenant_id") or ""),
+        str(mod or context.get("mod_id") or ""),
     )
 
 
 def verified_plan_admission(step, output: dict, context: dict) -> bool:
-    """Preserve only a real admission, never a tool's claimed unfinished child.
-
-    Generic execution normalization must still reject arbitrary pending writes.
-    This one host action completes by admitting a separately approved task, so
-    independently read its original parent, goal and child before preserving the
-    receipt. The ordinary frozen-contract verifier remains the final step gate.
-    """
-    if (step.tool_id, step.action) != (
-        "enterprise_cognition",
-        "plan",
-    ) or not plan_admission_receipt(output):
+    """Read back the admitted child independently of its eventual business effect."""
+    if (step.tool_id, step.action) != ("enterprise_cognition", "plan") or not plan_admission_receipt(output):
         return False
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
@@ -60,19 +39,10 @@ def verified_plan_admission(step, output: dict, context: dict) -> bool:
         _bound_actor(context)
         with _scope(context):
             parent = get_agent_run_repository().get(str(context.get("run_id") or ""))
-            expected_scope = (
-                str(context.get("user_id") or ""),
-                str(context.get("tenant_id") or ""),
-                str(context.get("mod_id") or ""),
-            )
             if (
                 parent is None
-                or _result_scope(parent) != expected_scope
-                or not any(
-                    (row.step_id, row.node_id, row.tool_id, row.action, row.params)
-                    == (step.step_id, step.node_id, step.tool_id, step.action, step.params)
-                    for row in parent.steps
-                )
+                or _result_scope(parent) != _owner(context)
+                or not any(admission_invocation(row, step) for row in parent.steps)
             ):
                 return False
             goal = _goal(step.params.get("goal_id"), context)
@@ -96,19 +66,11 @@ def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
     )
 
     if execution_result_outcome_unknown(output, include_execution=True):
-        return {
-            **output,
-            "success": False,
-            "outcome": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-        }
+        return dict(output, success=False, outcome="unknown", retryable=False, reconciliation_required=True)
     if verified_employee_admission(step, output, context):
         return output
     # Only scoped readback admits a plan receipt, regardless of its action.
-    if (step.tool_id, step.action) == ("enterprise_cognition", "plan") or plan_admission_receipt(
-        output
-    ):
+    if (step.tool_id, step.action) == ("enterprise_cognition", "plan") or plan_admission_receipt(output):
         if verified_plan_admission(step, output, context):
             return output
         normalized = normalize_execution_result(output)
@@ -132,28 +94,13 @@ def _original_employee_delegation(step, output: dict, context: dict) -> bool:
     )
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.domain.task_lifecycle.results import (
-        execution_result_envelopes,
-        execution_result_outcome_unknown,
-        execution_result_pending_state,
-    )
+    from app.domain.task_lifecycle.results import StepOutputs
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
-    waiting = {"queued", "planning", "running", "retrying", "pending", "accepted"}
-    if (
-        (step.tool_id, step.action) != ("employee", "execute")
-        or context.get("source") != "admin_employee_execute"
-        or execution_result_pending_state(output) not in waiting
-        or execution_result_outcome_unknown(output)
-        or any(row.get("error") for row in execution_result_envelopes(output))
-    ):
+    if (step.tool_id, step.action) != ("employee", "execute") or context.get("source") != "admin_employee_execute":
         return False
-    child_ids = {
-        str(row["agent_run_id"])
-        for row in execution_result_envelopes(output)
-        if row.get("agent_run_id")
-    }
-    if len(child_ids) != 1:
+    child_id = employee_delegation_id(output, StepOutputs)
+    if child_id is None:
         return False
     try:
         _bound_actor(context)
@@ -161,40 +108,18 @@ def _original_employee_delegation(step, output: dict, context: dict) -> bool:
         if not isinstance(repository, SQLAlchemyAgentRunRepository):
             return False
         parent = repository.get(str(context.get("run_id") or ""))
-        child = repository.get(next(iter(child_ids)))
-        expected = (
-            str(context.get("user_id") or ""),
-            str(context.get("tenant_id") or ""),
-            str(
-                (context.get("_mod_authorization") or {}).get("mod_id")
-                or context.get("mod_id")
-                or ""
-            ),
-        )
+        child = repository.get(child_id)
+        mod = (context.get("_mod_authorization") or {}).get("mod_id")
         if (
             parent is None
             or child is None
-            or parent.run_id == child.run_id
-            or _result_scope(parent) != expected
-            or not parent.metadata.get("admin_employee_key")
-            or (parent.metadata.get("task_context") or {}).get("task_id") != context.get("task_id")
-            or len(parent.steps) != 1
-            or len(parent.tool_calls) != 1
-            or (parent.steps[0].tool_id, parent.steps[0].action) != ("employee", "execute")
-            or parent.steps[0].params != step.params
-            or parent.tool_calls[0].params != step.params
-            or parent.tool_calls[0].step_id != parent.steps[0].step_id
-            or step.params.get("employee_id") != parent.metadata.get("admin_employee_id")
-            or (child.metadata.get("runtime_context") or {}).get("parent_run_id") != parent.run_id
-            or (child.metadata.get("runtime_context") or {}).get("parent_task_id")
-            != context.get("task_id")
-            or (child.metadata.get("runtime_context") or {}).get("employee_id")
-            != parent.metadata.get("admin_employee_id")
+            or _result_scope(parent) != _owner(context, mod)
+            or not employee_delegation_bound(parent, child, step, context.get("task_id"))
             or not attach_child_result(parent, child)
         ):
             return False
         observed = project_child_results(parent, repository.get).get(child.run_id) or {}
-        return observed.get("execution_state") in waiting
+        return observed.get("execution_state") in DELEGATION_WAIT
     except (PermissionError,) + RECOVERABLE_ERRORS:
         return False
 
@@ -262,7 +187,7 @@ def _plan(run, step, data, context, goal):
         user_id=str(context["user_id"]), tenant_id=str(context["tenant_id"]), task_id=task_id
     )
     child = repository.get(task.active_run_id) if task else None
-    scope = (str(context["user_id"]), str(context["tenant_id"]), str(context.get("mod_id") or ""))
+    scope = _owner(context)
     if child is None or child.run_id == run.run_id or _result_scope(child) != scope:
         return None
     runtime = child.metadata.get("runtime_context") or {}
@@ -344,7 +269,7 @@ def _observation(step, data, context):
     from app.application.memory_v2_facade import get_user_memory_service
 
     original = get_agent_run_repository().get(step.params["run_id"])
-    scope = (str(context["user_id"]), str(context["tenant_id"]), str(context.get("mod_id") or ""))
+    scope = _owner(context)
     if original is None or _result_scope(original) != scope:
         return None
     binding = (original.metadata.get("runtime_context") or {}).get("enterprise_cognition") or {}
@@ -377,10 +302,7 @@ def _observation(step, data, context):
     )
     if candidate is None:
         return None
-    revisions = [
-        candidate,
-        *(entry.get("previous") or {} for entry in candidate.get("history", [])),
-    ]
+    revisions = [candidate, *(entry.get("previous") or {} for entry in candidate.get("history", []))]
     if not any(
         row.get("key") == "enterprise_outcome:" + observed["observation_id"]
         and row.get("value") == observed
@@ -398,10 +320,7 @@ def verify_cognition_result(run, step, output: dict, context: dict) -> dict:
             "inconclusive", "enterprise_receipt_identity_missing", "enterprise_authority"
         )
     if step.action == "query":
-        # A scoped projection read has no independent enterprise authority to
-        # re-read here. Report the missing verifier so the read-only control
-        # contract records a schema-checked observation instead of failing the
-        # whole turn: the result still states whether any fact was verified.
+        # The read-only contract can verify the projection schema, not the underlying fact.
         return _report("inconclusive", "result_verifier_unavailable", "host_registry")
     with _scope(context):
         evidence = None
@@ -427,8 +346,6 @@ def verify_cognition_result(run, step, output: dict, context: dict) -> dict:
 
 def verify_super_employee_completion(run, step, call, output, context):
     """Read the fixed host profile's contracted SQL child and original outbox proof."""
-    from copy import deepcopy
-
     from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_audit_scope import (
         contracted_child_identity,
@@ -436,25 +353,14 @@ def verify_super_employee_completion(run, step, call, output, context):
     )
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.verification_readback import _report, _scope_matches
+    from app.application.agent_orchestrator.verification_readback import _scope_matches
+    from app.application.super_employee import profiles
     from app.application.super_employee.canonical import _OPTIONS, execution_denial
-    from app.application.super_employee.profiles import (
-        CLAUDE_PROFILE,
-        CODEX_PROFILE,
-        CURSOR_PROFILE,
-        TRAE_PROFILE,
-    )
     from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
     employee = step.params.get("employee_id")
-    profile = next(
-        (
-            item
-            for item in (CODEX_PROFILE, CLAUDE_PROFILE, CURSOR_PROFILE, TRAE_PROFILE)
-            if item.employee_id == employee
-        ),
-        None,
-    )
+    tools = (profiles.CODEX_PROFILE, profiles.CLAUDE_PROFILE, profiles.CURSOR_PROFILE, profiles.TRAE_PROFILE)
+    profile = next((item for item in tools if item.employee_id == employee), None)
     if (step.tool_id, step.action) != ("employee", "execute") or profile is None:
         return None
     source = "super_employee_run"
@@ -470,30 +376,7 @@ def verify_super_employee_completion(run, step, call, output, context):
         original is None
         or saved_call is None
         or not _scope_matches(parent, step, call, context)
-        or any(
-            getattr(original, key) != getattr(step, key)
-            for key in ("step_id", "node_id", "tool_id", "action", "params")
-        )
-        or any(
-            getattr(saved_call, key) != getattr(call, key)
-            for key in (
-                "call_id",
-                "step_id",
-                "node_id",
-                "tool_id",
-                "action",
-                "params",
-                "output",
-                "status",
-            )
-        )
-        or original.output != saved_call.output
-        or saved_call.output != output
-        or not saved_call.metadata.get("verification_contract")
-        or saved_call.metadata.get("verification_contract")
-        != call.metadata.get("verification_contract")
-        or saved_call.metadata.get("verification_output_sha256") != canonical_hash(output)
-        or call.metadata.get("verification_output_sha256") != canonical_hash(output)
+        or not admission_invocation(original, step, (saved_call, call, output, canonical_hash))
     ):
         return _report("failed", "employee_original_call_changed", source)
     children = []
@@ -517,26 +400,13 @@ def verify_super_employee_completion(run, step, call, output, context):
     saved = child.metadata.get("runtime_context") or {}
     data = output.get("data") or {}
     payload = step.params.get("input") or {}
-    options = {
-        **context,
-        **{
-            key: payload[key]
-            for key in (
-                "group_id",
-                "group_name",
-                "work_order_id",
-                "original_task",
-                "assigned_task",
-                "assignment_focus",
-                "branch",
-                "branch_context",
-            )
-            if key in payload
-        },
-        "mode": "task",
-        "source": "mobile_ai_group" if payload.get("group_id") else "employee_runtime",
-    }
-    options = {key: deepcopy(options[key]) for key in _OPTIONS if options.get(key) is not None}
+    overrides = (
+        "group_id", "group_name", "work_order_id", "original_task",
+        "assigned_task", "assignment_focus", "branch", "branch_context",
+    )
+    options = {**context, **{key: payload[key] for key in overrides if key in payload}}
+    options.update(mode="task", source="mobile_ai_group" if payload.get("group_id") else "employee_runtime")
+    options = {key: options[key] for key in _OPTIONS if options.get(key) is not None}
     if (
         not isinstance(data, dict)
         or data.get("agent_run_id") != child.run_id
@@ -544,17 +414,12 @@ def verify_super_employee_completion(run, step, call, output, context):
         or data.get("employee_id") != employee
         or child.message != step.params.get("task")
         or saved.get("run_id") != run.run_id
-        or any(
-            saved.get(key) != context.get(key)
-            for key in (
-                "_actor_authorization",
-                "_mod_authorization",
-                "_credential_authorization",
-                "mod_id",
-                "active_mod_id",
-                "session_id",
-                "conversation_id",
-            )
+        or not execution_scope_matches(
+            saved,
+            {key: context.get(key) for key in (
+                "_actor_authorization", "_mod_authorization", "_credential_authorization",
+                "mod_id", "active_mod_id", "session_id", "conversation_id",
+            )},
         )
         or len(child.steps) != 1
         or (child.steps[0].tool_id, child.steps[0].action) != ("super_employee", "execute")
@@ -576,12 +441,8 @@ def verify_super_employee_completion(run, step, call, output, context):
         "employee_id": employee,
         "assignment_task_id": step.node_id if step.node_id in assignment else "",
     }
-    projected = (
-        project_child_results(parent, repository.get, require_verified_completion=True).get(
-            child.run_id
-        )
-        or {}
-    )
+    results = project_child_results(parent, repository.get, require_verified_completion=True)
+    projected = results.get(child.run_id) or {}
     if (
         projected.get("execution_state") == "waiting_approval"
         and not child.tool_calls
@@ -599,10 +460,7 @@ def verify_super_employee_completion(run, step, call, output, context):
         )
     if projected.get("execution_receipt_verified") is not True or child.status != "completed":
         return _report("inconclusive", "employee_original_receipt_unverified", source)
-    # All current canonical CLI/relay/Para readbacks prove only the original
-    # external receipt. They cannot attest the employee's claimed business goal.
-    # Retain the original child for observation; never turn its text into a
-    # verified delivery or permission to execute the business effect again.
+    # An external receipt never proves delivery or permits a second attempt.
     return _report(
         "inconclusive",
         "external_receipt_only",

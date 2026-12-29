@@ -74,7 +74,7 @@ Excel 公式复用 [LibreOffice Calc](https://github.com/LibreOffice/core)（MPL
 
 软件购买继续复用 lockfile 固定的 [Vue 3.5.45](https://github.com/vuejs/core)、[Vue Router 5.5.1](https://github.com/vuejs/router) 与 [Element Plus 2.14.8](https://github.com/element-plus/element-plus)（均为 MIT），沿原组件、登录回跳、订单与支付结果页面展示一个软件买断选项。支付履约复用 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）的事务和已有订单幂等机制；独立支付服务沿用 [Spring Boot 4.0.8](https://github.com/spring-projects/spring-boot) 与 [WeChat Pay Java 0.2.17](https://github.com/wechatpay-apiv3/wechatpay-java)（Apache-2.0，版本见 `java_payment_service/pom.xml`）。新增适配只处理标准 SKU、历史授权兼容、固定试用到期和商业条款镜像；定制仍走确认报价后的原订单，AI 仍走原钱包，不新增计费框架。当前价格与交付边界见[账号 SSOT](docs/account_system_ssot.md#221-企业购买形态)；受控测试支付不代表生产验收。
 
-任务调度对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `core/src/agent/{status,control/runtime}.rs` 中断与停机语义、`core/src/session/rollout_budget.rs` 跨线程预算和 `state/src/runtime/queued_items.rs` 队列事务。XCAGI Rust 另行核验原租约、审批与子任务耗时，按实际命中的处理器记账，原事务保留租户与岗位授权。
+任务调度对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `core/src/state/turn.rs` 审批关联、`core/src/tools/handlers/multi_agents/wait.rs` 子任务终态回读、`core/src/agent/{status,control/runtime}.rs` 中断与停机语义、`core/src/session/rollout_budget.rs` 跨线程预算和 `state/src/runtime/queued_items.rs` 队列事务。XCAGI Rust 另行核验原租约、审批与子任务耗时，按实际命中的处理器记账，原事务保留租户与岗位授权。
 
 子任务与续跑对照 [Codex 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs)（Apache-2.0）的 `core/src/state/turn.rs` 按请求取回答复、`core/src/tools/handlers/multi_agents/wait.rs` 订阅后复查终态和 `state/src/runtime/guardian_feedback.rs` 按线程保存反馈。XCAGI Rust 保留原事件链、策略版本与摘要、员工执行凭据核验，SQL 事务仍由宿主管理。
 

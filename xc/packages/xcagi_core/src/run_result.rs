@@ -5,6 +5,8 @@ use crate::{
     outcomes::Receipt,
 };
 #[cfg(feature = "python")]
+mod imports;
+#[cfg(feature = "python")]
 mod publication;
 #[cfg(feature = "python")]
 use crate::verification::Row;
@@ -277,6 +279,7 @@ fn runtime_goal_status(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    imports::register(m)?;
     publication::register(m)?;
     m.add_function(wrap_pyfunction!(business_result_receipts, m)?)?;
     m.add("WAITING_STATES", PyFrozenSet::new(m.py(), WAITING)?)?;
