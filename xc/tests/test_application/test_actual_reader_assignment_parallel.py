@@ -228,6 +228,67 @@ def test_two_real_signed_reader_instances_overlap(
         )
     assert sorted(results) == [1, 2]
     assert child.status == "completed", child.error
+    import pytest
+
+    from app.application.agent_orchestrator.run_audit_scope import (
+        _independently_verified_child,
+        _native_child_run,
+    )
+    from app.application.agent_orchestrator.subtask_contracts import validate_run_contract_output
+    from app.domain.task_lifecycle.agent_runtime_results import (
+        base_runtime_result,
+        classification_metadata,
+        classify_runtime_result,
+        completion_receipt,
+    )
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+    assert _native_child_run(child) is False
+    assert child.metadata.get("xiaox_runtime") == {}
+    for runtime_type, binding in (("xiaox", {}), (None, {"generation": 1})):
+        native = deepcopy(child)
+        native.metadata.update(runtime_type=runtime_type, xiaox_runtime=binding)
+        assert _native_child_run(native)
+        with pytest.raises(ValueError):
+            _independently_verified_child(native, repo.get, contracted=True)
+    validate_run_contract_output(child)
+    node = child.steps[0].node_id
+    for value, code in (
+        ("x" * 1_048_577, "contract_json_limit"),
+        (None, "contract_output_invalid"),
+    ):
+        invalid = deepcopy(child)
+        if value is None:
+            invalid.final_output["node_outputs"][node]["message"] = 5
+        else:
+            invalid.final_output["node_outputs"][node]["data"]["oversized_business_field"] = value
+        with pytest.raises(SubtaskContractError) as exc:
+            validate_run_contract_output(invalid)
+        assert exc.value.code == code
+    assert _independently_verified_child(
+        deepcopy(child), repo.get, contracted=True, require_business_completion=False
+    )
+    rows = store.receipt_snapshot(parent.run_id)
+    batch = next(row["receipt"] for row in rows if row["action"] == "execute")
+    print(
+        "PARENT_RECEIPT",
+        {key: batch.get(key) for key in ("status", "success", "verified", "message")},
+        "MANIFEST",
+        batch["result_manifest"]["state"],
+        batch["result_manifest"]["complete"],
+    )
+    assert batch["status"] == "completed" and batch["verified"]
+    root = store.get(parent.run_id).run
+    facts = classification_metadata(root)
+    result = base_runtime_result(parent.run_id)
+    # A synthetic final model message tests the existing terminal projector,
+    # without invoking a model or fabricating business receipts.
+    result["output"] = "北表首0末999、1000行；南表首0末1998、1000行。两份原文件未改。"
+    facts["goal_verification"] = completion_receipt(facts, rows, result["output"])
+    assert classify_runtime_result(result, rows, facts, "auto", "completed") == "completed", (
+        result.get("error")
+    )
+    assert result.get("ok") is True
     assert outer_call.metadata["verification"]["accepted"]
     checks = [
         c for c in outer_call.metadata["verification"]["checks"] if c["source"] == "run_artifact"

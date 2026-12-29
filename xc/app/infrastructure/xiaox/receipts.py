@@ -429,7 +429,10 @@ def _observe_call(store, binding, call, read_child):
         )
     )
     if verified and child.metadata.get("subtask_contract"):
-        from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
+        from app.application.agent_orchestrator.run_audit_scope import (
+            _independently_verified_child,
+            _native_child_run,
+        )
         from app.application.agent_orchestrator.subtask_contracts import (
             validate_run_contract_output,
         )
@@ -437,7 +440,7 @@ def _observe_call(store, binding, call, read_child):
         readback_failure: dict[str, Any] = {}
         try:
             validate_run_contract_output(child)
-            if isinstance(child.metadata.get("xiaox_runtime"), dict) or not any(
+            if _native_child_run(child) or not any(
                 step.action.startswith("browser_") for step in completed_steps
             ):
                 verified = _independently_verified_child(
