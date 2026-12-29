@@ -1,6 +1,8 @@
 //! Codex wait completion signals activity. Only bound XCAGI receipts can
 //! complete a handoff. Observing them never schedules or retries a child.
 use crate::plan::PlanGraph;
+#[cfg(feature = "python")]
+use crate::verification::Row;
 use indexmap::IndexSet;
 #[cfg(feature = "python")]
 use pyo3::{intern, prelude::*, types::PyDict};
@@ -98,13 +100,7 @@ fn employee_wait_proof<'py>(
 // Bind the entire frozen plan before projecting any original SQL output.
 // A follow-up may supersede a call, never the identities of two distinct steps.
 #[cfg(feature = "python")]
-type Batch<'py> = (
-    crate::verification::Row<'py>,
-    crate::verification::Row<'py>,
-    crate::verification::Row<'py>,
-    bool,
-    bool,
-);
+type Batch<'py> = (Row<'py>, Row<'py>, Row<'py>, bool, bool);
 
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -187,6 +183,99 @@ fn employee_receipts<'py>(
         }
     }
     Ok(Some((expected, latest, candidates, success, ready)))
+}
+
+/// As in Codex multi_agents/wait.rs, project only observed targets back to
+/// caller names. XCAGI can admit a waiting graph without certifying its work.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_collaboration_receipts<'py>(
+    employee: &Bound<'py, PyAny>,
+    plan: &Bound<'py, PyAny>,
+    run: &Bound<'py, PyAny>,
+    protocol: &str,
+    envelopes: &Bound<'py, PyAny>,
+    verify: &Bound<'py, PyAny>,
+    child_state: &Bound<'py, PyAny>,
+) -> PyResult<(Row<'py>, Row<'py>, Row<'py>)> {
+    use crate::{context::View, memory_graph::object, runtime_receipts::attr};
+    use pyo3::types::{PyList, PyString};
+    let py = run.py();
+    let meta = attr!(plan, "metadata");
+    let assignment = meta.field("assignment_protocol")?.eq(protocol)?;
+    let batch = employee_receipts(plan, run, envelopes, assignment.then_some(verify))?;
+    let (expected, latest, outputs, success, ready) = match batch {
+        Some(valid) => valid,
+        None => {
+            let expected = PyDict::new(py);
+            for node in attr!(plan, "nodes").try_iter()? {
+                let node = node?;
+                expected.set_item(attr!(node, "node_id"), node)?;
+            }
+            (expected, PyDict::new(py), PyDict::new(py), false, false)
+        }
+    };
+    let error = attr!(run, "error");
+    let admission = assignment
+        && ready
+        && !error.is_truthy()?
+        && child_state.call1((run,))?.eq("waiting_approval")?;
+    let nodes = PyList::empty(py);
+    for step in attr!(run, "steps").try_iter()? {
+        let step = step?;
+        let id = attr!(step, "node_id");
+        nodes.append(object!(py; node_id:&id, task_id:&id,
+            employee_id:attr!(step,"params").field("employee_id")?,
+            step_id:attr!(step,"step_id"), status:attr!(step,"status"),
+            success:outputs.contains(&id)?, tool_id:attr!(step,"tool_id"), error:attr!(step,"error")))?;
+    }
+    let completed = outputs.keys();
+    let remaining = PyList::empty(py);
+    for (id, _) in expected.iter() {
+        if !outputs.contains(&id)? {
+            remaining.append(id)?;
+        }
+    }
+    completed.sort()?;
+    remaining.sort()?;
+    let status = attr!(run, "status");
+    let message = if admission {
+        PyString::new(py, "拆分任务已准入；仍须原审批与独立业务验收").into_any()
+    } else if error.is_truthy()? {
+        error
+    } else if success {
+        let text = attr!(run, "final_output").field("message")?;
+        let value = if text.is_truthy()? { &text } else { &status };
+        value.str()?.into_any()
+    } else {
+        PyString::new(py, "协作节点未全部完成或回执不一致，未放行下游").into_any()
+    };
+    let run_id = attr!(run, "run_id");
+    let result = object!(py; skipped:false, employee_id:employee, plan_id:attr!(run,"plan_id"),
+        agent_run_id:&run_id, task_id:attr!(run,metadata,"task_context").get("task_id")?.unwrap_or_else(||run_id.clone()),
+        status:if !success && status.eq("completed")? { intern!(py,"incomplete").as_any() } else { &status },
+        success:success || admission,
+        validation_scope:if admission {"agent_run_admission_receipt"} else {"agent_run_execution_receipt"},
+        independent_verified:false, message:message, node_outputs:&outputs, node_results:nodes,
+        partial_completion:!outputs.is_empty() && !success, completed_node_ids:completed, remaining_node_ids:remaining);
+    if assignment {
+        let aliases = PyDict::new(py);
+        let ids = meta.get_item("assignment_task_ids")?;
+        for (name, id) in ids.cast::<PyDict>()?.iter() {
+            if let Some(output) = outputs.get_item(id)? {
+                aliases.set_item(name, output)?;
+            }
+        }
+        result.set_item("assignment_protocol", protocol)?;
+        result.set_item("business_success", success)?;
+        result.set_item("assignment_outputs", aliases)?;
+    }
+    if admission {
+        result.set_item("execution_state", "waiting_approval")?;
+    } else if !success {
+        result.set_item("error_code", "employee_collaboration_incomplete")?;
+    }
+    Ok((result, expected, latest))
 }
 
 /// A selected set is not an independent verdict on the parent goal.
@@ -285,6 +374,7 @@ fn employee_pending_result<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_pending_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_receipts, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_collaboration_receipts, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait_summary, m)?)?;
     m.add_function(wrap_pyfunction!(employee_wait, m)?)
 }

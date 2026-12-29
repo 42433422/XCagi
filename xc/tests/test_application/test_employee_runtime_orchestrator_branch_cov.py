@@ -98,21 +98,21 @@ def _collaboration_run(*, status="completed", omit_root=False):
     return orchestrator
 
 
-def test_run_with_dependencies_uses_agent_run_and_returns_receipts():
+def _run_collaboration(*, include_root=True, parent=None, **options):
     graph = CollaborationGraph({"root": ["worker"], "worker": []})
-    orchestrator = _collaboration_run()
+    orchestrator = _collaboration_run(**options)
     with patch("app.application.agent_orchestrator.AgentOrchestrator", return_value=orchestrator):
         result = EmployeeOrchestrator(graph).run_with_dependencies(
-            "root",
-            "task",
-            include_root=False,
-            runtime_context={
-                "user_id": 7,
-                "tenant_id": 1,
-                "run_id": "parent-1",
-                "task_id": "task-1",
-            },
+            "root", "task", include_root=include_root,
+            runtime_context={"user_id": 7, "tenant_id": 1, **(parent or {})},
         )
+    return orchestrator, result
+
+
+def test_run_with_dependencies_uses_agent_run_and_returns_receipts():
+    orchestrator, result = _run_collaboration(
+        include_root=False, parent={"run_id": "parent-1", "task_id": "task-1"}
+    )
     assert result["success"] is True
     orchestrator.start_run_from_plan.assert_called_once()
     original = orchestrator.start_run_from_plan.call_args.kwargs
@@ -123,35 +123,30 @@ def test_run_with_dependencies_uses_agent_run_and_returns_receipts():
     assert parent_id == "parent-1" and child.run_id == result["agent_run_id"]
 
 
+def test_waiting_context_without_assignment_cannot_claim_admission():
+    with patch("app.application.agent_orchestrator.run_audit_scope.child_result_state",
+               return_value="waiting_approval") as classify:
+        _, result = _run_collaboration(status="waiting_user")
+    assert result["success"] is False
+    assert result["error_code"] == "employee_collaboration_incomplete"
+    classify.assert_not_called()
+
+
 def test_failed_agent_run_is_not_reported_as_success():
-    graph = CollaborationGraph({"root": ["worker"], "worker": []})
-    orchestrator = _collaboration_run(status="failed")
-    with patch("app.application.agent_orchestrator.AgentOrchestrator", return_value=orchestrator):
-        result = EmployeeOrchestrator(graph).run_with_dependencies(
-            "root", "task", runtime_context={"user_id": 7, "tenant_id": 1}
-        )
+    _, result = _run_collaboration(status="failed")
     assert result["success"] is False
     assert result["message"] == "tool failure"
     assert result["node_results"][0]["success"] is False
 
 
 def test_default_collaboration_requires_complete_root_and_worker_receipts():
-    graph = CollaborationGraph({"root": ["worker"], "worker": []})
-    runtime = EmployeeOrchestrator(graph)
-    context = {"user_id": 7, "tenant_id": 1}
-    orchestrator = _collaboration_run()
-    with patch("app.application.agent_orchestrator.AgentOrchestrator", return_value=orchestrator):
-        result = runtime.run_with_dependencies("root", "task", runtime_context=context)
+    orchestrator, result = _run_collaboration()
     plan = orchestrator.start_run_from_plan.call_args.kwargs["plan"]
     assert [node.params["employee_id"] for node in plan.nodes] == ["worker", "root"]
     assert set(result["node_outputs"]) == {node.node_id for node in plan.nodes}
     assert result["success"] is True
 
-    with patch(
-        "app.application.agent_orchestrator.AgentOrchestrator",
-        return_value=_collaboration_run(omit_root=True),
-    ):
-        missing_root = runtime.run_with_dependencies("root", "task", runtime_context=context)
+    _, missing_root = _run_collaboration(omit_root=True)
     assert missing_root["success"] is False
     assert missing_root["error_code"] == "employee_collaboration_incomplete"
     assert missing_root["node_outputs"] == {}

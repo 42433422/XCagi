@@ -17,10 +17,9 @@ from pydantic import ValidationError
 from xcagi_core import (
     employee_assignment_scope_matches,
     employee_authority_matches,
+    employee_collaboration_receipts,
+    employee_request_scope,
     employee_spawn,
-)
-from xcagi_core import (
-    employee_request_scope as _request_scope,
 )
 
 from app.application.employee_runtime.loader import (
@@ -89,7 +88,7 @@ def _bound_plan_id(plan: PlanGraph, context: dict[str, Any]) -> str:
     meta = plan.metadata
     fields = ("node_id", "depends_on", "tool_id", "action")
     binding = {
-        "scope": _request_scope(str(meta["root_employee_id"]), str(meta["objective"]), context),
+        "scope": employee_request_scope(str(meta["root_employee_id"]), str(meta["objective"]), context),
         "include_root": meta["include_root"],
         "nodes": [{key: getattr(node, key) for key in fields} for node in plan.nodes],
     }
@@ -190,7 +189,7 @@ class EmployeeOrchestrator:
         config: dict[str, Any] | None = None,
     ) -> PlanGraph | None:
         eid = str(employee_id or "").strip()
-        scope = _request_scope(eid, task, dict(runtime_context or {}))
+        scope = employee_request_scope(eid, task, dict(runtime_context or {}))
         if assignments is not None:
             return self._assignment_plan(eid, task, assignments, scope)
         owners = load_duty_roster_document().get("management_skill_owners", {})
@@ -296,11 +295,8 @@ class EmployeeOrchestrator:
                 raise CollaborationPlanError(str(exc)) from exc
             task_id = task_ids[proposal.task_id]
             nodes.append(build(task_id, params, parents, proposal.objective))
-            contracts[task_id] = {
-                **contract,
-                "task_id": task_id,
-                "dependency_task_ids": parents.copy(),
-            }
+            contract.update(task_id=task_id, dependency_task_ids=parents.copy())
+            contracts[task_id] = contract
         plan = PlanGraph(
             plan_id="employee-assignments-" + canonical_digest(scope)[:32],
             intent=task,
@@ -330,12 +326,8 @@ class EmployeeOrchestrator:
     ) -> dict[str, Any]:
         """仅执行 root 的 depends_on 上游链（不含 root 自身），供 EmployeeAgent 注入 context。"""
         return self.run_with_dependencies(
-            employee_id,
-            task,
-            manifest=manifest,
-            config=config,
-            runtime_context=runtime_context,
-            include_root=False,
+            employee_id, task, manifest=manifest, config=config,
+            runtime_context=runtime_context, include_root=False,
         )
 
     def run_with_dependencies(
@@ -358,12 +350,8 @@ class EmployeeOrchestrator:
 
         try:
             plan = self.build_plan(
-                employee_id,
-                task,
-                include_root=include_root,
-                assignments=assignments,
-                runtime_context=runtime_context,
-                manifest=manifest, config=config,
+                employee_id, task, include_root=include_root, assignments=assignments,
+                runtime_context=runtime_context, manifest=manifest, config=config,
             )
         except CollaborationPlanError as exc:
             return failed(exc.code, str(exc))
@@ -443,78 +431,14 @@ def _project_collaboration_result(employee_id: str, plan: PlanGraph, run: Any) -
 
 
 def _collaboration_receipts(employee_id: str, plan: PlanGraph, run: Any):
-    from xcagi_core import employee_receipts
-
     from app.application.agent_orchestrator.result_verification import _verified_output_for_call
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
     from app.domain.task_lifecycle.results import execution_result_envelopes
 
-    assignment = plan.metadata.get("assignment_protocol") == ASSIGNMENT_PROTOCOL
-    batch = employee_receipts(
-        plan, run, execution_result_envelopes, _verified_output_for_call if assignment else None
+    return employee_collaboration_receipts(
+        employee_id, plan, run, ASSIGNMENT_PROTOCOL, execution_result_envelopes,
+        _verified_output_for_call, child_result_state,
     )
-    if batch is None:
-        expected = {node.node_id: node for node in plan.nodes}
-        latest, completed_outputs, success, ready = {}, {}, False, False
-    else:
-        expected, latest, completed_outputs, success, ready = batch
-    accepted = completed_outputs.keys()
-    admission = ready and not run.error and assignment and child_result_state(run) == "waiting_approval"
-    node_results = [
-        {
-            "node_id": step.node_id,
-            "task_id": step.node_id,
-            "employee_id": step.params.get("employee_id"),
-            "step_id": step.step_id,
-            "status": step.status,
-            "success": step.node_id in accepted,
-            "tool_id": step.tool_id,
-            "error": step.error,
-        }
-        for step in run.steps
-    ]
-    result = {
-        "skipped": False,
-        "employee_id": employee_id,
-        "plan_id": run.plan_id,
-        "agent_run_id": run.run_id,
-        "task_id": (run.metadata.get("task_context") or {}).get("task_id", run.run_id),
-        "status": run.status if success or run.status != "completed" else "incomplete",
-        "success": success or admission,
-        # This is a context execution receipt, not independent business acceptance.
-        "validation_scope": "agent_run_execution_receipt",
-        "independent_verified": False,
-        "message": run.error
-        or (
-            str((run.final_output or {}).get("message") or run.status)
-            if success
-            else "协作节点未全部完成或回执不一致，未放行下游"
-        ),
-        "node_outputs": completed_outputs,
-        "node_results": node_results,
-        "partial_completion": bool(completed_outputs) and not success,
-        "completed_node_ids": sorted(accepted),
-        "remaining_node_ids": sorted(expected.keys() - accepted),
-    }
-    if assignment:
-        result.update(
-            assignment_protocol=ASSIGNMENT_PROTOCOL,
-            business_success=success,
-            assignment_outputs={
-                local: completed_outputs[identity]
-                for local, identity in plan.metadata["assignment_task_ids"].items()
-                if identity in completed_outputs
-            },
-        )
-    if admission:
-        result.update(
-            execution_state="waiting_approval",
-            validation_scope="agent_run_admission_receipt",
-            message="拆分任务已准入；仍须原审批与独立业务验收",
-        )
-    elif not success:
-        result["error_code"] = "employee_collaboration_incomplete"
-    return result, expected, latest
 
 
 def verify_assignment_completion(
@@ -563,13 +487,11 @@ def verify_assignment_completion(
     employee = str(step.params.get("employee_id") or step.params.get("pack_id") or "")
     try:
         plan = EmployeeOrchestrator(CollaborationGraph()).build_plan(
-            employee,
-            str(step.params.get("task") or ""),
-            assignments=payload["assignments"],
-            runtime_context=context,
+            employee, str(step.params.get("task") or ""),
+            assignments=payload["assignments"], runtime_context=context,
         )
     except CollaborationPlanError:
-        return _report("failed", "employee_assignment_invalid", source)
+        plan = None
     if plan is None:
         return _report("failed", "employee_assignment_invalid", source)
     plan.plan_id = _bound_plan_id(plan, context)
@@ -603,13 +525,10 @@ def verify_assignment_completion(
         node = expected[original.node_id]
         spec = get_tool_action_spec(node.tool_id, node.action)
         problems: list[str] = []
-        params = (
-            node.params
-            if admission and original.status != "completed" and original.params == node.params
-            else resolve_references(
-                node.params, outputs, problems, spec.input_schema if spec else {}
-            )
-        )
+        waiting = admission and original.status != "completed"
+        params = node.params
+        if not waiting or original.params != params:
+            params = resolve_references(params, outputs, problems, spec.input_schema if spec else {})
         if problems or original.params != params:
             return _report("failed", "employee_assignment_parameters_changed", source)
         receipt = latest.get(original.step_id)
@@ -622,7 +541,7 @@ def verify_assignment_completion(
         }
         if actor_tool_denial(original.tool_id, original.action, observed, original.params):
             return _report("inconclusive", "result_read_permission_unavailable", source)
-        if admission and original.status != "completed":
+        if waiting:
             if receipt is not None or original.status not in {"pending", "waiting_user"}:
                 return _report("inconclusive", "employee_assignment_unverified", source)
             continue
@@ -655,26 +574,15 @@ def verify_assignment_completion(
         return _report("failed", "employee_assignment_output_changed", source)
     if admission:
         return _report(
-            "verified",
-            "result_verified",
-            source,
-            scope="task_admission",
-            admission_verified=True,
-            business_effect_verified=False,
-            current_child_status="waiting_approval",
-            task_id=child.run_id,
-            contracted_task_id=saved["task_id"],
-            parent_run_id=run.run_id,
+            "verified", "result_verified", source, scope="task_admission",
+            admission_verified=True, business_effect_verified=False,
+            current_child_status="waiting_approval", task_id=child.run_id,
+            contracted_task_id=saved["task_id"], parent_run_id=run.run_id,
         )
     report = _report(
-        "verified",
-        "result_verified",
-        source,
-        child_run_id=child.run_id,
-        task_id=saved["task_id"],
-        required_task_ids=sorted(expected),
-        business_effect_verified=True,
-        execution_state="completed",
+        "verified", "result_verified", source, child_run_id=child.run_id,
+        task_id=saved["task_id"], required_task_ids=sorted(expected),
+        business_effect_verified=True, execution_state="completed",
         assignment_sha256=canonical_digest(plan.metadata["assignment_contracts"]),
         verified_delivery=deepcopy(projected),
     )

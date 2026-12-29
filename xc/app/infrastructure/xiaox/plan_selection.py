@@ -8,29 +8,25 @@ in ``submit_revision`` and the existing SQL parent/child/queue CAS.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import time
 from typing import Any
 
-from pydantic import ValidationError
-from xcagi_core import SELECTION_MAX_ROUNDS as _MAX_ROUNDS
-from xcagi_core import selection_history_valid, selection_schedule, selection_signals
+import xcagi_core as core
 
 from app.application.agent_orchestrator.plan_revision import (
     PlanRevision,
-    PlanRevisionError,
     frozen_verified_results,
     goal_digest,
     plan_fingerprint,
 )
-from app.application.agent_orchestrator.redecomposition import RedecompositionBlocked
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.workflow.workflow_types import plan_graph_profile, plan_to_dict
 from app.domain.neuro.cognition.plan_constraints import load_soft_constraints
 from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 from app.domain.task_lifecycle.plan_selection import (
-    WEIGHTS,
     CandidateEvaluation,
     CandidatePlan,
     CandidateSet,
@@ -97,7 +93,7 @@ def selection_context(bridge: Any, binding: Any, call_id: str) -> dict[str, Any]
         ),
         "submission_tool": "revise_task_plan",
         "maximum_candidates": 8,
-        "maximum_evaluation_rounds": _MAX_ROUNDS,
+        "maximum_evaluation_rounds": core.SELECTION_MAX_ROUNDS,
         "policy_version": "wg06.lower-bound.v1",
         "current_decision": copy.deepcopy((child.metadata.get(_KEY) or {}).get("decision")),
         "activation_boundary": "stopped_original_run_with_settled_effects",
@@ -186,7 +182,7 @@ def _freeze(bridge: Any, previous: Any, record: dict[str, Any]) -> Any:
 
 
 def _record_valid(record: dict[str, Any]) -> bool:
-    return selection_history_valid(record, selection_digest, False)
+    return core.selection_history_valid(record, selection_digest, False)
 
 
 def selection_receipt(binding: Any, child: Any) -> dict[str, Any] | None:
@@ -248,7 +244,7 @@ def _schedule(
         ids.append(node.node_id)
         specs.append(spec)
         bounds.append((float(spec.timeout_seconds or 0), contract.exclusive_resources if contract else []))
-    bound = selection_schedule(bounds, _MAX_UNITS)
+    bound = core.selection_schedule(bounds, _MAX_UNITS)
     if bound is None:
         raise XiaoxBindingError("selection_duration_unknown", "宿主工具缺少有效时限，不能声称可按时完成")
     demands, duration = bound
@@ -267,7 +263,7 @@ def _schedule(
 def _assess(row, candidate, review, specs, policy, reuse, revision, history):
     verdict = (review.get("candidates") or {}).get(row.candidate_id) or {}
     estimates = [candidate.predictions.get(key) for key in ("success", "adaptability")]
-    status, values = selection_signals(
+    status, values = core.selection_signals(
         (
             bool(verdict.get("violations")),
             [item.get("status") or "" for item in verdict.get("coverage") or []],
@@ -312,13 +308,8 @@ def _comparison_context(binding: Any, candidates: CandidateSet) -> dict[str, Any
             if isinstance(node, dict) and all(
                 isinstance(node.get(key), str) for key in ("node_id", "tool_id", "action")
             ):
-                schemas.add(
-                    (
-                        node["tool_id"],
-                        node["action"],
-                        candidate.schema_digests.get(node["node_id"], ""),
-                    )
-                )
+                digest = candidate.schema_digests.get(node["node_id"], "")
+                schemas.add((node["tool_id"], node["action"], digest))
     parent = binding.metadata
     config = parent.get("runtime_config") or {}
     return {
@@ -355,16 +346,8 @@ def _origin(
     )
     if evidence is None:
         raise XiaoxBindingError("strategy_candidate_missing", "候选必须先在原任务登记")
-    return {
-        key: evidence[key]
-        for key in (
-            "candidate_id",
-            "batch_id",
-            "candidate_digest",
-            "context_digest",
-            "revision_digest",
-        )
-    }
+    fields = ("candidate_id", "batch_id", "candidate_digest", "context_digest", "revision_digest")
+    return {key: evidence[key] for key in fields}
 
 
 def recheck_selection_publication(binding: Any, call: dict, child: Any, args: dict) -> None:
@@ -388,7 +371,6 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
         goal_comparison_digest,
         selection_history,
     )
-    from app.application.agent_orchestrator.strategy_candidates import StrategyCandidateError
     from app.application.agent_runtime.plan_candidate_review import review_plan_candidates
     from app.infrastructure.xiaox.plan_revisions import (
         bound_revision_child,
@@ -400,11 +382,11 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
     try:
         candidates = CandidateSet.model_validate(args.get("candidate_set"))
         policy = _policy(binding, child)
-    except (ValidationError, ValueError) as exc:
+    except ValueError as exc:
         raise XiaoxBindingError(
             "selection_contract_invalid", "候选集或宿主策略不符合严格合同"
         ) from exc
-    context_digest = selection_digest(_snapshot(binding, call, child))
+    context_digest = selection_context_digest(binding, call, child)
     if candidates.context_digest != context_digest:
         raise XiaoxBindingError("selection_context_changed", "原上下文已变化，请读取当前恢复上下文")
     frozen = candidates.model_dump(mode="json")
@@ -412,27 +394,17 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
     previous = child.metadata.get(_KEY) or {}
     if previous and not _record_valid(previous):
         raise XiaoxBindingError("selection_record_invalid", "原选优证据摘要无效")
-    same_input = (
-        previous.get("context_digest") == context_digest
-        and previous.get("candidate_set_digest") == candidate_set_digest
-        and _rules(SelectionPolicy.model_validate(previous["policy"])) == _rules(policy)
+    action, round_number, history = core.selection_round(
+        previous, context_digest, candidate_set_digest,
+        lambda saved: _rules(SelectionPolicy.model_validate(saved)) == _rules(policy),
     )
-    if same_input and previous.get("phase") != "evaluating":
+    if action == "replay":
         return {
-            "success": True,
-            "replayed": True,
-            "selection_id": previous["decision_id"],
-            "decision": copy.deepcopy(previous["decision"]),
-            "verified": False,
+            "success": True, "replayed": True, "selection_id": previous["decision_id"],
+            "decision": copy.deepcopy(previous["decision"]), "verified": False,
         }
-    round_number = int(previous.get("round", 0)) + (0 if same_input else 1)
-    if round_number > _MAX_ROUNDS:
+    if action == "exhausted":
         raise XiaoxBindingError("selection_limit_reached", "原任务候选评估次数已耗尽")
-    history = list(previous.get("history") or [])
-    if previous and not same_input:
-        # Preserve complete prior comparison evidence in the original run. The
-        # bounded flat history avoids recursive copies and a second fact store.
-        history.append({key: value for key, value in previous.items() if key != "history"})
     evidence = {
         "schema": "plan_selection.v1",
         "round": round_number,
@@ -442,7 +414,7 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
         "history": history,
         "activated_version": None,
     }
-    if same_input:
+    if action == "resume":
         policy = SelectionPolicy.model_validate(previous["policy"])
         pending = previous
     else:
@@ -491,14 +463,7 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
                 schedule_nodes=schedule,
                 resource_capacities={key: 1 for node in schedule for key in node.resources},
             )
-        except (
-            PlanRevisionError,
-            StrategyCandidateError,
-            RedecompositionBlocked,
-            XiaoxBindingError,
-            ValidationError,
-            ValueError,
-        ) as exc:
+        except ValueError as exc:
             assessments[identity] = CandidateEvaluation(
                 candidate_id=identity,
                 fingerprint=selection_digest(candidate.revision),
@@ -509,11 +474,7 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
             )
     review: dict[str, Any] = (
         review_plan_candidates(
-            bridge,
-            binding,
-            child,
-            candidates,
-            {key: plan_to_dict(graph) for key, graph in prepared.items()},
+            bridge, binding, child, candidates, {k: plan_to_dict(g) for k, g in prepared.items()}
         )
         if prepared
         else {"status": "BLOCKED", "error_code": "no_admissible_graph"}
@@ -562,13 +523,8 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
         if identity in prepared:
             row = assessments[identity]
             assessments[identity] = _assess(
-                row,
-                candidate,
-                review,
-                tools[identity],
-                policy,
-                (preserved, len(prepared[identity].nodes)),
-                revisions[identity],
+                row, candidate, review, tools[identity], policy,
+                (preserved, len(prepared[identity].nodes)), revisions[identity],
                 observations.get((candidate.strategy, row.fingerprint), []),
             )
     evaluations = list(assessments.values())
@@ -576,27 +532,14 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
     # identity may eliminate a candidate without independent execution data.
     decision = select_candidates(candidates, evaluations, policy)
     selected = decision["selected_candidate_id"]
-    scenarios = simulate_scenarios(
-        candidates,
-        evaluations,
-        policy,
-        [
-            {"name": "duration_x2", "duration_multiplier": 2.0},
-            {"name": "cost_x2", "cost_multiplier": 2.0},
-            {"name": "original_worker_unavailable", "unavailable_resources": ["original_worker"]},
-            {
-                "name": "selected_candidate_failure",
-                "failed_candidates": [selected] if selected else [],
-            },
-            {
-                "name": "time_priority_sensitivity",
-                "weights": {**WEIGHTS, "quality": 0.20, "time": 0.15},
-            },
-        ],
-    )
-    decision_id = pending["decision_id"]
     unknown = Signal()
-    origins_by_source = {"model_estimate": "model", "measured": "historical"}
+    inputs = []
+    for row in evaluations:
+        signal = row.signals.get("success", unknown)
+        inputs.append((row.candidate_id, signal.value, signal.source, row.cost_units, row.duration_ms))
+    faults, forecasts = json.loads(core.selection_projection(inputs, selected))
+    scenarios = simulate_scenarios(candidates, evaluations, policy, faults)
+    decision_id = pending["decision_id"]
     record = {
         **evidence,
         "phase": "evaluated",
@@ -616,32 +559,9 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
         "origins": origins,
         "policy": policy.model_dump(mode="json"),
         "evaluations": [row.model_dump(mode="json") for row in evaluations],
-        "forecasts": {
-            row.candidate_id: {
-                "success_probability": {
-                    "value": row.signals.get("success", unknown).value,
-                    "source": origins_by_source.get(
-                        row.signals.get("success", unknown).source, "unknown"
-                    ),
-                    "scope": "verified_selected_revision_effects",
-                },
-                "cost_units": {
-                    "value": row.cost_units,
-                    "source": "host",
-                    "scope": "selected_revision_tool_calls",
-                    "bound": "catalogue_floor_or_model_estimate",
-                },
-                "duration_ms": {
-                    "value": row.duration_ms,
-                    "source": "host",
-                    "scope": "selected_revision_call_makespan",
-                    "bound": "single_attempt_catalogue_bound_excluding_queue_and_retries",
-                },
-            }
-            for row in evaluations
-        },
+        "forecasts": forecasts,
         "decision": decision,
-        "selected_candidate_id": decision["selected_candidate_id"],
+        "selected_candidate_id": selected,
         "selected_revision_digest": selection_digest(revisions[selected]) if selected else None,
         "review": review,
         "scenarios": scenarios,
@@ -664,11 +584,8 @@ def evaluate_task_plans(bridge: Any, binding: Any, args: dict[str, Any]) -> dict
 
 def _current_policy(record: dict[str, Any], binding: Any, child: Any) -> None:
     current = _policy(binding, child)
-    chosen = next(
-        row
-        for row in record["evaluations"]
-        if row["candidate_id"] == record["selected_candidate_id"]
-    )
+    selected = record["selected_candidate_id"]
+    chosen = next(row for row in record["evaluations"] if row["candidate_id"] == selected)
     if chosen["cost_units"] > current.budget_units or chosen["duration_ms"] > current.deadline_ms:
         raise XiaoxBindingError(
             "selection_budget_changed", "原任务剩余预算或时长不足以执行选中计划"
@@ -698,11 +615,12 @@ def resolve_selected_revision(
         # attempt. It does not re-run selection or submit another version.
     elif (
         supplied != record["decision_id"]
-        or selection_digest(_snapshot(binding, call, child)) != record["context_digest"]
+        or selection_context_digest(binding, call, child) != record["context_digest"]
     ):
         raise XiaoxBindingError("selection_context_changed", "必须使用当前原任务冻结的选优结果")
     selected_id = record.get("selected_candidate_id")
-    if record["decision"].get("status") not in {"OPTIMAL", "FEASIBLE"} or not selected_id:
+    feasible = {"OPTIMAL", "FEASIBLE"}
+    if record["decision"].get("status") not in feasible or not selected_id:
         raise XiaoxBindingError(
             "selection_not_feasible", "没有通过独立审查和约束的候选，原任务保持不变"
         )
@@ -712,10 +630,7 @@ def resolve_selected_revision(
         candidates, evaluations, SelectionPolicy.model_validate(record["policy"])
     )
     # CP-SAT schedules may differ while objective and winner remain identical.
-    if recomputed.get("selected_candidate_id") != selected_id or recomputed.get("status") not in {
-        "OPTIMAL",
-        "FEASIBLE",
-    }:
+    if recomputed.get("selected_candidate_id") != selected_id or recomputed.get("status") not in feasible:
         raise XiaoxBindingError("selection_recheck_failed", "宿主独立重算未确认原选优结果")
     if record.get("activated_version") != version:
         _current_policy(record, binding, child)
@@ -725,10 +640,11 @@ def resolve_selected_revision(
         bridge, binding, child, selected, proposal
     ) != (record.get("origins") or {}).get(selected_id):
         raise XiaoxBindingError("strategy_context_stale", "原候选来源已变化，需要重新评估")
-    reason = "WG06 host decision: " + record["decision_id"]
-    if ("strategy_candidate_id" in args and args["strategy_candidate_id"] != selected_id) or (
-        "selection_reason" in args and args["selection_reason"] != reason
-    ):
+    identity = {
+        "strategy_candidate_id": selected_id,
+        "selection_reason": "WG06 host decision: " + record["decision_id"],
+    }
+    if any(key in args and args[key] != value for key, value in identity.items()):
         raise XiaoxBindingError(
             "selection_winner_mismatch", "提交候选身份或选择依据与宿主决定不一致"
         )
@@ -739,10 +655,4 @@ def resolve_selected_revision(
         raise XiaoxBindingError("selection_winner_mismatch", "提交方案与宿主选中候选不一致")
     if "schema_digests" in args and args["schema_digests"] != selected.schema_digests:
         raise XiaoxBindingError("selection_winner_mismatch", "提交能力摘要与冻结候选不一致")
-    return {
-        **args,
-        "revision": proposal,
-        "schema_digests": selected.schema_digests,
-        "strategy_candidate_id": selected_id,
-        "selection_reason": reason,
-    }
+    return {**args, "revision": proposal, "schema_digests": selected.schema_digests, **identity}

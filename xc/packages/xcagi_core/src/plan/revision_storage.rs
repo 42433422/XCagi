@@ -108,7 +108,7 @@ mod host {
     use pyo3::{
         exceptions::PyValueError,
         prelude::*,
-        types::{PyDict, PyList},
+        types::{PyDict, PyInt, PyList},
     };
     type Obj<'py> = Bound<'py, PyAny>;
 
@@ -141,6 +141,54 @@ mod host {
         })
     }
 
+    // Evaluation and SQL publication must derive the same flat history.
+    fn selection_prefix<'p>(previous: &Obj<'p>, append: bool) -> PyResult<Bound<'p, PyList>> {
+        let prior = rows(previous, "history")?;
+        let history = prior.get_slice(0, prior.len());
+        if append && previous.truthy()? {
+            let entry = previous.cast::<PyDict>()?.copy()?;
+            if entry.contains("history")? {
+                entry.del_item("history")?;
+            }
+            history.append(entry)?;
+        }
+        Ok(history)
+    }
+
+    // A matching pending checkpoint resumes without consuming another round.
+    #[pyfunction]
+    fn selection_round<'p>(
+        previous: &Obj<'p>,
+        context: &str,
+        candidates: &str,
+        matches_policy: &Obj<'p>,
+    ) -> PyResult<(Reason, Obj<'p>, Bound<'p, PyList>)> {
+        let py = previous.py();
+        let same = previous.field("context_digest")?.eq(context)?
+            && previous.field("candidate_set_digest")?.eq(candidates)?
+            && matches_policy
+                .call1((previous.get_item("policy")?,))?
+                .is_truthy()?;
+        let int = py.get_type::<PyInt>();
+        if same && !previous.field("phase")?.eq("evaluating")? {
+            return Ok(("replay", int.call0()?, PyList::empty(py)));
+        }
+        // Keep legacy int(...) coercion for reads. New SQL rows require strict integers.
+        let prior = match previous.get("round")? {
+            Some(v) => int.call1((v,))?,
+            None => int.call0()?,
+        };
+        let round = prior.add(usize::from(!same))?;
+        if round.gt(MAX_ROUNDS)? {
+            return Ok(("exhausted", round, PyList::empty(py)));
+        }
+        Ok((
+            if same { "resume" } else { "reserve" },
+            round,
+            selection_prefix(previous, !same)?,
+        ))
+    }
+
     fn reserve<'py>(
         run: &Obj<'py>,
         before: &Obj<'py>,
@@ -148,21 +196,11 @@ mod host {
         digest: &Obj<'py>,
     ) -> PyResult<bool> {
         let py = run.py();
-        let history = after.get_item("history")?.cast_into::<PyList>()?;
-        if before.is_none() {
-            if !history.is_empty() {
-                return Ok(false);
-            }
-        } else {
-            let previous = before.get_item("history")?.cast_into::<PyList>()?;
-            let row = before.cast::<PyDict>()?.copy()?;
-            row.del_item("history")?;
-            if history.len() != previous.len() + 1
-                || history.get_slice(0, previous.len()).ne(&previous)?
-                || history.get_item(previous.len())?.ne(row)?
-            {
-                return Ok(false);
-            }
+        if after
+            .get_item("history")?
+            .ne(selection_prefix(before, true)?)?
+        {
+            return Ok(false);
         }
         let decision = after.field("decision")?;
         if !after.field("selected_candidate_id")?.is_none()
@@ -394,6 +432,7 @@ mod host {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(selection_round, m)?)?;
         m.add_function(wrap_pyfunction!(revision_fence, m)?)?;
         m.add_function(wrap_pyfunction!(revision_proposal, m)?)?;
         m.add_function(wrap_pyfunction!(revision_reserved, m)?)?;

@@ -126,8 +126,7 @@ class EmployeeAgent:
             orch = EmployeeOrchestrator()
             skill = (runtime_context or {}).get("_management_skill_id")
             node = "skill:" + skill if isinstance(skill, str) else self.employee_id
-            deps = orch.depends_on(node, manifest, config)
-            if not deps:
+            if not orch.depends_on(node, manifest, config):
                 return None
             record_orchestration(self.employee_id)
             trusted = dict(runtime_context or {})
@@ -143,28 +142,18 @@ class EmployeeAgent:
                 session_id=trusted.get("session_id") or payload.get("session_id"),
             )
             return orch.run_upstream(
-                self.employee_id,
-                task,
-                manifest=manifest,
-                config=config,
-                runtime_context=trusted,
+                self.employee_id, task, manifest=manifest, config=config, runtime_context=trusted,
             )
         except ImportError:
             logger.exception("employee collaboration runtime unavailable")
-            return {
-                "skipped": False,
-                "success": False,
-                "error_code": "employee_collaboration_unavailable",
-                "message": "声明的上游员工协作不可用，已阻止当前员工继续执行",
-            }
+            code, reason = "employee_collaboration_unavailable", "不可用"
         except RECOVERABLE_ERRORS:
             logger.exception("required employee collaboration failed")
-            return {
-                "skipped": False,
-                "success": False,
-                "error_code": "employee_collaboration_failed",
-                "message": "声明的上游员工协作失败，已阻止当前员工继续执行",
-            }
+            code, reason = "employee_collaboration_failed", "失败"
+        return {
+            "skipped": False, "success": False, "error_code": code,
+            "message": f"声明的上游员工协作{reason}，已阻止当前员工继续执行",
+        }
 
     def _perceive(self, config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         try:

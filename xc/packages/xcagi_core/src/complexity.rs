@@ -532,6 +532,103 @@ fn complexity_evaluation<'py>(
     )
 }
 
+// As in Codex prepare_agent_spawn_config, a suggestion is separate from
+// dispatch. Advertising a shortcut additionally requires live host facts.
+pub fn employee_ready<V: View>(meta: &V) -> Result<bool, V::Error> {
+    let state = meta.field("task_complexity")?;
+    Ok(!meta.field("task_complexity_reassessment")?.truthy()?
+        && !meta.field("ai_cost_budget_exceeded")?.truthy()?
+        && !state.field("status")?.equals("blocked")?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn suggest_employee(
+    meta: &Value<'_>,
+    context_mode: &Value<'_>,
+    stored_mode: &Value<'_>,
+    facts: &Value<'_>,
+) -> PyResult<bool> {
+    use crate::dialogue::dialogue_mode;
+    for mode in [context_mode, stored_mode] {
+        let value = mode.string().unwrap_or("invalid");
+        if !mode.is_none() && dialogue_mode("execute", value, "") != "execute" {
+            return Ok(false);
+        }
+    }
+    let employee = "employee.execute";
+    let tools = facts.field("available_tools")?;
+    let risk = facts.field("tool_risks")?.field(employee)?;
+    if !employee_ready(meta)?
+        || !facts.field("can_delegate")?.is_true()
+        || tools.is_none()
+        || !tools.contains(employee)?
+        || !matches!(risk.string(), Some("low" | "medium"))
+        || facts.field("unknown_effects")?.truthy()?
+        || facts.field("external_wait")?.truthy()?
+    {
+        return Ok(false);
+    }
+    for key in ["remaining_cost_units", "remaining_active_seconds"] {
+        let budget = facts.field(key)?;
+        if !budget.is_none() && !budget.gt(0)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn complexity_write_advice(
+    meta: &Value<'_>,
+    action: (&str, &str),
+    office: (&str, &str),
+    named_plan: bool,
+    context: &Value<'_>,
+    valid_export: &Value<'_>,
+    answers_digest: &Value<'_>,
+) -> PyResult<Option<Text>> {
+    let employee = action == ("employee", "execute");
+    let export = action == ("excel_analysis", "export");
+    if named_plan && (action == office || employee || export) {
+        return Ok(Some("named_plan"));
+    }
+    if action == office || (employee && employee_ready(meta)?) {
+        return Ok(None);
+    }
+    let current = meta.field("task_complexity")?;
+    let status = current.field("status")?;
+    let reassess = meta.field("task_complexity_reassessment")?.truthy()?;
+    let initial = status.eq("unknown")? && !current.field("revision")?.truthy()? && !reassess;
+    let planned = meta.field("runtime_hierarchy")?.truthy()?;
+    if export
+        && initial
+        && !meta.field("ai_cost_budget_exceeded")?.truthy()?
+        && !planned
+        && !context.field("parent_run_id")?.truthy()?
+        && valid_export.call0()?.is_true()
+    {
+        return Ok(None);
+    }
+    let strategy = current.field("strategy")?;
+    let required = current.field("assessment")?.field("required_tools")?;
+    if matches!(status.string(), Some("unknown" | "blocked"))
+        || current.field("reassessment_required")?.truthy()?
+        || reassess
+        || current
+            .field("answers_digest")?
+            .ne(answers_digest.call0()?)?
+        || strategy.eq("direct_answer")?
+        || !required.truthy()?
+        || !required.contains(format!("{}.{}", action.0, action.1))?
+    {
+        let desktop = initial && action == ("desktop_automation", "computer_execute");
+        return Ok(Some(if desktop { "desktop" } else { "assessment" }));
+    }
+    Ok((strategy.eq("plan_graph")? && !planned).then_some("plan"))
+}
+
 pub const MAX_ASSESSMENTS: usize = 32;
 
 // The goal id in Codex state/runtime/goals.rs is a write precondition.
@@ -731,6 +828,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(routing_level, m)?)?;
     m.add_function(wrap_pyfunction!(previous_complexity, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_receipts, m)?)?;
+    m.add_function(wrap_pyfunction!(suggest_employee, m)?)?;
+    m.add_function(wrap_pyfunction!(complexity_write_advice, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_evaluation, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_budget, m)?)?;
     m.add_function(wrap_pyfunction!(complexity_advice, m)?)

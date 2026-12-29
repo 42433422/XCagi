@@ -633,8 +633,56 @@ mod authority;
 mod python {
     use crate::context::View;
     use crate::verification::Row;
-    use pyo3::{prelude::*, types::PyList};
+    use pyo3::{
+        prelude::*,
+        types::{PyDict, PyList},
+    };
     type Value<'py> = Bound<'py, PyAny>;
+
+    type Changes<'p> = Option<Vec<(Row<'p>, Value<'p>)>>;
+
+    // Codex resume validates the saved child before reactivation. Only host
+    // policy annotations may drift here. Parameter changes need receipt readback.
+    #[pyfunction]
+    fn subtask_input_changes<'p>(current: &Row<'p>, frozen: &Value<'p>) -> PyResult<Changes<'p>> {
+        let mut changes = Vec::new();
+        if current.as_any().eq(frozen)? {
+            return Ok(Some(changes));
+        }
+        let now = current.as_any().field("nodes")?;
+        let prior = frozen.field("nodes")?;
+        let (Some(nodes), Some(original)) = (now.list(), prior.list()) else {
+            return Ok(None);
+        };
+        let envelope = current.copy()?;
+        envelope.set_item("nodes", &prior)?;
+        if nodes.len() != original.len() || envelope.as_any().ne(frozen)? {
+            return Ok(None);
+        }
+        for (actual, expected) in nodes.zip(original) {
+            if actual.eq(&expected)? {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (actual.cast::<PyDict>(), expected.cast::<PyDict>()) else {
+                return Ok(None);
+            };
+            let (left, right) = (a.copy()?, b.copy()?);
+            for key in ["risk", "idempotent"] {
+                left.set_item(key, actual.py().None())?;
+                right.set_item(key, actual.py().None())?;
+            }
+            if let (Some(new), Some(old)) = (a.get_item("params")?, b.get_item("params")?) {
+                if new.ne(&old)? {
+                    left.set_item("params", old)?;
+                    changes.push((b.clone(), new));
+                }
+            }
+            if left.as_any().ne(&right)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(changes))
+    }
 
     #[pyfunction]
     fn subtask_answer_valid<'p>(run: &Value<'p>, previous: &Value<'p>) -> PyResult<bool> {
@@ -825,6 +873,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(super::authority::hierarchy_authority, m)?)?;
+        m.add_function(wrap_pyfunction!(subtask_input_changes, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_answer_valid, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;
