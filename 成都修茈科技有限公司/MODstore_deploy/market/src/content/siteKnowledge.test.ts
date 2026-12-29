@@ -18,9 +18,9 @@ describe('siteKnowledge', () => {
     expect(resolveCorpPageId('/some-unknown-page.html')).not.toBe('home')
   })
 
-  it('provides the four reception choices for corp home', () => {
+  it('provides the reception and cooperation choices for corp home', () => {
     expect(getCorpQuickActions('/index.html').map(action => action.label)).toEqual([
-      '了解 AI 员工', '咨询产品价格', '定制企业方案', '售后与技术支持',
+      '了解 AI 员工', '咨询产品价格', '定制企业方案', '合作咨询', '售后与技术支持',
     ])
   })
 

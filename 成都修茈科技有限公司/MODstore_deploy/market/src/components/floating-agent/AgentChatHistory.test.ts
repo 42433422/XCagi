@@ -104,7 +104,7 @@ describe('AgentChatHistory scroll continuity', () => {
 })
 
 
-it('keeps all four reception choices with the first greeting and opens the handoff instead of sending a chat turn', async () => {
+it('keeps all reception and cooperation choices with the first greeting and opens the handoff instead of sending a chat turn', async () => {
   const store = useAgentStore()
   store.messages = [message('corp-msg-reception-greeting')]
   const wrapper = mount(AgentChatHistory, {
@@ -112,11 +112,13 @@ it('keeps all four reception choices with the first greeting and opens the hando
     global: { stubs: { AgentMessageBubble: true, AgentActionPreview: true } },
   })
   const choices = wrapper.get('[aria-label="选择咨询内容"]').findAll('button')
-  expect(choices.map(choice => choice.text())).toEqual(['了解 AI 员工', '咨询产品价格', '定制企业方案', '售后与技术支持'])
+  expect(choices.map(choice => choice.text())).toEqual(['了解 AI 员工', '咨询产品价格', '定制企业方案', '合作咨询', '售后与技术支持'])
   await choices[1]!.trigger('click')
   expect(wrapper.emitted('quick')?.[0]).toEqual(['咨询产品价格'])
   await choices[2]!.trigger('click')
   expect(wrapper.emitted('task')?.[0]).toEqual([{ label: '定制企业方案', task: 'advisor_handoff' }])
+  await choices[3]!.trigger('click')
+  expect(wrapper.emitted('quick')?.[1]).toEqual(['联系生态合作经理'])
   store.addMessage(message('我想询价', 'user'))
   await flushPromises()
   expect(wrapper.find('[aria-label="选择咨询内容"]').exists()).toBe(false)

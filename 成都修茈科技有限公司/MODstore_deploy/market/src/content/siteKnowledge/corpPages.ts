@@ -29,6 +29,7 @@ export const CORP_RECEPTION_ACTIONS: QuickAction[] = [
   { label: '了解 AI 员工', message: '了解 AI 员工' },
   { label: '咨询产品价格', message: '咨询产品价格' },
   { label: '定制企业方案', task: 'advisor_handoff' },
+  { label: '合作咨询', message: '联系生态合作经理' },
   { label: '售后与技术支持', message: '售后与技术支持' },
 ]
 
