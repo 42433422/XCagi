@@ -1,5 +1,5 @@
 {
-  "lines": 3155756,
+  "lines": 3156574,
   "updated": "2026-12-29",
-  "note": "Workflow routing, settlement and recovery now use the independent Rust scheduler. Retiring 164 Python lines while preserving LangGraph adapters and adding native receipt and approval tests raises the maintained footprint by 726 lines."
+  "note": "Verified receipt identity, decision order and child delivery now run independently in Rust. The native port, PyO3 adapters and mismatch tests add 818 governed lines after removing 210 application Python lines."
 }
