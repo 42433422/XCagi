@@ -642,6 +642,64 @@ fn employee_observation_scope(meta: &Bound<'_, PyDict>) -> PyResult<Option<bool>
     )
 }
 
+/// As in Codex state::runtime::memories, check source eligibility before
+/// retention. XCAGI additionally binds the first valid execution to its owner.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_observation<'py>(
+    owner: &Bound<'py, PyAny>,
+    row: &Bound<'py, PyAny>,
+    retained: &Bound<'py, PyAny>,
+    expired: bool,
+    owns: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    use crate::context::{Meter, View};
+    // The namespace parser only accepts ASCII hex. Unpaired surrogates and
+    // non-string owners cannot establish authority even on the shared path.
+    if !owner.string().is_some_and(employee_memory_owner) {
+        return Ok(None);
+    }
+    let py = owner.py();
+    let row = row.cast::<PyDict>()?;
+    if dict_field!(row, "source").ne(intern!(py, "agent_observation"))?
+        || dict_field!(row, "memory_type").ne(intern!(py, "episodic"))?
+    {
+        return Ok(None);
+    }
+    let status = dict_field!(row, "status");
+    status.hash()?;
+    let timestamp = dict_field!(row, "recorded_at_utc");
+    if !(status.eq(intern!(py, "pending"))? || status.eq(intern!(py, "active"))?)
+        || dict_field!(row, "source_policy").eq(intern!(py, "blocked"))?
+        || !dict_field!(row, "value").field("statement")?.nonblank()?
+        || !timestamp.is_string()
+    {
+        return Ok(None);
+    }
+    let marker = retained.call1((timestamp, expired))?;
+    if marker.is_none() {
+        return Ok(None);
+    }
+    for entry in dict_field!(row, "evidence").list().into_iter().flatten() {
+        if entry
+            .field("kind")?
+            .ne(intern!(py, "employee_execution_summary"))?
+            || !marker.call1((&entry,))?.is_truthy()?
+        {
+            continue;
+        }
+        let meta = entry.cast::<PyDict>()?;
+        if let Some(private) = employee_observation_scope(meta)? {
+            if owns.call1((owner, meta, private))?.is_truthy()? {
+                let data = meta.copy()?;
+                data.del_item("kind")?;
+                return Ok(Some(data));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Codex memory citations retain the originating thread. Employee observations
 /// additionally require a tenant and worker match, even when shared.
 #[cfg(feature = "python")]
@@ -1046,6 +1104,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(employee_run_source, m)?)?;
     m.add_function(wrap_pyfunction!(employee_memory_matches, m)?)?;
     m.add_function(wrap_pyfunction!(employee_observation_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(employee_observation, m)?)?;
     m.add_function(wrap_pyfunction!(employee_handoff_actions, m)?)?;
     m.add_function(wrap_pyfunction!(employee_handoff_pending, m)?)?;
     m.add_function(wrap_pyfunction!(employee_tool_intersection, m)?)?;

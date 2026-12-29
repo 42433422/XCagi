@@ -408,10 +408,14 @@ def recent_conversation_messages(
     context: Mapping[str, Any] | None, *, limit: int = 12
 ) -> list[dict[str, str]]:
     """Bound routing evidence only; both model tiers receive the full projection."""
+    return routing_window(conversation_history_messages(context), max(1, int(limit)))
+
+
+def routing_window(messages: list[dict[str, str]], limit: int) -> list[dict[str, str]]:
     return convert_to_openai_messages(
         trim_messages(
-            conversation_history_messages(context),
-            max_tokens=max(1, int(limit)),
+            messages,
+            max_tokens=limit,
             token_counter=len,
             strategy="last",
             start_on="human",

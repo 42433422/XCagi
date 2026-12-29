@@ -27,10 +27,10 @@
   },
   "adaptations": [
     "Rust HistoryCuts records user turns at safe insertion points. Batch and legacy tool calls stay paired across follow-ups.",
-    "Apply the original bounded prefix search to the provider counter. Search backwards by whole turns for the recent window. XCAGI retains the original latest turn and its own summary cache."
+    "Apply the original bounded prefix search to the provider counter. Search backwards by whole turns for the recent window. XCAGI retains the original latest turn and its own summary cache. The last fitting probe determines the summary allowance after reserving 32 framing tokens."
   ],
   "local_sha256": {
-    "src/condense.rs": "ad3a1649ad121071c2b6254e47101a9fea11ee6c954323645be25446dd91a6a0",
+    "src/condense.rs": "bfdbd3be51e6200081ff2bc9175ceebf78c858be9888d297eb0c0724c5f2c91a",
     "LICENSE.OpenHands": "14a9b631c658eee682c6c2973525fbdf808c3457176bc47513052c559cc5ce86"
   }
 }

@@ -22,9 +22,8 @@ from app.neuro_bus.routing.evaluation_metrics import (
     PROCESSORS,
     _eligible_sample,
     _holdout,
-    _ips_diagnostics,
     _latest_evaluation_feedback,
-    _metric,
+    _policy_evidence,
     _source_manifest,
     _task_identity,
 )
@@ -57,26 +56,12 @@ def _evaluate(
         if baseline is not None
         else (load_learned_policy(scope, frozen) if isinstance(frozen, dict) else None)
     )
-    candidate_rewards, baseline_rewards = _metric(model, rows), _metric(baseline, rows)
-    supported = candidate_rewards is not None and baseline_rewards is not None
-    diagnostics = (
-        {
-            "candidate": _ips_diagnostics(model, rows),
-            "baseline": _ips_diagnostics(baseline, rows),
-        }
-        if supported
-        else {}
-    )
-    insufficient = any(
-        item.get("available") and item.get("effective_sample_size", 0) < MIN_EVALUATION
-        for item in diagnostics.values()
-    )
-    missing_diagnostics = not diagnostics or any(
-        item.get("available") is not True for item in diagnostics.values()
-    )
-    supported = supported and not insufficient and not missing_diagnostics
+    candidate_rewards, current = _policy_evidence(model, rows)
+    baseline_rewards, prior = _policy_evidence(baseline, rows)
+    diagnostics = {}
     improvement_lower_bound = None
     if candidate_rewards is not None and baseline_rewards is not None:
+        diagnostics = {"candidate": current, "baseline": prior}
         differences = [a - b for a, b in zip(candidate_rewards, baseline_rewards, strict=True)]
         max_weight = max(1.0 / min(row["extra"]["behavior_probabilities"]) for row in rows)
         # A conservative bounded-reward confidence bound. Point estimates or
@@ -84,6 +69,8 @@ def _evaluate(
         improvement_lower_bound = sum(differences) / len(rows) - max_weight * math.sqrt(
             2 * math.log(40) / len(rows)
         )
+    insufficient = any(d["effective_sample_size"] < MIN_EVALUATION for d in diagnostics.values())
+    supported = bool(diagnostics) and not insufficient
     return {
         "count": len(rows),
         "candidate": sum(candidate_rewards) / len(rows) if candidate_rewards is not None else None,

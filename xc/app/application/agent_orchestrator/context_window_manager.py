@@ -48,32 +48,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _observe_context(stage: str, tokens: int) -> None:
-    """上下文指标为可观测性埋点，采集失败不能影响主流程。"""
+def _observe(metric: str, label: str, tokens: int | None = None) -> None:
+    """Metrics are independent of summary admission and accounting."""
     try:
         from app.utils import metrics
 
-        metrics.context_window_tokens.labels(stage=stage).observe(max(0, int(tokens)))
+        series = getattr(metrics, metric).labels(label)
+        if tokens is None:
+            series.inc()
+        else:
+            series.observe(max(0, int(tokens)))
     except RECOVERABLE_ERRORS:
-        logger.debug("context window metric skipped", exc_info=True)
-
-
-def _observe_compression(strategy: str) -> None:
-    try:
-        from app.utils import metrics
-
-        metrics.context_compression_total.labels(strategy=strategy).inc()
-    except RECOVERABLE_ERRORS:
-        logger.debug("context compression metric skipped", exc_info=True)
-
-
-def _observe_overflow(stage: str) -> None:
-    try:
-        from app.utils import metrics
-
-        metrics.context_window_overflow_total.labels(stage=stage).inc()
-    except RECOVERABLE_ERRORS:
-        logger.debug("context overflow metric skipped", exc_info=True)
+        logger.debug("context metric skipped: %s", metric, exc_info=True)
 
 
 __all__ = [
@@ -251,7 +237,7 @@ class ContextWindowManager:
                     external_tokens,
                 )
         except ContextWindowExceeded:
-            _observe_overflow("compress")
+            _observe("context_window_overflow_total", "compress")
             raise
 
     async def _compress(
@@ -276,8 +262,8 @@ class ContextWindowManager:
         budget = self._input_budget(
             model, model_limits, output_tokens, external_tokens, reserved_tokens
         )
-        _observe_context("pre", pre_tokens)
-        _observe_context("budget", budget)
+        _observe("context_window_tokens", "pre", pre_tokens)
+        _observe("context_window_tokens", "budget", budget)
         system = [m for m in messages if m.get("role") in {"system", "developer"}]
         history = [m for m in messages if m.get("role") not in {"system", "developer"}]
         cuts = HistoryCuts(history)
@@ -320,15 +306,12 @@ class ContextWindowManager:
         if messages and post_tokens > budget:
             if not self._enabled:
                 raise ContextWindowExceeded("上下文超过预算且压缩已关闭，原文未被裁剪。")
-            costs = {cuts.latest: required_tokens}
-
-            def fits(start):
-                costs[start] = estimate_messages_tokens([*system, *history[start:]])
-                return costs[start] + self._summarize_max_tokens <= budget
-
-            start = cuts.recent(covered, min(len(history), self._recent_keep), fits)
+            start, summary_room = cuts.summary_window(
+                covered, min(len(history), self._recent_keep),
+                (budget, required_tokens, min(budget + 1, self._summarize_max_tokens)),
+                lambda i: estimate_messages_tokens([*system, *history[i:]]),
+            )
             old, recent = history[covered:start], history[start:]
-            summary_room = budget - costs[start] - 32
             if not old or summary_room <= 0:
                 raise ContextWindowExceeded("上下文无法完整保留最新输入与历史摘要，原文未被裁剪。")
             summary_text, summary_call = await self._summarize_messages(
@@ -339,7 +322,7 @@ class ContextWindowManager:
                 budget=self.budget_for(model),
                 model=model,
                 model_limits=model_limits,
-                max_tokens=min(self._summarize_max_tokens, summary_room),
+                max_tokens=summary_room,
                 context=context,
             )
             self._validate_context(context)
@@ -355,7 +338,7 @@ class ContextWindowManager:
             post_tokens = estimate_messages_tokens(compressed)
             if post_tokens > budget:
                 raise ContextWindowExceeded("摘要模型输出超过上下文预算，原文未被裁剪。")
-            covered += len(old)
+            covered = start
             strategy = "summarize"
             if model_limits is not None:
                 model_limits.assert_current()
@@ -363,8 +346,8 @@ class ContextWindowManager:
                 context.summary = summary_text
                 context.summary_covered_until = covered - 1
                 context.summary_fingerprint = summary_fingerprint(history[:covered])
-        _observe_context("post", post_tokens)
-        _observe_compression(strategy)
+        _observe("context_window_tokens", "post", post_tokens)
+        _observe("context_compression_total", strategy)
         if model_limits is not None:
             model_limits.assert_current()
         return ContextCompressionResult(
@@ -474,11 +457,9 @@ class ContextWindowManager:
                     raise ValueError("incomplete_summary")
                 call.status = "completed"
                 return AIMessage(content=text)
-            except StreamStopped as exc:
-                interrupted = exc
-                call.status, call.error = "failed", type(exc).__name__
-                raise
-            except RECOVERABLE_ERRORS as exc:
+            except (StreamStopped, *RECOVERABLE_ERRORS) as exc:
+                if isinstance(exc, StreamStopped):
+                    interrupted = exc
                 call.status, call.error = "failed", type(exc).__name__
                 raise
             finally:

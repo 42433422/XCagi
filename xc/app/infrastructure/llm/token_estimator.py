@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from xcagi_core import estimate_messages_tokens, estimate_tokens
+from xcagi_core import context_tokens, estimate_messages_tokens, estimate_tokens
 
 __all__ = ["estimate_tokens", "estimate_messages_tokens", "estimate_context_tokens"]
 
@@ -20,13 +20,8 @@ def estimate_context_tokens(messages) -> int:
     from langchain_core.messages import convert_to_messages
     from langchain_core.messages.utils import count_tokens_approximately
 
-    encoded = json.dumps(messages, ensure_ascii=False, default=str).encode()
-    return (
-        max(
-            int(count_tokens_approximately(convert_to_messages(messages))),
-            estimate_messages_tokens(messages),
-            (len(encoded) + 3) // 4,
-        )
-        + 4 * len(messages)
-        + 3
+    return context_tokens(
+        json.dumps(messages, ensure_ascii=False, default=str),
+        messages,
+        int(count_tokens_approximately(convert_to_messages(messages))),
     )

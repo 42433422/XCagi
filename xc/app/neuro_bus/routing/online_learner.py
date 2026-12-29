@@ -13,13 +13,16 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from app.infrastructure.neuro_learning import digest, valid_features
+from xcagi_core import valid_features, valid_learning_reward
+
+from app.infrastructure.neuro_learning import digest
 from app.neuro_bus.routing.policy_nn import (
     FEATURE_DIM,
     get_policy,
     policy_is_finite,
     policy_model_spec,
     save_policy_state_dict,
+    verified_local_outcome,
 )
 from app.neuro_bus.routing.policy_paths import writable_policies_dir
 from app.neuro_bus.routing.recovery_evaluation import evaluate_recovery_strategy
@@ -155,44 +158,18 @@ class OnlineLearner:
             # Native choices have no logged sampling probability. Only a verified
             # label for this executed local action can train an associational
             # outcome critic; a root-task result cannot supply that attribution.
-            if (
-                not isinstance(local_outcome, dict)
-                or local_outcome.get("status") != "verified"
-                or local_outcome.get("independent") is not True
-                or local_outcome.get("success") is not success
-                or local_outcome.get("action") != self.action_space[action]
-                or any(
-                    not isinstance(local_outcome.get(key), str)
-                    or len(local_outcome[key]) != 64
-                    or any(char not in "0123456789abcdef" for char in local_outcome[key])
-                    for key in ("evidence_sha256", "decision_id")
-                )
-                or (reward is not None and (isinstance(reward, bool) or reward != float(ss)))
+            if not verified_local_outcome(local_outcome, self.action_space[action], success) or (
+                reward is not None and (isinstance(reward, bool) or reward != float(ss))
             ):
                 raise ValueError(
                     "replanning training requires independent local action attribution"
                 )
-            attribution = {
-                key: local_outcome[key]
-                for key in (
-                    "status",
-                    "independent",
-                    "success",
-                    "action",
-                    "evidence_sha256",
-                    "decision_id",
-                )
-            }
+            fields = ("status", "independent", "success", "action", "evidence_sha256", "decision_id")
+            attribution = {key: local_outcome[key] for key in fields}
             reward = float(ss)
         elif reward is None:
             reward = 0.9 + sh * 0.1 if ss else 0.0
-        if (
-            isinstance(reward, bool)
-            or not isinstance(reward, (int, float))
-            or not 0 <= reward <= 1
-            or not math.isfinite(reward)
-            or (not ss and reward != 0)
-        ):
+        if not valid_learning_reward(reward, ss):
             raise ValueError("learning reward must be finite and between zero and one")
         self._window.append(
             (list(features), int(action), float(reward), sh, ss, propensity, attribution)

@@ -10,7 +10,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE.OpenHands", "openhands.json"]
 
 [tool.uv]
-cache-keys = [{file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "Cargo.lock"}, {file = "src/**/*.rs"}, {file = "src/**/*.json"}, {file = "openhands.json"}, {file = "NOTICE"}, {file = "LICENSE*"}]
+cache-keys = [{file = "xcagi_core.pyi"}, {file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "Cargo.lock"}, {file = "src/**/*.rs"}, {file = "src/**/*.json"}, {file = "openhands.json"}, {file = "NOTICE"}, {file = "LICENSE*"}]
 
 [tool.maturin]
 features = ["python"]

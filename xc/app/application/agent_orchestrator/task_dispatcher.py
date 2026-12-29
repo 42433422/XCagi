@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 import xcagi_core as core
@@ -108,48 +109,9 @@ def _configured_worker_count() -> int:
         return 4
 
 
-_FEEDBACK_COMPONENTS = {
-    "observations": ("agent_orchestrator.observation_contract", "reconcile_pending_observations"),
-    "learning": ("neuro_learning", "maybe_trigger_online_learner"),
-    "files": ("local_file_access.indexer", "schedule_local_file_observations"),
-    "external": ("dataset_rag.auto_sync_scheduler", "ensure_source_observer"),
-}
 _HANDOFF_RETRY_SECONDS = 30.0
-# Preserve registration order. Only observers with a cursor retain scan position.
-_RECOVERY_SCANS = (
-    ("cancel_propagation", "app.application.agent_orchestrator.run_lifecycle",
-     "reconcile_cancelled_subtasks", True),
-    ("goal_verification", "app.application.agent_runtime.goal_verification_task",
-     "enqueue_pending_goal_verifications", True),
-    ("verification", "app.application.agent_orchestrator.verification_recovery",
-     "reconcile_pending_verifications", False),
-    ("recovery_learning", "app.application.agent_orchestrator.recovery_learning",
-     "reconcile_recovery_learning", True),
-    ("billing_refund", "app.application.agent_orchestrator.run_usage",
-     "reconcile_pending_tool_refunds", True),
-    ("terminal_memory", "app.application.agent_orchestrator.run_knowledge",
-     "reconcile_unavailable_terminal_memory", True),
-    ("selection_learning", "app.application.agent_orchestrator.plan_selection_feedback",
-     "reconcile_selection_learning", True),
-    ("outcome", "app.application.enterprise_cognition.outcomes", "reconcile_pending_outcomes", False),
-    ("continuation", "app.infrastructure.xiaox.receipt_projection", "resume_ready_xiaox_runs", True),
-    ("delivery", "app.application.ai_chat.queued_chat_delivery", "reconcile_pending_chat_replies", True),
-    ("inventory_review", "app.application.employee_runtime.inventory_review",
-     "replay_inventory_reviews", True),
-    ("feedback", None, "_recover_feedback", False),
-    ("telemetry", "app.infrastructure.llm.trace_store", "maintain_trace_delivery", False),
-)
-_SQL_RECOVERY_SCANS = (
-    ("file_review", "app.application.employee_runtime.file_review", "replay_file_reviews", True),
-    ("cron_failure_notice", "app.application.employee_runtime.scheduler_failure_notice",
-     "reconcile_cron_failure_notices", True),
-    ("purchase_notification", "app.application.agent_orchestrator.purchase_recovery",
-     "reconcile_purchase_notifications", True),
-    ("input_deadline", "app.application.agent_orchestrator.clarification_deadlines",
-     "reconcile_input_deadlines", True),
-    ("owner_reply", "app.application.agent_orchestrator.kellai_reply_observer",
-     "reconcile_owner_replies", True),
-)
+_recovery_plan = lru_cache(maxsize=4)(core.recovery_plan)
+_FEEDBACK_COMPONENTS = _recovery_plan(False, False)[1]
 
 
 class AgentTaskDispatcher:
@@ -419,22 +381,20 @@ class AgentTaskDispatcher:
         """One worker per scan. A blocked thread retains its original SQL token."""
         if self._stop.is_set():
             return
-        scans = _RECOVERY_SCANS + (_SQL_RECOVERY_SCANS if self._durable else ())
+        durable = self._durable
         with self._active_lock:
-            if self._deferred_handoffs:
-                scans += (("handoff", None, "_retry_deferred_handoffs", False),)
-            for kind, module, function, has_cursor in scans:
+            scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
+            for kind, module, function, mode in scans:
                 observer = self._outcome_workers.get(kind)
                 if observer is None:
                     observer = self._outcome_workers[kind] = _RecoveryObserver()
                 if not observer.begin(
                     time.monotonic(), self._stop.is_set(), _live(observer.thread),
-                    _HANDOFF_RETRY_SECONDS if kind == "handoff" else None,
+                    _HANDOFF_RETRY_SECONDS if mode == "handoff" else None,
                 ):
                     continue
-                cursor = observer.cursor if has_cursor else None
                 observer.thread = self._thread(
-                    f"recover-{kind}", self._recover_outcome, kind, module, function, cursor, observer, self._stop
+                    f"recover-{kind}", self._recover_outcome, kind, module, function, mode, observer, self._stop
                 )
                 try:
                     observer.thread.start()
@@ -488,7 +448,7 @@ class AgentTaskDispatcher:
         kind: str,
         module: str | None,
         function: str,
-        cursor: dict[str, str] | None,
+        mode: str,
         observer: _RecoveryObserver,
         stopped: threading.Event,
     ) -> None:
@@ -503,14 +463,14 @@ class AgentTaskDispatcher:
                 callback = getattr(self if module is None else importlib.import_module(module), function)
                 if cancelled():
                     return
-                kwargs: dict[str, object] = {} if cursor is None else {"cursor": cursor}
-                if kind in {"verification", "outcome"}:
+                kwargs: dict[str, object] = {"cursor": observer.cursor} if mode == "cursor" else {}
+                if mode == "submit":
                     kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
                         kind, run_id, operation, stopped
                     )
-                if kind == "telemetry":
+                if mode == "standalone":
                     callback()
-                elif kind == "feedback":
+                elif mode == "stopped":
                     callback(stopped=cancelled)
                 else:
                     callback(repository=self._run_repo, stopped=cancelled, **kwargs)
@@ -579,26 +539,26 @@ class AgentTaskDispatcher:
         status: dict[str, object] = {}
         # Load each consumer only in its own failure boundary. Check cancellation
         # after imports too: an old dispatcher may have stopped while waiting.
-        for name, (module, function) in _FEEDBACK_COMPONENTS.items():
+        for name, module, function, mode in _FEEDBACK_COMPONENTS:
             try:
-                source = importlib.import_module(f"app.application.{module}")
+                source = importlib.import_module(module)
                 try:
                     consume = getattr(source, function)
                 except AttributeError as exc:
                     raise ImportError(function) from exc
                 if stopped():
-                    if name == "files":
+                    if mode == "checkpoint":
                         self._feedback_status = status
                     return
                 result = (
                     consume(repository=self._run_repo, stopped=stopped)
-                    if name == "observations" else consume()
+                    if mode == "repository" else consume()
                 )
-                status[name] = core.learning_snapshot(result) if name == "learning" else result
+                status[name] = core.learning_snapshot(result) if mode == "snapshot" else result
             except RECOVERABLE_ERRORS as exc:
                 status[name] = {"status": "error", "error": type(exc).__name__}
                 logger.warning("agent %s feedback remains pending (%s)", name, type(exc).__name__)
-            if name in {"observations", "files"} and stopped():
+            if mode in {"repository", "checkpoint"} and stopped():
                 self._feedback_status = status
                 return
         try:
@@ -635,7 +595,7 @@ class AgentTaskDispatcher:
             if tracer is not None:
                 with tracer.start_as_current_span("agent.observation_feedback") as span:
                     span.set_attribute("xcagi.feedback.completed_at", self._feedback_completed_at)
-                    for name in _FEEDBACK_COMPONENTS:
+                    for name, *_ in _FEEDBACK_COMPONENTS:
                         component = status.get(name)
                         if not isinstance(component, dict):
                             continue

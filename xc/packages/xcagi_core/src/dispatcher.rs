@@ -213,8 +213,31 @@ pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
     }
 }
 
+// As in Codex reclamation, only registered observers can own a scan. Preserve
+// order and cursor/readback contracts across SQL availability and restart.
+type Name = &'static str;
+type Scan = (Name, Option<Name>, Name, Name);
+#[cfg_attr(feature = "python", pyfunction)]
+pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
+    let rows: Vec<(Name, Name, Option<Name>, Name, Name)> =
+        serde_json::from_str(include_str!("dispatcher/observers.json")).expect("observer catalog");
+    let (mut scans, mut consumers) = (Vec::new(), Vec::new());
+    for (scope, kind, module, callback, mode) in rows {
+        let row = (kind, module, callback, mode);
+        match scope {
+            "sql" if !durable => continue,
+            "pending" if !pending => continue,
+            "always" | "sql" | "pending" => scans.push(row),
+            "consumer" => consumers.push(row),
+            _ => panic!("unknown observer scope {scope}"),
+        }
+    }
+    (scans, consumers)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(recovery_plan, m)?)?;
     m.add_class::<workers::WorkerSlots>()?;
     m.add_class::<workers::DeferredHandoffs>()?;
     m.add_function(wrap_pyfunction!(worker_receipt, m)?)?;

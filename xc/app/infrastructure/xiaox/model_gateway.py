@@ -183,7 +183,7 @@ class _ContextCapacityExceeded(HTTPException):
 
 def _prepare_body(body: Any, route: ModelRoute | _RequestCapacity, tools=MODEL_TOOLS) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
-    from xcagi_core import estimate_tokens
+    from xcagi_core import context_tokens
 
     from app.infrastructure.llm.model_context_windows import ModelLimits
 
@@ -200,8 +200,7 @@ def _prepare_body(body: Any, route: ModelRoute | _RequestCapacity, tools=MODEL_T
         _encode_schema,
         HTTPException,
     )
-    text = json.dumps(budget, ensure_ascii=False)
-    estimated = max(estimate_tokens(text), (len(text.encode("utf-8")) + 3) // 4)
+    estimated = context_tokens(json.dumps(budget, ensure_ascii=False))
     limits = ModelLimits(
         model=route.model,
         context_window=route.context_window,

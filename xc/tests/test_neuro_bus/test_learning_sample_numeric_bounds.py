@@ -55,7 +55,7 @@ def test_zero_probability_not_invented():
     assert not _eligible_sample(sample)
 
 
-@pytest.mark.parametrize("bad", [1e39, -1e39, 1e100, -1e100, 10**40, -(10**40)])
+@pytest.mark.parametrize("bad", [1e39, -1e39, 1e100, -1e100, 10**40, -(10**40), int(3.4028234663852886e38) + 1])
 def test_reject_features_outside_float32(bad):
     sample = _row()
     sample["features"][0] = bad

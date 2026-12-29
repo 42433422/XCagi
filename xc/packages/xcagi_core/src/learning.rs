@@ -4,6 +4,19 @@ use crate::context::View;
 use indexmap::IndexMap;
 use std::hash::Hash;
 
+pub const ROUTING_ACTIONS: [&str; 3] = ["reflex", "subconscious", "conscious"];
+pub const ROUTING_FEATURE_DIM: usize = 16;
+
+/// A valid observation can still lack support for comparing alternative policies.
+pub fn routing_propensity(action: &str, values: [f64; 3], compensated: bool) -> Option<f64> {
+    let total = crate::time_budget::positive_sum(values, compensated);
+    let selected = values[ROUTING_ACTIONS.iter().position(|&a| a == action)?];
+    (selected > 0.
+        && values.iter().all(|p| (0.0..=1.).contains(p))
+        && (total - 1.).abs() <= 1e-9 * total.max(1.))
+    .then_some(selected)
+}
+
 /// Like Codex stage-1 admission, resolve the live source allowlist before use.
 /// XCAGI keeps even trusted evidence pending until separately authorized.
 pub struct SourceReview {
@@ -192,12 +205,72 @@ fn pending_siblings_and_changed_lineage_do_not_qualify() {
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::{recovery_rank, Advice};
+    use super::{recovery_rank, Advice, ROUTING_ACTIONS, ROUTING_FEATURE_DIM};
+    use crate::context::View;
     use crate::memory_graph::object;
     use pyo3::types::{PyBool, PyDict, PyList, PySet, PyString};
     use pyo3::{intern, prelude::*};
     type Value<'py> = Bound<'py, PyAny>;
     type Dict<'py> = Bound<'py, PyDict>;
+
+    // Compare before conversion. A Python integer can exceed f32::MAX by just one.
+    fn bounded(value: &Value<'_>, low: f64, high: f64) -> PyResult<bool> {
+        Ok(value.numeric_scalar()
+            && !value.is_instance_of::<PyBool>()
+            && value.ge(low)?
+            && value.le(high)?)
+    }
+
+    #[pyfunction]
+    fn valid_features(value: &Value<'_>) -> PyResult<bool> {
+        let max = f64::from(f32::MAX);
+        Ok(value
+            .list()
+            .is_some_and(|items| items.len() == ROUTING_FEATURE_DIM)
+            && value.every(|item| bounded(&item, -max, max))?)
+    }
+
+    #[pyfunction]
+    fn valid_learning_reward(reward: &Value<'_>, success: bool) -> PyResult<bool> {
+        bounded(reward, 0., if success { 1. } else { 0. })
+    }
+
+    fn distribution(row: &Dict<'_>) -> PyResult<Option<([f64; 3], f64)>> {
+        let raw = dict_field!(row, "extra").field("behavior_probabilities")?;
+        let Some(items) = raw.list() else {
+            return Ok(None);
+        };
+        if items.len() != ROUTING_ACTIONS.len() {
+            return Ok(None);
+        }
+        let mut values = [0.; ROUTING_ACTIONS.len()];
+        for (slot, item) in values.iter_mut().zip(items) {
+            if !item.numeric_scalar() || item.is_instance_of::<PyBool>() {
+                return Ok(None);
+            }
+            let Ok(p) = item.extract::<f64>() else {
+                return Ok(None);
+            };
+            *slot = p;
+        }
+        let action = dict_field!(row, "action");
+        let compensated = row.py().version_info().minor >= 12;
+        Ok(
+            super::routing_propensity(action.string().unwrap_or_default(), values, compensated)
+                .map(|p| (values, p)),
+        )
+    }
+
+    #[pyfunction]
+    fn logged_propensity(row: &Dict<'_>) -> PyResult<Option<f64>> {
+        Ok(distribution(row)?.map(|(_, selected)| selected))
+    }
+
+    #[pyfunction]
+    fn supported_propensities(row: &Dict<'_>) -> PyResult<Option<Vec<f64>>> {
+        Ok(distribution(row)?
+            .and_then(|(values, _)| values.iter().all(|&p| p >= 0.05).then(|| values.to_vec())))
+    }
 
     #[pyfunction]
     fn memory_source_review<'p>(
@@ -426,6 +499,15 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add(
+            "ROUTING_ACTIONS",
+            pyo3::types::PyTuple::new(m.py(), ROUTING_ACTIONS)?,
+        )?;
+        m.add("ROUTING_FEATURE_DIM", ROUTING_FEATURE_DIM)?;
+        m.add_function(wrap_pyfunction!(valid_features, m)?)?;
+        m.add_function(wrap_pyfunction!(valid_learning_reward, m)?)?;
+        m.add_function(wrap_pyfunction!(logged_propensity, m)?)?;
+        m.add_function(wrap_pyfunction!(supported_propensities, m)?)?;
         m.add_function(wrap_pyfunction!(memory_source_review, m)?)?;
         m.add_function(wrap_pyfunction!(recovery_evidence, m)?)?;
         m.add_function(wrap_pyfunction!(recovery_decision, m)?)?;

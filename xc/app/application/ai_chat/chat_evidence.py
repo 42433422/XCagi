@@ -10,7 +10,6 @@ from time import monotonic
 from typing import Any
 
 from fastapi import HTTPException, Request
-from langchain_core.messages import convert_to_openai_messages, trim_messages
 
 from app.application.dataset_rag.automatic_recall import (
     _QUERY_TIMEOUT_SECONDS,
@@ -100,26 +99,13 @@ def _history_row_content(item: dict[str, Any], scope: str) -> str | None:
     return f"{content}\n\n可选目标（用户可用序号指代）：\n{options}"
 
 
-def _history_window(messages: list[dict[str, str]]) -> list[dict[str, str]]:
-    return convert_to_openai_messages(
-        trim_messages(
-            messages,
-            max_tokens=HISTORY_WINDOW_MESSAGES,
-            token_counter=len,
-            strategy="last",
-            start_on="human",
-            allow_partial=False,
-        )
-    )
-
-
 def _prepare_history(store, context, session, owner) -> dict[str, Any]:
     """Read the uncompressed suffix at a stable SQL cursor and lifecycle revision."""
-    from app.application.ai_chat.dialogue_memory import conversation_key, conversation_summary
+    from app.application.ai_chat import dialogue_memory
     from app.application.task_conversation_store import ConversationRevisionError
 
-    scope = conversation_key(context)
-    summary = conversation_summary(context)
+    scope = dialogue_memory.conversation_key(context)
+    summary = dialogue_memory.conversation_summary(context)
     if not summary or summary.get("source") != "sql":
         summary = None
     after = int((summary or {}).get("covered_through_id") or 0)
@@ -173,7 +159,7 @@ def _prepare_history(store, context, session, owner) -> dict[str, Any]:
             after_id=after,
             through_id=through,
         )
-    window = _history_window(rows)
+    window = dialogue_memory.routing_window(rows, HISTORY_WINDOW_MESSAGES)
     return {
         "_chat_history_messages": rows,
         "_chat_history_ids": ids,

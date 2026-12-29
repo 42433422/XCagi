@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
-from xcagi_core import employee_observation_scope, memory_position
+from xcagi_core import employee_observation, memory_position
 
 from app.application.ai_feature_isolation import memory_channel
 from app.application.user_memory.protocols import MemoryOperation
@@ -80,54 +80,32 @@ def employee_observation_metadata(
     Pending execution summaries remain observations, never confirmed facts.
     Recompute ownership from the authority evidence, not from vector metadata.
     """
-    if (
-        not is_employee_memory_owner(owner)
-        or record.get("source") != "agent_observation"
-        or record.get("memory_type") != "episodic"
-        or record.get("status") not in {"pending", "active"}
-        or record.get("source_policy") == "blocked"
-        or not isinstance(record.get("value"), dict)
-        or not isinstance(record["value"].get("statement"), str)
-        or not record["value"]["statement"].strip()
-    ):
-        return None
+    data = employee_observation(owner, record, _retained_marker, expired, _owns_observation)
+    return cast(dict[str, Any] | None, data)
 
+
+def _retained_marker(timestamp: str, expired: bool) -> Callable[[object], bool] | None:
     from app.application.user_memory_vector_app_service import _memory_vector_limits
-    from app.domain.conversation.message_visibility import is_employee_memory
 
-    # Replay may not refresh an expired observation's recall eligibility.
-    timestamp = record.get("recorded_at_utc")
-    if not isinstance(timestamp, str):
-        return None
     try:
         recorded = datetime.fromisoformat(timestamp)
     except ValueError:
         return None
     ttl_days, _ = _memory_vector_limits()
-    if recorded.tzinfo is None:
+    if recorded.tzinfo is None or (recorded < datetime.now(UTC) - timedelta(days=ttl_days)) != expired:
         return None
-    outside_retention = recorded < datetime.now(UTC) - timedelta(days=ttl_days)
-    if outside_retention != expired:
-        return None
-    evidence = record.get("evidence")
-    if not isinstance(evidence, list):
-        return None
-    for item in evidence:
-        if (
-            not isinstance(item, dict)
-            or item.get("kind") != "employee_execution_summary"
-            or not is_employee_memory(item)
-            or (private := employee_observation_scope(item)) is None
-        ):
-            continue
-        scope = MemoryScope(
-            employee_id=str(item.get("employee_id") or ""),
-            tenant_id=item.get("tenant_id"),
-            user_scoped=private,
-        )
-        if scope.long_term_index(item.get("user_id")) == owner:
-            return {key: value for key, value in item.items() if key != "kind"}
-    return None
+    from app.domain.conversation.message_visibility import is_employee_memory
+
+    return is_employee_memory
+
+
+def _owns_observation(owner: str, item: dict[str, Any], private: bool) -> bool:
+    scope = MemoryScope(
+        employee_id=str(item.get("employee_id") or ""),
+        tenant_id=item.get("tenant_id"),
+        user_scoped=private,
+    )
+    return scope.long_term_index(item.get("user_id")) == owner
 
 
 def sync_memory_projection(

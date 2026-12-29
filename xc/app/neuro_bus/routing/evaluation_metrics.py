@@ -6,73 +6,41 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from app.infrastructure.neuro_learning import digest, logged_propensity, valid_features
+from xcagi_core import ROUTING_ACTIONS, logged_propensity, valid_features, valid_learning_reward
+from xcagi_core import supported_propensities as _supported_propensities
+
+from app.infrastructure.neuro_learning import digest
 from app.neuro_bus.routing.policy_nn import learning_sample_sha256
 
-PROCESSORS = {"reflex": 0, "subconscious": 1, "conscious": 2}
+PROCESSORS = {action: i for i, action in enumerate(ROUTING_ACTIONS)}
 
 
-def _supported_propensities(row: dict[str, Any]) -> list[float] | None:
-    probabilities = row["extra"].get("behavior_probabilities")
-    if (
-        logged_propensity(row) is None
-        or not isinstance(probabilities, list)
-        or any(value < 0.05 for value in probabilities)
-    ):
-        return None
-    return [float(value) for value in probabilities]
-
-
-def _metric(policy: Any, rows: list[dict[str, Any]]) -> list[float] | None:
+def _policy_evidence(
+    policy: Any, rows: list[dict[str, Any]]
+) -> tuple[list[float] | None, dict[str, Any]]:
+    """Compute rewards and effective support from the same observed predictions."""
     from app.neuro_bus.routing.policy_nn import torch
 
-    if (
-        policy is None
-        or torch is None
-        or not rows
-        or any(_supported_propensities(row) is None for row in rows)
-    ):
-        return None
+    if torch is None or not callable(policy) or not rows:
+        return None, {"available": False}
+    if any(_supported_propensities(row) is None for row in rows):
+        return None, {"available": False}
     device = next(policy.parameters()).device
     features = torch.tensor([r["features"] for r in rows], dtype=torch.float32, device=device)
     with torch.no_grad():
         logits = policy(features)
         if logits.shape != (len(rows), len(PROCESSORS)) or not torch.isfinite(logits).all():
-            return None
-        selected = logits.argmax(dim=1).tolist()
-    # Inverse propensity evaluation uses ONLY the reward of the actually taken
-    # action. A failed action never proves that another action would succeed.
-    return [
-        float(row["reward"]) / row["extra"]["behavior_probabilities"][PROCESSORS[row["action"]]]
-        if choice == PROCESSORS[row["action"]]
-        else 0.0
-        for choice, row in zip(selected, rows, strict=True)
-    ]
-
-
-def _ips_diagnostics(policy: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    from app.neuro_bus.routing.policy_nn import torch
-
-    if torch is None or not callable(policy) or not rows:
-        return {"available": False}
-    features = torch.tensor(
-        [row["features"] for row in rows],
-        dtype=torch.float32,
-        device=next(policy.parameters()).device,
-    )
-    with torch.no_grad():
-        logits = policy(features)
-        if logits.shape != (len(rows), len(PROCESSORS)) or not torch.isfinite(logits).all():
-            return {"available": False, "reason": "invalid_policy_predictions"}
+            return None, {"available": False, "reason": "invalid_policy_predictions"}
         choices = logits.argmax(dim=1).tolist()
-    weights = [
-        1.0 / propensity
-        if choice == PROCESSORS[row["action"]] and (propensity := logged_propensity(row))
-        else 0.0
-        for choice, row in zip(choices, rows, strict=True)
-    ]
+    rewards, weights = [], []
+    for choice, row in zip(choices, rows, strict=True):
+        # Only the actual action has a verified business outcome.
+        matched = choice == PROCESSORS[row["action"]]
+        p = row["extra"]["behavior_probabilities"][choice] if matched else None
+        rewards.append(float(row["reward"]) / p if p else 0.0)
+        weights.append(1.0 / p if p else 0.0)
     total, squares = sum(weights), sum(weight * weight for weight in weights)
-    return {
+    return rewards, {
         "available": True,
         "matched": sum(weight > 0 for weight in weights),
         "effective_sample_size": total * total / squares if squares else 0.0,
@@ -82,30 +50,17 @@ def _ips_diagnostics(policy: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _source_manifest(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fields = (
+        "run_id", "root_run_id", "task_id", "user_id", "tenant_id", "mod_id",
+        "source_payload_sha256", "decision_event_id", "policy_version", "evidence_sha256",
+        "model_versions", "tool_versions", "trace_quality_sha256", "original_goal_coverage_status",
+    )
     return [
         {
             "event_id": row["event_id"],
             "purpose": row.get("purpose", "routing"),
             "sample_sha256": learning_sample_sha256(row),
-            **{
-                key: row.get("extra", {}).get(key)
-                for key in (
-                    "run_id",
-                    "root_run_id",
-                    "task_id",
-                    "user_id",
-                    "tenant_id",
-                    "mod_id",
-                    "source_payload_sha256",
-                    "decision_event_id",
-                    "policy_version",
-                    "evidence_sha256",
-                    "model_versions",
-                    "tool_versions",
-                    "trace_quality_sha256",
-                    "original_goal_coverage_status",
-                )
-            },
+            **{key: row.get("extra", {}).get(key) for key in fields},
         }
         for row in rows
     ]
@@ -140,11 +95,7 @@ def _eligible_sample(row: dict[str, Any], *, monitoring: bool = False) -> bool:
             "trace_quality_status" not in extra
             or extra.get("original_goal_coverage_status") == "PASS"
         )
-        and not isinstance(reward, bool)
-        and isinstance(reward, (int, float))
-        and 0 <= reward <= 1
-        and math.isfinite(reward)
-        and (row["success"] is True or reward == 0)
+        and valid_learning_reward(reward, row["success"])
         and not isinstance(recorded, bool)
         and isinstance(recorded, (int, float))
         and time.time() - MAX_SAMPLE_AGE_SECONDS <= recorded <= time.time() + 60

@@ -140,6 +140,7 @@ def test_recovery_scan_metrics_do_not_claim_business_success_or_leak_identity():
     before = metrics.snapshot()
     metrics.observe_recovery_scan(kind="verification", outcome="ok", duration_ms=25)
     metrics.observe_recovery_scan(kind="handoff", outcome="ok", duration_ms=8)
+    metrics.observe_recovery_scan(kind="file_review", outcome="ok", duration_ms=1)
     metrics.observe_recovery_scan(
         kind="private-run-id", outcome="secret-reason", duration_ms=float("nan")
     )
@@ -148,6 +149,7 @@ def test_recovery_scan_metrics_do_not_claim_business_success_or_leak_identity():
         _delta(before, after, "xcagi_agent_recovery_scans_total{kind=verification,outcome=ok}") == 1
     )
     assert _delta(before, after, "xcagi_agent_recovery_scans_total{kind=handoff,outcome=ok}") == 1
+    assert _delta(before, after, "xcagi_agent_recovery_scans_total{kind=file_review,outcome=ok}") == 1
     assert (
         _delta(before, after, "xcagi_agent_recovery_scan_duration_ms_sum{kind=verification}") == 25
     )

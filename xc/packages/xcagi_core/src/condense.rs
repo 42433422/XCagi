@@ -127,6 +127,31 @@ impl HistoryCuts {
         Ok(cut(n))
     }
 
+    /// Binary search only advances its lower bound on a successful probe.
+    /// Keep that cost, falling back to the indivisible latest turn.
+    pub fn summary_window<E>(
+        &self,
+        covered: usize,
+        keep: usize,
+        (budget, required, reserve): (usize, usize, usize),
+        mut measure: impl FnMut(usize) -> Result<usize, E>,
+    ) -> Result<(usize, usize), E> {
+        let mut retained = required;
+        let start = self.recent(covered, keep, |index| {
+            let cost = measure(index)?;
+            let fits = cost.saturating_add(reserve) <= budget;
+            if fits {
+                retained = cost;
+            }
+            Ok(fits)
+        })?;
+        // Leave room for summary framing even when the preferred output cannot fit.
+        Ok((
+            start,
+            reserve.min(budget.saturating_sub(retained).saturating_sub(32)),
+        ))
+    }
+
     // A summary cannot consume an unresolved final call, even when all
     // messages fit. A cached summary is separate from the original history.
     pub fn prefix<E>(
@@ -166,6 +191,16 @@ impl HistoryCuts {
     fn py_recent(&self, covered: usize, keep: usize, fits: &Bound<'_, PyAny>) -> PyResult<usize> {
         self.recent(covered, keep, |n| fits.call1((n,))?.is_truthy())
     }
+    #[pyo3(name = "summary_window")]
+    fn py_window(
+        &self,
+        covered: usize,
+        keep: usize,
+        limits: (usize, usize, usize),
+        measure: &Bound<'_, PyAny>,
+    ) -> PyResult<(usize, usize)> {
+        self.summary_window(covered, keep, limits, |n| measure.call1((n,))?.extract())
+    }
     #[pyo3(name = "prefix")]
     fn py_prefix(&self, length: usize, fits: &Bound<'_, PyAny>) -> PyResult<usize> {
         self.prefix(length, |n| fits.call1((n,))?.is_truthy())
@@ -187,4 +222,13 @@ fn tool_pair_survives_followup() {
     let after = HistoryCuts::new(&messages).unwrap();
     assert!(after.can_resume(4) && !after.can_resume(2));
     assert_eq!(after.recent(0, 1, |_| Ok::<_, ()>(false)), Ok(4));
+    let costs = |i| Ok::<_, ()>(500 - 100 * i);
+    assert_eq!(
+        after.summary_window(0, 5, (160, 100, 64), costs),
+        Ok((4, 28))
+    );
+    assert_eq!(
+        after.summary_window(0, 5, (132, 100, 64), costs),
+        Ok((4, 0))
+    );
 }

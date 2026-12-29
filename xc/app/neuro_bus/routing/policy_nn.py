@@ -7,9 +7,12 @@ import io
 import json
 import logging
 import pickle
+import re
 from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
+
+from xcagi_core import ROUTING_FEATURE_DIM as FEATURE_DIM
 
 from app.infrastructure.neuro_learning import ROUTING_ACTIONS, valid_features
 from app.neuro_bus.routing.policy_paths import resolve_policy_file
@@ -26,8 +29,7 @@ except ImportError:  # pragma: no cover
     nn = None
 
 
-FEATURE_DIM = 16
-NUM_ACTIONS = 3
+NUM_ACTIONS = len(ROUTING_ACTIONS)
 
 
 def policy_model_spec(purpose: str = "routing", *, hidden: object = 32) -> dict[str, Any]:
@@ -178,6 +180,20 @@ def learning_sample_sha256(row: dict[str, Any]) -> str:
     )
 
 
+def verified_local_outcome(local: Any, action: str, success: bool) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(local, dict)
+        and local.get("status") == "verified"
+        and local.get("independent") is True
+        and local.get("success") is success
+        and local.get("action") == action
+        and all(
+            isinstance(local.get(key), str) and re.fullmatch("[0-9a-f]{64}", local[key])
+            for key in ("decision_id", "evidence_sha256")
+        )
+    )
+
+
 def replanning_local_label(row: dict[str, Any]) -> dict[str, Any] | None:
     """Check the training shape after authoritative SQL/domain revalidation."""
     from app.domain.task_lifecycle.replanning import FEATURE_SCHEMA, STRATEGIES
@@ -190,32 +206,24 @@ def replanning_local_label(row: dict[str, Any]) -> dict[str, Any] | None:
         return None
     local = experience.get("local_outcome")
     if (
-        not isinstance(local, dict)
-        or row.get("purpose") != "replanning"
+        row.get("purpose") != "replanning"
         or row.get("replanning_experience_eligible") is not True
         or row.get("source_validation", {}).get("status") != "VALID"
         or experience.get("training_eligible") is not True
-        or local.get("status") != "verified"
-        or local.get("independent") is not True
         or type(row.get("success")) is not bool
-        or local.get("success") is not row["success"]
         or row.get("reward") is not None
         or experience.get("behavior_probability") is not None
         or extra.get("feature_schema") != FEATURE_SCHEMA
         or row.get("action") not in STRATEGIES
-        or local.get("action") != row["action"]
+        or not verified_local_outcome(local, row["action"], row["success"])
         or local.get("decision_id") != extra.get("decision_event_id")
         or not valid_features(row.get("features"))
         or any(
             not isinstance(extra.get(key), str) or not extra[key]
             for key in ("root_run_id", "task_id")
         )
-        or any(
-            not isinstance(local.get(key), str)
-            or len(local[key]) != 64
-            or any(char not in "0123456789abcdef" for char in local[key])
-            for key in ("decision_id", "evidence_sha256", "contract_sha256")
-        )
+        or not isinstance(local.get("contract_sha256"), str)
+        or not re.fullmatch("[0-9a-f]{64}", local["contract_sha256"])
         or not isinstance(local.get("goal_ids"), list)
         or not local["goal_ids"]
         or any(not isinstance(value, str) or not value for value in local["goal_ids"])

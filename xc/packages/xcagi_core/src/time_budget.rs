@@ -160,9 +160,15 @@ pub fn merge(intervals: &mut Intervals) -> Result<(), &'static str> {
 
 /// Python 3.12+ sum uses Neumaier compensation. Persisted totals are compared exactly.
 pub fn duration(intervals: &[[f64; 2]], compensated: bool) -> f64 {
+    positive_sum(
+        intervals.iter().map(|[start, end]| end - start),
+        compensated,
+    )
+}
+
+pub(crate) fn positive_sum(deltas: impl IntoIterator<Item = f64>, compensated: bool) -> f64 {
     let (mut sum, mut correction) = (0.0_f64, 0.0);
-    for [start, end] in intervals {
-        let delta = end - start;
+    for delta in deltas {
         let next = sum + delta;
         if compensated {
             correction += (sum.max(delta) - next) + sum.min(delta);

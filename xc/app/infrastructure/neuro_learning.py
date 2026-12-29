@@ -11,7 +11,6 @@ import hashlib
 import heapq
 import json
 import logging
-import math
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -25,6 +24,9 @@ from sqlalchemy import and_, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
+from xcagi_core import ROUTING_ACTIONS as ROUTING_ACTIONS
+from xcagi_core import logged_propensity as logged_propensity
+from xcagi_core import valid_features as valid_features
 
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycleRecord
@@ -36,7 +38,6 @@ SOURCE_MODULE = "neuro.learning.source.v1"
 STATE_MODULE = "neuro.learning.consumer.v1"
 REVOCATION_MODULE = "neuro.learning.revocation.v1"
 ASSIGNMENT_MODULE = "neuro.learning.assignment.v1"
-ROUTING_ACTIONS = ("reflex", "subconscious", "conscious")
 logger = logging.getLogger(__name__)
 
 
@@ -101,47 +102,6 @@ def validate_run_source(record: Any, *, decode: Callable[[str], Any]):
     ):
         return None
     return run
-
-
-def valid_features(value: Any) -> bool:
-    # Training and evaluation both convert these values to float32.
-    max_feature = 3.4028234663852886e38
-    try:
-        return (
-            isinstance(value, list)
-            and len(value) == 16
-            and all(
-                isinstance(item, (int, float))
-                and not isinstance(item, bool)
-                and -max_feature <= item <= max_feature
-                and math.isfinite(item)
-                for item in value
-            )
-        )
-    except OverflowError:
-        return False
-
-
-def logged_propensity(row: dict[str, Any]) -> float | None:
-    """Validate the recorded behavior distribution, without inventing exploration."""
-    extra = row.get("extra")
-    probabilities = extra.get("behavior_probabilities") if isinstance(extra, dict) else None
-    if (
-        row.get("action") not in ROUTING_ACTIONS
-        or not isinstance(probabilities, list)
-        or len(probabilities) != len(ROUTING_ACTIONS)
-        or any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not 0 <= value <= 1
-            or not math.isfinite(value)
-            for value in probabilities
-        )
-        or not math.isclose(sum(probabilities), 1.0, abs_tol=1e-9)
-    ):
-        return None
-    selected = float(probabilities[ROUTING_ACTIONS.index(row["action"])])
-    return selected if selected > 0 else None
 
 
 def scope_for(extra: dict[str, Any]) -> str:

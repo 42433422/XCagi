@@ -23,6 +23,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from xcagi_core import ROUTING_ACTIONS
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,7 @@ _MIN_SAMPLES_TO_FIT = 20  # 最少样本数才能拟合
 _REFIT_INTERVAL = 50  # 每 N 个新样本重新拟合一次
 
 # 处理器类型到数值的映射
-_PROCESSOR_MAP = {"reflex": 0, "subconscious": 1, "conscious": 2}
+_PROCESSOR_MAP = {action: i for i, action in enumerate(ROUTING_ACTIONS)}
 
 
 @dataclass
