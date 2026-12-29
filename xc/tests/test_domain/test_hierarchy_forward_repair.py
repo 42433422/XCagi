@@ -21,84 +21,52 @@ CAPABILITY = {"tool_id": "customers", "action": "create", "schema_digest": "a" *
 
 def node(identity, **fields):
     return {
-        "node_id": identity,
-        "goal": f"Complete original responsibility {identity}",
-        "kind": "atomic",
-        "covers": ["original"],
-        "capability": CAPABILITY,
-        **fields,
+        "node_id": identity, "goal": f"Complete original responsibility {identity}",
+        "kind": "atomic", "covers": ["original"], "capability": CAPABILITY, **fields,
     }
 
 
 def revise(previous, nodes, calls=None, **fields):
+    proposal = {
+        "expected_version": previous["version"] if previous else 0,
+        "reason": "Repair only after the original bound failure proves no effect.",
+        "nodes": nodes, **fields,
+    }
     return revise_hierarchy(
-        previous,
-        {
-            "expected_version": previous["version"] if previous else 0,
-            "reason": "Repair only after the original bound failure proves no effect.",
-            "nodes": nodes,
-            **fields,
-        },
-        original_goal=GOAL,
-        calls=calls or {},
-        allowed_actions=["customers.create", "customers.query"],
-        budget_units=50,
+        previous, proposal, original_goal=GOAL, calls=calls or {},
+        allowed_actions=["customers.create", "customers.query"], budget_units=50,
     )
 
 
 def original(**source_fields):
-    return revise(
-        None,
-        [
-            node(
-                "write",
-                budget_units=30,
-                allowed_actions=["customers.create"],
-                context_keys=["task_facts"],
-                exclusive_resources=["customer-record"],
-                **source_fields,
-            ),
-            node("readback", depends_on=["write"], budget_units=20),
-        ],
+    write = node(
+        "write", budget_units=30, allowed_actions=["customers.create"],
+        context_keys=["task_facts"], exclusive_resources=["customer-record"], **source_fields,
     )
+    return revise(None, [write, node("readback", depends_on=["write"], budget_units=20)])
 
 
-def failed_call(identity="write", version=1):
+def success_call(identity, version=2):
+    task, run = f"task_{identity}", f"run_{identity}"
     return {
-        "goal_node_id": identity,
-        "hierarchy_plan_version": version,
-        "hierarchy_parent_node_id": "root",
-        "fingerprint": f"original-parameters-{identity}",
-        "tool_id": "customers",
-        "action": "create",
-        "child_task_id": f"task_{identity}",
-        "child_run_id": f"run_{identity}",
-        "state": "failed",
-        "accounted_cost_units": 10,
-        "reservation_units": 0,
-        "reservation_state": "settled",
+        "goal_node_id": identity, "hierarchy_plan_version": version,
+        "hierarchy_parent_node_id": "root", "fingerprint": f"original-parameters-{identity}",
+        "tool_id": CAPABILITY["tool_id"], "action": CAPABILITY["action"],
+        "child_task_id": task, "child_run_id": run, "state": "completed",
+        "accounted_cost_units": 10, "reservation_units": 0, "reservation_state": "settled",
         "receipt": {
-            "success": False,
-            "verified": False,
-            "status": "failed",
-            "task_id": f"task_{identity}",
-            "run_id": f"run_{identity}",
-            "definitive_failure": True,
-            "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+            "success": True, "verified": True, "status": "completed", "task_id": task, "run_id": run,
         },
     }
 
 
-def success_call(identity, version=2):
-    call = failed_call(identity, version)
-    call["state"] = "completed"
-    call["receipt"] = {
-        "success": True,
-        "verified": True,
-        "status": "completed",
-        "task_id": call["child_task_id"],
-        "run_id": call["child_run_id"],
-    }
+def failed_call(identity="write", version=1):
+    call = success_call(identity, version)
+    call["state"] = "failed"
+    call["receipt"].update(
+        success=False, verified=False, status="failed", definitive_failure=True,
+        execution={"outcome": "not_executed", "committed": False, "effect": "none"},
+    )
     return call
 
 
@@ -133,11 +101,8 @@ def test_v1_proposal_omits_empty_extension_and_old_nodes_remain_byte_equivalent(
     previous = original()
     proposal = copy.deepcopy(previous["revisions"][0]["proposal"])
     assert "replacements" not in proposal
-    assert HierarchyRevision.model_validate(proposal).model_dump(mode="json") == proposal
-    assert (
-        HierarchyRevision.model_validate({**proposal, "replacements": {}}).model_dump(mode="json")
-        == proposal
-    )
+    for data in (proposal, {**proposal, "replacements": {}}):
+        assert HierarchyRevision.model_validate(data).model_dump(mode="json") == proposal
     assert "replacements" not in previous
     calls = {"original_call": failed_call()}
     before = copy.deepcopy((previous, calls))
@@ -213,12 +178,7 @@ def test_replacement_chain_keeps_every_original_budget_scope_and_failure():
     assert final["replacements"] == {"write": "repair", "repair": "second_repair"}
     assert hierarchy_repair_sources(final, "second_repair") == ["write", "repair"]
     resolved = validate_hierarchy_call(final, calls, node_id="second_repair", **CAPABILITY)
-    assert resolved["budget_scope_limits"] == {
-        "second_repair": 30,
-        "write": 30,
-        "repair": 30,
-        "root": 50,
-    }
+    assert resolved["budget_scope_limits"] == {"second_repair": 30, "write": 30, "repair": 30, "root": 50}
     snapshot = hierarchy_snapshot(final, calls)
     assert snapshot["execution_dependencies"]["readback"] == ["second_repair"]
     assert snapshot["ready_node_ids"] == ["second_repair"]
@@ -229,10 +189,7 @@ def test_replacement_chain_keeps_every_original_budget_scope_and_failure():
 @pytest.mark.parametrize(
     "change",
     [
-        {"state": "running"},
-        {"state": "unknown"},
-        {"state": "completed"},
-        {"state": "cancelled"},
+        *({"state": state} for state in ("running", "unknown", "completed", "cancelled")),
         {"fingerprint": ""},
         {"hierarchy_plan_version": True},
         {"hierarchy_plan_version": 99},
@@ -312,25 +269,16 @@ def test_original_source_cannot_be_deleted_or_reinterpreted_and_target_must_be_n
     previous, calls = original(), {"original_call": failed_call()}
     changed = siblings(previous)
     changed[0]["goal"] = "A different meaning for the original failed call"
-    rejects(
-        "hierarchy_started_node",
-        lambda: revise(
-            previous, [*changed, node("repair")], calls, replacements={"write": "repair"}
-        ),
-    )
-    rejects(
-        "hierarchy_replacement_invalid",
-        lambda: revise(previous, [node("repair")], calls, replacements={"write": "repair"}),
-    )
-    rejects(
-        "hierarchy_replacement_invalid",
-        lambda: revise(previous, siblings(previous), calls, replacements={"write": "readback"}),
-    )
+    def reject(nodes, replacements, code="hierarchy_replacement_invalid"):
+        rejects(code, lambda: revise(previous, nodes, calls, replacements=replacements))
+
+    new = node("repair")
+    reject([*changed, new], {"write": "repair"}, "hierarchy_started_node")
+    reject([new], {"write": "repair"})
+    reject(siblings(previous), {"write": "readback"})
+    reject([*siblings(previous), new], {"write": "repair", "readback": "repair"})
     current = repair(previous, calls)
-    rejects(
-        "hierarchy_replacement_invalid",
-        lambda: repair(current, calls, source="write", target="different_repair"),
-    )
+    rejects("hierarchy_replacement_invalid", lambda: repair(current, calls, target="different_repair"))
 
 
 def test_an_issued_consumer_cannot_reinterpret_its_original_dependency():

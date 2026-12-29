@@ -7,6 +7,8 @@ use crate::{
 
 mod control;
 mod requests;
+#[cfg(feature = "python")]
+mod trace;
 pub use control::*;
 pub use requests::{queue_worker_turn, runtime_request_key};
 
@@ -889,6 +891,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         requests::host::register(m)?;
+        trace::register(m)?;
         m.add_class::<ObservationTurn>()?;
         m.add_function(wrap_pyfunction!(control_conflict, m)?)?;
         m.add_function(wrap_pyfunction!(control_stops_execution, m)?)?;

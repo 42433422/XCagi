@@ -202,6 +202,25 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
     return {key: sorted(value) for key, value in dependencies.items()}, schedule, children
 
 
+def derive_run_hierarchy(run: Any, runtime: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild from the caller's own snapshot, including on SQL admission."""
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
+
+    meta = run.metadata
+    contract = meta.get("runtime_goal_contract")
+    if not isinstance(contract, dict):
+        _reject("goal_required", "原任务缺少持久目标合同")
+    plan = revise_hierarchy(
+        meta.get("runtime_hierarchy"), proposal, original_goal=contract["request"]["text"],
+        calls=runtime.get("calls") or {}, allowed_actions=runtime.get("allowed_actions"),
+        budget_units=meta.get("ai_cost_budget_units"), original_obligations=original_obligations(run),
+    )
+    root = (meta.get("task_context") or {}).get("root_run_id")
+    root = root or (meta.get("runtime_context") or {}).get("root_run_id") or run.run_id
+    plan.update(owner_run_id=run.run_id, root_run_id=root, goal_contract_digest=contract["digest"])
+    return plan
+
+
 def revise_hierarchy(
     previous: dict[str, Any] | None,
     proposal: dict[str, Any] | HierarchyRevision,
@@ -291,46 +310,22 @@ def revise_hierarchy(
     parent_id = revision.parent_node_id
     if parent_id not in nodes or nodes[parent_id]["kind"] != "composite":
         _reject("hierarchy_not_composite", "只能细化同一任务树内的复合目标")
-    if not revision.nodes:
-        _reject("hierarchy_coverage_gap", "不能用空分解删除尚需完成的父目标")
-    incoming = {node.node_id: node.model_dump(mode="json") for node in revision.nodes}
-    if len(incoming) != len(revision.nodes):
-        _reject("hierarchy_node_duplicate", "子目标标识不能重复")
-    tree = _tree(plan)
-    old_direct = set(tree.children[parent_id])
-    replacements = plan.get("replacements", {})
-    repair_sources = {target: source for source, target in revision.replacements.items()}
-    if len(repair_sources) != len(revision.replacements) or any(
-        source not in old_direct or source in replacements
-        or source not in incoming or target in nodes or target not in incoming
-        for source, target in revision.replacements.items()
-    ):
-        _reject("hierarchy_replacement_invalid", "只能为未替代的原同层目标增加唯一新目标")
-    reused = incoming.keys() & nodes.keys()
-    if ROOT_NODE_ID in incoming or not reused <= old_direct:
-        _reject("hierarchy_identity_conflict", "不能移动已有目标、引用父目标或重用其他分支标识")
-    # An append keeps every existing node, even those without a call yet.
-    if revision.append_employees and (
-        not old_direct or revision.replacements or reused
-        or any(
-            node.kind != "atomic" or not node.capability
-            or (node.capability.tool_id, node.capability.action) != ("employee", "execute")
-            for node in revision.nodes
-        )
-    ):
-        _reject("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")
     by_goal = _calls_by_goal(calls)
-    scope = tree.revision_scope(
-        list(old_direct - incoming.keys()),
-        [k for k in by_goal if isinstance(k, str) and k in nodes],
-        revision.append_employees,
-    )
-    if scope is None:
-        _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能删除")
-    removed, protected = scope
+    tree = _tree(plan)
+    try:
+        removed, protected, repair_sources = tree.revision_patch(
+            parent_id,
+            [(n.node_id, n.kind, (c.tool_id, c.action) if (c := n.capability) else None)
+             for n in revision.nodes],
+            revision.replacements, [k for k in by_goal if isinstance(k, str)],
+            revision.append_employees,
+        )
+    except ValueError as exc:
+        raise HierarchyError(*exc.args) from exc
     for key in removed:
         del nodes[key]
-    for key, node in incoming.items():
+    for candidate_node in revision.nodes:
+        key, node = candidate_node.node_id, candidate_node.model_dump(mode="json")
         node["parent_node_id"] = parent_id
         if key in repair_sources:
             source = nodes[repair_sources[key]]
@@ -346,7 +341,7 @@ def revise_hierarchy(
             _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能重新解释")
         nodes[key] = node
     if revision.replacements:
-        plan["replacements"] = {**replacements, **revision.replacements}
+        plan.setdefault("replacements", {}).update(revision.replacements)
     tree = _tree(plan)
     _validate_replacement_receipts(plan, by_goal)
     if previous and nodes == previous["nodes"]:

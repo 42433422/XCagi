@@ -362,32 +362,15 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         canonical_digest,
         validate_runtime_goal,
     )
-    from app.domain.task_lifecycle.hierarchy import revise_hierarchy
-    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
+    from app.domain.task_lifecycle.hierarchy import derive_run_hierarchy
 
     validate_runtime_goal(previous)
     event = new_events[0]
-    contract = previous.metadata["runtime_goal_contract"]
     runtime = previous.metadata.get("xiaox_runtime") or {}
     proposal = event.data.get("proposal")
     if not isinstance(proposal, dict):
         raise ValueError("hierarchy revision requires the original proposal")
-    expected = revise_hierarchy(
-        prior,
-        proposal,
-        original_goal=contract["request"]["text"],
-        calls=runtime.get("calls") or {},
-        allowed_actions=runtime.get("allowed_actions"),
-        budget_units=previous.metadata.get("ai_cost_budget_units"),
-        original_obligations=original_obligations(previous),
-    )
-    expected.update(
-        owner_run_id=previous.run_id,
-        root_run_id=(previous.metadata.get("task_context") or {}).get("root_run_id")
-        or (previous.metadata.get("runtime_context") or {}).get("root_run_id")
-        or previous.run_id,
-        goal_contract_digest=contract["digest"],
-    )
+    expected = derive_run_hierarchy(previous, runtime, proposal)
     if (
         expected != current
         or event.run_id != run.run_id

@@ -139,12 +139,8 @@ def test_original_small_budget_keeps_a_review_slot_for_compensation_without_rese
 
 @pytest.mark.parametrize(
     "field,value",
-    [
-        ("per_call_cost_units", -32),
-        ("per_call_cost_units", True),
-        ("model_calls", 1.5),
-        ("max_model_calls", -1),
-    ],
+    [("per_call_cost_units", -32), ("per_call_cost_units", True),
+     ("model_calls", 1.5), ("max_model_calls", -1)],
 )
 def test_corrupt_review_reserve_cannot_offset_model_charge(gateway, field, value):
     from app.infrastructure.billing.model_usage import get_model_wallet
@@ -195,28 +191,27 @@ def test_inadequate_budget_preserves_original_ledger(gateway, limit, used, amoun
     assert not calls and metadata == original and "verification_budget" not in metadata
 
 
-def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):
+@pytest.mark.parametrize("code", [429, 402])
+def test_execution_cannot_consume_final_review_allowance(gateway, monkeypatch, code):
     client, store, calls, _, _ = gateway
+    metadata = store.binding.metadata
     monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
-    reserve(store.run, store.binding.metadata)
-    store.binding.metadata["model_requests"] = {
-        str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
-    }
-    assert post(client).status_code == 429 and not calls
-    assert "model_call_limit" not in store.binding.metadata
+    reserve(store.run, metadata)
+    if code == 429:
+        metadata["model_requests"] = {
+            str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
+        }
+    else:
+        store.run.metadata["ai_cost_budget_units"] = 127
+    assert post(client).status_code == code and not calls
+    if code == 429:
+        assert "model_call_limit" not in store.binding.metadata
     reviewing(store.run, store.binding.metadata)
-    assert post_review(client).status_code == 200
-    assert len(calls) == 1 and verification_reserve(store.binding.metadata) == (2, 64)
-
-
-def test_execution_cannot_consume_final_review_cost_allowance(gateway):
-    client, store, calls, _, _ = gateway
-    reserve(store.run, store.binding.metadata)
-    store.run.metadata["ai_cost_budget_units"] = 127
-    assert post(client).status_code == 402 and not calls
-    reviewing(store.run, store.binding.metadata)
-    assert post_review(client).status_code == 200
-    assert len(calls) == 1 and store.run.metadata["ai_cost_units_total"] == 2
+    assert post_review(client).status_code == 200 and len(calls) == 1
+    if code == 429:
+        assert verification_reserve(store.binding.metadata) == (2, 64)
+    else:
+        assert store.run.metadata["ai_cost_units_total"] == 2
 
 
 @pytest.fixture
@@ -406,14 +401,10 @@ def test_invalid_gap_cannot_become_new_or_cached_compensation(verifier, defect, 
         assert previous["status"] == "needs_work"
         raw = previous["review"]
     missing = raw["goals"][1]
-    if defect == "new_goal":
-        missing["source"] = "新建未经原请求要求的付款"
-    elif defect == "source_id":
-        missing["source_id"] = "history"
-    elif defect == "evidence":
-        missing["evidence_ids"] = ["child-does-not-exist"]
-    else:
-        missing["kind"] = "approve_and_pay"
+    missing.update({
+        "new_goal": {"source": "新建未经原请求要求的付款"}, "source_id": {"source_id": "history"},
+        "evidence": {"evidence_ids": ["child-does-not-exist"]}, "schema": {"kind": "approve_and_pay"},
+    }[defect])
     assert not valid_compensation_review(raw, contract, snapshot, verifier.output)
     if persisted:
         previous["report_digest"] = canonical_digest(
@@ -500,20 +491,9 @@ def _window(phase="verification", generation=3, total=1000, execution=500):
 @pytest.mark.parametrize("phase", ["execution", "verification"])
 @pytest.mark.parametrize(
     ("deadline", "expected"),
-    [
-        pytest.param(10**400, 0.0, id="huge-integer"),
-        (True, 0.0),
-        (False, 0.0),
-        (-1, 0.0),
-        (None, 0.0),
-        ("123", 0.0),
-        (float("inf"), 0.0),
-        (float("nan"), 0.0),
-        (0, 0.0),
-        (123, 123.0),
-        (123.25, 123.25),
-        (1e308, 1e308),
-    ],
+    [pytest.param(10**400, 0.0, id="huge-integer"),
+     *((v, 0.0) for v in (True, False, -1, None, "123", float("inf"), float("nan"))),
+     *((v, float(v)) for v in (0, 123, 123.25, 1e308))],
 )
 def test_phase_deadline_uses_original_finite_time_authority(tmp_path, phase, deadline, expected):
     import sqlite3

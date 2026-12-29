@@ -21,7 +21,7 @@ from app.domain.task_lifecycle.execution_migration import (
     prepare_plan_migration,
     validate_plan_migration,
 )
-from app.domain.task_lifecycle.hierarchy import MAX_REVISIONS, HierarchyError, revise_hierarchy
+from app.domain.task_lifecycle.hierarchy import MAX_REVISIONS, HierarchyError, derive_run_hierarchy
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 
 MIGRATIONS_KEY = "runtime_migrations"
@@ -87,32 +87,10 @@ def _candidate(store, run, metadata, proposal, validator):
 
 
 def _derive_plan(run, metadata, proposal):
-    """Use the same pure hierarchy rules at preparation and repository admission."""
-    contract = run.metadata.get("runtime_goal_contract")
-    if not isinstance(contract, dict):
-        raise XiaoxBindingError("goal_required", "原任务缺少持久目标合同")
-    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
-
     try:
-        plan = revise_hierarchy(
-            run.metadata.get("runtime_hierarchy"),
-            proposal,
-            original_goal=contract["request"]["text"],
-            calls=metadata.get("calls") or {},
-            allowed_actions=metadata.get("allowed_actions"),
-            budget_units=run.metadata.get("ai_cost_budget_units"),
-            original_obligations=original_obligations(run),
-        )
+        return derive_run_hierarchy(run, metadata, proposal)
     except HierarchyError as exc:
         raise XiaoxBindingError(exc.code, str(exc)) from exc
-    plan.update(
-        owner_run_id=run.run_id,
-        root_run_id=(run.metadata.get("task_context") or {}).get("root_run_id")
-        or (run.metadata.get("runtime_context") or {}).get("root_run_id")
-        or run.run_id,
-        goal_contract_digest=contract["digest"],
-    )
-    return plan
 
 
 def _contract(run, metadata, proposal, plan, generation, controls):

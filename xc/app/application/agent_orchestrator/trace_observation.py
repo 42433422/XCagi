@@ -13,7 +13,7 @@ import math
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import ObservationTurn, dependency_order
+from xcagi_core import TRACE_CHECKS, ObservationTurn, dependency_order, trace_grade
 
 from app.infrastructure.xiaox.lifecycle import METHODS as NATIVE_METHODS
 from app.infrastructure.xiaox.lifecycle import PROTOCOL as NATIVE_PROTOCOL
@@ -52,11 +52,7 @@ def stamp_event(run: AgentRun, event: RunEvent) -> None:
 
 
 def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
-    """Order newly merged events under the existing SQL lock; keep old facts intact.
-
-    Two writers may have observed the same predecessor before serializing. Only
-    unpublished additions are sequenced against the preserved committed prefix.
-    """
+    """Resequence only unpublished additions under the original SQL lock."""
     persisted = {event.event_id for event in previous.events} if previous is not None else set()
     for index, event in enumerate(run.events):
         if (
@@ -66,27 +62,25 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
             _stamp(run, event, index)
     old = (previous.metadata.get("loop_observation") or {}) if previous is not None else {}
     incoming = run.metadata.get("loop_observation") or {}
-    if old or incoming:
-        state = {**copy.deepcopy(old), **incoming}
-        state["duplicate_deliveries"] = max(
-            int(old.get("duplicate_deliveries", 0)), int(incoming.get("duplicate_deliveries", 0))
-        )
-        state["identity_conflicts"] = sorted(
-            set(old.get("identity_conflicts", [])) | set(incoming.get("identity_conflicts", []))
-        )
-        positions = {event.event_id: index + 1 for index, event in enumerate(run.events)}
-        checkpoint = copy.deepcopy(incoming.get("checkpoint") or {})
-        last = checkpoint.get("last_event_id")
-        if last not in persisted and last in positions:
-            checkpoint["event_count"] = positions[last]
-        previous_checkpoint = old.get("checkpoint") or {}
-        if positions.get(str(previous_checkpoint.get("last_event_id") or ""), 0) > positions.get(
-            str(last or ""), 0
-        ):
-            checkpoint = copy.deepcopy(previous_checkpoint)
-        if checkpoint:
-            state["checkpoint"] = checkpoint
-        run.metadata["loop_observation"] = state
+    if not old and not incoming:
+        return
+    state = {**copy.deepcopy(old), **incoming}
+    state["duplicate_deliveries"] = max(int(v.get("duplicate_deliveries", 0)) for v in (old, incoming))
+    state["identity_conflicts"] = sorted(
+        set(old.get("identity_conflicts", [])) | set(incoming.get("identity_conflicts", []))
+    )
+    positions = {event.event_id: index for index, event in enumerate(run.events, 1)}
+    checkpoint = copy.deepcopy(incoming.get("checkpoint") or {})
+    last = checkpoint.get("last_event_id")
+    if last not in persisted and last in positions:
+        checkpoint["event_count"] = positions[last]
+    previous_checkpoint = old.get("checkpoint") or {}
+    previous_id = previous_checkpoint.get("last_event_id")
+    if positions.get(str(previous_id or ""), 0) > positions.get(str(last or ""), 0):
+        checkpoint = copy.deepcopy(previous_checkpoint)
+    if checkpoint:
+        state["checkpoint"] = checkpoint
+    run.metadata["loop_observation"] = state
 
 
 def sdk_event_summary(event: dict[str, Any], *, round_number: int) -> dict[str, Any] | None:
@@ -128,18 +122,11 @@ def record_sdk_event(
     *,
     round_number: int,
 ) -> dict[str, Any] | None:
-    """Reuse the canonical lifecycle; append only the separate plan projection.
-
-    Native events keep their original generation/attempt and SQL no-op contract.
-    A plan observation cannot admit a turn or change the active lifecycle.
-    """
+    """Native lifecycle owns turn admission. Only plan updates are recorded here."""
     if event.get("method") in NATIVE_METHODS:
         try:
             reduce_runtime_event(
-                run,
-                metadata,
-                event,
-                generation=int(metadata.get("generation") or 0),
+                run, metadata, event, generation=int(metadata.get("generation") or 0),
                 host_attempt=round_number,
             )
         except RuntimeEventUnchanged:
@@ -290,14 +277,11 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
             fail("turn_completion_missing")
     for event_id in missing_rounds:
         fail("native_round_evidence_missing", event_id)
+    complete = observed == len(run.events) and observed and not incomplete
     return {
         "protocol": OBSERVATION_PROTOCOL,
         "scope": "canonical_sql_event_lifecycle",
-        "status": "FAIL"
-        if findings
-        else "PASS"
-        if observed == len(run.events) and observed and not incomplete
-        else "BLOCKED",
+        "status": "FAIL" if findings else "PASS" if complete else "BLOCKED",
         "event_count": len(run.events),
         "observed_event_count": observed,
         "legacy_event_count": len(run.events) - observed,
@@ -312,29 +296,21 @@ def record_runtime_exit(run: AgentRun, result: dict[str, Any], rows: list[dict[s
     verification = run.metadata.get("runtime_goal_verification") or {}
     if not run.events or run.events[-1].event_type != "runtime.xiaox.finished":
         raise ValueError("runtime exit requires the original terminal observation")
-    run.events[-1].data.update(
-        {
-            "thread_id": str(result.get("thread_id") or ""),
-            "turn_id": str(
-                result.get("turn_id")
-                or (run.metadata.get("xiaox_runtime") or {}).get("turn_id")
-                or ""
-            ),
-            "exit_reason": str(result.get("exit_status") or "unknown"),
-            "goal_digest": str(run.metadata.get("runtime_goal_digest") or ""),
-            "verification_status": str(verification.get("status") or "unavailable"),
-            "verification_digest": str(verification.get("report_digest") or ""),
-            "business_completed": result.get("business_completed") is True,
-            "verified_receipt_count": sum(receipt_verified(row) for row in rows),
-            "receipt_count": len(rows),
-            "receipt_digest": _digest(rows),
-        }
+    terminal = run.events[-1]
+    runtime = run.metadata.get("xiaox_runtime") or {}
+    terminal.data.update(
+        thread_id=str(result.get("thread_id") or ""),
+        turn_id=str(result.get("turn_id") or runtime.get("turn_id") or ""),
+        exit_reason=str(result.get("exit_status") or "unknown"),
+        goal_digest=str(run.metadata.get("runtime_goal_digest") or ""),
+        verification_status=str(verification.get("status") or "unavailable"),
+        verification_digest=str(verification.get("report_digest") or ""),
+        business_completed=result.get("business_completed") is True,
+        verified_receipt_count=sum(receipt_verified(row) for row in rows),
+        receipt_count=len(rows), receipt_digest=_digest(rows),
     )
     state = run.metadata.setdefault("loop_observation", {})
-    state["checkpoint"] = {
-        "event_count": len(run.events),
-        "last_event_id": run.events[-1].event_id,
-    }
+    state["checkpoint"] = {"event_count": len(run.events), "last_event_id": terminal.event_id}
     state["integrity"] = inspect_observation(run)
 
 
@@ -345,18 +321,12 @@ def record_runtime_progress(run: AgentRun, rows: list[dict[str, Any]], *, turn_i
         for row in rows
         if row.get("call_id") and receipt_verified(row)
     }
-    previous: dict[str, Any] = next(
-        (
-            event.data.get("verified_receipt_digests", {})
-            for event in reversed(run.events)
-            if event.event_type == "runtime.observation.progress"
-        ),
-        {},
-    )
+    progress = "runtime.observation.progress"
+    last = next((event for event in reversed(run.events) if event.event_type == progress), None)
+    previous = last.data.get("verified_receipt_digests", {}) if last else {}
     changed = sorted(key for key, value in verified.items() if previous.get(key) != value)
     run.add_event(
-        "runtime.observation.progress",
-        data={
+        progress, data={
             "turn_id": turn_id,
             "goal_digest": str(run.metadata.get("runtime_goal_digest") or ""),
             "progress_kind": "verified_receipt_change" if changed else "no_verified_progress",
@@ -382,15 +352,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 
 TRACE_QUALITY_PROTOCOL = "xcagi.trace-quality.v1"
 _KEY = "trace_quality_contract"
-_RULES = (
-    "original_request_preserved",
-    "observation_complete",
-    "plan_dependencies_valid",
-    "tool_receipts_bound",
-    "no_duplicate_write_receipts",
-    "original_goal_verified",
-    "model_usage_settled",
-)
 
 
 def _request_identity(run: Any) -> str:
@@ -401,7 +362,7 @@ def _request_identity(run: Any) -> str:
 
 
 def _trace_rules(run: Any, kind: str) -> dict:
-    body = {"protocol": TRACE_QUALITY_PROTOCOL, "rules": list(_RULES),
+    body = {"protocol": TRACE_QUALITY_PROTOCOL, "rules": list(TRACE_CHECKS),
             "request_sha256": _request_identity(run), "task_kind": kind}
     return {**body, "sha256": canonical_digest(body)}
 
@@ -412,12 +373,6 @@ def freeze_trace_rules(run: Any) -> dict:
         plan = run.metadata.get("runtime_requested_deliverable") == "action_plan"
         run.metadata[_KEY] = _trace_rules(run, "action_plan" if plan else "execution")
     return copy.deepcopy(run.metadata[_KEY])
-
-
-def _rules_valid(run: Any) -> bool:
-    contract = _dict(run.metadata.get(_KEY))
-    kind = contract.get("task_kind")
-    return kind in ("execution", "action_plan") and contract == _trace_rules(run, kind)
 
 
 def _plan_order(run: Any) -> list[str] | None:
@@ -463,76 +418,43 @@ def _goal_result(run: Any, rows: list[dict]) -> dict:
 
 
 def grade_trace(run: Any) -> dict:
-    """Recompute process and result facts without retrying a model or tool.
-
-    The diagnostic process score is not an L-level or a production acceptance.
-    Even a PASS requires the existing independent gates for release or learning.
-    """
+    """Read the frozen SQL facts once. Local grades grant no authority."""
     from app.application.agent_orchestrator.result_verification import summarize_verification
 
     runtime = _dict(run.metadata.get("xiaox_runtime"))
     rows = original_goal_receipt_rows(run)
-    observation = inspect_observation(run)
     goal = _goal_result(run, rows)
-    verification = summarize_verification(run)
-    call_ids = [call.call_id for call in run.tool_calls]
-    writes = Counter(
-        (call.step_id, call.metadata["verification_contract"].get("input_sha256"))
-        for call in run.tool_calls
-        if call.status == "completed"
-        and _dict(call.metadata.get("verification_contract")).get("read_only") is False
-        and call.output.get("success") is True
-    )
-    # Two receipts referring to the same completed child are duplicate evidence;
-    # identical arguments to distinct approved steps need not be duplicate work.
-    children = [row["child_run_id"] for row in rows if receipt_verified(row)]
-    duplicate_writes = sum(count - 1 for count in writes.values() if count > 1)
-    duplicate_receipts = len(children) - len(set(children))
-    repeated = Counter(
-        canonical_digest((call.tool_id, call.action, call.params)) for call in run.tool_calls
-    )
-    original = "FAIL" if _KEY in run.metadata else "BLOCKED"
-    checks = {
-        "original_request_preserved": "PASS" if _rules_valid(run) else original,
-        "observation_complete": observation["status"],
-        "plan_dependencies_valid": "PASS" if _plan_order(run) is not None else "FAIL",
-        "tool_receipts_bound": "FAIL"
-        if len(set(call_ids)) != len(call_ids) or verification["status"] == "failed"
-        else "PASS"
-        if not run.tool_calls and not run.steps or verification["accepted"]
-        else "BLOCKED",
-        "no_duplicate_write_receipts": "FAIL" if duplicate_writes or duplicate_receipts else "PASS",
-        "original_goal_verified": "PASS" if goal["completed"] else "BLOCKED",
-        "model_usage_settled": "BLOCKED" if model_unsettled(runtime) else "PASS",
-    }
-    status = (
-        "FAIL"
-        if "FAIL" in checks.values()
-        else "PASS"
-        if run.status in SUCCEEDED_STATES and all(value == "PASS" for value in checks.values())
-        else "BLOCKED"
-    )
     contract = _dict(run.metadata.get(_KEY))
-    elapsed = [_number(call.latency_ms) for call in run.llm_calls]
-    costs = [_number(call.cost_units) for call in run.llm_calls]
+    kind = contract.get("task_kind", "")
+    valid: bool | None = None
+    if _KEY in run.metadata:
+        valid = kind in ("execution", "action_plan") and contract == _trace_rules(run, kind)
+    children = [row["child_run_id"] for row in rows if receipt_verified(row)]
+    status, score, checks, repeated, writes, reused = trace_grade(
+        run, (valid, inspect_observation(run)["status"], _plan_order(run) is not None),
+        summarize_verification(run),
+        (goal["completed"], not model_unsettled(runtime), run.status in SUCCEEDED_STATES),
+        children, canonical_digest,
+    )
+
+    def total(field):
+        values = [_number(getattr(call, field)) for call in run.llm_calls]
+        return None if None in values else sum(v for v in values if v is not None)
+
     metrics = {
         "model_calls": len(run.llm_calls),
         "tool_calls": len(run.tool_calls),
-        "repeated_call_candidates": sum(count - 1 for count in repeated.values()),
-        "duplicate_write_receipts": duplicate_writes,
-        "duplicate_child_receipts": duplicate_receipts,
-        "verified_business_receipts": sum(receipt_verified(row) for row in rows),
+        "repeated_call_candidates": repeated,
+        "duplicate_write_receipts": writes,
+        "duplicate_child_receipts": reused,
+        "verified_business_receipts": len(children),
         "recovery_attempts": sum(
             event.event_type
             in {"run.resumed", "runtime.resumed", "run.retrying", "runtime.xiaox.resumed"}
             for event in run.events
         ),
-        "model_latency_ms": None
-        if None in elapsed
-        else sum(value for value in elapsed if value is not None),
-        "model_cost_units": None
-        if None in costs
-        else sum(value for value in costs if value is not None),
+        "model_latency_ms": total("latency_ms"),
+        "model_cost_units": total("cost_units"),
         "goal_required": goal["required"],
         "goal_verified": goal["verified"],
     }
@@ -542,12 +464,8 @@ def grade_trace(run: Any) -> dict:
         "rules_sha256": contract.get("sha256"),
         "run_ref": canonical_digest(run.run_id),
         "status": status,
-        "process_score": round(
-            100 * sum(value == "PASS" for value in checks.values()) / len(checks), 2
-        )
-        if _rules_valid(run) and observation["status"] != "BLOCKED"
-        else None,
-        "checks": checks,
+        "process_score": score,
+        "checks": dict(zip(TRACE_CHECKS, checks, strict=True)),
         "goal_mode": goal["mode"],
         "metrics": metrics,
         "business_status": "PASS" if goal["completed"] else "BLOCKED",
@@ -559,12 +477,7 @@ def grade_trace(run: Any) -> dict:
 
 
 def compare_trace_cohorts(previous: dict, current: dict) -> dict:
-    """Compare caller-reported paired trial inventories with matching conditions.
-
-    Matching hashes do not verify the original artifacts or reported outcomes.
-    Existing independent exam/production gates must read back that evidence;
-    this local comparison cannot authorize acceptance, learning or promotion.
-    """
+    """Compare paired reports only. Independent gates still verify original artifacts."""
     keys = ("dataset_sha256", "environment_sha256", "model_sha256", "budget_sha256", "judge_sha256")
     provenance = {
         "scope": "reported_cohort_comparison",
@@ -574,43 +487,39 @@ def compare_trace_cohorts(previous: dict, current: dict) -> dict:
     blocked = {**provenance, "status": "INCOMPARABLE", "regressions": [], "metrics": {}}
     if any(not current.get(key) or previous.get(key) != current[key] for key in keys):
         return blocked
-    inventories = []
-    for report in (previous, current):
+    inventories: dict[str, dict[str, str]] = {}
+    metrics = {}
+    for label, report in (("previous", previous), ("current", current)):
         rows = report.get("trials")
         if not isinstance(rows, list) or not rows:
             return blocked
-        inventory = {}
+        inventory: dict[str, str] = {}
+        inventories[label] = inventory
         for row in rows:
-            if (
-                not isinstance(row, dict)
-                or not isinstance(row.get("case_id"), str)
-                or not row["case_id"]
-                or row["case_id"] in inventory
+            trial = _dict(row)
+            key = trial.get("case_id")
+            if not isinstance(key, str) or not key or key in inventory:
+                return blocked
+            status = trial.get("status")
+            if status not in ("PASS", "FAIL", "BLOCKED") or any(
+                _number(trial.get(field)) is None for field in ("cost_units", "latency_ms")
             ):
                 return blocked
-            if row.get("status") not in {"PASS", "FAIL", "BLOCKED"} or any(
-                _number(row.get(key)) is None for key in ("cost_units", "latency_ms")
-            ):
-                return blocked
-            inventory[row["case_id"]] = row
-        inventories.append(inventory)
-    old, new = inventories
-    if set(old) != set(new):
-        return blocked
-    metrics = {}
-    for label, rows in (("previous", old), ("current", new)):
+            inventory[key] = status
+        statuses = Counter(inventory.values())
         metrics[label] = {
-            "samples": len(rows),
-            "success_rate": sum(row["status"] == "PASS" for row in rows.values()) / len(rows),
-            "cost_units": sum(row["cost_units"] for row in rows.values()),
-            "latency_ms": sum(row["latency_ms"] for row in rows.values()),
-            "blocked": sum(row["status"] == "BLOCKED" for row in rows.values()),
+            "samples": len(rows), "success_rate": statuses["PASS"] / len(rows),
+            "blocked": statuses["BLOCKED"],
+            **{key: sum(row[key] for row in rows) for key in ("cost_units", "latency_ms")},
         }
+    old, new = inventories.values()
+    if old.keys() != new.keys():
+        return blocked
     return {
         **provenance,
         "status": "COMPARABLE",
         "regressions": sorted(
-            key for key in new if old[key]["status"] == "PASS" and new[key]["status"] != "PASS"
+            key for key in new if old[key] == "PASS" and new[key] != "PASS"
         ),
         "metrics": metrics,
     }

@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import execution_scope_matches
+from xcagi_core import hierarchy_authority
 
 from app.application.agent_orchestrator.run_model_support import readable_plan_history
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
@@ -38,6 +38,10 @@ CHILD_DATA_FIELDS = frozenset(
 logger = logging.getLogger(__name__)
 
 
+def _current(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> XiaoxBinding:
+    return bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
+
+
 def invoke_plan_tool(
     bridge: XiaoxToolBridge, binding: XiaoxBinding, name: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
@@ -53,17 +57,13 @@ def invoke_plan_tool(
         raise XiaoxBindingError("invalid_arguments", "读取目标树不接受任务或身份参数")
     try:
         bridge.store.receipt_snapshot(binding.run_id)
-        binding = bridge.store.check_current(
-            binding.run_id, generation=binding.metadata["generation"]
-        )
+        binding = _current(bridge, binding)
         if name == "task_plan_revise":
             from app.domain.task_lifecycle.replanning import CRITIC_KEY
 
             if CRITIC_KEY not in binding.run.metadata:
                 _replanning_advice(bridge, binding)
-                binding = bridge.store.check_current(
-                    binding.run_id, generation=binding.metadata["generation"]
-                )
+                binding = _current(bridge, binding)
             binding = bridge.store.revise_hierarchy(
                 binding.run_id,
                 arguments,
@@ -72,9 +72,7 @@ def invoke_plan_tool(
                     bridge, current, plan
                 ),
             )
-        binding = bridge.store.check_current(
-            binding.run_id, generation=binding.metadata["generation"]
-        )
+        binding = _current(bridge, binding)
         snapshot = hierarchy_snapshot(
             binding.run.metadata.get("runtime_hierarchy"), binding.metadata.get("calls", {})
         )
@@ -165,7 +163,7 @@ def _hierarchy_strategy_history(
     from app.application.neuro_learning import recall_replanning_experiences
     from app.infrastructure.experience_readback import ReadbackUnavailable, blocked, readback
 
-    binding = bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
+    binding = _current(bridge, binding)
     deadline_at = binding.metadata.get("deadline_at")
     if (
         not isinstance(deadline_at, (int, float))
@@ -195,9 +193,7 @@ def _hierarchy_strategy_history(
         )
         if time.monotonic() >= deadline:
             raise ReadbackUnavailable("recall_timeout")
-        current = bridge.store.check_current(
-            binding.run_id, generation=binding.metadata["generation"]
-        )
+        current = _current(bridge, binding)
         current_actions = {
             (spec.tool_id, spec.action) for spec in bridge.visible_actions(current, [])
         }
@@ -246,13 +242,13 @@ def _replanning_advice(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> dict[s
         )
     pin = binding.run.metadata[CRITIC_KEY]
     validate_replanning_critic_pin(pin)
+
+    def unavailable(reason: str, status: str = "BLOCKED") -> dict[str, Any]:
+        return {"status": status, "reason": reason, "permission_granted": False}
+
     identity = pin.get("identity")
     if identity is None:
-        return {
-            "status": "UNAVAILABLE",
-            "reason": "no_approved_critic_at_task_pin",
-            "permission_granted": False,
-        }
+        return unavailable("no_approved_critic_at_task_pin", "UNAVAILABLE")
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     state_identity = canonical_digest(binding.run.to_dict())
@@ -261,19 +257,11 @@ def _replanning_advice(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> dict[s
         scope=scope,
         policy_version=identity["policy_version"],
     )
-    current = bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
+    current = _current(bridge, binding)
     if canonical_digest(current.run.to_dict()) != state_identity:
-        return {
-            "status": "BLOCKED",
-            "reason": "original_planning_state_changed",
-            "permission_granted": False,
-        }
+        return unavailable("original_planning_state_changed")
     if advice is None or any(advice.get(key) != value for key, value in identity.items()):
-        return {
-            "status": "BLOCKED",
-            "reason": "pinned_critic_revoked_or_changed",
-            "permission_granted": False,
-        }
+        return unavailable("pinned_critic_revoked_or_changed")
     return {
         **advice,
         "status": "ADVISORY",
@@ -284,26 +272,9 @@ def _replanning_advice(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> dict[s
 
 
 def _step_matches(node, step):
-    return all(node.get(key) == getattr(step, key) for key in ("node_id", "tool_id", "action", "params"))
-
-
-def _hierarchy_delegation(goal, call, aliases, node, step, digest):
-    capability = goal.get("capability") or {}
-    keys = ("goal_node_id", "child_task_id", "fingerprint", "narrowed_allowed_actions", "context_keys")
-    if not (
-        goal.get("kind") == "atomic"
-        and goal.get("allowed_actions") == call.get("narrowed_allowed_actions")
-        and goal.get("context_keys") == call.get("context_keys")
-        and capability.get("tool_id") == call.get("tool_id")
-        and capability.get("action") == call.get("action")
-        and digest({k: node.get(k) for k in ("tool_id", "action", "params")}) == call.get("fingerprint")
-        and _step_matches(node, step)
-    ):
-        return False
-    if len(aliases) == 1:
-        return True
-    scope = {key: call.get(key) for key in keys}
-    return all(execution_scope_matches(alias, scope) for alias in aliases)
+    return all(
+        node.get(key) == getattr(step, key) for key in ("node_id", "tool_id", "action", "params")
+    )
 
 
 def _task_workspace_parent_context(
@@ -320,6 +291,7 @@ def _task_workspace_parent_context(
     ancestor = parent.metadata.get("runtime_context") or {}
     plan = child.metadata.get("plan") or {}
     steps = child.steps
+    task_id = (child.metadata.get("task_context") or {}).get("task_id")
     revision = child.metadata.get("plan_revision") or {}
     if revision.get("version"):
         from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
@@ -327,9 +299,7 @@ def _task_workspace_parent_context(
         calls = [
             call
             for call in (parent.metadata.get("xiaox_runtime") or {}).get("calls", {}).values()
-            if call.get("child_run_id") == child.run_id
-            and call.get("child_task_id")
-            == (child.metadata.get("task_context") or {}).get("task_id")
+            if call.get("child_run_id") == child.run_id and call.get("child_task_id") == task_id
         ]
         if len(calls) != 1 or not revised_receipt_matches(child, calls[0]):
             return context
@@ -338,8 +308,8 @@ def _task_workspace_parent_context(
         if len(original_nodes) != 1:
             return context
         steps = [step for step in child.steps if step.node_id == original_nodes[0].get("node_id")]
+    metadata = plan.get("metadata") or {}
     request = child.metadata.get("task_request")
-    task_id = (child.metadata.get("task_context") or {}).get("task_id")
     nodes = plan.get("nodes") or []
     generated = {
         key: ancestor.get(key)
@@ -347,7 +317,7 @@ def _task_workspace_parent_context(
         if original.get(key) != ancestor.get(key)
     }
     if (
-        (plan.get("metadata") or {}).get("source") != "unified_task_api"
+        metadata.get("source") != "unified_task_api"
         or not isinstance(request, dict)
         or not isinstance(task_id, str)
         or not task_id
@@ -386,7 +356,7 @@ def _task_workspace_parent_context(
         or type(request["idempotent"]) is not bool
     ):
         return context
-    required_approvals = (plan.get("metadata") or {}).get("approval_required_node_ids") or []
+    required_approvals = metadata.get("approval_required_node_ids") or []
     policy = effective_execution_policy(
         step.tool_id,
         step.action,
@@ -411,26 +381,21 @@ def _task_workspace_parent_context(
         raise XiaoxBindingError(exc.code, str(exc)) from exc
     # The child already passed _same_owner unchanged. Only these host-generated
     # correlation fields differ from its parent; authority stays identical.
-    projected = dict(context)
-    for key in generated:
-        if key in ancestor:
-            projected[key] = ancestor[key]
-        else:
-            projected.pop(key, None)
+    projected = {key: value for key, value in context.items() if key not in generated}
+    projected.update({key: ancestor[key] for key in generated if key in ancestor})
     return projected
+
+
+_Gate = Callable[[str, str, dict[str, Any]], dict[str, Any]]
 
 
 def narrow_hierarchy_actions(
     context: dict[str, Any],
     actions: list[str] | None,
-    gate: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None,
+    gate: _Gate | None,
     *,
     repository: Any = None,
-) -> tuple[
-    list[str] | None,
-    Callable[[str, str, dict[str, Any]], dict[str, Any]] | None,
-    list[str] | None,
-]:
+) -> tuple[list[str] | None, _Gate | None, list[str] | None]:
     """Intersect delegated authority with original SQL action ancestors.
 
     Context selects an existing parent; no context-supplied permission list is
@@ -447,75 +412,43 @@ def narrow_hierarchy_actions(
         return actions, gate, None
     repository = repository or get_agent_run_repository()
     owner = str(_bound_actor(context).id)
-    current = repository.get(parent_id)
-    if current is None:
-        raise XiaoxBindingError("parent_missing", "原员工父任务不存在")
-    if current.metadata.get("runtime_hierarchy"):
-        raise XiaoxBindingError(
-            "hierarchy_authority_changed", "员工派发必须绑定原计划的已登记业务子任务"
-        )
-    narrowed = set(actions) if actions is not None else None
-    context_keys: set[str] | None = None
-    seen: set[str] = set()
-    comparison_context = context
-    for _ in range(16):
-        if current.run_id in seen:
-            raise XiaoxBindingError("owner_changed", "员工父子任务关系形成循环")
-        seen.add(current.run_id)
-        _same_owner(current, comparison_context, owner, ancestor=True)
-        parent_id = str((current.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
-        if not parent_id:
-            break
-        parent = repository.get(parent_id)
-        if parent is None:
-            raise XiaoxBindingError("parent_missing", "原员工祖先任务不存在")
-        plan = parent.metadata.get("runtime_hierarchy")
-        if plan:
-            if not readable_plan_history(current):
-                raise XiaoxBindingError("hierarchy_authority_changed", "原层级业务计划无法核验")
-            runtime = parent.metadata.get("xiaox_runtime") or {}
-            XiaoxBindingStore._validate_goal(parent, runtime)
-            task_id = (current.metadata.get("task_context") or {}).get("task_id")
-            matches = [
-                call
-                for call in (runtime.get("calls") or {}).values()
-                if call.get("child_run_id") == current.run_id
-            ]
-            nodes = (current.metadata.get("plan") or {}).get("nodes") or []
-            if not matches or len(nodes) != 1 or len(current.steps) != 1:
-                raise XiaoxBindingError("hierarchy_authority_changed", "原层级业务调用关联缺失")
-            call, step, action_node = matches[0], current.steps[0], nodes[0]
-            goal_node = plan["nodes"].get(call.get("goal_node_id")) or {}
-            frozen_scope = call.get("narrowed_allowed_actions")
-            if (
-                plan.get("owner_run_id") != parent.run_id
-                or call.get("child_task_id") != task_id
-                or not task_id
-                or not _hierarchy_delegation(
-                    goal_node, call, matches, action_node, step, canonical_digest
-                )
-            ):
-                raise XiaoxBindingError("hierarchy_authority_changed", "原层级业务授权关联已改变")
-            if frozen_scope is not None:
-                if not isinstance(frozen_scope, list) or any(
-                    not isinstance(item, str) for item in frozen_scope
-                ):
-                    raise XiaoxBindingError("hierarchy_authority_changed", "原层级能力范围无效")
-                narrowed = set(frozen_scope) if narrowed is None else narrowed & set(frozen_scope)
-            selected = call.get("context_keys")
-            if selected is not None:
-                if not isinstance(selected, list) or any(
-                    not isinstance(key, str) or key not in CHILD_DATA_FIELDS for key in selected
-                ):
-                    raise XiaoxBindingError("hierarchy_authority_changed", "原层级上下文范围无效")
-                context_keys = (
-                    set(selected) if context_keys is None else context_keys & set(selected)
-                )
-        comparison_context = _task_workspace_parent_context(current, parent, comparison_context)
-        current = parent
-    else:
+
+    def ancestors():
+        current = repository.get(parent_id)
+        if current is None:
+            raise XiaoxBindingError("parent_missing", "原员工父任务不存在")
+        if current.metadata.get("runtime_hierarchy"):
+            raise XiaoxBindingError(
+                "hierarchy_authority_changed", "员工派发必须绑定原计划的已登记业务子任务"
+            )
+        seen: set[str] = set()
+        comparison = context
+        for _ in range(16):
+            if current.run_id in seen:
+                raise XiaoxBindingError("owner_changed", "员工父子任务关系形成循环")
+            seen.add(current.run_id)
+            _same_owner(current, comparison, owner, ancestor=True)
+            ancestor_id = str(
+                (current.metadata.get("runtime_context") or {}).get("parent_run_id") or ""
+            )
+            if not ancestor_id:
+                return
+            parent = repository.get(ancestor_id)
+            if parent is None:
+                raise XiaoxBindingError("parent_missing", "原员工祖先任务不存在")
+            if parent.metadata.get("runtime_hierarchy"):
+                if not readable_plan_history(current):
+                    raise XiaoxBindingError("hierarchy_authority_changed", "原层级业务计划无法核验")
+                runtime = parent.metadata.get("xiaox_runtime") or {}
+                XiaoxBindingStore._validate_goal(parent, runtime)
+                yield current, parent, runtime
+            comparison = _task_workspace_parent_context(current, parent, comparison)
+            current = parent
         raise XiaoxBindingError("owner_changed", "员工父子任务关系超过宿主边界")
-    selected_keys = sorted(context_keys) if context_keys is not None else None
+
+    narrowed, selected_keys = hierarchy_authority(
+        actions, ancestors(), CHILD_DATA_FIELDS, canonical_digest, XiaoxBindingError
+    )
     if narrowed is None:
         return actions, gate, selected_keys
     effective = frozenset(narrowed)
@@ -526,7 +459,7 @@ def narrow_hierarchy_actions(
         assert gate is not None
         return gate(tool_id, action, params)
 
-    return sorted(effective), restricted if gate is not None else None, selected_keys
+    return narrowed, restricted if gate is not None else None, selected_keys
 
 
 def scoped_hierarchy_data(

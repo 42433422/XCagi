@@ -293,6 +293,88 @@ fn totals(state: &Bound<'_, PyAny>, measured: &[[f64; 2]]) -> PyResult<(f64, f64
     Ok((total, valid(Some(reserved + legacy))?))
 }
 
+/// Only host observations can advance an open child. Post evidence before
+/// replacing its reserve, including the deadline tail of a lost lease.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn fold_time_segments<'p>(
+    runtime: &Bound<'p, PyAny>,
+    state: &Bound<'p, PyAny>,
+    now: f64,
+    children: &Bound<'p, PyAny>,
+    observe: &Bound<'p, PyAny>,
+    commit: &Bound<'p, PyAny>,
+) -> PyResult<()> {
+    use crate::context::View;
+    use pyo3::types::PyDict;
+    let pending = state.get_item("unconfirmed")?;
+    let mut spans = Intervals::new();
+    let mut legacy = false;
+    let flush = |batch: &mut Intervals| commit.call1((runtime, std::mem::take(batch)));
+    for pair in children.try_iter()? {
+        let (child, segments): (Bound<'p, PyAny>, Bound<'p, PyAny>) = pair?.extract()?;
+        if child.is_none() {
+            legacy = true;
+            continue;
+        }
+        for item in segments.try_iter()? {
+            let row = item?;
+            let key = format!("{}:{}", child.str()?, row.get_item("attempt")?.str()?);
+            let stamp = |field: &str| time_seconds(&row.get_item(field)?);
+            let start = stamp("started_at")?;
+            let mut seen = start.max(stamp("observed_at")?);
+            if !row.field("finished_at")?.is_none() {
+                spans.push([start, start.max(stamp("finished_at")?)]);
+                if pending.contains(&key)?
+                    || (pending.is_truthy()?
+                        && state.field("legacy_reserved_seconds")?.is_truthy()?)
+                {
+                    flush(&mut spans)?;
+                    pending.call_method1("pop", (&key, row.null()))?;
+                }
+                continue;
+            }
+            let mut expiry = stamp("lease_expires_at")?;
+            let active = if row.field("lease_run_id")?.is_truthy()? {
+                let queue = observe.call1((&row,))?;
+                if !queue.is_none() {
+                    seen = seen.max(time_seconds(&queue.get_item("observed")?)?);
+                    expiry = expiry.max(time_seconds(&queue.get_item("expires")?)?);
+                }
+                queue.field("active")?.is_true()
+            } else {
+                runtime.field("coordinator_active")?.is_true()
+                    && runtime
+                        .field("generation")?
+                        .eq(row.get_item("parent_generation")?)?
+            };
+            seen = seen.min(expiry);
+            spans.push([start, start.max(seen)]);
+            flush(&mut spans)?;
+            let (stop, status) = if active && expiry > now {
+                (now, "live_unobserved")
+            } else {
+                (expiry.max(stamp("deadline_at")?), "lease_tail_unknown")
+            };
+            let tail = PyDict::new(row.py());
+            tail.set_item("start", seen)?;
+            tail.set_item("end", seen.max(stop))?;
+            tail.set_item("state", status)?;
+            pending.set_item(key, tail)?;
+        }
+    }
+    flush(&mut spans)?;
+    if legacy && !state.field("legacy_reserved_seconds")?.is_truthy()? {
+        let remaining = time_seconds(&state.get_item("limit")?)?
+            - time_seconds(&state.get_item("verification_seconds")?)?
+            - time_seconds(&runtime.get_item("active_seconds")?)?
+            - time_seconds(&runtime.get_item("active_reserved_seconds")?)?;
+        state.set_item("legacy_reserved_seconds", remaining.max(0.0))?;
+        commit.call1((runtime,))?;
+    }
+    Ok(())
+}
+
 /// Both unions are sorted and disjoint. Equal elapsed time cannot excuse a gap.
 pub fn preserves_intervals(previous: &[[f64; 2]], mut measured: &[[f64; 2]]) -> bool {
     for [start, end] in previous {
@@ -533,6 +615,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(interval_union, m)?)?;
     m.add_function(wrap_pyfunction!(validate_active_time, m)?)?;
     m.add_function(wrap_pyfunction!(preserve_time_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(fold_time_segments, m)?)?;
     m.add_function(wrap_pyfunction!(active_time_totals, m)?)
 }
 

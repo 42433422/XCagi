@@ -48,23 +48,23 @@ def _run():
 def _observe(run, method, payload=None, **kwargs):
     if payload is None and method == "turn/started":
         payload = {"turn": {"status": "inProgress"}}
-    return record_sdk_event(
-        run, run.metadata["xiaox_runtime"], event(method, payload, **kwargs), round_number=1
-    )
+    data = event(method, payload, **kwargs)
+    return record_sdk_event(run, run.metadata["xiaox_runtime"], data, round_number=1)
 
 
 def _complete(run):
-    _observe(run, "turn/started", {"turn": {"status": "inProgress"}})
+    _observe(run, "turn/started")
     for method, status in (("item/started", "inProgress"), ("item/completed", "completed")):
         _observe(run, method, {"item": {"id": "call", "type": "mcpToolCall", "status": status}})
     _observe(run, "turn/completed", {"turn": {"status": "completed"}})
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(
-        run,
-        {"exit_status": "completed", "thread_id": "thread-one", "turn_id": "turn-one"},
-        [],
-    )
+    _finish(run, exit_status="completed", turn_id="turn-one")
     return run
+
+
+def _finish(run, **fields):
+    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
+    record_runtime_exit(run, {"thread_id": "thread-one", **fields}, [])
+    return {item["code"] for item in inspect_observation(run)["findings"]}
 
 
 def test_sql_reopen_and_late_writer_keep_all_unsampled_events_ordered(tmp_path, monkeypatch):
@@ -91,10 +91,10 @@ def test_sql_reopen_and_late_writer_keep_all_unsampled_events_ordered(tmp_path, 
 
 def test_native_replay_keeps_original_id_and_detects_conflicting_payload():
     original = _run()
-    data = _observe(original, "turn/started", {"turn": {"status": "inProgress"}})
+    data = _observe(original, "turn/started")
     replayed = agent_run_from_dict(json.loads(json.dumps(original.to_dict())))
     before = copy.deepcopy(replayed.to_dict())
-    assert _observe(replayed, "turn/started", {"turn": {"status": "inProgress"}}) is None
+    assert _observe(replayed, "turn/started") is None
     assert len(replayed.events) == len(original.events)
     assert replayed.events[-1].to_dict() == original.events[-1].to_dict()
     assert replayed.to_dict() == before
@@ -126,17 +126,13 @@ def test_native_lifecycle_and_feedback_share_sql_order_after_stale_save_and_rest
     with _sql(path, create=False) as reopened:
         actual = reopened.get(saved.run_id)
         assert [row.to_dict() for row in actual.events[: len(original)]] == original
-        assert (
-            actual.metadata["xiaox_runtime"]["lifecycle"]
-            == committed.metadata["xiaox_runtime"]["lifecycle"]
-        )
-        assert inspect_observation(actual)["status"] == "PASS"
-        assert inspect_observation(actual)["round_count"] == 1
-        assert (
-            [row.sequence for row in actual.events]
-            == [row.data[ENVELOPE_KEY]["sequence"] for row in actual.events]
-            == list(range(1, len(actual.events) + 1))
-        )
+        runtime = actual.metadata["xiaox_runtime"]
+        assert runtime["lifecycle"] == committed.metadata["xiaox_runtime"]["lifecycle"]
+        report = inspect_observation(actual)
+        assert report["status"] == "PASS" and report["round_count"] == 1
+        positions = list(range(1, len(actual.events) + 1))
+        assert [row.sequence for row in actual.events] == positions
+        assert [row.data[ENVELOPE_KEY]["sequence"] for row in actual.events] == positions
         before = copy.deepcopy(actual.to_dict())
         record_observation(
             actual, source="model", source_id="original-feedback", payload={"idea": "a"}
@@ -169,10 +165,9 @@ def test_loop_stamp_preserves_frozen_business_payload_across_restart_and_lost_ac
     assert recover(runtime) == 1
     first = runtime.repo.get(runtime.run.run_id)
     business = next(row for row in first.events if row.event_type == "enterprise.outcome_observed")
-    assert (
-        business.data["observation"].get("observation_id") == first.metadata[KEY]["observation_id"]
-    )
-    assert business.data["observation"]["after"]["value"] == "2"
+    payload = business.data["observation"]
+    assert payload.get("observation_id") == first.metadata[KEY]["observation_id"]
+    assert payload["after"]["value"] == "2"
     assert business.data["_loop_observation"]["protocol"] == "agent-loop-observation.v1"
     assert business.data["_loop_observation"]["sequence"] == business.sequence
     frozen = copy.deepcopy(business.to_dict())
@@ -226,10 +221,7 @@ def test_plan_observation_cannot_bypass_native_authority_or_revive_closed_turn(c
         (lambda run: run.events[1].data.update(run_id="other"), "event_correlation_broken"),
         (lambda run: run.events[1].data.update(task_id="other"), "event_correlation_broken"),
         (lambda run: run.events.pop(), "checkpoint_evidence_missing"),
-        (
-            lambda run: run.events[1].data.update({ENVELOPE_KEY: "corrupt"}),
-            "observation_envelope_invalid",
-        ),
+        (lambda run: run.events[1].data.update({ENVELOPE_KEY: "corrupt"}), "observation_envelope_invalid"),
         (
             lambda run: run.events[1].data[ENVELOPE_KEY].update(sequence="2"),
             "event_sequence_discontinuous",
@@ -260,13 +252,9 @@ def test_turn_history_checks_item_gaps_and_late_events_in_order(status):
 
 def test_terminal_sdk_success_requires_closed_original_round():
     run = _run()
-    _observe(run, "turn/started", {"turn": {"status": "inProgress"}})
+    _observe(run, "turn/started")
     assert inspect_observation(run)["status"] == "BLOCKED"
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(run, {"thread_id": "thread-one", "turn_id": "turn-one"}, [])
-    assert "turn_completion_missing" in {
-        item["code"] for item in inspect_observation(run)["findings"]
-    }
+    assert "turn_completion_missing" in _finish(run, turn_id="turn-one")
 
 
 def test_loss_of_every_native_callback_cannot_certify_successful_execution():
@@ -274,11 +262,7 @@ def test_loss_of_every_native_callback_cannot_certify_successful_execution():
 
     run = _run()
     run.add_event("runtime.xiaox.started", data={"thread_id": "thread-one"})
-    run.add_event("runtime.xiaox.finished", data={"runtime_status": "completed"})
-    record_runtime_exit(run, {"thread_id": "thread-one", "exit_status": "completed"}, [])
-    assert "native_round_evidence_missing" in {
-        item["code"] for item in inspect_observation(run)["findings"]
-    }
+    assert "native_round_evidence_missing" in _finish(run, exit_status="completed")
     assert grade_trace(run)["checks"]["observation_complete"] == "FAIL"
 
 
@@ -333,14 +317,8 @@ def test_structured_plan_keeps_versions_and_constraints_without_private_text():
     )
     _observe(run, "turn/started")
     for status in ("pending", "completed"):
-        _observe(
-            run,
-            "turn/plan/updated",
-            {
-                "explanation": "PRIVATE_REASONING",
-                "plan": [{"step": "PRIVATE_STEP", "status": status}],
-            },
-        )
+        plan = [{"step": "PRIVATE_STEP", "status": status}]
+        _observe(run, "turn/plan/updated", {"explanation": "PRIVATE_REASONING", "plan": plan})
     plans = [row for row in run.events if row.event_type.endswith("plan.updated")]
     assert [row.data["plan_version"] for row in plans] == [1, 2]
     assert plans[0].data["constraints_digest"] == plans[1].data["constraints_digest"]

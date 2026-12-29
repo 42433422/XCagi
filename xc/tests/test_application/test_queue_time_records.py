@@ -26,12 +26,7 @@ def _persist(payload):
 
 
 def _read_observation(value, *, finished=False):
-    segment = {
-        "lease_run_id": "run",
-        "lease_owner": "worker",
-        "execution_count": 1,
-        "observed_at": value,
-    }
+    segment = {"lease_run_id": "run", "lease_owner": "worker", "execution_count": 1, "observed_at": value}
     if finished:
         segment["finished_at"] = 200.0
     payload = json.dumps({"execution": {"active_time": {"segments": [segment]}}})
@@ -107,3 +102,22 @@ def test_time_union_retains_original_sum_precision_and_iterable_inputs():
     assert interval_union(map(iter, [(3, 4), (2, 3), (5, 5)])) == [[2, 4]]
     with pytest.raises(ValueError, match="active time interval ends before it starts"):
         interval_union([(1, 0)])
+
+
+@pytest.mark.parametrize("now,reserved", [(4, 1), (5, 6)])
+def test_live_and_expired_lease_tails_are_replaced_only_by_finished_evidence(now, reserved):
+    from xcagi_core import fold_time_segments
+
+    from app.application.agent_runtime.verification_budget import _time_state, _time_totals
+
+    runtime = {"runtime_config": {"max_active_seconds": 30}}
+    state = _time_state(runtime)
+    row = {"started_at": 1, "observed_at": 2, "attempt": 1, "lease_run_id": "child",
+           "lease_expires_at": 4, "deadline_at": 9}
+    queue = {"active": True, "observed": 3, "expires": 5}
+    args = runtime, state, now, [("child", [row])], lambda _: queue, _time_totals
+    fold_time_segments(*args)
+    assert (runtime["active_seconds"], runtime["active_reserved_seconds"]) == (2, reserved)
+    row["finished_at"] = 4
+    fold_time_segments(*args)
+    assert runtime["active_seconds"] == 3 and not state["unconfirmed"] and not runtime["active_reserved_seconds"]

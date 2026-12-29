@@ -10,6 +10,8 @@ use pyo3::{
 };
 use std::collections::{HashMap, HashSet};
 pub type Links = HashMap<String, String>;
+type ProposedNode = (String, String, Option<(String, String)>);
+type Revision = (HashSet<String>, HashSet<String>, Links);
 pub type Paths = HashMap<String, Vec<String>>;
 const BLOCKED: [&str; 5] = ["blocked", "unknown", "failed", "cancelled", "rejected"];
 const OPEN: [&str; 7] = [
@@ -291,6 +293,78 @@ impl GoalTree {
         }
         Some((removed, protected))
     }
+    /// Only change direct children of the original parent. The reverse repair
+    /// index also binds inherited budgets, resources and delegation rights.
+    pub fn revision_patch(
+        &self,
+        parent: &str,
+        proposed: Vec<ProposedNode>,
+        repairs: Links,
+        started: Vec<String>,
+        append: bool,
+    ) -> Result<Revision, Error> {
+        let siblings = self
+            .children
+            .get(parent)
+            .ok_or_else(|| Error::Missing(parent.into()))?;
+        let incoming: HashSet<_> = proposed.iter().map(|(id, _, _)| id).collect();
+        if incoming.is_empty() {
+            return Err(Error::Invalid((
+                "hierarchy_coverage_gap",
+                "不能用空分解删除尚需完成的父目标",
+            )));
+        }
+        if incoming.len() != proposed.len() {
+            return Err(Error::Invalid((
+                "hierarchy_node_duplicate",
+                "子目标标识不能重复",
+            )));
+        }
+        let mut sources = Links::with_capacity(repairs.len());
+        for (source, target) in repairs {
+            if !siblings.contains(&source)
+                || self.resolved.contains_key(&source)
+                || !incoming.contains(&source)
+                || self.children.contains_key(&target)
+                || !incoming.contains(&target)
+                || sources.insert(target, source).is_some()
+            {
+                return Err(Error::Invalid((
+                    "hierarchy_replacement_invalid",
+                    "只能为未替代的原同层目标增加唯一新目标",
+                )));
+            }
+        }
+        let mut reused = false;
+        for id in &incoming {
+            if self.children.contains_key(*id) {
+                if !siblings.contains(id) {
+                    return Err(Error::Invalid((
+                        "hierarchy_identity_conflict",
+                        "不能移动已有目标、引用父目标或重用其他分支标识",
+                    )));
+                }
+                reused = true;
+            }
+        }
+        if append && (siblings.is_empty() || !sources.is_empty() || reused || proposed.iter().any(|(_, kind, call)| {
+            kind != "atomic" || !matches!(call, Some((tool, action)) if tool == "employee" && action == "execute")
+        })) {
+            return Err(Error::Invalid(("hierarchy_append_invalid", "仅可向已有分解追加新的员工执行节点")));
+        }
+        let omitted = siblings
+            .iter()
+            .filter(|id| !incoming.contains(*id))
+            .cloned()
+            .collect();
+        self.revision_scope(omitted, started, append)
+            .map(|(removed, protected)| (removed, protected, sources))
+            .ok_or(Error::Invalid((
+                "hierarchy_started_node",
+                "已提交业务的目标及其祖先不能删除",
+            )))
+    }
+
     #[cfg(feature = "python")]
     #[new]
     fn py_new(root: &str, ids: Vec<String>, parents: Links, repairs: Links) -> PyResult<Self> {

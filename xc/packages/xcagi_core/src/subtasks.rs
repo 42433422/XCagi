@@ -628,6 +628,8 @@ pub fn answer_valid<R: crate::surface::Source + crate::dimensions::RunData>(
 #[cfg(feature = "python")]
 pub(crate) use python::register;
 #[cfg(feature = "python")]
+mod authority;
+#[cfg(feature = "python")]
 mod python {
     use crate::context::View;
     use crate::verification::Row;
@@ -822,6 +824,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(super::authority::hierarchy_authority, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_answer_valid, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_contract_link, m)?)?;
         m.add_function(wrap_pyfunction!(subtask_context_matches, m)?)?;

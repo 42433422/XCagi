@@ -21,49 +21,32 @@ CAPABILITY = {"tool_id": "inventory", "action": "read", "schema_digest": "a" * 6
 
 
 def node(identity, *, kind="atomic", **extra):
+    capability = {"capability": CAPABILITY} if kind == "atomic" else {}
     return {
-        "node_id": identity,
-        "goal": f"Complete subgoal {identity}",
-        "kind": kind,
-        "covers": ["original"],
-        **({"capability": CAPABILITY} if kind == "atomic" else {}),
-        **extra,
+        "node_id": identity, "goal": f"Complete subgoal {identity}",
+        "kind": kind, "covers": ["original"], **capability, **extra,
     }
 
 
 def revise(nodes, previous=None, *, parent="root", calls=None, goal=GOAL, limits=None, **extra):
-    return revise_hierarchy(
-        previous,
-        {
-            "expected_version": previous["version"] if previous else 0,
-            "parent_node_id": parent,
-            "reason": "Observed current capabilities and requirements.",
-            "nodes": nodes,
-            **extra,
-        },
-        original_goal=goal,
-        calls=calls or {},
-        **(limits or {}),
-    )
+    proposal = {
+        "expected_version": previous["version"] if previous else 0,
+        "parent_node_id": parent, "reason": "Observed current capabilities and requirements.",
+        "nodes": nodes, **extra,
+    }
+    return revise_hierarchy(previous, proposal, original_goal=goal, calls=calls or {}, **(limits or {}))
 
 
 def receipt(identity, version=1, **extra):
     task_id, run_id = f"task_{identity}", f"run_{identity}"
     return {
-        "goal_node_id": identity,
-        "hierarchy_plan_version": version,
-        "tool_id": "inventory",
-        "action": "read",
-        "child_task_id": task_id,
-        "child_run_id": run_id,
-        "fingerprint": identity,
+        "goal_node_id": identity, "hierarchy_plan_version": version,
+        "tool_id": CAPABILITY["tool_id"], "action": CAPABILITY["action"],
+        "child_task_id": task_id, "child_run_id": run_id, "fingerprint": identity,
         "state": "completed",
         "receipt": {
-            "status": "completed",
-            "success": True,
-            "verified": True,
-            "task_id": task_id,
-            "run_id": run_id,
+            "status": "completed", "success": True, "verified": True,
+            "task_id": task_id, "run_id": run_id,
         },
         **extra,
     }
@@ -303,6 +286,15 @@ def test_refining_composite_prerequisite_cannot_rewrite_started_leaf_dependencie
 def test_composite_dependency_expansion_detects_cross_branch_cycle():
     plan = revise([node("a", kind="composite"), node("b", depends_on=["a"])])
     reject_revision("hierarchy_dependency_cycle", [node("a1", depends_on=["b"])], plan, parent="a")
+
+
+def test_employee_append_cannot_reuse_or_replace_an_existing_child():
+    plan = revise([node("a")])
+    employee = {**CAPABILITY, "tool_id": "employee", "action": "execute"}
+    for extra in (node("a", capability=employee), node("b"), node("c", kind="composite")):
+        reject_revision("hierarchy_append_invalid", [extra], plan, append_employees=True)
+    added = revise([node("new", capability=employee)], plan, append_employees=True)
+    assert added["nodes"]["a"] == plan["nodes"]["a"] and "new" not in plan["nodes"]
 
 
 def test_node_cannot_move_between_parents_or_become_its_own_child():
