@@ -155,6 +155,44 @@ def tool_refusal(code: str, message: str, **details: Any) -> dict[str, Any]:
     }
 
 
+# The accepted plan supplies the only identifiers that may enter this
+# diagnostic. Never log caller arguments, model text, or exception messages.
+_PLANNED_REFUSAL_CODES = CONTRACT_ERRORS | {
+    "invalid_arguments", "invalid_call", "identity_override", "schema_validation_failed",
+    "contract_not_published", "execution_mode_plan_blocked", "complexity_assessment_required",
+    "complexity_plan_required", "hierarchy_node_required", "hierarchy_capability_mismatch",
+    "hierarchy_dependency_pending", "hierarchy_call_conflict", "hierarchy_authority_changed",
+    "hierarchy_version_conflict", "management_dispatch_changed", "subtask_budget_unknown",
+    "binding_conflict", "binding_missing", "goal_changed", "verification_required",
+    "workbook_plan_invalid", "workbook_manual_approval_required",
+}
+
+
+def _log_planned_refusal(binding: XiaoxBinding, arguments: dict[str, Any], code: Any) -> None:
+    nodes = (binding.run.metadata.get("runtime_hierarchy") or {}).get("nodes")
+    if not isinstance(nodes, dict) or not nodes:
+        return
+    identity = action_identity(arguments)
+    matched = [
+        node_id for node_id, row in nodes.items()
+        if isinstance(row, dict)
+        and isinstance(capability := row.get("capability"), dict)
+        and (capability.get("tool_id"), capability.get("action")) == identity
+    ]
+    # Only accepted public capability identifiers, not arbitrary attempted tool
+    # strings. Hash bound node IDs to avoid logging a model-authored label.
+    tool, action = (identity if matched and all(
+        re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", value) for value in identity
+    ) else ("unbound", "unbound"))
+    requested = arguments.get("goal_node_id")
+    node_ref = canonical_digest(requested)[:16] if isinstance(requested, str) and requested in matched else "unbound"
+    public_code = code if isinstance(code, str) and code in _PLANNED_REFUSAL_CODES else "other_refusal"
+    logger.warning(
+        "planned_action_failed run=%s tool=%s action=%s node_ref=%s code=%s",
+        binding.run_id, tool, action, node_ref, public_code,
+    )
+
+
 @contextmanager
 def _pre_dispatch():
     """Only pre-claim checks can attest that this invocation did not start."""
@@ -747,6 +785,8 @@ class XiaoxToolBridge:
             generation = binding.generation
             self.store.admit_tool_invocation(binding.run_id, name, {}, generation=generation)
             self.store.observe_tool_result(binding.run_id, name, {}, result, generation=generation)
+            if name == "execute_action":
+                _log_planned_refusal(binding, {}, result.get("error_code"))
         return result
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any], *, model_view=False) -> dict[str, Any]:
@@ -777,7 +817,12 @@ class XiaoxToolBridge:
                 # Expand before policy, validation, idempotency and receipt accounting.
                 arguments["params"] = original
             if name in {"execute_action", "execute_read"} and isinstance(arguments.get("params"), dict):
-                params = self.action_parameters(arguments, host_read=name == "execute_read")
+                try:
+                    params = self.action_parameters(arguments, host_read=name == "execute_read")
+                except XiaoxBindingError as exc:
+                    if name == "execute_action":
+                        _log_planned_refusal(binding, arguments, exc.code)
+                    raise
                 if target == ("desktop_automation", "computer_observe"):
                     from app.application.desktop_consent import local_input_session
 
@@ -842,10 +887,17 @@ class XiaoxToolBridge:
             except XiaoxBindingError as exc:
                 if name == "task_plan_revise":
                     logger.warning("task_plan_revise rejected run=%s code=%s", binding.run_id, exc.code)
+                elif name == "execute_action" and not host_read:
+                    _log_planned_refusal(binding, arguments, exc.code)
                 # Execution errors can follow dispatch. Do not infer not_started.
                 if exc.before_dispatch or (name in {"capability_search", "capability_describe"} and exc.code in DISCOVERY_ERRORS):
                     observe(name, {"success": False, "status": "not_started", "error_code": exc.code})
                 raise
+            if (
+                name == "execute_action" and not host_read
+                and result.get("success") is False and result.get("status") == "not_started"
+            ):
+                _log_planned_refusal(binding, arguments, result.get("error_code"))
             observe(name, result)
             from app.application.agent_runtime.task_complexity import observe_complexity
 

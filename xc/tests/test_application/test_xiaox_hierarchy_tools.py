@@ -505,3 +505,38 @@ def test_employee_receipt_group_is_scoped_to_verified_original_calls():
     assert employee_wait_summary([done, ("completed", False)]) == ("unknown", 1)
     assert employee_wait_summary([done, ("waiting_user", False)]) == ("waiting", 1)
     assert employee_wait_summary([done, ("failed", False)]) == ("partial", 1)
+
+
+def test_planned_refusals_leave_only_safe_diagnostic_identity(bridge_setup, caplog):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    proposal = _proposal(bridge_setup, ("lookup", "other"))
+    _invoke(bridge_setup, "task_plan_revise", proposal)
+    cap = proposal["nodes"][0]["capability"]
+    marker = "synthetic-hidden-argument"
+    args = {**cap, "goal_node_id": "lookup", "params": {"keyword": marker}}
+    with caplog.at_level("WARNING", logger="app.infrastructure.xiaox.tools"):
+        with binding_error("schema_changed"):
+            _invoke(bridge_setup, "execute_action", {**args, "schema_digest": "0" * 64})
+        refused = _invoke(bridge_setup, "execute_action", {**args, "params": {"keyword": [marker]}})
+        assert refused["success"] is False
+        # Missing node remains unbound; the caller cannot invent a logged identity.
+        with pytest.raises(XiaoxBindingError):
+            _invoke(bridge_setup, "execute_action", {**args, "goal_node_id": marker})
+        with binding_error("identity_override"):
+            _invoke(bridge_setup, "execute_action", {**args, "params": {"_private": marker}})
+        bridge_setup.bridge.reject_invalid_schema(
+            bridge_setup.grant.mcp_token, "execute_action",
+            {"success": False, "status": "not_started", "error_code": marker},
+        )
+    logs = [r.getMessage() for r in caplog.records if "planned_action_failed" in r.getMessage()]
+    assert len(logs) == 5, logs
+    node_ref = canonical_digest("lookup")[:16]
+    assert all("run=" + bridge_setup.run.run_id in log for log in logs)
+    assert f"tool=customers action=query node_ref={node_ref} code=schema_changed" in logs[0]
+    assert f"node_ref={node_ref} code={refused['error_code']}" in logs[1]
+    assert "node_ref=unbound" in logs[2]
+    assert f"node_ref={node_ref} code=identity_override" in logs[3]
+    assert "tool=unbound action=unbound node_ref=unbound code=other_refusal" in logs[4]
+    assert marker not in "\n".join(logs)
+    assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["calls"] == {}
