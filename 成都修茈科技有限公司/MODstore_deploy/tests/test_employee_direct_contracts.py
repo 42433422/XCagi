@@ -47,7 +47,7 @@ DIRECT_WORKER_VERSIONS = {employee_id: "1.1.0" for employee_id in ADDITIONAL_DIR
 DIRECT_WORKER_VERSIONS["log-monitor-incident"] = "1.3.0"
 DIRECT_WORKER_VERSIONS["llm-ops-engineer"] = "1.6.0"
 DIRECT_WORKER_VERSIONS["test-qa-runner"] = "2.0.3"
-DIRECT_WORKER_VERSIONS["user-customer-service-officer"] = "1.2.1"
+DIRECT_WORKER_VERSIONS["user-customer-service-officer"] = "1.2.2"
 
 
 def _load_worker(employee_id: str, module_name: str):

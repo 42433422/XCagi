@@ -87,6 +87,7 @@ SOURCE_ONLY_MODS = frozenset(
         "xcagi-scm",
         "xcagi-mes",
         "xcagi-long-recorder",
+        "xcagi-ai-quota-manager",
         "xcagi-employee-maker",
         "xcagi-module-maker",
     }
