@@ -1,5 +1,5 @@
 {
-  "lines": 3159257,
+  "lines": 3159253,
   "updated": "2026-12-29",
-  "note": "Share worker supervision, file edit and snapshot verification paths"
+  "note": "Share tool waiting, delivery and upload rules across runtime and recovery"
 }
