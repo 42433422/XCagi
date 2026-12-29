@@ -147,6 +147,32 @@ def action_identity(args: dict[str, Any]) -> tuple[str, str]:
     return tool, action
 
 
+_EMPLOYEE_ASSIGNMENT_HINT = (
+    "需要同时安排互不依赖的员工任务时，用一次 employee.execute 的 input.assignments 提交全部节点，"
+    "每个节点独立 task_id、employee_id、objective、input，独立节点 depends_on=[]；同一员工可分配多个实例。"
+    "顶层 employee_id 是本次协调入口，须从本轮已授权名单选择支持通用执行的员工；"
+    "专用工作簿读取或模板写入员工只能作为实际节点，不能同时作为批次顶层入口。"
+    "每个节点依该员工自己的 input 契约传参；本轮上传工作簿的专用读取节点使用已授权附件 upload_id，"
+    "不可将文件名当作文件路径；required_capabilities 仅填写已确认可用的实际能力，未知可省略。"
+    "独立节点由现有调度器在原权限、审批和预算允许时并行，不能保证所有动作同时执行。"
+    "不要把两次顺序 execute_action 称为并行。"
+)
+
+
+
+def _assignment_root_hint(employees: list[dict[str, Any]]) -> str:
+    """Use only current authorized directory rows, not a static employee roster."""
+    from app.application.agent_orchestrator.verification_workbook import scoped_workbook_employee
+
+    candidates = [
+        row["employee_id"] for row in employees
+        if not scoped_workbook_employee({"employee_id": row["employee_id"]})
+    ]
+    if not candidates:
+        return "当前返回名单没有非专用工作簿入口；可继续查询本轮已授权员工目录。"
+    return "当前返回名单中的通用批次根候选（仍须通过原授权和参数检查）：" + "、".join(candidates) + "。"
+
+
 def tool_refusal(code: str, message: str, **details: Any) -> dict[str, Any]:
     """Only for requests declined before claiming a business child."""
     return {
@@ -967,8 +993,10 @@ class XiaoxToolBridge:
         contract = capability_contract(spec)
         if (spec.tool_id, spec.action) == OFFICE_ACTION:
             contract = {**contract, "description": WORD_DRAFT_HINT + (contract.get("description") or "")}
-        if (spec.tool_id, spec.action) == ("employee", "execute") and self._original_employee_call(binding):
-            return {**contract, "description": _EMPLOYEE_DISPATCH_HINT}
+        if (spec.tool_id, spec.action) == ("employee", "execute"):
+            if self._original_employee_call(binding):
+                return {**contract, "description": _EMPLOYEE_DISPATCH_HINT}
+            return {**contract, "description": (contract.get("description") or "") + _EMPLOYEE_ASSIGNMENT_HINT}
         return contract
 
     def _invoke_bound(
@@ -1009,13 +1037,14 @@ class XiaoxToolBridge:
                 "employee_id", "label", "department", "area", "description", "allowed_actions", "actions_status"
             )
             if employee_spec is not None and employee_page:
-                employee_contract = capability_contract(employee_spec)
+                employee_contract = self._contract_for_run(binding, employee_spec)
                 published.append((employee_spec, employee_contract["schema_digest"]))
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
                          "execute_read 仅支持首层列出的只读项。" if page else "没有匹配动作，不重复相同查询。")
             if employee_page and not page:
-                next_step = "按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；协作用 input.assignments。"
+                next_step = ("按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；"
+                             + _EMPLOYEE_ASSIGNMENT_HINT + _assignment_root_hint(employee_page))
             if offset == 0 and not staff_only:
                 from app.application.desktop_consent import device_guidance, local_input_session
 
@@ -1356,10 +1385,20 @@ class XiaoxToolBridge:
             # diagnostics only on rejection, not on every successful call.
             violation = action_schema_violation(spec, params)
             error_code = validation.error_code or "schema_validation_failed"
+            message = (
+                "参数未通过校验，请按当前 input_schema 修正。"
+                if error_code == "schema_validation_failed" else validation.message
+            )
+            if action == ("employee", "execute") and isinstance(params.get("input"), dict) and "assignments" in params["input"]:
+                from app.application.agent_orchestrator.verification_workbook import (
+                    scoped_workbook_employee,
+                )
+
+                if scoped_workbook_employee(params):
+                    message += "批次顶层 employee_id 不可使用专用工作簿员工。" + _EMPLOYEE_ASSIGNMENT_HINT
             return tool_refusal(
                 error_code,
-                "参数未通过校验，请按当前 input_schema 修正。"
-                if error_code == "schema_validation_failed" else validation.message,
+                message,
                 **({"schema_violation": violation} if violation else {}),
             )
         # The shared validator returns the exact execution payload, including

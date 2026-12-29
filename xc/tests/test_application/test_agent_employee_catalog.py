@@ -107,6 +107,14 @@ def test_model_employee_search_and_assignment_recheck_live_roster(
     assert (reader, lead) == ("csv-full-read-employee", "xc-smart-accountant")
     spec = first["employee_execution_contract"]
     assert spec["schema_digest"] == second["employee_execution_contract"]["schema_digest"]
+    assert "input.assignments" in first["next_step"]
+    assert "当前返回名单中的通用批次根候选" in first["next_step"]
+    assert "untrusted-direct" not in first["next_step"]
+    assert "denied-by-tenant" not in first["next_step"]
+    assert "depends_on=[]" in spec["description"]
+    described = call(token, "capability_describe", {"tool_id": "employee", "action": "execute"})["capability"]
+    assert spec["description"] == described["description"]
+    assert spec["schema_digest"] == described["schema_digest"]
     rows = [
         {"task_id": "tax", "employee_id": lead, "objective": "查核税率"},
         {"task_id": "read", "employee_id": reader, "objective": "核对数据"},

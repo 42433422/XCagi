@@ -117,6 +117,9 @@ def test_two_real_signed_reader_instances_overlap(
         grant.mcp_token, "capability_describe", {"tool_id": "employee", "action": "execute"}
     )
     cap = desc["capability"]
+    assert "input.assignments" in cap["description"]
+    assert "upload_id" in cap["description"]
+    assert "不能同时作为批次顶层入口" in cap["description"]
     assignments = [
         {
             "task_id": name,
@@ -127,6 +130,35 @@ def test_two_real_signed_reader_instances_overlap(
         }
         for name, u in zip(("north", "south"), uploads, strict=True)
     ]
+    # This is the same rejected form used by the real model: a dedicated
+    # reader at the top level, local file names in two assignment nodes.
+    from copy import deepcopy
+
+    rejected_assignments = deepcopy(assignments)
+    for row, filename in zip(
+        rejected_assignments, ("north-fixture.xlsx", "south-fixture.xlsx"), strict=True
+    ):
+        row["input"] = {"file_path": filename}
+    invalid = bridge.invoke(
+        grant.mcp_token,
+        "execute_action",
+        {
+            "tool_id": "employee",
+            "action": "execute",
+            "schema_digest": cap["schema_digest"],
+            "call_id": "invalid-reader-batch",
+            "params": {
+                "employee_id": WORKBOOK_READER,
+                "task": message,
+                "input": {"assignments": rejected_assignments},
+            },
+        },
+    )
+    assert invalid["status"] == "not_started"
+    assert invalid["error_code"] == "schema_validation_failed"
+    assert "批次顶层 employee_id 不可使用专用工作簿员工" in invalid["message"]
+    assert "upload_id" in invalid["message"]
+    assert not store.get(parent.run_id).metadata.get("calls")
     outer = bridge.invoke(
         grant.mcp_token,
         "execute_action",
