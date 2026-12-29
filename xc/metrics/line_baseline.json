@@ -1,5 +1,5 @@
 {
-  "lines": 3159364,
+  "lines": 3159345,
   "updated": "2026-12-29",
-  "note": "Share employee wait, subtask revision and task execution fences"
+  "note": "Unify employee recovery, eligibility, authority reads and assessment commits"
 }
