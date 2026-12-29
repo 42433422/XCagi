@@ -31,8 +31,10 @@ from app.application.persy_memory_utils import (
     _utc_now_iso,
     explicit_personal_project_fact,
     extract_explicit_memories,
-    merge_memory_graph as merge_memory_graph,
     review_explicit_capture,
+)
+from app.application.persy_memory_utils import (
+    merge_memory_graph as merge_memory_graph,
 )
 from app.application.user_memory.relation_retrieval import (
     memory_bytes,
