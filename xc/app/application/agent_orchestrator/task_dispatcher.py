@@ -9,9 +9,7 @@ import os
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from dataclasses import dataclass
-from itertools import islice
 from typing import Callable
 
 import xcagi_core as core
@@ -35,7 +33,11 @@ from app.application.agent_orchestrator.task_execution_repository import (
     TaskExecutionRepository,
     get_task_execution_repository,
 )
-from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
+from app.application.agent_orchestrator.worker_repository import (
+    ClaimedRunRepository,
+    WorkerLeaseLost,
+    assert_shared_task_storage,
+)
 from app.utils.operational_errors import BOUNDARY_ERRORS, INFRA_TRANSIENT, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -66,24 +68,14 @@ def note_open_effect(run_id: str, effect_id: str) -> None:
 
         # Spawn restores only the server-captured HOST claim, never a caller's
         # runtime fields or the independently routed Mod business database.
-        claim = (
-            SQLAlchemyTaskExecutionRepository(auto_create=False),
-            worker[0],
-            worker[1],
-            worker[2],
-        )
+        claim = (SQLAlchemyTaskExecutionRepository(auto_create=False), *worker)
     if claim is None:
         return
     repo, claimed_run_id, owner_id, execution_count = claim
     marker = getattr(repo, "mark_open_effect", None)
     if marker is not None:
         effect = effect_id if run_id == claimed_run_id else f"child:{run_id}:{effect_id}"
-        if (
-            marker(claimed_run_id, effect, owner_id=owner_id, execution_count=execution_count)
-            is False
-        ):
-            from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-
+        if marker(claimed_run_id, effect, owner_id=owner_id, execution_count=execution_count) is False:
             raise WorkerLeaseLost("worker lease expired before opening a side effect")
 
 
@@ -102,6 +94,10 @@ class _RecoveryObserver(core.RecoveryScan):
 
     def __init__(self, **_):
         self.cursor: dict[str, str] = {}
+
+
+def _live(thread: threading.Thread | None) -> bool:
+    return thread is not None and thread.is_alive()
 
 
 def _configured_worker_count() -> int:
@@ -192,8 +188,7 @@ class AgentTaskDispatcher:
         self._coordinator: threading.Thread | None = None
         self._restart_requested = False
         self._outcome_workers: dict[str, _RecoveryObserver] = {}
-        self._deferred_handoffs: OrderedDict[str, str] = OrderedDict()
-        self._startup_handoff_cutoff: str | None = None
+        self._deferred_handoffs = core.DeferredHandoffs()
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
         self._diagnostic_worker: threading.Thread | None = None
         self._last_diagnostic_scan = float("-inf")
@@ -204,6 +199,14 @@ class AgentTaskDispatcher:
         self._feedback_completed_at = 0.0
 
     @property
+    def _durable(self) -> bool:
+        from app.application.agent_orchestrator.run_sql_repository import (
+            SQLAlchemyAgentRunRepository,
+        )
+
+        return isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
+
+    @property
     def _retired(self):
         with self._active_lock:
             return self._active.retired
@@ -212,9 +215,12 @@ class AgentTaskDispatcher:
     def instance_id(self) -> str:
         return self._instance_id
 
+    def _thread(self, name: str, target: Callable, *args: object) -> threading.Thread:
+        return threading.Thread(name=f"{self._instance_id}-{name}", target=target, args=args, daemon=True)
+
     def start(self) -> None:
         with self._active_lock:
-            if self._coordinator is not None and self._coordinator.is_alive():
+            if _live(self._coordinator):
                 if self._stop.is_set():
                     self._restart_requested = True
                     self._wake.set()
@@ -222,11 +228,7 @@ class AgentTaskDispatcher:
             self._restart_requested = False
             # Older observers retain their stopped event after a timed-out stop.
             self._stop = threading.Event()
-            coordinator = threading.Thread(
-                target=self._run_loop,
-                name=f"{self._instance_id}-coordinator",
-                daemon=True,
-            )
+            coordinator = self._thread("coordinator", self._run_loop)
             coordinator.start()
             self._coordinator = coordinator
 
@@ -241,9 +243,7 @@ class AgentTaskDispatcher:
             coordinator.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._active_lock:
             workers = [item.thread for item in self._active.workers()]
-            workers.extend(
-                item.thread for item in self._outcome_workers.values() if item.thread is not None
-            )
+            workers.extend(item.thread for item in self._outcome_workers.values() if item.thread is not None)
             workers.extend(self._recovery_reads.values())
             if self._diagnostic_worker is not None:
                 workers.append(self._diagnostic_worker)
@@ -269,9 +269,7 @@ class AgentTaskDispatcher:
             ]
             now = time.monotonic()
             recovery = {
-                name: item.snapshot(
-                    now, item.thread is not None and item.thread.is_alive(), self._recovery_timeout_seconds
-                )
+                name: item.snapshot(now, _live(item.thread), self._recovery_timeout_seconds)
                 for name, item in self._outcome_workers.items()
             }
         return {
@@ -279,9 +277,7 @@ class AgentTaskDispatcher:
             "max_workers": self._max_workers,
             "active_count": len(active),
             "active": active,
-            "running": bool(
-                self._coordinator and self._coordinator.is_alive() and not self._stop.is_set()
-            ),
+            "running": _live(self._coordinator) and not self._stop.is_set(),
             "draining": self._stop.is_set() and bool(active),
             "recovery_observers": recovery,
             "recovery_readbacks": len(self._recovery_reads),
@@ -295,8 +291,7 @@ class AgentTaskDispatcher:
 
     def _run_loop(self) -> None:
         while True:
-            # Serialize retirement with start/stop. A restart requested during
-            # drain belongs to this coordinator, never to a second claim loop.
+            # Drain and restart the same coordinator so there is never a second claim loop.
             with self._active_lock:
                 if self._stop.is_set() and not self._active_count():
                     if not self._restart_requested:
@@ -312,8 +307,6 @@ class AgentTaskDispatcher:
                 else:
                     self._dispatch_available()
             except _DISPATCH_CYCLE_ERRORS:
-                # Database startup, migration, or a transient outage must not
-                # escape the daemon thread as an unhandled exception.
                 logger.exception("agent task dispatcher cycle failed; retrying")
                 delay = self._renewal_budget(failed=True)
             else:
@@ -334,106 +327,80 @@ class AgentTaskDispatcher:
         self._prune_and_heartbeat()
         self._recover_outcomes()
         self._diagnose_runs()
-        # Fast tasks can finish while this loop is admitting new work. Bound
-        # each sweep even when slots refill immediately, so a sustained backlog
-        # cannot monopolize the coordinator and delay other workers' renewals.
-        for _ in range(self._max_workers):
-            if self._stop.is_set() or self._active_count() >= self._max_workers:
-                break
-            # Earlier claims can become due while the next SQL preflight runs.
-            # Renew before spending another claim's latency on the same sweep.
-            if self._renewal_budget() == 0:
+        admitted = 0
+        while True:
+            with self._active_lock:
+                action = self._active.admission(
+                    self._stop.is_set(), self._max_workers, admitted, time.monotonic()
+                )
+            if action not in {"claim", "renew"}:
+                if action == "wake":
+                    self._wake.set()
+                return
+            if action == "renew":
                 self._prune_and_heartbeat()
             assert_shared_task_storage(self._run_repo, self._execution_repo)
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
-            execution = self._execution_repo.claim(
-                owner_id,
-                lease_seconds=self._lease_seconds,
-            )
+            execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
             if execution is None:
                 break
             worker = threading.Thread(
-                target=self._execute_claim,
-                args=(execution, owner_id),
-                name=f"agent-task-{execution.run_id[-10:]}",
-                daemon=True,
+                target=self._execute_claim, args=(execution, owner_id),
+                name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
             )
             with self._active_lock:
                 if self._stop.is_set():
-                    # The claim remains fenced and recoverable; no worker ran.
                     break
                 claim = (execution.run_id, owner_id, execution.execution_count)
                 item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
                 if not self._active.register(claim, item, self._max_workers):
                     break
                 try:
-                    # Publish and start under the same lock so stop() never
-                    # observes a registered but unstarted thread.
+                    # Publish and start under one lock so stop() can safely join.
                     worker.start()
                 except (RuntimeError, OSError):
                     self._active.release(claim)
-                    # Leave the original lease to the existing recovery policy.
                     logger.exception("agent task worker could not start for %s", execution.run_id)
                     break
-        else:
-            if not self._stop.is_set() and self._active_count() < self._max_workers:
-                # Continue without the idle polling delay after a full sweep.
-                self._wake.set()
+            admitted += 1
 
     def _diagnose_runs(self) -> None:
         """Observe independently; a slow support service cannot delay heartbeats or QC."""
         now = time.monotonic()
         if not core.observer_due(
-            self._stop.is_set(),
-            self._diagnostic_worker is not None and self._diagnostic_worker.is_alive(),
-            now - self._last_diagnostic_scan,
-            self._diagnostic_continue,
-            None,
+            self._stop.is_set(), _live(self._diagnostic_worker),
+            now - self._last_diagnostic_scan, self._diagnostic_continue, None,
         ):
             return
         self._last_diagnostic_scan = now
-        stopped = self._stop
+        stopped, cursor = self._stop.is_set, self._diagnostic_cursor
+
+        def observe() -> None:
+            before = cursor.get("after")
+            progressed = False
+            try:
+                if stopped():
+                    return
+                from app.application.agent_orchestrator.run_diagnostics import (
+                    scan_agent_diagnostics,
+                )
+
+                # Recheck the original cancellation signal after a potentially slow import.
+                if stopped():
+                    return
+                scan_agent_diagnostics(repository=self._run_repo, cursor=cursor, stopped=stopped)
+                progressed = bool(cursor and cursor.get("after") != before)
+            except BOUNDARY_ERRORS as exc:
+                self._diagnostic_error("remains pending", exc)
+            finally:
+                # Backoff starts at completion, even when a scan stalls.
+                self._diagnostic_continue = progressed
+                self._last_diagnostic_scan = time.monotonic()
+
         try:
-
-            def observe() -> None:
-                before = self._diagnostic_cursor.get("after")
-                progressed = False
-                try:
-                    if stopped.is_set():
-                        return
-                    from app.application.agent_orchestrator.run_diagnostics import (
-                        scan_agent_diagnostics,
-                    )
-
-                    # A cold import or import-lock wait belongs to this observer.
-                    # Completing it after stop never revives the old scan.
-                    if stopped.is_set():
-                        return
-                    scan_agent_diagnostics(
-                        repository=self._run_repo,
-                        cursor=self._diagnostic_cursor,
-                        stopped=stopped.is_set,
-                    )
-                    progressed = bool(
-                        self._diagnostic_cursor and self._diagnostic_cursor.get("after") != before
-                    )
-                except BOUNDARY_ERRORS as exc:
-                    self._diagnostic_error("remains pending", exc)
-                finally:
-                    # Continue a bounded unfinished sweep promptly. Idle/error
-                    # retries wait from completion, not from a slow scan's start.
-                    self._diagnostic_continue = progressed
-                    self._last_diagnostic_scan = time.monotonic()
-
-            self._diagnostic_worker = threading.Thread(
-                target=observe,
-                name=f"{self._instance_id}-diagnostics",
-                daemon=True,
-            )
+            self._diagnostic_worker = self._thread("diagnostics", observe)
             self._diagnostic_worker.start()
         except BOUNDARY_ERRORS as exc:
-            # Optional observer startup is an isolation boundary. In particular,
-            # thread exhaustion must not kill the business coordinator/leases.
             self._diagnostic_worker = None
             self._diagnostic_continue = False
             self._diagnostic_error("unavailable", exc)
@@ -449,41 +416,25 @@ class AgentTaskDispatcher:
             logger.warning("agent diagnostic observer metric unavailable")
 
     def _recover_outcomes(self) -> None:
-        """Isolate existing recovery, feedback and telemetry in the same dispatcher.
-
-        One bounded worker per kind prevents a stuck readback from starving other
-        recovery paths or leases. Never abandon/replace a live thread: its original
-        SQL observation token still owns any outstanding reconciliation.
-        """
+        """One worker per scan. A blocked thread retains its original SQL token."""
         if self._stop.is_set():
             return
-        from app.application.agent_orchestrator.run_sql_repository import (
-            SQLAlchemyAgentRunRepository,
-        )
-
-        scans = _RECOVERY_SCANS
-        if isinstance(self._run_repo, SQLAlchemyAgentRunRepository):
-            scans += _SQL_RECOVERY_SCANS
+        scans = _RECOVERY_SCANS + (_SQL_RECOVERY_SCANS if self._durable else ())
         with self._active_lock:
-            if self._deferred_handoffs or self._startup_handoff_cutoff is not None:
+            if self._deferred_handoffs:
                 scans += (("handoff", None, "_retry_deferred_handoffs", False),)
             for kind, module, function, has_cursor in scans:
                 observer = self._outcome_workers.get(kind)
                 if observer is None:
                     observer = self._outcome_workers[kind] = _RecoveryObserver()
                 if not observer.begin(
-                    time.monotonic(),
-                    self._stop.is_set(),
-                    observer.thread is not None and observer.thread.is_alive(),
+                    time.monotonic(), self._stop.is_set(), _live(observer.thread),
                     _HANDOFF_RETRY_SECONDS if kind == "handoff" else None,
                 ):
                     continue
                 cursor = observer.cursor if has_cursor else None
-                observer.thread = threading.Thread(
-                    target=self._recover_outcome,
-                    args=(kind, module, function, cursor, observer, self._stop),
-                    name=f"{self._instance_id}-recover-{kind}",
-                    daemon=True,
+                observer.thread = self._thread(
+                    f"recover-{kind}", self._recover_outcome, kind, module, function, cursor, observer, self._stop
                 )
                 try:
                     observer.thread.start()
@@ -491,62 +442,46 @@ class AgentTaskDispatcher:
                     observer.thread = None
                     deadline = observer.started_at + self._recovery_timeout_seconds
                     observer.finish(time.monotonic(), deadline, self._stop.is_set(), False, type(exc).__name__)
-                    logger.warning(
-                        "agent recovery observer %s could not start (%s)", kind, type(exc).__name__
-                    )
+                    logger.warning("agent recovery observer %s could not start (%s)", kind, type(exc).__name__)
 
     def remember_deferred_handoffs(self, pending: dict[str, str]) -> None:
         with self._active_lock:
-            self._deferred_handoffs.update(pending)
-            self._outcome_workers.setdefault(
-                "handoff", _RecoveryObserver(finished_at=time.monotonic())
-            )
+            self._deferred_handoffs.remember(list(pending.items()), None)
+            self._outcome_workers.setdefault("handoff", _RecoveryObserver(finished_at=time.monotonic()))
 
     def remember_startup_handoff_retry(self, cutoff: str) -> None:
         """Keep the original startup boundary until its missed handoffs are observed."""
         with self._active_lock:
-            if self._startup_handoff_cutoff is None:
-                self._startup_handoff_cutoff = cutoff
+            self._deferred_handoffs.retry_startup(cutoff)
 
     def _retry_deferred_handoffs(
         self, *, repository: AgentRunRepository, stopped: Callable[[], bool]
     ) -> None:
-        from app.application.agent_orchestrator.stale_run_reconciler import (
-            collect_startup_handoff_witnesses,
-            reconcile_stale_running_runs,
-        )
+        from app.application.agent_orchestrator import stale_run_reconciler as recovery
 
+        deferred = self._deferred_handoffs
         with self._active_lock:
-            cutoff = self._startup_handoff_cutoff
+            cutoff = deferred.cutoff
         if cutoff is not None and not stopped():
-            observed = collect_startup_handoff_witnesses(
-                repository=repository, cutoff=cutoff, stopped=stopped
-            )
+            observed = recovery.collect_startup_handoff_witnesses(repository=repository, cutoff=cutoff, stopped=stopped)
             with self._active_lock:
-                if not stopped() and self._startup_handoff_cutoff == cutoff:
-                    for run_id, witness in observed.items():
-                        self._deferred_handoffs.setdefault(run_id, witness)
-                    self._startup_handoff_cutoff = None
+                if not stopped():
+                    deferred.remember(list(observed.items()), cutoff)
         with self._active_lock:
-            batch = list(islice(self._deferred_handoffs.items(), 8))
-        for run_id, witness in batch:
-            if stopped():
-                break
+            batch = deferred.batch()
+        for claim in batch:
             with self._active_lock:
-                if self._deferred_handoffs.get(run_id) != witness:
+                if stopped():
+                    break
+                if not deferred.rotate(*claim):
                     continue
-                # Rotate before the DB read so an outage on one row cannot monopolize a batch.
-                self._deferred_handoffs.move_to_end(run_id)
             pending: dict[str, str] = {}
-            reconcile_stale_running_runs(
-                repository=repository,
-                retry_handoff=(run_id, witness),
-                deferred_handoffs=pending,
-                stopped=stopped,
+            recovery.reconcile_stale_running_runs(
+                repository=repository, retry_handoff=claim, deferred_handoffs=pending, stopped=stopped
             )
             with self._active_lock:
-                if not stopped() and not pending and self._deferred_handoffs.get(run_id) == witness:
-                    del self._deferred_handoffs[run_id]
+                if not stopped() and not pending:
+                    deferred.settle(*claim)
 
     def _recover_outcome(
         self,
@@ -565,11 +500,7 @@ class AgentTaskDispatcher:
 
         try:
             if not cancelled():
-                # Import failures belong to this observer, not its peers or the
-                # business coordinator. These are fixed host modules, not input.
-                callback = getattr(
-                    self if module is None else importlib.import_module(module), function
-                )
+                callback = getattr(self if module is None else importlib.import_module(module), function)
                 if cancelled():
                     return
                 kwargs: dict[str, object] = {} if cursor is None else {"cursor": cursor}
@@ -585,8 +516,7 @@ class AgentTaskDispatcher:
                     callback(repository=self._run_repo, stopped=cancelled, **kwargs)
                 completed = not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
-            # Observer isolation only: do not classify a programming defect as
-            # permission to retry a model/tool or change a business task state.
+            # Observer failure must never retry work or change business state.
             error_type = type(exc).__name__
             logger.warning("agent recovery observer %s remains pending (%s)", kind, error_type)
         finally:
@@ -611,12 +541,7 @@ class AgentTaskDispatcher:
         operation: Callable[[], object],
         stopped: threading.Event,
     ) -> bool:
-        """Bound readback concurrency inside this dispatcher, using original SQL claims.
-
-        A live thread keeps its slot even if the readback stalls. The local map
-        records only thread lifetime; the original run/queue CAS and observation
-        lease still decide whether a result may be accepted across processes.
-        """
+        """Bound local thread lifetime. SQL claim and observation leases still gate writeback."""
         key = (kind, run_id)
 
         def read() -> None:
@@ -624,9 +549,7 @@ class AgentTaskDispatcher:
                 if not stopped.is_set():
                     operation()
             except BOUNDARY_ERRORS as exc:
-                logger.warning(
-                    "agent %s original readback remains pending (%s)", kind, type(exc).__name__
-                )
+                logger.warning("agent %s original readback remains pending (%s)", kind, type(exc).__name__)
             finally:
                 with self._active_lock:
                     self._recovery_reads.pop(key, None)
@@ -637,17 +560,13 @@ class AgentTaskDispatcher:
                 self._recovery_reads, kind, run_id, self._max_workers
             ):
                 return False
-            worker = threading.Thread(
-                target=read, name=f"{self._instance_id}-read-{kind}", daemon=True
-            )
+            worker = self._thread(f"read-{kind}", read)
             self._recovery_reads[key] = worker
             try:
                 worker.start()
             except BOUNDARY_ERRORS as exc:
                 self._recovery_reads.pop(key, None)
-                logger.warning(
-                    "agent %s readback worker unavailable (%s)", kind, type(exc).__name__
-                )
+                logger.warning("agent %s readback worker unavailable (%s)", kind, type(exc).__name__)
                 return False
         return True
 
@@ -757,24 +676,13 @@ class AgentTaskDispatcher:
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
         from contextlib import nullcontext
 
+        from app.application.agent_orchestrator import cross_module_chain as chain
         from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
-        from app.application.agent_orchestrator.cross_module_chain import (
-            InjectedTransactionFault,
-            cross_module_ready,
-            execute_claimed_cross_module,
-        )
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
             EltCheckpointWorkerExited,
         )
-        from app.application.agent_orchestrator.run_sql_repository import (
-            SQLAlchemyAgentRunRepository,
-        )
-        from app.application.agent_orchestrator.worker_repository import (
-            ClaimedRunRepository,
-            WorkerLeaseLost,
-        )
 
-        durable = isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
+        durable = self._durable
         repository = ClaimedRunRepository(self._run_repo, execution, owner_id) if durable else self._run_repo
         error_code = ""
         state = "failed"
@@ -792,25 +700,20 @@ class AgentTaskDispatcher:
                 state, error_code = "unknown", "needs_verification"
                 return
             if company_platform_host():
-                from app.infrastructure.auth.agent_mod_scope import (
-                    AgentModAuthorizationError,
-                    _bound_actor,
-                    company_control_session,
-                )
+                from app.infrastructure.auth import agent_mod_scope as mod_scope
 
                 context = preview.metadata.get("runtime_context") or {}
                 try:
-                    _bound_actor(context)
-                except AgentModAuthorizationError:
+                    mod_scope._bound_actor(context)
+                except mod_scope.AgentModAuthorizationError:
                     authorized = False
                 else:
-                    authorized = company_control_session(context["_actor_authorization"])
+                    authorized = mod_scope.company_control_session(context["_actor_authorization"])
                 if not authorized:
                     state, error_code = "blocked", "desktop_host_required"
                     return
             if has_legacy_runtime_binding(preview):
-                # Never send an old runtime request to the generic step executor.
-                # Preserve its signed output and ledger for explicit reconciliation.
+                # Preserve legacy signed output for explicit reconciliation.
                 xiaox_run = True
                 state, error_code = "unknown", "needs_verification"
                 return
@@ -825,27 +728,17 @@ class AgentTaskDispatcher:
                     result = execute_queued_runtime(self._run_repo, execution, owner_id)
                 state, error_code = xiaox_queue_outcome(result)
                 return
-            if cross_module_ready(preview):
-                receipt = execute_claimed_cross_module(
-                    orchestrator,
-                    preview,
-                    owner=owner_id,
-                    execution=execution,
-                    queue=self._execution_repo,
+            if chain.cross_module_ready(preview):
+                receipt = chain.execute_claimed_cross_module(
+                    orchestrator, preview, owner=owner_id, execution=execution, queue=self._execution_repo,
                     request_id=str(preview.metadata.get("approval_request_id") or ""),
                     finish=False,
                 )
                 state, error_code = cross_module_queue_outcome(preview, receipt)
                 return
-            scope = (
-                worker_claim_scope(self._run_repo, execution, owner_id)
-                if durable else nullcontext()
-            )
+            scope = worker_claim_scope(self._run_repo, execution, owner_id) if durable else nullcontext()
             with scope:
-                run = orchestrator.execute_dispatched_run(
-                    execution.run_id,
-                    recovered=execution.recovery_count > 0,
-                )
+                run = orchestrator.execute_dispatched_run(execution.run_id, recovered=execution.recovery_count > 0)
             if run is None:
                 error_code = "worker_run_unavailable"
             else:
@@ -854,18 +747,12 @@ class AgentTaskDispatcher:
             abandon = True
             try:
                 self._execution_repo.heartbeat(
-                    execution.run_id,
-                    owner_id,
-                    execution_count=execution.execution_count,
-                    lease_seconds=1.0,
+                    execution.run_id, owner_id, execution_count=execution.execution_count, lease_seconds=1.0
                 )
             except RECOVERABLE_ERRORS:
                 logger.info("ELT worker claim will expire normally for %s", execution.run_id)
-            logger.warning(
-                "ELT checkpoint worker exited; leaving queue claim to expire for %s",
-                execution.run_id,
-            )
-        except InjectedTransactionFault:
+            logger.warning("ELT checkpoint worker exited; leaving queue claim to expire for %s", execution.run_id)
+        except chain.InjectedTransactionFault:
             abandon = True
             logger.warning("transaction fault abandoned lease for %s", execution.run_id)
         except WorkerLeaseLost:
@@ -911,29 +798,18 @@ class AgentTaskDispatcher:
         for attempt in range(2):
             try:
                 return self._execution_repo.finish(
-                    execution.run_id,
-                    owner_id,
-                    state,
-                    execution_count=execution.execution_count,
-                    error_code=error_code,
+                    execution.run_id, owner_id, state, execution_count=execution.execution_count, error_code=error_code
                 )
             except _HEARTBEAT_ERRORS as exc:
                 logger.warning(
                     "queue settlement unavailable for %s (attempt %d, %s)",
-                    execution.run_id,
-                    attempt + 1,
-                    type(exc).__name__,
+                    execution.run_id, attempt + 1, type(exc).__name__,
                 )
         # Leave the original lease for recovery against the durable run receipt.
         return None
 
     def _observe_settled(self, finished: AgentTaskExecution) -> None:
-        """Never hold a business worker while evaluating an already committed receipt.
-
-        Reuse the bounded readback slots. The periodic learning and outcome
-        scans still discover the original SQL rows after saturation or stop.
-        """
-
+        """Observe committed receipts in readback slots. Periodic scans cover saturation."""
         def learn() -> None:
             from app.application.agent_orchestrator.recovery_learning import (
                 observe_recovery_learning,
@@ -961,8 +837,7 @@ class AgentTaskDispatcher:
             if self._coordinator is not None:
                 self._submit_recovery_read(kind, finished.run_id, operation, self._stop)
                 return
-            # A single-claim caller owns the repository only until it returns.
-            # There is no coordinator to drain background reads before disposal.
+            # A single-claim caller releases its repository on return.
             try:
                 operation()
             except BOUNDARY_ERRORS as exc:

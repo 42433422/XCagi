@@ -13,6 +13,7 @@ from app.application.agent_orchestrator.queue_claim_filters import (
     observation_unleased,
 )
 from app.application.agent_orchestrator.run_lifecycle import (
+    project_resume,
     requires_retry_reconciliation,
     resumed_run_status,
 )
@@ -585,24 +586,7 @@ def resume_and_enqueue(
                 applied_at=now,
             )
         )
-        run.metadata["runtime_context"] = context
-        run.metadata["control"] = {
-            "state": "queued",
-            "requested_by": principal_id,
-            "command_id": command.command_id,
-        }
-        if next_status == "queued":
-            run.metadata["dispatch"] = {
-                "state": "queued",
-                "approved_step_id": "",
-                "requested_by": principal_id,
-                "queued_at": now,
-            }
-        run.add_event(
-            "run.resumed",
-            "Agent run 已恢复",
-            {"requested_by": principal_id, "command_id": command.command_id},
-        )
+        project_resume(run, command, context, queued=True, now=now)
         runs.save_in_session(db, run)
         if next_status == "queued":
             queue.enqueue_in_session(db, run, requested_by=principal_id)

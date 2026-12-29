@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 
+import pytest
 from sqlalchemy import insert
 
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -124,3 +125,20 @@ def test_candidate_scopes_read_new_committed_attempt_without_cached_authority(ad
     assert normalized(repo.list_run_scopes(user_id="owner", task_ids={"selected"})) == {
         "selected": Counter([("owner", "tenant", "allowed"), ("owner", "tenant", "new-denied")]),
     }
+
+
+@pytest.mark.parametrize("task", ["selected", True, 1e-8])
+def test_reused_connection_sees_new_attempt_and_original_identity(admission_sessions, task):
+    from sqlalchemy.orm import sessionmaker
+
+    first, second = record(task), record(task, mod="new-denied")
+    with admission_sessions.kw["bind"].connect() as connection:
+        sessions = sessionmaker(bind=connection)
+        repo = create_records(sessions, [first])
+        assert set(repo.list_run_scopes(user_id="owner")) == {str(task)}
+        with sessions.begin() as db:
+            db.execute(insert(AgentRunRecord), [second])
+        scopes = repo.list_run_scopes(user_id="owner")[str(task)]
+        assert {s[2] for s in scopes} == {"allowed", "new-denied"}
+        assert len(repo.list_run_scopes(user_id="owner", task_ids={str(task)})[str(task)]) == 2
+        assert {r[1] for r in repo.recent_task_refs(user_id="owner", tenant_id="tenant")} == {str(task)}

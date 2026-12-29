@@ -21,15 +21,14 @@ from xcagi_core import ENTITY_READ_PERMISSIONS as _ENTITY_READ_PERMISSIONS
 from xcagi_core import (
     QUERY_IDENTITY_FIELDS,
     TOOL_CONTROL_FIELDS,
+    actor_access_denial,
     employee_tool_denial,
     execution_scope_matches,
     expired_lease_claim,
-    memory_owner_matches,
     replay_scope_denial,
     replay_scope_fields,
     retained_tool_result,
     review_duty_denial,
-    reviewed_query_policy,
     tool_approval_review,
     tool_context_fields,
     tool_effect_summary,
@@ -104,13 +103,8 @@ def _denial(
     execution_state: str = "",
 ) -> dict[str, Any]:
     user_id = str(context.get("user_id") or "")
-    identity = {
-        "reason": reason,
-        "user_id": user_id,
-        "tool_id": tool_id,
-        "task_id": str(context.get("task_id") or context.get("run_id") or ""),
-        "action": action,
-    }
+    task_id = str(context.get("task_id") or context.get("run_id") or "")
+    identity = {"reason": reason, "user_id": user_id, "tool_id": tool_id, "task_id": task_id, "action": action}
     audit = {**identity, "tenant_id": str(context.get("tenant_id") or ""), "execution_state": execution_state}
     if not _CATALOG_LISTING.get():
         try:
@@ -120,13 +114,8 @@ def _denial(
         except RECOVERABLE_ERRORS:
             pass
     return {
-        "success": False,
-        "error_code": code,
-        "outcome": "denied",
-        "retryable": False,
-        "message": message,
-        **identity,
-        "audit": audit,
+        "success": False, "error_code": code, "outcome": "denied", "retryable": False,
+        "message": message, **identity, "audit": audit,
     }
 
 
@@ -264,61 +253,48 @@ def actor_tool_denial(
 
     try:
         actor = resolved_actor if resolved_actor is not None else agent_mod_scope._bound_actor(ctx)
-        grant = None
-        if tool_id == "business_db" and action in {"read", "write"}:
-            tenant = getattr(actor, "tenant_id", None)
-            if type(tenant) is not int or tenant <= 0:
-                return deny("owned_tenant_required", "业务读写需要已认证企业归属")
-            if action == "read":
-                _, grant, _ = reviewed_query_policy(tool_id, action, (params or {}).get("entity") == "products")
-        legacy = spec.policy.get("data_scope") == "legacy_global"
-        if grant is not None or legacy:
+
+        def check_business(grant: str | None) -> str | None:
             from fastapi import HTTPException
 
             from app.infrastructure.auth import business_scope_gate
 
             try:
-                if grant is not None:
-                    reason = "owned_business_permission_denied"
-                    business_scope_gate.check_owned_business_permission(actor, grant)
-                if legacy:
-                    reason = "legacy_store_not_scoped"
+                if grant is None:
                     business_scope_gate.check_legacy_business_user_permission(actor, spec.permission)
+                else:
+                    business_scope_gate.check_owned_business_permission(actor, grant)
             except HTTPException as exc:
-                return deny(reason, str(exc.detail))
-        if tool_id == "memory_v2":
-            data = params or {}
-            target = data.get("user_id") or data.get("userId") or ctx.get("user_id") or ""
-            if not memory_owner_matches(actor, [str(target)]):
-                return deny("memory_owner_mismatch", "只能操作当前账户的记忆")
-
-        local_overview = False
-        if tool_id in {"market", "delivery"} and action == "overview" and spec.read_only:
-            from app.application.desktop_admin_gate import local_admin_request
-
-            local_overview = bool(local_admin_request.get() or ctx.get("_local_admin_request") is True)
+                return str(exc.detail)
+            return None
 
         def desktop_consent() -> bool:
             from app.application.desktop_consent import permits_admin_action
 
             return permits_admin_action(ctx["_actor_authorization"], action)
 
-        if tool_session_granted(ctx, tool_id, actor, local_overview, agent_mod_scope.primary_admin, desktop_consent):
-            return None
-        permission = spec.permission
-        if (tool_id, action) == ("business_db", "read"):
-            entity = str((params or {}).get("entity") or "")
-            permission = _ENTITY_READ_PERMISSIONS.get(entity, permission)
-        if not permission:
-            return None
-        # Admin was handled above. Only a synchronous catalog projection can
-        # reuse the bound actor's role codes. Execution always reads live policy.
-        if _CATALOG_LISTING.get() and resolved_actor is not None and catalog_permissions is not None:
-            allowed = permission in catalog_permissions
-        else:
-            allowed = get_auth_service().has_permission(actor, permission)
-        if not allowed:
-            return deny("permission_denied", "权限不足，已拒绝执行工具", contract=spec)
+        def session_granted() -> bool:
+            local = False
+            if tool_id in {"market", "delivery"} and action == "overview" and spec.read_only:
+                from app.application.desktop_admin_gate import local_admin_request
+
+                local = bool(local_admin_request.get() or ctx.get("_local_admin_request") is True)
+            return bool(tool_session_granted(
+                ctx, tool_id, actor, local, agent_mod_scope.primary_admin, desktop_consent
+            ))
+
+        def has_permission(permission: str) -> bool:
+            # Only synchronous catalog projections may reuse a role snapshot.
+            if _CATALOG_LISTING.get() and resolved_actor is not None and catalog_permissions is not None:
+                return permission in catalog_permissions
+            return get_auth_service().has_permission(actor, permission)
+
+        refusal = actor_access_denial(
+            ctx, actor, (tool_id, action), spec, params or {}, _ENTITY_READ_PERMISSIONS,
+            (check_business, session_granted, has_permission),
+        )
+        if refusal:
+            return deny(*refusal, contract=spec)
     except agent_mod_scope.AgentModAuthorizationError:
         return deny(
             "actor_binding_rejected",
@@ -403,20 +379,15 @@ def _idempotency_scope_keys(
 ) -> tuple[str, str]:
     client_key = str(params.get("idempotency_key") or "").strip()
     server_key = str(context.get("idempotency_key") or "").strip()
-    raw = client_key or server_key
     tenant = str(context.get("tenant_id") or "")
     task = str(context.get("task_id") or "").strip()
     run_id = str(context.get("run_id") or "").strip()
-    # A client key names one business attempt and must replay after a new run.
-    # The per-run server key stays unique when the caller did not supply a key.
-    server_scope = (
-        f"{tenant}:{task or run_id}:{tool_id}:{action}:{server_key}" if server_key else ""
-    )
-    if client_key and task == run_id:
-        task = ""
-    elif not client_key:
-        task = task or run_id
-    return f"{tenant}:{task}:{tool_id}:{action}:{raw}", server_scope
+    # Client intent can span runs while the host also binds the specific attempt.
+    server_scope = f"{tenant}:{task or run_id}:{tool_id}:{action}:{server_key}" if server_key else ""
+    if client_key:
+        scope = task if task != run_id else ""
+        return f"{tenant}:{scope}:{tool_id}:{action}:{client_key}", server_scope
+    return server_scope or f"{tenant}:{task or run_id}:{tool_id}:{action}:", server_scope
 
 
 def _has_claim_bindings(conn: sqlite3.Connection) -> bool:
@@ -429,9 +400,7 @@ def _bound_idempotency_scope(conn: sqlite3.Connection | None, key: str, server_k
     if not server_key:
         return key
     if conn is None:
-        return _IDEMPOTENCY_BINDINGS.get(
-            server_key, server_key if server_key in _IDEMPOTENCY else key
-        )
+        return _IDEMPOTENCY_BINDINGS.get(server_key, server_key if server_key in _IDEMPOTENCY else key)
     # Readers also handle ledgers created before the identity index existed.
     if _has_claim_bindings(conn):
         bound = conn.execute(
@@ -442,9 +411,7 @@ def _bound_idempotency_scope(conn: sqlite3.Connection | None, key: str, server_k
             return str(bound[0])
     # A pre-upgrade server-only claim is already evidence for this intent. A
     # newly supplied client key must not move it to a fresh execution claim.
-    legacy = conn.execute(
-        "select 1 from tool_idempotency where scope_key = ?", (server_key,)
-    ).fetchone()
+    legacy = conn.execute("select 1 from tool_idempotency where scope_key = ?", (server_key,)).fetchone()
     return server_key if legacy is not None else key
 
 
@@ -520,19 +487,12 @@ _CLAIM_QUERY = "select fingerprint, owner, inflight, output_json from tool_idemp
 
 
 def _stored_claim(row: tuple[Any, ...]) -> dict[str, Any]:
-    output = None
-    if row[3]:
-        try:
-            parsed = json.loads(row[3])
-        except json.JSONDecodeError:
-            parsed = None
-        output = parsed if isinstance(parsed, dict) else None
-    return {
-        "fingerprint": row[0],
-        "owner": row[1],
-        "inflight": bool(row[2]),
-        "output": output,
-    }
+    try:
+        parsed = json.loads(row[3]) if row[3] else None
+    except json.JSONDecodeError:
+        parsed = None
+    output = parsed if isinstance(parsed, dict) else None
+    return {"fingerprint": row[0], "owner": row[1], "inflight": bool(row[2]), "output": output}
 
 
 def _try_claim(
@@ -568,39 +528,45 @@ def _try_claim(
         return key, _stored_claim(row)
 
 
-def _finish_claim(
-    key: str, owner: str, output: dict[str, Any] | None, *, recovering: bool = False
+def _update_claim(
+    key: str, owner: str, output: dict[str, Any] | None = None, *,
+    recovering: bool = False, replacement: tuple[str, str, str] | None = None,
 ) -> bool:
-    """Only the worker that claimed a key may settle it or release a known failure."""
+    """Release, settle or transfer only the exact in-flight owner."""
     conn = _idempotency_conn()
     if conn is None:
         return False
+    recovering = recovering or replacement is not None
     try:
-        with conn:
+        with closing(conn), conn:
             if recovering:
                 conn.execute("begin immediate")
-            if output is None:
-                changed = conn.execute(
-                    "delete from tool_idempotency where scope_key = ? and owner = ? and inflight = 1",
-                    (key, owner),
-                ).rowcount
+            values: tuple[str, ...] = ()
+            if replacement is not None:
+                # Recovery cannot retroactively classify a historical effect.
+                sql = (
+                    "update tool_idempotency set fingerprint = ?, owner = ?, output_json = '', "
+                    "effect_kind = case when effect_kind = ? then effect_kind else 'unknown' end"
+                )
+                values = replacement
+            elif output is None:
+                sql = "delete from tool_idempotency"
             else:
                 from app.application.agent_orchestrator.tool_process import dump_tool_output
 
-                changed = conn.execute(
-                    "update tool_idempotency set inflight = 0, output_json = ? "
-                    "where scope_key = ? and owner = ? and inflight = 1",
-                    (dump_tool_output(output), key, owner),
-                ).rowcount
-            if changed != 1 and not recovering:
+                sql = "update tool_idempotency set inflight = 0, output_json = ?"
+                values = (dump_tool_output(output),)
+            sql += " where scope_key = ? and owner = ? and inflight = 1"
+            if conn.execute(sql, (*values, key, owner)).rowcount == 1:
+                return True
+            if not recovering:
                 raise RuntimeError("工具幂等执行权已变化，必须核验原调用结果")
-            return changed == 1
-    except sqlite3.Error:
-        if recovering:
+            conn.rollback()
             return False
-        raise
-    finally:
-        conn.close()
+    except sqlite3.Error:
+        if not recovering:
+            raise
+        return False
 
 
 def _retained_result(output: dict[str, Any]) -> dict[str, Any] | None:
@@ -669,12 +635,8 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
         return empty
     effect, committed, in_flight, unknown, failed = tool_effect_summary(matched, _retained_result)
     return {
-        "effect": effect,
-        "committed": committed,
-        "records": len(matched),
-        "in_flight": in_flight,
-        "unknown": unknown,
-        "failed": failed,
+        "effect": effect, "committed": committed, "records": len(matched),
+        "in_flight": in_flight, "unknown": unknown, "failed": failed,
     }
 
 
@@ -696,16 +658,10 @@ def _owner_liveness(owner: str) -> str:
         return "unknown"
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return "dead"
-    except PermissionError:
-        return "alive"
     except OSError as exc:
-        if exc.errno == errno.ESRCH:
+        if isinstance(exc, ProcessLookupError) or exc.errno == errno.ESRCH:
             return "dead"
-        if exc.errno == errno.EPERM:
-            return "alive"
-        return "unknown"
+        return "alive" if isinstance(exc, PermissionError) or exc.errno == errno.EPERM else "unknown"
     return "alive"
 
 
@@ -713,15 +669,14 @@ def _customer_create_effect(
     tenant: str, params: dict[str, Any], *, key: str, fingerprint: str, receipted: bool
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve a transaction-bound row id; a matching name is not an operation receipt."""
-    name = str(
-        params.get("unit_name") or params.get("customer_name") or params.get("name") or ""
-    ).strip()
+    name = str(params.get("unit_name") or params.get("customer_name") or params.get("name") or "").strip()
     if not tenant.isdigit() or int(tenant) <= 0 or not name:
         return "unknown", None
     tenant_id = int(tenant)
-    phone = params.get("contact_phone")
-    person = params.get("contact_person")
-    address = params.get("contact_address", params.get("address"))
+    contacts = {
+        "contact_phone": params.get("contact_phone"), "contact_person": params.get("contact_person"),
+        "contact_address": params.get("contact_address", params.get("address")),
+    }
     from sqlalchemy.exc import SQLAlchemyError
 
     lookup_errors = RECOVERABLE_ERRORS + (SQLAlchemyError,)
@@ -755,63 +710,23 @@ def _customer_create_effect(
                     PurchaseUnit.id == customer_id, PurchaseUnit.tenant_id == tenant_id
                 )
             ).scalar_one_or_none()
-            if row is None:
+            if row is None or str(row.tenant_id) != tenant or str(row.unit_name or "") != name:
                 return "unknown", None
-            if str(row.tenant_id) != tenant or str(row.unit_name or "") != name:
-                return "unknown", None
-            for expected, actual in (
-                (phone, row.contact_phone),
-                (person, row.contact_person),
-                (address, row.address),
-            ):
-                if expected not in (None, "") and str(actual or "") != str(expected):
-                    return "unknown", None
-            data = {
-                "id": int(row.id),
-                "customer_name": row.unit_name,
-                "contact_person": row.contact_person or "",
-                "contact_phone": row.contact_phone or "",
+            actual = {
+                "contact_person": row.contact_person or "", "contact_phone": row.contact_phone or "",
                 "contact_address": row.address or "",
-                "tenant_id": int(row.tenant_id),
-                "version": int(row.version),
+            }
+            if any(v not in (None, "") and str(actual[k]) != str(v) for k, v in contacts.items()):
+                return "unknown", None
+            data = {
+                "id": int(row.id), "customer_name": row.unit_name, **actual,
+                "tenant_id": int(row.tenant_id), "version": int(row.version),
             }
     except lookup_errors:
         return "unknown", None
     return "matched", {
-        "success": True,
-        "created": True,
-        "id": data["id"],
-        "data": data,
-        "message": "客户创建成功",
+        "success": True, "created": True, "id": data["id"], "data": data, "message": "客户创建成功",
     }
-
-
-def _replace_dead_claim(
-    key: str, owner: str, fingerprint: str, new_owner: str, effect_kind: str
-) -> bool:
-    conn = _idempotency_conn()
-    if conn is None:
-        return False
-    try:
-        conn.execute("begin immediate")
-        # Replace the exact in-flight owner under the same lock. Taking over
-        # a claim cannot retroactively classify a historical effect.
-        changed = conn.execute(
-            "update tool_idempotency set fingerprint = ?, owner = ?, output_json = '', "
-            "effect_kind = case when effect_kind = ? then effect_kind else 'unknown' end "
-            "where scope_key = ? and owner = ? and inflight = 1",
-            (fingerprint, new_owner, effect_kind, key, owner),
-        ).rowcount
-        if changed != 1:
-            conn.rollback()
-            return False
-        conn.commit()
-        return True
-    except sqlite3.Error:
-        conn.rollback()
-        return False
-    finally:
-        conn.close()
 
 
 def _reread_claim(key: str, *, durable_read_only: bool = False) -> dict[str, Any] | None:
@@ -887,13 +802,8 @@ def begin_idempotent_replay(
             ):
                 raise WorkerLeaseLost("tool claim does not belong to the current task")
             return _begin_idempotent_replay(
-                context,
-                tool_id,
-                action,
-                params,
-                lease_claim=claim,
-                claim_kind=claim_kind,
-                effect_kind=effect_kind,
+                context, tool_id, action, params,
+                lease_claim=claim, claim_kind=claim_kind, effect_kind=effect_kind,
             )
 
 
@@ -944,10 +854,7 @@ def _begin_idempotent_replay(
     )
     owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
     record = {
-        "fingerprint": fingerprint,
-        "inflight": True,
-        "output": None,
-        "owner": owner,
+        "fingerprint": fingerprint, "inflight": True, "output": None, "owner": owner,
         "effect_kind": effect_kind,
     }
     key, current = _try_claim(key, record, server_key=server_key)
@@ -973,7 +880,7 @@ def _begin_idempotent_replay(
         previous, receipt_marker, lease_claim[2], _owner_liveness
     ):
         # The worker still holds the queue generation lock across this CAS.
-        if _replace_dead_claim(key, str(current["owner"]), fingerprint, owner, effect_kind):
+        if _update_claim(key, str(current["owner"]), replacement=(fingerprint, owner, effect_kind)):
             return acquired(owner)
     if customer_create and _owner_liveness(previous) == "dead":
         effect, receipt = _customer_create_effect(
@@ -984,7 +891,7 @@ def _begin_idempotent_replay(
             receipted=":customer-receipt-v1:" in previous,
         )
         if effect == "matched" and receipt is not None:
-            if _finish_claim(key, previous, receipt, recovering=True):
+            if _update_claim(key, previous, receipt, recovering=True):
                 current.update(inflight=False, output=receipt)
                 _IDEMPOTENCY[key] = current
                 return key, receipt
@@ -993,7 +900,7 @@ def _begin_idempotent_replay(
                 return key, restored
         elif effect == "absent":
             new_owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
-            if _replace_dead_claim(key, previous, fingerprint, new_owner, effect_kind):
+            if _update_claim(key, previous, replacement=(fingerprint, new_owner, effect_kind)):
                 return acquired(new_owner)
             latest = _reread_claim(key)
             if latest is not None and str(latest.get("owner") or "") != previous:
@@ -1024,9 +931,9 @@ def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
                     f"{os.getpid()}:{_lease_claim_marker(claim, claim_kind)}"
                 ):
                     raise WorkerLeaseLost("tool receipt belongs to another queue generation")
-                _finish_claim(key, owner, saved)
+                _update_claim(key, owner, saved)
         else:
-            _finish_claim(key, owner, saved)
+            _update_claim(key, owner, saved)
         _LIVE_OWNERS.discard(owner)
         if saved is not None:
             current["output"] = saved
@@ -1129,21 +1036,10 @@ def execution_trace(
     error_code: str,
     retry_count: int,
 ) -> dict[str, Any]:
-    traced: dict[str, Any] = {
-        "trace_id": trace_id,
-        "task_id": task_id,
-        "parent_task_id": parent_task_id,
-        "tenant_id": tenant_id,
-        "user_id": user_id,
-        "employee_id": employee_id,
-        "tool_id": tool_id,
-        "tool_name": tool_id,
-        "tool_version": tool_version,
-        "execution_id": execution_id,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "execution_status": execution_status,
-        "error_code": error_code,
-        "retry_count": retry_count,
+    traced = {
+        "trace_id": trace_id, "task_id": task_id, "parent_task_id": parent_task_id, "tenant_id": tenant_id,
+        "user_id": user_id, "employee_id": employee_id, "tool_id": tool_id, "tool_name": tool_id,
+        "tool_version": tool_version, "execution_id": execution_id, "started_at": started_at, "finished_at": finished_at,
+        "execution_status": execution_status, "error_code": error_code, "retry_count": retry_count,
     }
     return cast("dict[str, Any]", redact(traced))

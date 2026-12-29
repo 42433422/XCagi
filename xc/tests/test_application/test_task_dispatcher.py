@@ -87,6 +87,23 @@ def _running_read(actor, name):
     return run
 
 
+def test_handoff_rotation_never_settles_a_replacement_witness():
+    queue = _memory_dispatcher()._deferred_handoffs
+    queue.retry_startup("first")
+    queue.retry_startup("later")
+    rows = [(str(i), "old") for i in range(9)]
+    queue.remember(rows, "later")
+    assert queue.cutoff == "first" and not queue.batch()
+    queue.remember(rows, "first")
+    assert queue.batch() == rows[:8] and queue.rotate(*rows[0])
+    assert queue.batch() == rows[1:]
+    queue.remember([("0", "replacement")], None)
+    assert not queue.rotate(*rows[0])
+    for row in rows:
+        queue.settle(*row)
+    assert queue.batch() == [("0", "replacement")]
+
+
 def test_dispatcher_rejects_missing_persisted_plan(actor):
     repository = InMemoryAgentRunRepository()
     executor = _ConcurrentExecutor()

@@ -586,6 +586,38 @@ mod python {
     }
 
     #[pyfunction]
+    fn continuation_requires_history<'py>(
+        run: &Obj<'py>,
+        context: &Obj<'py>,
+        plan: &Obj<'py>,
+        conversation: &str,
+        session: bool,
+        parent: &Obj<'py>,
+        cron: &Obj<'py>,
+    ) -> PyResult<bool> {
+        history_lookup(
+            run,
+            context,
+            plan,
+            (conversation, session),
+            |id| parent.call1((id,))?.extract(),
+            || cron.call1((run, context, plan))?.is_truthy(),
+            |task, workspace| {
+                if !task.is_truthy()? {
+                    return Ok(false);
+                }
+                let id = task.call_method1("get", ("task_id",))?;
+                match workspace {
+                    Some(space) => Ok(id.is_truthy()?
+                        && space.is_truthy()?
+                        && id.str()?.as_any().eq(space.str()?)?),
+                    None => id.eq(conversation),
+                }
+            },
+        )
+    }
+
+    #[pyfunction]
     fn rewind_continuation<'py>(run: &Obj<'py>, now: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
         let py = run.py();
         rewind(
@@ -806,6 +838,7 @@ mod python {
         m.add_function(wrap_pyfunction!(matches_control, m)?)?;
         m.add_function(wrap_pyfunction!(restore_cancellation, m)?)?;
         m.add_function(wrap_pyfunction!(restart_allowed, m)?)?;
+        m.add_function(wrap_pyfunction!(continuation_requires_history, m)?)?;
         m.add_function(wrap_pyfunction!(rewind_continuation, m)?)?;
         m.add_function(wrap_pyfunction!(safe_retry_error, m)?)?;
 
