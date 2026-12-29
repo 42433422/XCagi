@@ -1,5 +1,6 @@
 //! Like Codex stage-one jobs, only expired leases may be reclaimed. XCAGI
 //! also binds the current worker generation and tenant before any write.
+pub mod workers;
 use crate::task::task_state;
 #[cfg(feature = "python")]
 use crate::verification::Row;
@@ -183,6 +184,7 @@ pub fn renewal_delay(poll: f64, failed: bool, remaining: Option<f64>) -> f64 {
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<workers::WorkerSlots>()?;
     m.add_function(wrap_pyfunction!(renewal_delay, m)?)?;
     m.add_function(wrap_pyfunction!(valid_claim, m)?)?;
     m.add_function(wrap_pyfunction!(owns_lease, m)?)?;

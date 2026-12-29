@@ -11,7 +11,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from xcagi_core import employee_cron_settled, same_planned_call
+from xcagi_core import employee_cron_correlation, employee_cron_settled
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_audit_scope import child_result_state
@@ -64,55 +64,23 @@ def task_id(job: EmployeeCronJob, context: dict[str, Any]) -> str:
     )
 
 
+def _occurrence_keys(occurrence, original, owner):
+    """Keep timezone parsing and stored series hashes byte-compatible."""
+    slot = occurrence["scheduled_for"]
+    try:
+        if datetime.fromisoformat(slot).tzinfo is None:
+            return None
+    except ValueError:
+        return None
+    series = _series_task_id(
+        original.get("tenant_id"), owner, occurrence["job_id"], occurrence["employee_id"]
+    )
+    return series, canonical_hash([series, slot]), str(original.get("user_id"))
+
+
 def cron_task_correlation(run: AgentRun, context: dict[str, Any], plan: Any) -> bool:
     """Recognize the original host cron identity, never a caller's source flag."""
-    occurrence = run.metadata.get("cron_occurrence")
-    original = run.metadata.get("runtime_context") or {}
-    task = run.metadata.get("task_context") or {}
-    if (
-        not isinstance(occurrence, dict)
-        or set(occurrence) != {"job_id", "employee_id", "scheduled_for"}
-        or not all(isinstance(value, str) and value for value in occurrence.values())
-        or plan is None
-        or plan.metadata.get("source") != SOURCE
-        or len(plan.nodes) != 1
-        or len(run.steps) != 1
-    ):
-        return False
-    try:
-        if datetime.fromisoformat(occurrence["scheduled_for"]).tzinfo is None:
-            return False
-    except ValueError:
-        return False
-    identity = _series_task_id(
-        original.get("tenant_id"), run.user_id, occurrence["job_id"], occurrence["employee_id"]
-    )
-    key = canonical_hash([identity, occurrence["scheduled_for"]])
-    node, step = plan.nodes[0], run.steps[0]
-    return bool(
-        original.get("source") == SOURCE
-        and str(original.get("user_id")) == run.user_id
-        and original.get("task_id") == task.get("task_id") == identity
-        and plan.plan_id == run.plan_id == f"employee-cron-{key}"
-        and original.get("turn_id") == original.get("idempotency_key") == key
-        and (
-            all(
-                original.get(field) == context.get(field) == identity
-                for field in ("conversation_id", "session_id")
-            )
-            or (
-                run.metadata.get("management_cron_dispatch") == canonical_hash(node.params)
-                and all(
-                    not original.get(field) and not context.get(field)
-                    for field in ("conversation_id", "session_id")
-                )
-            )
-        )
-        and (node.node_id, node.tool_id, node.action) == ("employee", "employee", "execute")
-        and node.params.get("employee_id") == occurrence["employee_id"]
-        and step.node_id == node.node_id and same_planned_call(node, step)
-        and run.metadata.get("task_request_fingerprint") == canonical_hash(node.params)
-    )
+    return employee_cron_correlation(run, context, plan, _occurrence_keys, canonical_hash)
 
 
 def _assert_context(context: dict[str, Any]) -> None:
@@ -371,15 +339,15 @@ def _candidate(
         runtime_context=context,
         persist=False,
     )
+    run.metadata["task_request_fingerprint"] = digest = canonical_hash(params)
     if managed:
-        run.metadata["management_cron_dispatch"] = canonical_hash(params)
+        run.metadata["management_cron_dispatch"] = digest
     run.metadata["cron_occurrence"] = occurrence
     run.metadata["cron_weekdays"] = list(job.weekdays)
     run.metadata["cron_schedule_rule"] = job.schedule_rule
     if job.monthdays:
         run.metadata["cron_monthdays"] = list(job.monthdays)
         run.metadata["cron_monthly_rule"] = job.monthly_rule
-    run.metadata["task_request_fingerprint"] = canonical_hash(params)
     return run
 
 

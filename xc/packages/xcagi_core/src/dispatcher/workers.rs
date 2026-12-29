@@ -1,0 +1,240 @@
+//! Adapt Codex AgentRegistry spawn capacity and generation-specific release.
+//! XCAGI also retains displaced workers until completion. Only the latest
+//! SQL claim is eligible for renewal. No host callbacks perform SQL here.
+use indexmap::IndexMap;
+
+type Claim = (String, String, u64);
+pub struct Slots<H> {
+    current: IndexMap<String, (String, u64, H)>,
+    draining: IndexMap<Claim, H>,
+}
+
+impl<H> Default for Slots<H> {
+    fn default() -> Self {
+        Self {
+            current: IndexMap::new(),
+            draining: IndexMap::new(),
+        }
+    }
+}
+
+impl<H> Slots<H> {
+    pub fn occupied(&self) -> usize {
+        self.current.len() + self.draining.len()
+    }
+    pub fn workers(&self) -> impl Iterator<Item = &H> {
+        self.current
+            .values()
+            .map(|(_, _, h)| h)
+            .chain(self.draining.values())
+    }
+    pub fn publish<E>(
+        &mut self,
+        claim: Claim,
+        handle: H,
+        limit: usize,
+        alive: impl FnOnce(&H) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if self.draining.contains_key(&claim) {
+            return Ok(false);
+        }
+        let (run, owner, generation) = claim;
+        let retain = if let Some((prev, seq, old)) = self.current.get(&run) {
+            if (prev, *seq) == (&owner, generation) {
+                return Ok(false);
+            }
+            alive(old)?
+        } else {
+            false
+        };
+        let replaced = usize::from(!retain && self.current.contains_key(&run));
+        if self.occupied() - replaced >= limit {
+            return Ok(false);
+        }
+        if let Some((prev, seq, old)) = self
+            .current
+            .insert(run.clone(), (owner, generation, handle))
+        {
+            if retain {
+                self.draining.insert((run, prev, seq), old);
+            }
+        }
+        Ok(true)
+    }
+    pub fn release(&mut self, claim: Claim) {
+        if self.draining.shift_remove(&claim).is_some() {
+            return;
+        }
+        let (run, owner, generation) = claim;
+        if self
+            .current
+            .get(&run)
+            .is_some_and(|(prev, seq, _)| prev == &owner && *seq == generation)
+        {
+            self.current.shift_remove(&run);
+        }
+    }
+    pub fn due<E>(
+        &mut self,
+        now: f64,
+        mut alive: impl FnMut(&H) -> Result<bool, E>,
+        deadline: impl Fn(&H) -> Result<f64, E>,
+    ) -> Result<Vec<(&str, &H)>, E> {
+        // Collect indices first: an unavailable host must not partially drain
+        // the set or cause a still-live worker to lose its reservation.
+        let mut retired = Vec::new();
+        let mut done = Vec::new();
+        for (i, h) in self.draining.values().enumerate() {
+            if !alive(h)? {
+                retired.push(i)
+            }
+        }
+        for (i, (_, _, h)) in self.current.values().enumerate() {
+            if !alive(h)? {
+                done.push(i)
+            }
+        }
+        for i in retired.into_iter().rev() {
+            self.draining.shift_remove_index(i);
+        }
+        for i in done.into_iter().rev() {
+            self.current.shift_remove_index(i);
+        }
+        let mut due = Vec::new();
+        for (id, (_, _, h)) in &self.current {
+            if deadline(h)? <= now {
+                due.push((id.as_str(), h))
+            }
+        }
+        Ok(due)
+    }
+}
+
+#[cfg(feature = "python")]
+mod host {
+    use super::*;
+    use pyo3::{
+        exceptions::PyKeyError, intern, prelude::*, types::PyDict, PyTraverseError, PyVisit,
+    };
+    type Handle = Py<PyAny>;
+    #[pyclass]
+    #[derive(Default)]
+    pub(crate) struct WorkerSlots(Slots<Handle>);
+    fn alive(py: Python<'_>, h: &Handle) -> PyResult<bool> {
+        h.bind(py)
+            .getattr(intern!(py, "thread"))?
+            .call_method0(intern!(py, "is_alive"))?
+            .is_truthy()
+    }
+    fn deadline(py: Python<'_>, h: &Handle) -> PyResult<f64> {
+        h.bind(py)
+            .getattr(intern!(py, "next_heartbeat_at"))?
+            .extract()
+    }
+    #[pymethods]
+    impl WorkerSlots {
+        #[new]
+        fn new() -> Self {
+            Self::default()
+        }
+        fn occupied(&self) -> usize {
+            self.0.occupied()
+        }
+        fn workers(&self, py: Python<'_>) -> Vec<Handle> {
+            self.0.workers().map(|x| x.clone_ref(py)).collect()
+        }
+        fn register(
+            &mut self,
+            py: Python<'_>,
+            claim: Claim,
+            worker: Handle,
+            limit: usize,
+        ) -> PyResult<bool> {
+            self.0.publish(claim, worker, limit, |h| alive(py, h))
+        }
+        fn release(&mut self, claim: Claim) {
+            self.0.release(claim)
+        }
+        fn __getitem__(&self, py: Python<'_>, run: &str) -> PyResult<Handle> {
+            self.0
+                .current
+                .get(run)
+                .map(|v| v.2.clone_ref(py))
+                .ok_or_else(|| PyKeyError::new_err(run.to_owned()))
+        }
+        #[getter]
+        fn retired<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let rows = PyDict::new(py);
+            for (key, h) in &self.0.draining {
+                rows.set_item(key.clone(), h)?
+            }
+            Ok(rows)
+        }
+        fn earliest(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+            let mut due = None;
+            for (_, _, h) in self.0.current.values() {
+                let t = deadline(py, h)?;
+                if due.is_none_or(|d| t < d) {
+                    due = Some(t)
+                }
+            }
+            Ok(due)
+        }
+        fn due(&mut self, py: Python<'_>, now: f64) -> PyResult<Vec<(String, Handle)>> {
+            Ok(self
+                .0
+                .due(now, |h| alive(py, h), |h| deadline(py, h))?
+                .into_iter()
+                .map(|(id, h)| (id.to_owned(), h.clone_ref(py)))
+                .collect())
+        }
+        fn heartbeat(
+            &self,
+            py: Python<'_>,
+            run: &str,
+            item: &Bound<'_, PyAny>,
+            started: f64,
+            interval: f64,
+            retry: Option<f64>,
+        ) -> PyResult<()> {
+            if self
+                .0
+                .current
+                .get(run)
+                .is_some_and(|v| v.2.bind(py).is(item))
+            {
+                let due = retry.map_or(started + interval, |now| now + (interval / 2.).min(1.));
+                item.setattr(intern!(py, "next_heartbeat_at"), due)?;
+            }
+            Ok(())
+        }
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            for h in self.0.workers() {
+                visit.call(h)?
+            }
+            Ok(())
+        }
+        fn __clear__(&mut self) {
+            self.0 = Slots::default()
+        }
+    }
+}
+#[cfg(feature = "python")]
+pub(crate) use host::WorkerSlots;
+
+#[test]
+fn displaced_threads_count_but_never_renew() {
+    let mut slots = Slots::default();
+    let key = |g| ("a".into(), "same-owner".into(), g);
+    let live = |_: &u8| Ok::<_, ()>(true);
+    assert!(slots.publish(key(1), 1, 2, live).unwrap());
+    assert!(slots.publish(key(2), 2, 2, live).unwrap());
+    assert!(!slots.publish(key(3), 3, 2, live).unwrap());
+    assert_eq!(slots.occupied(), 2);
+    assert_eq!(slots.due(1., live, |_| Ok(1.)).unwrap(), vec![("a", &2)]);
+    slots.release(key(1));
+    slots.release(key(1));
+    assert_eq!(slots.workers().copied().collect::<Vec<_>>(), [2]);
+    slots.release(key(2));
+    assert_eq!(slots.occupied(), 0);
+}

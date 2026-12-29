@@ -1,0 +1,184 @@
+//! Codex tools/registry.rs resolves a registered handler before entering its
+//! execution boundary. XCAGI checks the whole declaration before any effect.
+#[derive(Debug, PartialEq)]
+pub enum Route {
+    Refuse,
+    Agent,
+    Specialized,
+    Direct,
+    Text,
+    Unsupported,
+}
+
+pub fn conflict(handlers: &[&str]) -> bool {
+    handlers.contains(&"agent") && handlers.len() != 1
+        || handlers
+            .iter()
+            .filter(|s| **s == "direct_python")
+            .nth(1)
+            .is_some()
+}
+
+pub fn routes<E>(
+    handlers: &[&str],
+    (pack, skill, development): (bool, bool, bool),
+    specialized: impl FnOnce() -> Result<bool, E>,
+) -> Result<Vec<Route>, E> {
+    use Route::*;
+    if conflict(handlers) {
+        return Ok(vec![Refuse]);
+    }
+    // An admitted development operation retains its original invocation.
+    if !pack && (skill || handlers != ["agent"] || development) && specialized()? {
+        return Ok(vec![Specialized]);
+    }
+    Ok(handlers
+        .iter()
+        .map(|s| match *s {
+            "agent" => Agent,
+            "direct_python" => Direct,
+            "echo" | "llm_md" => Text,
+            _ => Unsupported,
+        })
+        .collect())
+}
+
+#[test]
+fn authorize_before_selecting_a_local_handler() {
+    use Route::*;
+    let ordinary = (false, false, false);
+    let never = || -> Result<bool, ()> { panic!("attempted an unbound tool selection") };
+    for h in [["agent", "echo"], ["direct_python", "direct_python"]] {
+        assert_eq!(routes(&h, ordinary, never), Ok(vec![Refuse]));
+    }
+    assert_eq!(routes(&["agent"], ordinary, never), Ok(vec![Agent]));
+    assert_eq!(
+        routes(&["direct_python"], (true, true, true), never),
+        Ok(vec![Direct])
+    );
+    assert_eq!(
+        routes::<()>(&["agent"], (false, false, true), || Ok(true)),
+        Ok(vec![Specialized])
+    );
+}
+
+#[cfg(feature = "python")]
+mod host {
+    use super::*;
+    use crate::memory_graph::object;
+    use crate::verification::{flag, text, Row};
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyDict, PyString},
+    };
+    type Obj<'a> = Bound<'a, PyAny>;
+
+    fn tokens<'a>(names: &'a [Obj<'_>]) -> Vec<&'a str> {
+        // Preserve an unsupported opaque name verbatim in its error receipt.
+        names
+            .iter()
+            .map(|n| n.extract::<&str>().unwrap_or(""))
+            .collect()
+    }
+
+    #[pyfunction]
+    fn employee_handlers_conflict(handlers: Vec<Obj<'_>>) -> bool {
+        conflict(&tokens(&handlers))
+    }
+
+    // Only a trusted installed contract can attest read-only execution.
+    #[pyfunction]
+    fn employee_handler_receipt<'py>(
+        output: &Obj<'py>,
+        contract: Option<(Row<'py>, String)>,
+    ) -> PyResult<Row<'py>> {
+        let py = output.py();
+        let handler = if contract.is_some() {
+            "direct_python"
+        } else {
+            "specialized"
+        };
+        let receipt = object!(py; handler:handler,ok:true,output:output);
+        if let Ok(row) = output.cast::<PyDict>() {
+            let mut ok = row.get_item("ok")?;
+            if let Some((cfg, module)) = contract {
+                if ok.is_none() {
+                    ok = row.get_item("success")?;
+                }
+                if flag(&cfg, "read_only", true)?
+                    && text(&cfg, "execution_mode", "deterministic")?
+                    && text(&cfg, "module", &module)?
+                {
+                    receipt.set_item("read_only", true)?;
+                }
+                let path = dict_field!(row, "output_path");
+                if path.is_instance_of::<PyString>() && path.is_truthy()? {
+                    receipt.set_item("output_path", path.str()?)?;
+                }
+            }
+            if let Some(value) = ok {
+                receipt.set_item("ok", value.is_truthy()?)?;
+            }
+        }
+        Ok(receipt)
+    }
+
+    #[pyfunction]
+    fn employee_local_actions<'py>(
+        task: &Obj<'py>,
+        mut handlers: Vec<Obj<'py>>,
+        reasoning: &Obj<'py>,
+        policy: (bool, bool, bool),
+        runners: (Obj<'py>, Obj<'py>, Obj<'py>),
+    ) -> PyResult<Row<'py>> {
+        use Route::*;
+        let py = task.py();
+        let (agent, specialized, direct) = runners;
+        let plan = routes(&tokens(&handlers), policy, || -> PyResult<bool> {
+            let Ok(row) = reasoning.cast::<PyDict>() else {
+                return Ok(false);
+            };
+            let Some(input) = crate::verification::child(row, "input")? else {
+                return Ok(false);
+            };
+            let name = dict_field!(&input, "handler");
+            Ok(name.is_truthy()?
+                && name
+                    .str()?
+                    .call_method0("strip")?
+                    .eq(intern!(py, "specialized"))?)
+        })?;
+        let mut outputs = Vec::with_capacity(plan.len());
+        let mut summary = format!("executed {} handlers", plan.len());
+        for (i, route) in plan.into_iter().enumerate() {
+            outputs.push(match route{
+                Refuse=>{
+                    summary="unsupported execution handler configuration".into();
+                    let evidence=object!(py; outcome:"not_executed",committed:false);
+                    object!(py; handler:"configuration",ok:false,error_code:"employee_runtime_handlers_unsupported",
+                            error:"执行器配置包含重复执行或混合 Agent，未执行",retryable:false,execution:evidence).into_any()
+                }
+                Specialized=>{
+                    summary="executed specialized handler".into();
+                    handlers=vec![intern!(py,"specialized").clone().into_any()];
+                    employee_handler_receipt(&specialized.call0()?,None)?.into_any()
+                }
+                Agent=>agent.call0()?,
+                Direct=>direct.call0()?,
+                Text=>object!(py; handler:&handlers[i],output:reasoning.call_method1("get",("reasoning",""))?).into_any(),
+                Unsupported=>object!(py; handler:&handlers[i],ok:false,retryable:false,
+                    error:"unsupported handler in FHD local executor").into_any()
+            });
+        }
+        Ok(object!(py; task:task,handlers:handlers,outputs:outputs,summary:summary))
+    }
+    pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(employee_handlers_conflict, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_local_actions, m)?)?;
+        m.add_function(wrap_pyfunction!(employee_handler_receipt, m)?)
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) use host::register;

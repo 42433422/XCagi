@@ -1,4 +1,5 @@
 //! Employee configuration decisions. The host retains identity, index hashing and I/O.
+pub mod dispatch;
 #[cfg(feature = "python")]
 use pyo3::{
     intern,
@@ -793,6 +794,7 @@ fn employee_failure<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    dispatch::register(m)?;
     m.add_function(wrap_pyfunction!(employee_failure, m)?)?;
     m.add_function(wrap_pyfunction!(summarize_employee_result, m)?)?;
     m.add_function(wrap_pyfunction!(employee_action_bindings, m)?)?;

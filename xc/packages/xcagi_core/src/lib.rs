@@ -351,6 +351,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     plan::register(m)?;
     repair::register(m)?;
     relations::register(m)?;
+    schedule::register(m)?;
     m.add_class::<schedule::WorkflowGate>()?;
     m.add_class::<schedule::WorkflowSchedule>()?;
     stream::register(m)?;

@@ -180,6 +180,7 @@ impl View for Obj<'_> {
             namespace name arguments parent sampling scope index tool_id tool action params depends_on
             compensation_results compensation_failure compensated_node_ids node_id step_id
             runtime_context task source employee_id task_id plan_id verification_contract
+            cron_occurrence scheduled_for idempotency_key management_cron_dispatch task_request_fingerprint
             verification_output_sha256 _actor_authorization _mod_authorization _credential_authorization
             mod_id active_mod_id session_id conversation_id _conversation_revision
             schema codex_version failover_policy upstream_vendor response_model max_model_calls

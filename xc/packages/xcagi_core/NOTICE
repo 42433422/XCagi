@@ -194,6 +194,12 @@ core/src/state/turn.rs and core/src/session/mod.rs. Recovery compares
 core/src/agent/{child_config,control/legacy,control/residency}.rs.
 XCAGI retains its scoped worker leases, ancestor control checks and incident ledger.
 
+Worker ownership, employee dispatch, scheduled calls and event routing adapt
+designs from the same Apache-2.0 Codex revision, codex-rs/core/src/agent/
+{registry,control/delivery,control/target}.rs, tools/{registry,parallel}.rs,
+rollout_budget.rs and codex-rs/ext/queue/src/service.rs. XCAGI owns leases,
+employee permissions, Mod bindings and durable job identities.
+
 SQLite 3.55.0 (public domain). MIT dependencies of this integration:
 rusqlite 0.44.0 and libsqlite3-sys 0.41.0
 fallible-iterator-0.3.0 — Copyright (c) 2015 The rust-openssl-verify Developers

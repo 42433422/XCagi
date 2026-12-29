@@ -1,5 +1,8 @@
 //! A validated plan has two orders. Schedule in declaration order, propagate
 //! failures once in topological order. No tool calls, payloads or leases live here.
+pub mod occurrence;
+#[cfg(feature = "python")]
+pub(crate) use occurrence::register;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};

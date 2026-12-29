@@ -458,6 +458,12 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
         "incoming_history",
         "native_history",
         "step_dependencies",
+        "tenant_id",
+        "user_id",
+        "turn_id",
+        "idempotency_key",
+        "occurrence_extra",
+        "fingerprint",
         "revision",
     ],
 )
@@ -487,6 +493,12 @@ def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cro
         run.metadata["runtime_context"]["history"] = [{"role": "user", "content": "saved"}]
     elif changed == "incoming_history":
         context["history"] = [{"role": "user", "content": "incoming"}]
+    elif changed in {"tenant_id", "user_id", "turn_id", "idempotency_key"}:
+        run.metadata["runtime_context"][changed] = "wrong"
+    elif changed == "occurrence_extra":
+        run.metadata["cron_occurrence"]["unexpected"] = True
+    elif changed == "fingerprint":
+        run.metadata["task_request_fingerprint"] = "wrong"
     elif changed == "step_dependencies":
         run.steps[0].depends_on = ["another-run"]
     elif changed == "native_history":

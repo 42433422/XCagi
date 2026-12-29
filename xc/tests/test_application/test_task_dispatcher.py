@@ -1106,7 +1106,7 @@ def test_fast_backlog_yields_to_coordinator_between_bounded_admission_sweeps(mon
             execution.run_id, owner, "succeeded", execution_count=execution.execution_count
         ) is not None
         with dispatcher._active_lock:
-            dispatcher._active.pop(execution.run_id)
+            dispatcher._active.release((execution.run_id, owner, execution.execution_count))
         dispatcher.notify()
 
     monkeypatch.setattr(dispatcher, "_execute_claim", immediate_execute)
