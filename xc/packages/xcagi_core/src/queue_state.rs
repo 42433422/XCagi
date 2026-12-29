@@ -5,6 +5,18 @@ use crate::{
     task::{task_state, TERMINAL},
 };
 
+/// A fresh approval submission may park the original queued item, never
+/// resume another gate, replace an approver or take a worker's lease.
+#[cfg_attr(feature = "python", pyo3::pyfunction)]
+pub fn queue_admission(state: &str, retryable: bool, approval: bool) -> bool {
+    use crate::task::adapted_task_transition;
+    let state = state.trim();
+    let token = state.to_ascii_lowercase();
+    let state = token.as_str();
+    (!approval || matches!(state, "created" | "queued"))
+        && adapted_task_transition("execution", state, "queued", retryable) == Some(true)
+}
+
 /// Only an explicit decision on the original request can release this wait.
 /// Actor and expiry checks remain fenced by the repository transaction.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
@@ -76,7 +88,7 @@ mod strict_json;
 pub(crate) use python::register;
 #[cfg(feature = "python")]
 mod python {
-    use super::{queue_approval, Release};
+    use super::{queue_admission, queue_approval, Release};
     use crate::queue::queue_parent_status;
     use crate::{memory_graph::object, verification::Row};
     use pyo3::{
@@ -420,6 +432,7 @@ mod python {
         m.add_function(wrap_pyfunction!(queue_verdict, m)?)?;
         m.add_function(wrap_pyfunction!(queue_release, m)?)?;
         m.add_function(wrap_pyfunction!(queue_enqueue, m)?)?;
+        m.add_function(wrap_pyfunction!(queue_admission, m)?)?;
         m.add_function(wrap_pyfunction!(queue_approval, m)?)?;
         m.add_function(wrap_pyfunction!(queue_recovery_admission, m)?)?;
         m.add_function(wrap_pyfunction!(queue_remember, m)?)?;

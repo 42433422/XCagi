@@ -64,6 +64,7 @@ pub struct Outcome {
     pub(crate) cancelled: bool,
     pub(crate) rejected_receipt: bool,
     accepted: bool,
+    pub(crate) unchecked_effect: bool,
     effect: Option<&'static str>,
 }
 
@@ -232,6 +233,8 @@ impl Outcome {
                             facts.acknowledge(label)
                         } else if check_pending {
                             pending_error = state.hash_check().err();
+                        } else {
+                            facts.unchecked_effect = true;
                         }
                     }
                 }

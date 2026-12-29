@@ -397,8 +397,7 @@ def call_mcp_tool(
     if action in RESOURCE_ACTIONS or not isinstance(structured, dict):
         return result
     from app.domain.task_lifecycle.results import (
-        execution_result_outcome_unknown,
-        execution_result_pending_state,
+        execution_queue_pending,
         normalize_execution_result,
     )
 
@@ -406,7 +405,8 @@ def call_mcp_tool(
     # envelope through the same contract as employee/Mod results; ``data`` keeps
     # ordinary order/customer status fields from becoming task-control states.
     envelope = {**result, "data": structured}
-    if execution_result_outcome_unknown(envelope, include_execution=True):
+    pending = execution_queue_pending(envelope)
+    if pending is None:
         return {
             **result,
             "success": False,
@@ -414,7 +414,6 @@ def call_mcp_tool(
             "reconciliation_required": True,
             "retryable": False,
         }
-    pending = execution_result_pending_state(envelope)
     if pending and pending != "unknown":
         return {**result, "success": False, "execution_state": pending, "retryable": False}
     normalized = normalize_execution_result(envelope)

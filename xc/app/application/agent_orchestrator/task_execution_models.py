@@ -37,10 +37,7 @@ from app.domain.task_lifecycle.control import (
     remember,
 )
 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS, TaskState
-from app.domain.task_lifecycle.results import (
-    execution_result_outcome_unknown,
-    execution_result_pending_state,
-)
+from app.domain.task_lifecycle.results import StepOutputs, execution_queue_pending
 
 if TYPE_CHECKING:
     from sqlalchemy import Table
@@ -67,13 +64,6 @@ def resumed_execution_state(run: AgentRun) -> str:
     return _WAIT_STATES.get(_wait_reason(run), "waiting_approval")
 
 
-def _pending(receipt: dict[str, Any], check: bool = True) -> str | None:
-    # Embedded execution summaries can prove uncertainty, but do not impose a wait.
-    if execution_result_outcome_unknown(receipt, include_execution=True):
-        return None
-    return execution_result_pending_state(receipt) if check else ""
-
-
 def _token(status: str) -> str:
     return status if isinstance(status, str) and status.isascii() else ""
 
@@ -82,7 +72,7 @@ def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
     from app.application.agent_orchestrator.result_verification import verified_step_output
 
     receipt = _step_results(run, (verified_step_output(run, s) for s in run.steps if s.output))
-    pending = None if _manual_reconciliation(run) else _pending(receipt)
+    pending = None if _manual_reconciliation(run) else execution_queue_pending(receipt)
     status = str(run.status or "").strip().lower()
     clarify = run.status == "waiting_user" and _clarification_wait(run)
     return xcagi_core.dispatched_state(_token(status), status == run.status, clarify, pending)
@@ -90,25 +80,8 @@ def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
 
 def xiaox_queue_outcome(result: dict[str, Any]) -> tuple[str, str]:
     state = _token(str(result.get("execution_state") or "").strip())
-    completed = state == "completed" and result.get("ok") is True
-    pending = _pending(result, completed)
-    error = result.get("error_code")
-    if (
-        not error
-        and state == "failed"
-        and result.get("failure_stage") == "model"
-        and result.get("failure_kind") == "model_admission_denied"
-    ):
-        error = "model_admission_denied"
-    status, code = xcagi_core.xiaox_outcome(
-        state,
-        pending is None,
-        completed and not pending,
-        result.get("requires_token") is True,
-        result.get("needs_user_input") is True,
-        bool(error),
-    )
-    return status, code if code is not None else str(error or "")
+    status, code = xcagi_core.queue_xiaox(state, result, StepOutputs)
+    return status, code if code is not None else str(result.get("error_code") or "")
 
 
 def cross_module_queue_outcome(run: AgentRun, receipt: dict[str, Any]) -> tuple[str, str]:
@@ -119,7 +92,7 @@ def cross_module_queue_outcome(run: AgentRun, receipt: dict[str, Any]) -> tuple[
     success = receipt.get("success")
     return xcagi_core.cross_module_outcome(
         _token(run.status),
-        _pending(receipt) == "" and receipt.get("workflow_executed") is True,
+        execution_queue_pending(receipt) == "" and receipt.get("workflow_executed") is True,
         checkpoint,
         success if isinstance(success, bool) else None,
     )
@@ -483,12 +456,36 @@ def record_open_effect(body: dict[str, Any], effect_id: str) -> None:
     body["effects"] = sorted(set(body.get("effects") or []) | {str(effect_id or "dispatch")})
 
 
-def enqueue_fields(now: str, priority: int, requested_by: str) -> dict[str, str | int | None]:
+def enqueue_fields(
+    now: str, priority: int, requested_by: str, previous: str, retryable: bool, approval: bool
+) -> dict[str, str | int | None] | None:
+    if not xcagi_core.queue_admission(_token(previous), retryable, approval):
+        return None
     return {
         **xcagi_core.queue_enqueue(now),
         "priority": int(priority),
         "requested_by": str(requested_by or "") or None,
     }
+
+
+def stage_enqueue(
+    book: MemoryBook | SessionBook, row: Any, previous: str, now: str, approver: str | None
+) -> dict[str, Any]:
+    """Record admission and any initial approval together under the winning lock or SQL CAS."""
+    if previous == "queued" and approver is None:
+        return {}
+    tenant = str(row.tenant_id or "")
+    body = book.get("agent", tenant, row.run_id)
+    if previous != "queued":
+        remember(body, at=now, source=previous, target="queued", code="task_enqueued", actor=row.requested_by or "")
+    patch: dict[str, Any] = {}
+    if approver is not None:
+        patch, code = xcagi_core.queue_change(
+            body, ("waiting_approval", "", False), now, (approver or row.user_id or "", False), None
+        )
+        remember(body, at=now, source="queued", target=patch["state"], code=code or "approval_required", actor=approver)
+    book.put("agent", tenant, row.run_id, body)
+    return patch
 
 
 def execution_update(

@@ -172,6 +172,7 @@ def _call_with_result(monkeypatch, action, result):
     "business,state",
     [
         ({"success": True, "outcome": "unknown"}, "unknown"),
+        ({"success": True, "execution": {"status": "interrupted"}}, "unknown"),
         ({"success": True, "output": {"requires_reconciliation": True}}, "unknown"),
         ({"success": True, "execution_state": "queued"}, "queued"),
         ({"success": True, "output": {"execution_accepted": True}}, "queued"),

@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from xcagi_core import intent_processor
+
 from app.domain.neuro.processors.conscious import (
     ConsciousProcessor,
     get_conscious_processor,
@@ -125,7 +127,7 @@ class ProcessorCoordinator:
         # 1. 尝试 Reflex
         reflex_result = self._reflex.process(text)
 
-        if reflex_result.triggered and reflex_result.confidence >= 0.8:
+        if intent_processor(reflex_result, None) == ProcessorType.REFLEX.value:
             self._reflex_count += 1
             return RoutingDecision(
                 processor_type=ProcessorType.REFLEX,

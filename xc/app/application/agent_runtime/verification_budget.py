@@ -25,6 +25,9 @@ from xcagi_core import (
     verification_time_seconds,
     verification_window,
 )
+from xcagi_core import (
+    preserve_time_budget as _preserve_time_budget,
+)
 
 from app.domain.task_lifecycle.budget import (  # noqa: F401
     AI_COST_BUDGET_KEYS,
@@ -731,23 +734,6 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
     return ownership_mismatch
 
 
-_HOST_TIME_FIELDS = (
-    "active_budget", "active_reserved_seconds", "active_started_at", "deadline_at", "execution_deadline_at",
-)
-_ATTEMPT_FIELDS = (
-    "attempt", "started_at", "parent_generation", "lease_run_id", "lease_owner", "execution_count", "deadline_at",
-)
-
-
-def _runtime_ledger(metadata):
-    archived = metadata.get("codex_runtime")
-    return metadata.get("xiaox_runtime", archived if isinstance(archived, dict) else None) or {}
-
-
-def _differs(new, old, fields):
-    return any(new.get(key) != old.get(key) for key in fields)
-
-
 def preserve_time_budget(run, previous) -> None:
     old_metadata = previous.metadata if previous else {}
     if previous:
@@ -773,71 +759,4 @@ def preserve_time_budget(run, previous) -> None:
             retained = run.metadata.get("xiaox_runtime", run.metadata.get("codex_runtime"))
             if retained != old_metadata["xiaox_runtime"]:
                 raise ValueError("historical runtime archive must retain the complete original binding")
-    new_runtime, old_runtime = _runtime_ledger(run.metadata), _runtime_ledger(old_metadata)
-    new_child = (run.metadata.get("execution") or {}).get("active_time")
-    old_child = (old_metadata.get("execution") or {}).get("active_time")
-    changed = new_child != old_child or _differs(new_runtime, old_runtime, _HOST_TIME_FIELDS)
-    if changed and _time_reads(run.run_id) is None:
-        raise ValueError("active time accounting requires the original host transaction")
-    if previous:
-        if "active_seconds" in old_runtime and (
-            "active_seconds" not in new_runtime
-            or _seconds(new_runtime["active_seconds"]) < _seconds(old_runtime["active_seconds"])
-        ):
-            raise ValueError("original measured active time cannot decrease")
-        old_limit = (old_runtime.get("runtime_config") or {}).get("max_active_seconds")
-        new_limit = (new_runtime.get("runtime_config") or {}).get("max_active_seconds")
-        if old_limit is not None and (new_limit is None or _seconds(new_limit) > _seconds(old_limit)):
-            raise ValueError("original active time limit cannot increase or disappear")
-        old_reserve = (old_runtime.get("verification_budget") or {}).get("seconds")
-        new_reserve = (new_runtime.get("verification_budget") or {}).get("seconds")
-        if old_reserve is not None and (new_reserve is None or _seconds(new_reserve) < _seconds(old_reserve)):
-            raise ValueError("original verification time reserve cannot decrease or disappear")
-    old, new = old_runtime.get("active_budget"), new_runtime.get("active_budget")
-    if new and not old and new["initial_seconds"] != old_runtime.get("active_seconds", 0):
-        raise ValueError("time accounting must retain original pre-upgrade consumption")
-    if old or "max_active_seconds" in (old_runtime.get("runtime_config") or {}):
-        current_calls = new_runtime.get("calls") or {}
-        for call_id, original in (old_runtime.get("calls") or {}).items():
-            current_call = current_calls.get(call_id)
-            identity = ("child_task_id", "child_run_id") if original.get("child_run_id") else ("child_task_id",)
-            if not isinstance(current_call, dict) or _differs(current_call, original, identity):
-                raise ValueError("original time budget child binding cannot change or disappear")
-    if old:
-        fields = ("version", "initial_seconds", "limit", "verification_seconds")
-        if not new or _differs(new, old, fields):
-            raise ValueError("original active time budget cannot be reset")
-        if any(
-            new.get("legacy_unresolved", {}).get(key) != value
-            for key, value in old.get("legacy_unresolved", {}).items()
-        ) or _seconds(new.get("legacy_reserved_seconds", 0)) < _seconds(
-            old.get("legacy_reserved_seconds", 0)
-        ):
-            raise ValueError("legacy time uncertainty cannot be erased or refunded")
-        validate_runtime_time_totals(new_runtime, old)
-        config = new_runtime.get("runtime_config") or {}
-        if _seconds(config.get("max_active_seconds", 0)) > old["limit"]:
-            raise ValueError("original active time limit cannot increase")
-        review = new_runtime.get("verification_budget") or {}
-        reserve = old["verification_seconds"]
-        if _seconds(review.get("seconds", reserve)) < reserve:
-            raise ValueError("independent verification time reserve cannot decrease")
-    if old_child:
-        identity = ("version", "parent_run_id", "parent_call_id")
-        if not new_child or _differs(new_child, old_child, identity):
-            raise ValueError("child time budget identity cannot change")
-        old_segments, new_segments = old_child["segments"], new_child["segments"]
-        if len(new_segments) < len(old_segments):
-            raise ValueError("original child activity cannot be deleted")
-        for old, new in zip(old_segments, new_segments):
-            if _differs(new, old, _ATTEMPT_FIELDS) or new["observed_at"] < old["observed_at"]:
-                raise ValueError("original child activity cannot be rewritten")
-            if old.get("finished_at") is not None and new != old:
-                raise ValueError("finished child activity is immutable")
-    old_context = old_metadata.get("runtime_context") or {}
-    from_child = old_child or old_context.get("source") == "xiaox_runtime"
-    if previous and (old_runtime.get("active_budget") or from_child):
-        keys = ("parent_run_id", "parent_task_id", "root_run_id")
-        protected = (*keys, "source") if from_child else keys
-        if _differs(run.metadata.get("runtime_context") or {}, old_context, protected):
-            raise ValueError("original time budget source or ancestry cannot change")
+    _preserve_time_budget(run.metadata, old_metadata, _time_reads(run.run_id) is not None)

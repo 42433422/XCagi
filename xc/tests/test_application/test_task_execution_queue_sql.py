@@ -113,6 +113,10 @@ def _finish(case, **kwargs):
     )
 
 
+def _snapshot(case):
+    return case.queue.get(case.run.run_id).to_dict(), case.queue.lifecycle(case.run.run_id)
+
+
 def _one_business_write(case):
     with sqlite3.connect(case.business_database) as db:
         assert db.execute("SELECT id,name FROM effects ORDER BY id LIMIT 2").fetchall() == [
@@ -311,8 +315,7 @@ def test_wait_does_not_settle_unproved_or_cross_scope_effects(waiting_effect, va
 @pytest.mark.parametrize("stale", ["owner", "generation"])
 def test_stale_worker_cannot_settle_even_verified_sql_receipts(waiting_effect, stale):
     case = waiting_effect()
-    row = case.queue.get(case.run.run_id).to_dict()
-    history = case.queue.lifecycle(case.run.run_id)
+    snapshot = _snapshot(case)
     assert (
         _finish(
             case,
@@ -321,15 +324,13 @@ def test_stale_worker_cannot_settle_even_verified_sql_receipts(waiting_effect, s
         )
         is None
     )
-    assert case.queue.get(case.run.run_id).to_dict() == row
-    assert case.queue.lifecycle(case.run.run_id) == history
+    assert _snapshot(case) == snapshot
     _one_business_write(case)
 
 
 def test_lost_queue_cas_does_not_publish_receipt_settlement(waiting_effect, monkeypatch):
     case = waiting_effect()
-    before = case.queue.lifecycle(case.run.run_id)
-    row = case.queue.get(case.run.run_id).to_dict()
+    snapshot = _snapshot(case)
     update = Query.update
 
     def lose_transition(query, *args, **kwargs):
@@ -341,9 +342,14 @@ def test_lost_queue_cas_does_not_publish_receipt_settlement(waiting_effect, monk
 
     monkeypatch.setattr(Query, "update", lose_transition)
     assert _finish(case) is None
-    assert case.queue.get(case.run.run_id).to_dict() == row
-    assert case.queue.lifecycle(case.run.run_id) == before
+    assert _snapshot(case) == snapshot
     _one_business_write(case)
+
+
+def _assert_runs_intact(case):
+    assert case.repository.get(case.child_id).to_dict() == case.child_before
+    assert case.read_raw_child() == case.raw_child_before
+    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
 
 
 @pytest.fixture
@@ -449,9 +455,7 @@ def test_expired_child_time_ownership_drift_does_not_starve_unrelated_queue(
     assert original.lease_owner == original.lease_expires_at == ""
     assert original.execution_count == case.claim.execution_count
     assert case.queue.lifecycle(case.parent_id)["effects"] == case.lifecycle_before["effects"]
-    assert case.repository.get(case.child_id).to_dict() == case.child_before
-    assert case.read_raw_child() == case.raw_child_before
-    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
+    _assert_runs_intact(case)
     assert case.queue.claim("must-not-replay", lease_seconds=60, run_id=case.parent_id) is None
 
 
@@ -467,9 +471,7 @@ def test_queue_time_ignores_closed_or_other_lease_child_ownership_drift(
     assert claimed.last_error_code != "needs_verification"
     assert claimed.execution_count == case.claim.execution_count + 1
     assert case.queue.lifecycle(case.parent_id)["effects"] == []
-    assert case.repository.get(case.child_id).to_dict() == case.child_before
-    assert case.read_raw_child() == case.raw_child_before
-    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
+    _assert_runs_intact(case)
 
 
 def test_live_finish_rolls_back_on_open_child_time_ownership_drift(
@@ -486,9 +488,7 @@ def test_live_finish_rolls_back_on_open_child_time_ownership_drift(
         )
     assert case.queue.get(case.parent_id).to_dict() == case.queue_before
     assert case.queue.lifecycle(case.parent_id) == case.lifecycle_before
-    assert case.repository.get(case.child_id).to_dict() == case.child_before
-    assert case.read_raw_child() == case.raw_child_before
-    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
+    _assert_runs_intact(case)
 
 
 @pytest.mark.parametrize("target", ["succeeded", "waiting_approval"])
@@ -549,8 +549,7 @@ def test_claim_expiring_while_waiting_for_writer_cannot_finish(waiting_effect, m
     from app.application.agent_orchestrator import task_execution_sql_repository as sql_queue
 
     case = waiting_effect()
-    before = case.queue.lifecycle(case.run.run_id)
-    row = case.queue.get(case.run.run_id).to_dict()
+    snapshot = _snapshot(case)
     begin = sql_queue._begin_queue_write
 
     def acquire_after_expiry(db):
@@ -559,6 +558,5 @@ def test_claim_expiring_while_waiting_for_writer_cannot_finish(waiting_effect, m
 
     monkeypatch.setattr(sql_queue, "_begin_queue_write", acquire_after_expiry)
     assert _finish(case, target="succeeded") is None
-    assert case.queue.get(case.run.run_id).to_dict() == row
-    assert case.queue.lifecycle(case.run.run_id) == before
+    assert _snapshot(case) == snapshot
     _one_business_write(case)

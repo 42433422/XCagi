@@ -7,6 +7,7 @@ type Claim = (String, String, u64);
 pub struct Slots<H> {
     current: IndexMap<String, (String, u64, H)>,
     draining: IndexMap<Claim, H>,
+    restart: bool,
 }
 
 impl<H> Default for Slots<H> {
@@ -14,11 +15,28 @@ impl<H> Default for Slots<H> {
         Self {
             current: IndexMap::new(),
             draining: IndexMap::new(),
+            restart: false,
         }
     }
 }
 
 impl<H> Slots<H> {
+    // The host holds the coordinator lock for each transition. Draining
+    // includes displaced generations, even though only current claims renew.
+    pub fn request_start(&mut self, live: bool, stopped: bool) -> &'static str {
+        self.restart = live && stopped;
+        match (live, stopped) {
+            (false, _) => "start",
+            (true, true) => "wake",
+            (true, false) => "running",
+        }
+    }
+    pub fn request_stop(&mut self) {
+        self.restart = false;
+    }
+    pub fn after_drain(&mut self, stopped: bool) -> Option<bool> {
+        (stopped && self.occupied() == 0).then(|| std::mem::take(&mut self.restart))
+    }
     pub fn occupied(&self) -> usize {
         self.current.len() + self.draining.len()
     }
@@ -211,6 +229,15 @@ mod host {
         fn new() -> Self {
             Self::default()
         }
+        fn request_start(&mut self, live: bool, stopped: bool) -> &'static str {
+            self.0.request_start(live, stopped)
+        }
+        fn request_stop(&mut self) {
+            self.0.request_stop()
+        }
+        fn after_drain(&mut self, stopped: bool) -> Option<bool> {
+            self.0.after_drain(stopped)
+        }
         fn occupied(&self) -> usize {
             self.0.occupied()
         }
@@ -326,9 +353,13 @@ fn displaced_threads_count_but_never_renew() {
     assert!(!slots.publish(key(3), 3, 2, live).unwrap());
     assert_eq!(slots.occupied(), 2);
     assert_eq!(slots.due(1., live, |_| Ok(1.)).unwrap(), vec![("a", &2)]);
+    assert_eq!(slots.request_start(true, true), "wake");
+    assert_eq!(slots.after_drain(true), None);
     slots.release(key(1));
     slots.release(key(1));
     assert_eq!(slots.workers().copied().collect::<Vec<_>>(), [2]);
     slots.release(key(2));
     assert_eq!(slots.occupied(), 0);
+    assert_eq!(slots.after_drain(true), Some(true));
+    assert_eq!(slots.after_drain(true), Some(false));
 }

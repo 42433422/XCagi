@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
@@ -131,14 +132,10 @@ class AgentTaskDispatcher:
         self._run_repo = run_repository or get_agent_run_repository()
         assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._max_workers = max(1, int(max_workers or _configured_worker_count()))
-        (
-            self._poll_seconds,
-            self._lease_seconds,
-            self._heartbeat_seconds,
-            self._recovery_timeout_seconds,
-        ) = core.dispatch_intervals(
+        intervals = core.dispatch_intervals(
             float(poll_seconds), float(lease_seconds), float(heartbeat_seconds), float(recovery_timeout_seconds)
         )
+        self._poll_seconds, self._lease_seconds, self._heartbeat_seconds, self._recovery_timeout_seconds = intervals
         self._orchestrator_factory = orchestrator_factory or (
             lambda repository: AgentOrchestrator(repository=repository)
         )
@@ -148,7 +145,6 @@ class AgentTaskDispatcher:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._coordinator: threading.Thread | None = None
-        self._restart_requested = False
         self._outcome_workers: dict[str, _RecoveryObserver] = {}
         self._deferred_handoffs = core.DeferredHandoffs()
         self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
@@ -162,11 +158,9 @@ class AgentTaskDispatcher:
 
     @property
     def _durable(self) -> bool:
-        from app.application.agent_orchestrator.run_sql_repository import (
-            SQLAlchemyAgentRunRepository,
-        )
+        from app.application.agent_orchestrator import run_sql_repository
 
-        return isinstance(self._run_repo, SQLAlchemyAgentRunRepository)
+        return isinstance(self._run_repo, run_sql_repository.SQLAlchemyAgentRunRepository)
 
     @property
     def _retired(self):
@@ -182,12 +176,11 @@ class AgentTaskDispatcher:
 
     def start(self) -> None:
         with self._active_lock:
-            if _live(self._coordinator):
-                if self._stop.is_set():
-                    self._restart_requested = True
-                    self._wake.set()
+            action = self._active.request_start(_live(self._coordinator), self._stop.is_set())
+            if action == "wake":
+                self._wake.set()
+            if action != "start":
                 return
-            self._restart_requested = False
             # Older observers retain their stopped event after a timed-out stop.
             self._stop = threading.Event()
             coordinator = self._thread("coordinator", self._run_loop)
@@ -197,7 +190,7 @@ class AgentTaskDispatcher:
     def stop(self, *, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._active_lock:
-            self._restart_requested = False
+            self._active.request_stop()
             self._stop.set()
             self._wake.set()
             coordinator = self._coordinator
@@ -229,6 +222,9 @@ class AgentTaskDispatcher:
                 }
                 for item in self._active.workers()
             ]
+            stopped = self._stop.is_set()
+            live = _live(self._coordinator)
+            readbacks = len(self._recovery_reads)
             now = time.monotonic()
             recovery = {
                 name: item.snapshot(now, _live(item.thread), self._recovery_timeout_seconds)
@@ -239,10 +235,10 @@ class AgentTaskDispatcher:
             "max_workers": self._max_workers,
             "active_count": len(active),
             "active": active,
-            "running": _live(self._coordinator) and not self._stop.is_set(),
-            "draining": self._stop.is_set() and bool(active),
+            "running": live and not stopped,
+            "draining": stopped and bool(active),
             "recovery_observers": recovery,
-            "recovery_readbacks": len(self._recovery_reads),
+            "recovery_readbacks": readbacks,
             "feedback": {
                 **self._feedback_status,
                 "started_at": self._feedback_started_at,
@@ -255,13 +251,12 @@ class AgentTaskDispatcher:
         while True:
             # Drain and restart the same coordinator so there is never a second claim loop.
             with self._active_lock:
-                if self._stop.is_set() and not self._active_count():
-                    if not self._restart_requested:
-                        self._coordinator = None
-                        return
-                    self._restart_requested = False
-                    # Old observers must retain their cancelled event.
-                    self._stop = threading.Event()
+                restart = self._active.after_drain(self._stop.is_set())
+                if restart is False:
+                    self._coordinator = None
+                    return
+                if restart:
+                    self._stop = threading.Event()  # Old observers keep their cancelled event.
             try:
                 if self._stop.is_set():
                     # Keep admitted workers alive until their execution completes.
@@ -285,6 +280,7 @@ class AgentTaskDispatcher:
         return core.renewal_delay(self._poll_seconds, failed, remaining)
 
     def _dispatch_available(self) -> None:
+        generation = self._stop
         assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._prune_and_heartbeat()
         self._recover_outcomes()
@@ -293,7 +289,7 @@ class AgentTaskDispatcher:
         while True:
             with self._active_lock:
                 action = self._active.admission(
-                    self._stop.is_set(), self._max_workers, admitted, time.monotonic()
+                    generation.is_set(), self._max_workers, admitted, time.monotonic()
                 )
             if action not in {"claim", "renew"}:
                 if action == "wake":
@@ -302,6 +298,9 @@ class AgentTaskDispatcher:
             if action == "renew":
                 self._prune_and_heartbeat()
             assert_shared_task_storage(self._run_repo, self._execution_repo)
+            # Codex admit_start rechecks cancellation after slow admission work.
+            if generation.is_set():
+                return
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
             execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
             if execution is None:
@@ -311,7 +310,7 @@ class AgentTaskDispatcher:
                 name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
             )
             with self._active_lock:
-                if self._stop.is_set():
+                if generation.is_set():
                     break
                 claim = (execution.run_id, owner_id, execution.execution_count)
                 item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
@@ -459,22 +458,22 @@ class AgentTaskDispatcher:
             return stopped.is_set() or time.monotonic() >= deadline
 
         try:
-            if not cancelled():
-                callback = getattr(self if module is None else importlib.import_module(module), function)
-                if cancelled():
-                    return
-                kwargs: dict[str, object] = {"cursor": observer.cursor} if mode == "cursor" else {}
-                if mode == "submit":
-                    kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
-                        kind, run_id, operation, stopped
-                    )
-                if mode == "standalone":
-                    callback()
-                elif mode == "stopped":
-                    callback(stopped=cancelled)
-                else:
-                    callback(repository=self._run_repo, stopped=cancelled, **kwargs)
-                completed = not stopped.is_set()
+            if cancelled():
+                return
+            callback = getattr(self if module is None else importlib.import_module(module), function)
+            if cancelled():
+                return
+            kwargs: dict[str, object] = {} if mode == "standalone" else {"stopped": cancelled}
+            if mode not in {"standalone", "stopped"}:
+                kwargs["repository"] = self._run_repo
+            if mode == "cursor":
+                kwargs["cursor"] = observer.cursor
+            if mode == "submit":
+                kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
+                    kind, run_id, operation, stopped
+                )
+            callback(**kwargs)
+            completed = not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
             # Observer failure must never retry work or change business state.
             error_type = type(exc).__name__
@@ -494,6 +493,13 @@ class AgentTaskDispatcher:
                 logger.warning("agent recovery observer metric unavailable")
             self._wake.set()
 
+    @staticmethod
+    def _readback(kind: str, operation: Callable[[], object]) -> None:
+        try:
+            operation()
+        except BOUNDARY_ERRORS as exc:
+            logger.warning("agent %s original readback remains pending (%s)", kind, type(exc).__name__)
+
     def _submit_recovery_read(
         self,
         kind: str,
@@ -507,9 +513,7 @@ class AgentTaskDispatcher:
         def read() -> None:
             try:
                 if not stopped.is_set():
-                    operation()
-            except BOUNDARY_ERRORS as exc:
-                logger.warning("agent %s original readback remains pending (%s)", kind, type(exc).__name__)
+                    self._readback(kind, operation)
             finally:
                 with self._active_lock:
                     self._recovery_reads.pop(key, None)
@@ -634,8 +638,6 @@ class AgentTaskDispatcher:
                 self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
 
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
-        from contextlib import nullcontext
-
         from app.application.agent_orchestrator import cross_module_chain as chain
         from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
         from app.application.agent_orchestrator.elt_checkpoint_recovery import (
@@ -646,8 +648,7 @@ class AgentTaskDispatcher:
         repository = ClaimedRunRepository(self._run_repo, execution, owner_id) if durable else self._run_repo
         error_code = ""
         state = "failed"
-        abandon = False
-        xiaox_run = False
+        abandon = xiaox_run = False
         effect_token = _open_effect.set(
             (self._execution_repo, execution.run_id, owner_id, execution.execution_count)
         )
@@ -771,9 +772,7 @@ class AgentTaskDispatcher:
     def _observe_settled(self, finished: AgentTaskExecution) -> None:
         """Observe committed receipts in readback slots. Periodic scans cover saturation."""
         def learn() -> None:
-            from app.application.agent_orchestrator.recovery_learning import (
-                observe_recovery_learning,
-            )
+            from app.application.agent_orchestrator import recovery_learning
 
             committed = self._run_repo.get(finished.run_id)
             if same_execution_run(committed, finished):
@@ -786,7 +785,7 @@ class AgentTaskDispatcher:
                         repository=self._run_repo, stopped=self._stop.is_set, settled_child=committed
                     ):
                         self._wake.set()
-                observe_recovery_learning(self._run_repo, committed)
+                recovery_learning.observe_recovery_learning(self._run_repo, committed)
 
         def outcome() -> None:
             from app.application.enterprise_cognition.outcomes import recover_terminal_outcome
@@ -798,10 +797,7 @@ class AgentTaskDispatcher:
                 self._submit_recovery_read(kind, finished.run_id, operation, self._stop)
                 return
             # A single-claim caller releases its repository on return.
-            try:
-                operation()
-            except BOUNDARY_ERRORS as exc:
-                logger.warning("agent %s readback remains pending (%s)", kind, type(exc).__name__)
+            self._readback(kind, operation)
 
         observe("recovery_learning", learn)
         if finished.state == "succeeded":

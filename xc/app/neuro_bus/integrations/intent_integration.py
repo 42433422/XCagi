@@ -11,6 +11,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from xcagi_core import intent_processor
+
 from app.domain.neuro.processors.coordinator import ProcessorType
 from app.domain.neuro.reflex_arc import (
     IntentReflexArc,
@@ -18,9 +20,8 @@ from app.domain.neuro.reflex_arc import (
     get_reflex_arc,
 )
 from app.domain.task_lifecycle.results import (
+    execution_queue_pending,
     execution_result_error,
-    execution_result_outcome_unknown,
-    execution_result_pending_state,
     execution_result_states,
 )
 from app.neuro_bus.domains.intent_domain import get_intent_domain
@@ -105,61 +106,14 @@ class NeuroIntentRecognizer:
             extra=routing_extra,
         )
 
-        result: NeuroIntentResult
-        used_processor: ProcessorType
-
-        if cognitive_decision is not None:
-            # MLP 决策生效
-            used_processor = cognitive_decision.processor_type
-            if cognitive_decision.processor_type == ProcessorType.REFLEX:
-                if reflex_result.triggered:
-                    result = self._build_reflex_result(reflex_result, start_time, user_id)
-                else:
-                    # MLP 说 reflex 但没命中 → 降级到 conscious
-                    result = self._build_conscious_result(
-                        text,
-                        user_id,
-                        context,
-                        context_data,
-                        start_time,
-                        ProcessorType.CONSCIOUS,
-                    )
-                    used_processor = ProcessorType.CONSCIOUS
-            elif cognitive_decision.processor_type == ProcessorType.SUBCONSCIOUS:
-                # Phase 1: subconscious 仍走 unified_recognizer（Phase 3 加 ML 推理）
-                # 但标记 processor_type 为 SUBCONSCIOUS 供学习
-                result = self._build_conscious_result(
-                    text,
-                    user_id,
-                    context,
-                    context_data,
-                    start_time,
-                    ProcessorType.SUBCONSCIOUS,
-                )
-            else:  # CONSCIOUS
-                result = self._build_conscious_result(
-                    text,
-                    user_id,
-                    context,
-                    context_data,
-                    start_time,
-                    ProcessorType.CONSCIOUS,
-                )
+        requested = cognitive_decision.processor_type.value if cognitive_decision is not None else None
+        used_processor = ProcessorType(intent_processor(reflex_result, requested))
+        if used_processor == ProcessorType.REFLEX:
+            result = self._build_reflex_result(reflex_result, start_time, user_id)
         else:
-            # 回退到原逻辑（MLP 未启用或 shadow 模式）
-            if reflex_result.triggered and reflex_result.confidence >= 0.8:
-                used_processor = ProcessorType.REFLEX
-                result = self._build_reflex_result(reflex_result, start_time, user_id)
-            else:
-                used_processor = ProcessorType.CONSCIOUS
-                result = self._build_conscious_result(
-                    text,
-                    user_id,
-                    context,
-                    context_data,
-                    start_time,
-                    ProcessorType.CONSCIOUS,
-                )
+            result = self._build_conscious_result(
+                text, user_id, context, context_data, start_time, used_processor
+            )
 
         # 记录路由结果（反馈闭环，供 online_learner 学习）
         latency_ms = (time.perf_counter() - start_time) * 1000
@@ -274,10 +228,9 @@ class NeuroIntentRecognizer:
         else:
             data = report.data
             if isinstance(data, dict):
-                if execution_result_outcome_unknown(data, include_execution=True):
-                    state = "unknown"
-                elif pending := execution_result_pending_state(data):
-                    state = pending
+                pending = execution_queue_pending(data)
+                if pending != "":
+                    state = pending or "unknown"
                 elif execution_result_states(data) & {"rejected", "blocked", "denied"}:
                     state = "blocked"
                 elif intent_fallback_allowed(data):

@@ -1,5 +1,5 @@
 {
-  "lines": 3159110,
+  "lines": 3159099,
   "updated": "2026-12-30",
-  "note": "Consolidate XCAGI answer validation, strategy evidence and verified continuation in Rust and share SQL admission"
+  "note": "Unify queue admission, original task budgets, dispatch and result scanning in XCAGI Rust"
 }

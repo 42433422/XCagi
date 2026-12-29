@@ -213,6 +213,21 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
     type Dict<'py> = Bound<'py, PyDict>;
 
+    // A learned reflex choice cannot fabricate a reflex hit. Shadow
+    // decisions never reach this selector, so the host records the real path.
+    #[pyfunction]
+    fn intent_processor(hit: &Value<'_>, requested: Option<&str>) -> PyResult<&'static str> {
+        let [reflex, background, conscious] = ROUTING_ACTIONS;
+        Ok(match requested {
+            Some("subconscious") => background,
+            Some("conscious") => conscious,
+            _ if !hit.getattr("triggered")?.is_truthy()? => conscious,
+            Some("reflex") => reflex,
+            _ if hit.getattr("confidence")?.ge(0.8)? => reflex,
+            _ => conscious,
+        })
+    }
+
     // Compare before conversion. A Python integer can exceed f32::MAX by just one.
     fn bounded(value: &Value<'_>, low: f64, high: f64) -> PyResult<bool> {
         Ok(value.numeric_scalar()
@@ -504,6 +519,7 @@ mod python {
             pyo3::types::PyTuple::new(m.py(), ROUTING_ACTIONS)?,
         )?;
         m.add("ROUTING_FEATURE_DIM", ROUTING_FEATURE_DIM)?;
+        m.add_function(wrap_pyfunction!(intent_processor, m)?)?;
         m.add_function(wrap_pyfunction!(valid_features, m)?)?;
         m.add_function(wrap_pyfunction!(valid_learning_reward, m)?)?;
         m.add_function(wrap_pyfunction!(logged_propensity, m)?)?;

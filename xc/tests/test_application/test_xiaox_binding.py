@@ -717,7 +717,8 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
     assert before.metadata["xiaox_runtime"]["verification_budget"]["seconds"] == 10.0
 
 
-def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
+@pytest.fixture
+def original_timed_call(trusted_actor, monkeypatch, tmp_path):
     from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
 
@@ -736,14 +737,24 @@ def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
     return setup, child
 
 
-def test_fold_validates_pending_and_batches_history(trusted_actor, monkeypatch, tmp_path, mocker):
-    setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+def test_fold_validates_pending_and_batches_history(original_timed_call, mocker):
+    setup, child = original_timed_call
     segments = child.metadata["execution"]["active_time"]["segments"]
     segments.extend(
         {"attempt": i, "started_at": i, "observed_at": i, "finished_at": i + 2} for i in range(20)
     )
     with clock.time_budget_write(child.run_id):
         setup.store.repository.save(child)
+        archived = setup.store.repository.get(child.run_id)
+        for key, value, reason in (
+            ("finished_at", 3, "finished child activity is immutable"),
+            ("lease_owner", "foreign-worker", "original child activity cannot be rewritten"),
+            ("observed_at", -1, "original child activity cannot be rewritten"),
+        ):
+            edited = copy.deepcopy(archived)
+            edited.metadata["execution"]["active_time"]["segments"][0][key] = value
+            with pytest.raises(ValueError, match=reason):
+                clock.preserve_time_budget(edited, archived)
     parent = setup.store.get(setup.run.run_id).run
     metadata = parent.metadata["xiaox_runtime"]
     totals = mocker.spy(clock, "active_time_totals")
@@ -759,9 +770,9 @@ def test_fold_validates_pending_and_batches_history(trusted_actor, monkeypatch, 
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
 @pytest.mark.parametrize("change", ["delete_call", "child_run", "child_task", "child_source"])
 def test_original_time_child_binding_cannot_be_removed_or_reassigned_by_sql_save(
-    trusted_actor, monkeypatch, tmp_path, save_kind, change
+    original_timed_call, save_kind, change
 ):
-    setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+    setup, child = original_timed_call
     repository = setup.store.repository
     original = repository.get(child.run_id if change == "child_source" else setup.run.run_id)
     changed = copy.deepcopy(original)
@@ -771,21 +782,16 @@ def test_original_time_child_binding_cannot_be_removed_or_reassigned_by_sql_save
         calls = changed.metadata["xiaox_runtime"]["calls"]
         if change == "delete_call":
             calls.pop("deferred-read")
-        elif change == "child_run":
-            calls["deferred-read"]["child_run_id"] = "another-original-run"
         else:
-            calls["deferred-read"]["child_task_id"] = "another-original-task"
-        assert (
-            changed.metadata["xiaox_runtime"]["active_budget"]
-            == (original.metadata["xiaox_runtime"]["active_budget"])
-        )
+            calls["deferred-read"][f"{change}_id"] = f"another-original-{change.removeprefix('child_')}"
+        assert changed.metadata["xiaox_runtime"]["active_budget"] == original.metadata["xiaox_runtime"]["active_budget"]
     _reject_time_edit(repository, original, changed, save_kind)
 
 
 def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
-    trusted_actor, monkeypatch, tmp_path, mocker
+    original_timed_call, monkeypatch, mocker
 ):
-    setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+    setup, child = original_timed_call
     store = setup.store
     first = store.receipt_snapshot(setup.run.run_id)[0]
     assert first["child_run_id"] == child.run_id
@@ -826,8 +832,8 @@ def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
     assert binding.metadata["active_reserved_seconds"] == 0.0
 
 
-def test_noop_time_fold_rechecks_stale_parent(trusted_actor, monkeypatch, tmp_path, mocker):
-    setup, _ = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+def test_noop_time_fold_rechecks_stale_parent(original_timed_call, mocker):
+    setup, _ = original_timed_call
     store, run_id = setup.store, setup.run.run_id
     previous = store.reconcile_active_time(run_id)
     changed = store.get(run_id).run

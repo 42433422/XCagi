@@ -48,14 +48,13 @@ from app.application.agent_orchestrator.task_execution_models import (
     remember_approval_timeout,
     require_execution_identity,
     same_execution_run,
+    stage_enqueue,
     valid_claim,
 )
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
     WAITING_STATES,
-    execution_requeue_allowed,
-    execution_transition_allowed,
 )
 from app.domain.task_lifecycle.control import (
     SessionBook,
@@ -63,7 +62,6 @@ from app.domain.task_lifecycle.control import (
     approval_actor_allowed,
     claim_target,
     record_queue_event,
-    remember,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -439,6 +437,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         priority: int = 100,
         retryable: bool = False,
         require_new: bool = False,
+        _approver: str | None = None,
     ) -> None:
         """Stage queue state in the caller's transaction; never publish it early."""
         now = utc_now_iso()
@@ -452,47 +451,30 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
             raise TaskLifecycleError("原任务已存在执行队列，不能作为首次入队")
         require_execution_identity(run, record)
         previous = str(record.state) if record is not None else "created"
+        if record is not None and record.last_error_code == "input_expired":
+            raise TaskLifecycleError("原补答已到期，请重新发起或核对原任务")
+        values = enqueue_fields(now, priority, requested_by, previous, retryable, _approver is not None)
+        if values is None:
+            return
         if record is None:
-            record = AgentTaskExecutionRecord(
-                **execution_identity(run),
-                created_at=now,
-                **enqueue_fields(now, priority, requested_by),
-            )
+            record = AgentTaskExecutionRecord(**execution_identity(run), created_at=now, **values)
             db.add(record)
         else:
-            if record.last_error_code == "input_expired":
-                raise TaskLifecycleError("原补答已到期，请重新发起或核对原任务")
-            if record.state in LEASED_STATES or not execution_requeue_allowed(
-                str(record.state), retryable=retryable
-            ):
-                return
             # The caller may already have staged an authorized restart. Flush it
             # before fencing the enqueue against a concurrent worker claim.
             db.flush()
-            changed = (
-                queue_snapshot(db, record)
-                .update(enqueue_fields(now, priority, requested_by), synchronize_session=False)
-            )
+            changed = queue_snapshot(db, record).update(values, synchronize_session=False)
             if changed != 1:
                 raise TaskLifecycleError("执行队列已变化，不能覆盖当前认领")
             db.refresh(record)
         if (run.intent == "xiaox.runtime" and run.metadata.get("management_dispatch_sha256")
                 and not (run.metadata.get("runtime_context") or {}).get("parent_run_id")):
             record.result_notice_pending = True
-        if previous != record.state:
-            record_queue_event(
-                SessionBook(db),
-                record,
-                now,
-                previous,
-                str(record.state),
-                "task_enqueued",
-                str(requested_by or ""),
-            )
-        if require_new:
-            # Arbitrate the absent row before the caller locks the parent run.
-            # A concurrent insert must fail this transaction, never become a requeue.
+        if require_new or _approver is not None:
+            # Arbitrate the absent row before publishing approval or locking the parent.
             db.flush()
+        for field, value in stage_enqueue(SessionBook(db), record, previous, now, _approver).items():
+            setattr(record, field, value)
 
     def get(self, run_id: str) -> AgentTaskExecution | None:
         with self.transaction(read_only=True) as db:
@@ -568,33 +550,10 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         require_new: bool = False,
     ) -> None:
         """Park the original run in the caller's admission transaction."""
-        now = utc_now_iso()
         self.enqueue_in_session(
-            db, run, requested_by=requested_by, priority=priority, require_new=require_new
+            db, run, requested_by=requested_by, priority=priority,
+            require_new=require_new, _approver=str(approver or ""),
         )
-        db.flush()
-        from app.db.models.agent import AgentTaskExecutionRecord
-
-        record = db.get(AgentTaskExecutionRecord, run.run_id)
-        if record is not None and str(record.state) == "queued":
-            if not execution_transition_allowed("queued", "waiting_approval"):
-                raise RuntimeError("队列不能从 queued 进入 waiting_approval")
-            book = SessionBook(db)
-            tenant = str(record.tenant_id or "")
-            body = book.get("agent", tenant, run.run_id)
-            body["approver"] = str(approver or record.user_id or "")
-            body["approval_requested_at"] = now
-            remember(
-                body,
-                at=now,
-                source="queued",
-                target="waiting_approval",
-                code="approval_required",
-                actor=str(approver or ""),
-            )
-            book.put("agent", tenant, run.run_id, body)
-            for field, value in queue_release("waiting_approval", "", now).items():
-                setattr(record, field, value)
 
     def claim(
         self,

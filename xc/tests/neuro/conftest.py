@@ -98,3 +98,30 @@ def mock_event_publisher(monkeypatch):
         raising=False,
     )
     return fake_publisher
+
+
+@pytest.fixture
+def conscious_intent(monkeypatch):
+    """Exercise the original registered handler path with a supplied bridge receipt."""
+    from types import SimpleNamespace
+
+    from app import neuro_async_bridge
+    from app.domain.neuro.processors import conscious
+    from app.neuro_bus.integrations import intent_integration as integration
+
+    processor = MagicMock()
+    processor._handlers = {"intent.process": MagicMock()}
+    monkeypatch.setattr(conscious, "get_conscious_processor", lambda: processor)
+    monkeypatch.setattr(integration, "get_intent_domain", MagicMock())
+
+    def recognize(text, user, context, **data):
+        report = SimpleNamespace(success=True, data=data)
+        monkeypatch.setattr(neuro_async_bridge, "run_coroutine_on_neuro_loop", MagicMock(return_value=report))
+        base = MagicMock()
+        recognizer = integration.NeuroIntentRecognizer(base_recognizer=base)
+        result = recognizer._build_conscious_result(text, user, None, context, 0.0)
+        base.recognize.assert_not_called()
+        assert result.source == "conscious_processor"
+        return result
+
+    return recognize

@@ -11,6 +11,7 @@ from xcagi_core import (
     ResultEnvelopes,
     execution_outcome,
     proven_not_executed,
+    queue_pending,
     result_error,
     surface_policy,
 )
@@ -257,6 +258,11 @@ def execution_result_outcome_unknown(
 def execution_result_proven_not_executed(data: dict[str, Any]) -> bool:
     """An explicit failed receipt must consistently attest that no effect occurred."""
     return proven_not_executed(data, execution_result_envelopes(data, include_execution=True))
+
+
+def execution_queue_pending(data: dict[str, Any]) -> str | None:
+    """None means uncertain. An embedded execution can veto completion but never impose a wait."""
+    return queue_pending(data, StepOutputs, True)
 
 
 def execution_result_pending_state(data: dict[str, Any]) -> str:

@@ -11,6 +11,12 @@ import pytest
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import active_plan_steps
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_runtime.verification_budget import (
+    initialize_verification_budget,
+    record_runtime_time,
+    runtime_time_remaining,
+    validate_runtime_time_totals,
+)
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -360,7 +366,6 @@ def _time_budget_bridge(
     trusted_actor, monkeypatch, tmp_path, *, ledger_factory=None, runtime_config=None
 ):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.application.agent_runtime.verification_budget import initialize_verification_budget
     from tests.test_application.test_xiaox_binding import make_binding
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -403,30 +408,26 @@ def _controlled_runtime_clock(monkeypatch):
     def iso():
         return datetime.fromtimestamp(clock[0], UTC).isoformat()
 
-    monkeypatch.setattr("app.application.agent_orchestrator.run_models.utc_now_iso", iso)
-    monkeypatch.setattr("app.application.agent_orchestrator.run_sql_repository.utc_now_iso", iso)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.task_execution_sql_repository.utc_now_iso", iso
-    )
+    for module in ("run_models", "run_sql_repository", "task_execution_sql_repository"):
+        monkeypatch.setattr(f"app.application.agent_orchestrator.{module}.utc_now_iso", iso)
     return clock
 
 
-def test_original_time_budget_survives_revisions_restart_and_new_child(
-    trusted_actor, monkeypatch, tmp_path
-):
+@pytest.fixture
+def timed_bridge(trusted_actor, monkeypatch, tmp_path):
+    clock = _controlled_runtime_clock(monkeypatch)
+    return _time_budget_bridge(trusted_actor, monkeypatch, tmp_path), clock
+
+
+def test_original_time_budget_survives_revisions_restart_and_new_child(timed_bridge, monkeypatch):
     from datetime import datetime
 
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
 
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup, clock = timed_bridge
     setup.store.update(
         setup.run.run_id,
         lambda _run, metadata: record_runtime_time(metadata, clock[0] - 2.0, clock[0]),
@@ -469,10 +470,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     assert resumed.metadata["plan_revision"]["version"] == 2
     assert len(resumed.metadata["plan_revision"]["attempts"]) == 2
     store = XiaoxBindingStore(reopened)
-    bridge = XiaoxToolBridge(
-        store,
-        _orchestrator(setup, reopened),
-    )
+    bridge = XiaoxToolBridge(store, _orchestrator(setup, reopened))
     receipt = bridge.invoke(setup.grant.mcp_token, "task_evidence", {"call_id": "original"})
     assert receipt["verified"] is True
     assert store.get(setup.run.run_id).metadata["active_seconds"] == 18.0
@@ -481,7 +479,10 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     later_args = _action_args(
         "customers", "query", {"keyword": "later"}, call_id="later-original-child"
     )
-    later = _invoke(bridge, setup.grant.mcp_token, "execute_action", later_args)
+    def execute(options):
+        return _invoke(bridge, setup.grant.mcp_token, "execute_action", options)
+
+    later = execute(later_args)
     assert later["verified"] is True and later["run_id"] != child.run_id
     settled = store.reconcile_active_time(setup.run.run_id)
     assert settled.metadata["runtime_config"] == original_limit
@@ -494,7 +495,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     assert settled.run.metadata.get("ai_cost_units_total", 0) == first_cost + reopened.get(
         later["run_id"]
     ).metadata.get("ai_cost_units_total", 0)
-    repeated = _invoke(bridge, setup.grant.mcp_token, "execute_action", later_args)
+    repeated = execute(later_args)
     assert repeated["run_id"] == later["run_id"]
     assert store.get(setup.run.run_id).metadata["active_seconds"] == 24.0
     assert dispatched == ["unavailable", "lookup", "refine", "finish", "later"]
@@ -505,12 +506,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
         setup.run.run_id, lambda _run, metadata: record_runtime_time(metadata, start, clock[0])
     )
     with pytest.raises(XiaoxBindingError) as error:
-        _invoke(
-            bridge,
-            setup.grant.mcp_token,
-            "execute_action",
-            {**later_args, "call_id": "over-budget", "params": {"keyword": "never"}},
-        )
+        execute({**later_args, "call_id": "over-budget", "params": {"keyword": "never"}})
     assert error.value.code == "runtime_budget_exhausted"
     final = store.get(setup.run.run_id)
     assert final.metadata["active_seconds"] == 30.0
@@ -520,15 +516,8 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     assert final.run.status == "running"
 
 
-def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-        validate_runtime_time_totals,
-    )
-
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+def test_parent_child_overlap_is_one_active_interval(timed_bridge, monkeypatch):
+    setup, clock = timed_bridge
     started = clock[0]
     setup.store.update(
         setup.run.run_id,
@@ -575,22 +564,10 @@ def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch,
     assert dispatched == ["overlap"]
 
 
-def test_unstarted_approval_wait_does_not_consume_original_active_time(
-    trusted_actor, monkeypatch, tmp_path
-):
-    from app.application.agent_runtime.verification_budget import runtime_time_remaining
-
-    clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
-    waiting = _execute(
-        setup,
-        _action_args(
-            "customers",
-            "create",
-            {"unit_name": "waiting for original approval"},
-            call_id="approval",
-        ),
-    )
+def test_unstarted_approval_wait_does_not_consume_original_active_time(timed_bridge):
+    setup, clock = timed_bridge
+    args = _action_args("customers", "create", {"unit_name": "waiting for original approval"}, call_id="approval")
+    waiting = _execute(setup, args)
     assert waiting["pending_approval"] is True and waiting["verified"] is False
     child = setup.store.repository.get(waiting["run_id"])
     assert child.status == "waiting_user" and child.tool_calls == []
