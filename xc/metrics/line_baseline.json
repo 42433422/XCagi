@@ -1,5 +1,5 @@
 {
-  "lines": 3155030,
+  "lines": 3155756,
   "updated": "2026-12-29",
-  "note": "清退 xc/app 方案修订与候选搜索重复判定，业务 Python 净减 437 行。新增可独立编译的 Rust 图校验、重拆账本、存储和执行检查，以及 PyO3 兼容、回放与错误边界测试，本批受管行净增 1318。"
+  "note": "Workflow routing, settlement and recovery now use the independent Rust scheduler. Retiring 164 Python lines while preserving LangGraph adapters and adding native receipt and approval tests raises the maintained footprint by 726 lines."
 }
