@@ -98,8 +98,40 @@ mod host {
         matches: &Obj<'p>,
         describe: &Obj<'p>,
     ) -> PyResult<Bound<'p, PyDict>> {
+        merge(result, fields, writes, matches, describe, None)?;
+        Ok(result.clone())
+    }
+
+    // Project in declaration order before calling any user-defined type predicate.
+    // The host owns this unpublished delta. Replacing values preserves its key order.
+    #[pyfunction]
+    fn workflow_node_update(
+        update: &Bound<'_, PyDict>,
+        fields: &Bound<'_, PyDict>,
+        output: &Obj<'_>,
+        internal: &Obj<'_>,
+        matches: &Obj<'_>,
+        describe: &Obj<'_>,
+    ) -> PyResult<()> {
+        for key in fields.as_any().try_iter()? {
+            let key = key?;
+            if !internal.contains(&key)? && output.contains(&key)? {
+                update.set_item(&key, output.get_item(&key)?)?;
+            }
+        }
+        merge(update, fields, update, matches, describe, Some(internal))
+    }
+
+    fn merge(
+        result: &Bound<'_, PyDict>,
+        fields: &Bound<'_, PyDict>,
+        writes: &Bound<'_, PyDict>,
+        matches: &Obj<'_>,
+        describe: &Obj<'_>,
+        internal: Option<&Obj<'_>>,
+    ) -> PyResult<()> {
         let py = result.py();
-        let retained = !result.is_empty();
+        let retained = internal.is_none() && !result.is_empty();
         for (source, writing) in [(writes, true), (fields, false)] {
             if !writing && !retained {
                 break;
@@ -109,7 +141,14 @@ mod host {
                 .call_method0(intern!(py, "items"))?
                 .try_iter()?
             {
-                let (key, item): (Obj<'p>, Obj<'p>) = entry?.extract()?;
+                let (key, item): (Obj<'_>, Obj<'_>) = entry?.extract()?;
+                if internal
+                    .map(|keys| keys.contains(&key))
+                    .transpose()?
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let (field, value) = if writing {
                     let Some(field) = fields.get_item(&key)?.filter(|f| !f.is_none()) else {
                         result.set_item(key, item)?;
@@ -142,12 +181,16 @@ mod host {
                     }
                 }
                 if !append && !merge {
-                    if writing {
+                    if writing && internal.is_none() {
                         result.set_item(key, value)?;
                     }
                     continue;
                 }
-                let existing = result.get_item(&key)?.filter(|v| !v.is_none());
+                let existing = if internal.is_some() {
+                    None
+                } else {
+                    result.get_item(&key)?.filter(|v| !v.is_none())
+                };
                 let kind = if append { "list" } else { "dict" };
                 let stage = if writing { "" } else { "校验" };
                 let invalid = |slot: &str, v: &Obj<'_>| -> PyResult<()> {
@@ -189,11 +232,11 @@ mod host {
                 }
             }
         }
-        Ok(result.clone())
+        Ok(())
     }
 
     native_functions!(pub(crate) register;
-        merge_workflow_state,
+        merge_workflow_state, workflow_node_update,
         workflow_restore, workflow_save_terminal, workflow_replay_success,
     );
 }

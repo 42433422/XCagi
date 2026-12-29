@@ -611,18 +611,56 @@ mod python {
         if command.is_none() {
             return Ok(false);
         }
+        let py = command.py();
         if let Some(expected) = command_id {
-            if !command
-                .getattr(intern!(command.py(), "command_id"))?
-                .eq(expected)?
-            {
+            if !command.getattr(intern!(py, "command_id"))?.eq(expected)? {
                 return Ok(false);
             }
         }
-        Ok(command
-            .getattr(intern!(command.py(), "action"))?
-            .eq(action)?
-            && active_control(command)?)
+        Ok(command.getattr(intern!(py, "action"))?.eq(action)? && active_control(command)?)
+    }
+    // Codex interrupt_spawned_agent observes status before dispatch. XCAGI must
+    // also repair an earlier projection and honour the original cancel command.
+    #[pyfunction]
+    fn control_request<'py>(
+        status: &Obj<'py>,
+        cancel: bool,
+        command_id: &Obj<'py>,
+        current: &Obj<'py>,
+        transition: &Obj<'py>,
+    ) -> PyResult<(&'static str, Option<Obj<'py>>)> {
+        let target = if cancel { "cancelled" } else { "paused" };
+        let repair = status.eq(target)?;
+        if !repair {
+            if cancel {
+                status.hash()?;
+            }
+            let allowed = match status
+                .cast_exact::<pyo3::types::PyString>()
+                .ok()
+                .and_then(|s| s.to_str().ok())
+                .and_then(|s| crate::task::adapted_task_transition("agent", s, target, false))
+            {
+                Some(allowed) => allowed,
+                // Keep host normalization and its typed exception for legacy tokens.
+                None => transition.call1(("agent", status, target))?.is_truthy()?,
+            };
+            if !allowed {
+                return Ok(("ignore", None));
+            }
+        }
+        let phase = if repair { "repair" } else { "apply" };
+        if cancel {
+            let command = current.call0()?;
+            let expected = command_id.is_truthy()?.then_some(command_id);
+            if matches_control(&command, "cancel", expected)? {
+                return Ok((phase, Some(command)));
+            }
+            if expected.is_some() {
+                return Ok(("ignore", None));
+            }
+        }
+        Ok((phase, None))
     }
     #[pyfunction]
     fn control_phase<'py>(run: &Obj<'py>, command: &Obj<'py>) -> PyResult<&'static str> {
@@ -898,7 +936,7 @@ mod python {
         m.add_class::<ObservationTurn>()?;
         native_functions!(m;
             control_conflict, control_stops_execution, control_phase, control_result,
-            matches_control, restore_cancellation, restart_allowed,
+            matches_control, control_request, restore_cancellation, restart_allowed,
             continuation_requires_history, rewind_continuation, safe_retry_error,
         )?;
 

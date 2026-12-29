@@ -16,6 +16,7 @@ from xcagi_core import (
     employee_payload,
     employee_plan_matches,
     employee_projection_matches,
+    employee_step_evidence,
     execution_scope_matches,
     requested_employee,
 )
@@ -116,14 +117,38 @@ def _active_mod(context):
     return authorization.get("mod_id") or context.get("mod_id") or context.get("active_mod_id") or ""
 
 
-def _original_handoff(task, body, receipt, context, workspace, *, source="") -> tuple[str, list]:
-    from app.application.agent_orchestrator.result_verification import (
-        latest_step_call,
-        summarize_verification,
-        verify_step_result,
-    )
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+def _observed_steps(child, planned, *, gate=None, bindings=None):
+    """Re-read the original SQL snapshot, retaining the live handoff or employee authority."""
+    from app.application.agent_orchestrator.result_verification import verify_step_result
     from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+    def read(step, call):
+        observed = {
+            **(child.metadata.get("runtime_context") or {}),
+            **task_execution_context(child, step),
+            "run_id": child.run_id,
+            "step_id": step.step_id,
+            "node_id": step.node_id,
+        }
+        if bindings is not None:
+            for key in ("_actor_authorization", "_mod_authorization"):
+                if key in bindings:
+                    observed[key] = bindings[key]
+        elif (
+            step.status != "completed"
+            or actor_tool_denial(step.tool_id, step.action, observed, step.params)
+            or gate(step.tool_id, step.action, step.params).get("ok") is not True
+        ):
+            return None
+        return verify_step_result(run=child, step=step, call=call, context=observed)
+
+    return employee_step_evidence(child, planned, read, bindings is None)
+
+
+def _original_handoff(task, body, receipt, context, workspace, *, source="") -> tuple[str, list]:
+    from app.application.agent_orchestrator.result_verification import summarize_verification
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.employee_runtime import handoff_commit as handoff
     from app.application.employee_runtime.handoff_identity import load_identity_card
 
@@ -196,28 +221,9 @@ def _original_handoff(task, body, receipt, context, workspace, *, source="") -> 
         raise Unavailable("employee_original_receipt_changed")
     if not summarize_verification(child)["accepted"]:
         raise Unavailable("employee_child_verification_unavailable")
-    checks = []
-    # Read again under current permissions; never persist or execute the child.
-    for step in child.steps:
-        call = latest_step_call(child, step)
-        if call is None:
-            raise Unavailable("employee_child_verification_unavailable")
-        observed = {
-            **(child.metadata.get("runtime_context") or {}),
-            **task_execution_context(child, step),
-            **{
-                key: current_bindings[key]
-                for key in ("_actor_authorization", "_mod_authorization")
-                if key in current_bindings
-            },
-            "run_id": child.run_id,
-            "step_id": step.step_id,
-            "node_id": step.node_id,
-        }
-        report = verify_step_result(run=child, step=step, call=call, context=observed)
-        if report.get("accepted") is not True:
-            raise Unavailable("employee_child_verification_unavailable")
-        checks.extend(report["checks"])
+    verdict, checks = _observed_steps(child, child.steps, bindings=current_bindings)
+    if verdict != "accepted":
+        raise Unavailable("employee_child_verification_unavailable")
     return child.run_id, checks
 
 
@@ -400,17 +406,11 @@ def verify_canonical_employee_completion(
     run, step, call, output, context, employee
 ) -> dict[str, Any]:
     """Read a fixed plan's admission or execution receipts without running it again."""
-    from app.application.agent_orchestrator.result_verification import (
-        latest_step_call,
-        verify_step_result,
-    )
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.employee_runtime.agent import restore_xiaox_employee_gate
     from app.application.employee_runtime.task_continuity import CANONICAL_PROTOCOL, _project_run
-    from app.domain.task_lifecycle.results import verification_supports_business_completion
     from app.infrastructure.workspace import workspace_root
 
     source = "canonical_employee_run"
@@ -548,36 +548,12 @@ def verify_canonical_employee_completion(
     planned = effect_safe_completion_steps(child)
     if not planned:
         return _report("inconclusive", "employee_plan_effects_unresolved", source)
-    checks = []
-    business_verified = True
-    for original_step in planned:
-        original_call = latest_step_call(child, original_step)
-        current = {
-            **original,
-            **task_execution_context(child, original_step),
-            "run_id": child.run_id,
-            "step_id": original_step.step_id,
-            "node_id": original_step.node_id,
-        }
-        if (
-            original_call is None
-            or original_step.status != "completed"
-            or actor_tool_denial(
-                original_step.tool_id, original_step.action, current, original_step.params
-            )
-            or gate(original_step.tool_id, original_step.action, original_step.params).get("ok")
-            is not True
-        ):
-            return _report("inconclusive", "result_read_permission_unavailable", source)
-        checked = verify_step_result(
-            run=child, step=original_step, call=original_call, context=current
-        )
-        if checked.get("accepted") is not True:
-            return _report("inconclusive", "employee_original_receipt_unverified", source)
-        business_verified = business_verified and verification_supports_business_completion(checked)
-        checks.extend(checked["checks"])
-    if not checks:
+    verdict, checks = _observed_steps(child, planned, gate=gate)
+    if verdict == "denied":
+        return _report("inconclusive", "result_read_permission_unavailable", source)
+    if verdict == "unverified":
         return _report("inconclusive", "employee_original_receipt_unverified", source)
+    business_verified = verdict == "business"
     evidence = {
         "task_id": child.run_id,
         "parent_run_id": str(original.get("parent_run_id") or ""),
@@ -591,11 +567,7 @@ def verify_canonical_employee_completion(
             evidence.update(assignment_task_id=assignment_task_id, verified_delivery=projected)
         report = _report("verified", "result_verified", source, **evidence)
     else:
-        external_only = any(
-            check.get("source") == "super_employee_outbox"
-            or (check.get("evidence") or {}).get("completion_scope") == "external_tool_receipt"
-            for check in checks
-        )
+        external_only = verdict == "external"
         if external_only:
             evidence["scope"] = "external_tool_receipt"
         report = _report(

@@ -16,7 +16,6 @@ from app.application.workflow.workflow_types import (
     WorkflowNode,
     WorkflowRunResult,
     _plan_order,
-    apply_state_schema,
     plan_fingerprint,
     workflow_schedule,
 )
@@ -473,7 +472,6 @@ class LangGraphConstructionMixin:
         effective_schema: StateSchema | None = None,
     ) -> Any:
         nid = node.node_id
-        schema_fields = effective_schema.fields if effective_schema is not None else {}
 
         def fn(state: dict[str, Any]) -> dict[str, Any]:
             if nid in (state.get("blocked") or []) or nid in (state.get("executed") or []):
@@ -489,16 +487,10 @@ class LangGraphConstructionMixin:
             if result.success:
                 update["workflow_status"] = {"state": "running", "last_node": nid}
                 # Keep declaration order and validate one detached contribution per node.
-                if effective_schema is not None and schema_fields and self._settled_node_success(
+                if effective_schema is not None and effective_schema.fields and self._settled_node_success(
                     result.success, result.output
                 ):
-                    writes = {
-                        key: result.output[key]
-                        for key in schema_fields
-                        if key not in _INTERNAL_CHANNELS and key in result.output
-                    }
-                    if writes:
-                        update.update(apply_state_schema({}, effective_schema, writes))
+                    effective_schema.contribute(update, result.output, _INTERNAL_CHANNELS)
             else:
                 isolated, update["blocked"] = topology.failure(
                     nid,

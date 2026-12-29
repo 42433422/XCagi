@@ -902,6 +902,55 @@ mod python {
         }
     }
 
+    /// Like Codex list_agents, observe one snapshot by identity. A later attempt
+    /// supersedes earlier evidence even when denied. Never reuse the index across reads.
+    #[pyfunction]
+    fn employee_step_evidence<'p>(
+        child: &Value<'p>,
+        planned: &Value<'p>,
+        read: &Value<'p>,
+        canonical: bool,
+    ) -> PyResult<(&'static str, Bound<'p, PyList>)> {
+        use crate::{reverify::by_step, runtime_receipts::attr, verification::business_completion};
+        use pyo3::intern;
+        let latest = by_step(&attr!(child, "tool_calls"))?;
+        let checks = PyList::empty(child.py());
+        let mut business = canonical;
+        for item in planned.try_iter()? {
+            let step = item?;
+            let Some(call) = latest.get_item(attr!(step, "step_id"))? else {
+                return Ok(("denied", PyList::empty(child.py())));
+            };
+            let report = read.call1((step, call))?;
+            if report.is_none() {
+                return Ok(("denied", PyList::empty(child.py())));
+            }
+            if !report.field("accepted")?.is_true() {
+                return Ok(("unverified", PyList::empty(child.py())));
+            }
+            business = business && business_completion(&report)?;
+            checks.call_method1("extend", (report.get_item("checks")?,))?;
+        }
+        let status = if !canonical {
+            "accepted"
+        } else if checks.is_empty() {
+            "unverified"
+        } else if business {
+            "business"
+        } else if checks.as_any().any(|check| {
+            Ok(check.field("source")?.eq("super_employee_outbox")?
+                || check
+                    .field("evidence")?
+                    .field("completion_scope")?
+                    .eq("external_tool_receipt")?)
+        })? {
+            "external"
+        } else {
+            "incomplete"
+        };
+        Ok((status, checks))
+    }
+
     #[pyfunction]
     fn employee_call_matches<'py>(
         saved_step: &Value<'py>,
@@ -966,7 +1015,7 @@ mod python {
         subtask_contract_link, subtask_context_matches, independent_handoff_read,
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
         subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
-        employee_authority_matches, employee_projection_matches, employee_plan_matches,
+        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence,
     );
 }
 #[test]

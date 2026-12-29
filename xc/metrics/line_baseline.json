@@ -1,5 +1,5 @@
 {
-  "lines": 3160165,
+  "lines": 3160164,
   "updated": "2026-12-30",
-  "note": "Move workflow merges and reference checks into Rust, retain Mod value validation, and test per-node contract refresh and immutable preflight records"
+  "note": "棘轮下调"
 }

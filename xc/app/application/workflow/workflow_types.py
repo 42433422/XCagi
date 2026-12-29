@@ -9,7 +9,13 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, cast
 
-from xcagi_core import WorkflowSchedule, merge_workflow_state, plan_profile, type_matches
+from xcagi_core import (
+    WorkflowSchedule,
+    merge_workflow_state,
+    plan_profile,
+    type_matches,
+    workflow_node_update,
+)
 
 from app.application.agent_orchestrator.run_model_support import record_layout
 
@@ -56,6 +62,9 @@ class StateSchema:
 
     def get(self, key: str) -> StateField | None:
         return self.fields.get(key)
+
+    def contribute(self, update: dict[str, Any], output: dict[str, Any], internal: frozenset[str]) -> None:
+        workflow_node_update(update, self.fields, output, internal, _type_matches, _describe_type)
 
 
 _JSON_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object"}

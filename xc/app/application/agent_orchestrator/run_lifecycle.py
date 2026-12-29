@@ -13,6 +13,7 @@ from xcagi_core import (
     continuation_requires_history,
     continuation_steps,
     control_phase,
+    control_request,
     control_result,
     project_run_control,
     restart_allowed,
@@ -345,17 +346,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         raise RuntimeError("agent run changed repeatedly while recording control")
 
     def pause_run(self, run_id: str, *, requested_by: str = "") -> AgentRun | None:
-        run = self._repo.get(run_id)
-        if run is None:
-            return None
-        if run.status == "paused":
-            # A retained pre-upgrade pause may have committed before its queue projection.
-            self._repo.save_control_if_unchanged(run, run)
-            return cast("AgentRun | None", self._repo.get(run_id))
-        if not legacy_transition_allowed("agent", run.status, "paused"):
-            return cast("AgentRun | None", run)
-        command = self._repo.request_task_control(run_id, "pause", requested_by=requested_by)
-        return self._request_or_apply_control(run, "pause", command.command_id, requested_by)
+        return self._control_run(run_id, "pause", requested_by)
 
     def cancel_run(self, run_id: str, *, requested_by: str = "") -> AgentRun | None:
         result = self._cancel_run_only(run_id, requested_by=requested_by)
@@ -451,30 +442,32 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
     def _cancel_run_only(
         self, run_id: str, *, requested_by: str = "", command_id: str = ""
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
+        return self._control_run(run_id, "cancel", requested_by, command_id)
+
+    def _control_run(
+        self, run_id: str, action: str, requested_by: str, command_id: str = ""
+    ) -> AgentRun | None:
+        run: AgentRun | None = self._repo.get(run_id)
         if run is None:
             return None
-        if run.status != "cancelled" and (
-            run.status in AGENT_TERMINAL_STATES
-            or not legacy_transition_allowed("agent", run.status, "cancelled")
-        ):
-            return cast("AgentRun | None", run)
-        command = self._repo.latest_task_control(run_id)
-        if command_id and not _matches_control(command, "cancel", command_id):
-            return cast("AgentRun | None", run)
-        if run.status == "cancelled":
-            # A crash can leave the original run committed before its queue and command.
+        phase, command = control_request(
+            run.status, action == "cancel", command_id,
+            lambda: self._repo.latest_task_control(run_id), legacy_transition_allowed,
+        )
+        if phase == "ignore":
+            return run
+        if phase == "repair":
+            # A crash may leave the run committed before its queue or command.
+            if action == "pause":
+                self._repo.save_control_if_unchanged(run, run)
+                return cast("AgentRun | None", self._repo.get(run_id))
             self._cancel_queued_execution(run)
-            if _matches_control(command, "cancel") and control_result(run, command)[0] == "applied":
+            if command is not None and control_result(run, command)[0] == "applied":
                 self._mark_control(command.command_id, "applied")
-            return cast("AgentRun | None", run)
-        if not _matches_control(command, "cancel"):
-            command = self._repo.request_task_control(run_id, "cancel", requested_by=requested_by)
-        return self._request_or_apply_control(run, "cancel", command.command_id, requested_by)
-
-    def _request_or_apply_control(
-        self, run: AgentRun, action: str, command_id: str, requested_by: str
-    ) -> AgentRun | None:
+            return run
+        if command is None:
+            command = self._repo.request_task_control(run_id, action, requested_by=requested_by)
+        command_id = command.command_id
         execution = run.metadata.get("execution")
         if isinstance(execution, dict) and execution.get("state") == "active":
             run.metadata["control_request"] = {

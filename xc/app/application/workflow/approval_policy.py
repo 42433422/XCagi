@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
+
+from xcagi_core import workflow_review
 
 from app.domain.autonomy.risk_types import RiskLevel
 
 from .approval_persistence_writes import ApprovalRegistration
-from .approval_service import ApprovalService, get_approval_service
+from .approval_service import ApprovalService, approval_options, get_approval_service
 from .risk_gate import HybridRiskGate, RiskDecision
 from .workflow_types import PlanGraph
 
@@ -24,6 +26,9 @@ class GatedNodeDecision:
     approved: bool | None = None
     rejected: bool | None = None
     reason: str = ""
+
+
+_NODE_FIELDS = tuple(f.name for f in fields(GatedNodeDecision))
 
 
 @dataclass
@@ -46,17 +51,7 @@ class GatedPlanDecision:
                 "denied_nodes": list(self.risk_decision.denied_nodes or []),
             },
             "node_decisions": [
-                {
-                    "node_id": item.node_id,
-                    "tool_id": item.tool_id,
-                    "action": item.action,
-                    "risk": item.risk,
-                    "requires_approval": item.requires_approval,
-                    "approval_request_id": item.approval_request_id,
-                    "approved": item.approved,
-                    "rejected": item.rejected,
-                    "reason": item.reason,
-                }
+                {key: getattr(item, key) for key in _NODE_FIELDS}
                 for item in self.node_decisions
             ],
             "approval_request_ids": list(self.approval_request_ids),
@@ -103,56 +98,20 @@ class WorkflowApprovalPolicy:
         if require_review and risk.decision == "blocked":
             return self._rejected_plan(plan, risk.reason)
 
-        decision = GatedPlanDecision(plan_id=plan.plan_id, risk_decision=risk)
-        denied_nodes = set(risk.denied_nodes or [])
-        blocking_nodes = set(risk.blocking_nodes or [])
-        for node in plan.nodes:
-            item = GatedNodeDecision(
-                node_id=node.node_id,
-                tool_id=node.tool_id,
-                action=node.action,
-                risk=node.risk,
-                requires_approval=require_review or node.node_id in blocking_nodes,
+        def register(node: Any) -> tuple[str, str]:
+            if error := precheck_approval_node(node, context):
+                return "", error
+            request = self._approval_service.create_approval_request(
+                plan_id=plan.plan_id, node=node, runtime_context=context, plan=plan,
+                require_persistence=self._require_persistence,
+                **approval_options(registration),
             )
-            if node.node_id in denied_nodes:
-                item.rejected = True
-                item.reason = "denied by autonomy_guard"
-            elif item.requires_approval:
-                precheck_error = precheck_approval_node(node, context)
-                if precheck_error:
-                    item.rejected = True
-                    item.reason = precheck_error
-                    decision.node_decisions.append(item)
-                    continue
-                request = self._approval_service.create_approval_request(
-                    plan_id=plan.plan_id,
-                    node=node,
-                    runtime_context=context,
-                    plan=plan,
-                    require_persistence=self._require_persistence,
-                    **({"registration": registration} if registration is not None else {}),
-                )
-                item.approval_request_id = str(request.request_id or "")
-                if not item.approval_request_id:
-                    item.rejected = True
-                    item.reason = "approval request was not persisted"
-                else:
-                    decision.approval_request_ids.append(item.approval_request_id)
-                    item.reason = "pending human approval"
-            else:
-                item.approved = True
-                item.reason = "deterministic policy allows execution"
-            decision.node_decisions.append(item)
+            return str(request.request_id or ""), ""
 
-        decision.any_rejected = any(item.rejected for item in decision.node_decisions)
-        decision.pending_approval = any(
-            item.requires_approval and item.approved is None and not item.rejected
-            for item in decision.node_decisions
-        )
-        decision.all_approved = bool(decision.node_decisions) and all(
-            item.approved is True for item in decision.node_decisions
-        )
-        return decision
+        return GatedPlanDecision(plan.plan_id, risk, *workflow_review(
+            plan.nodes, set(risk.denied_nodes or []), set(risk.blocking_nodes or []),
+            require_review, GatedNodeDecision, register,
+        ))
 
     @staticmethod
     def _rejected_plan(plan: PlanGraph, reason: str) -> GatedPlanDecision:
