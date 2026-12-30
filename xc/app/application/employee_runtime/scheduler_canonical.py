@@ -12,8 +12,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 from xcagi_core import (
     clone_contract,
+    employee_cron_advance,
     employee_cron_correlation,
     employee_cron_matches,
+    employee_cron_receipt,
+    employee_cron_request,
     employee_cron_settled,
     employee_cron_stats,
 )
@@ -112,20 +115,7 @@ def _assert_original(run: AgentRun, job: EmployeeCronJob, context: dict[str, Any
 
 
 def receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
-    state = child_result_state(run)
-    return {
-        "success": state == "completed",
-        "execution_state": state,
-        "run_id": run.run_id,
-        "agent_run_id": run.run_id,
-        "task_id": (run.metadata.get("task_context") or {}).get("task_id"),
-        "scheduled_for": (run.metadata.get("cron_occurrence") or {}).get("scheduled_for"),
-        "state_dimensions": run_state_dimensions(run),
-        "deduplicated": replay,
-        "retryable": False,
-        "requires_reconciliation": state == "unknown",
-        "final_output": clone_contract(run.final_output),
-    }
+    return employee_cron_receipt(run, child_result_state(run), run_state_dimensions(run), replay)
 
 
 def read_occurrence(
@@ -268,37 +258,13 @@ def _candidate(
     if scheduled_for.tzinfo is None:
         raise UnifiedTaskConflictError("定时任务必须绑定有时区的计划时间")
     identifier = task_id(job, context)
-    occurrence = {
-        "job_id": job.job_id,
-        "employee_id": job.employee_id,
-        "scheduled_for": scheduled_for.astimezone(UTC).isoformat(),
-    }
-    key = canonical_hash([identifier, occurrence["scheduled_for"]])
-    context = {
-        **context,
-        "source": SOURCE,
-        "task_type": "employee",
-        "task_id": identifier,
-        "task_attempt": 1,
-        "conversation_id": identifier,
-        "session_id": identifier,
-        "turn_id": key,
-        "idempotency_key": key,
-    }
-    inputs = clone_contract(payload)
-    for reserved in (
-        "session_id", "user_id", "tenant_id", "workspace_root", "_runtime_context",
-        "runtime_context", "_actor_authorization", "_mod_authorization", "run_id",
-        "agent_run_id", "task_id", "turn_id", "idempotency_key", "cron_job_id", "trigger",
-    ):
-        inputs.pop(reserved, None)
+    slot = scheduled_for.astimezone(UTC).isoformat()
+    key = canonical_hash([identifier, slot])
     from app.application.employee_runtime.tool_scope import platform_dispatch
 
-    managed = platform_dispatch(job.employee_id, context)
-    if managed:
-        context.pop("session_id", None)
-        context.pop("conversation_id", None)
-    params = {"employee_id": job.employee_id, "task": task, "input": inputs}
+    occurrence, context, params, managed = employee_cron_request(
+        job, task, payload, context, (identifier, slot, key), platform_dispatch
+    )
     validation = validate_tool_call("employee", "execute", params)
     if not validation.ok or validation.spec is None:
         raise UnifiedTaskConflictError(validation.message or "定时员工动作未注册")
@@ -391,16 +357,12 @@ def _slot_advances(
     original: AgentRun, candidate: AgentRun, automatic: bool, *, locked: bool = False
 ) -> bool:
     """Recheck the same occurrence fence after locking the authoritative row."""
-    previous = original.metadata["cron_occurrence"]["scheduled_for"]
-    following = candidate.metadata["cron_occurrence"]["scheduled_for"]
-    if automatic and previous == following:
-        return False
-    before, after = datetime.fromisoformat(previous), datetime.fromisoformat(following)
-    if before == after and original.metadata.get("task_request_fingerprint") != candidate.metadata.get(
-        "task_request_fingerprint"
-    ):
+    decision = employee_cron_advance(
+        original, candidate, automatic, locked, datetime.fromisoformat, child_result_state
+    )
+    if decision is None:
         raise UnifiedTaskConflictError("原定时轮次已绑定不同输入，未再次执行")
-    return (not locked or before < after) and child_result_state(original) in AGENT_TERMINAL_STATES
+    return decision
 
 
 def _legacy_daily_run(run: AgentRun, job: EmployeeCronJob) -> bool:

@@ -47,6 +47,32 @@ fn civil_slots_keep_elapsed_day_and_skip_missing_month_ends() {
     assert_eq!(dates(start, vec![], vec![29], 1), [28, 57, 88]);
 }
 
+pub const RESERVED: &str = "session_id user_id tenant_id workspace_root _runtime_context
+    runtime_context _actor_authorization _mod_authorization run_id agent_run_id task_id turn_id
+    idempotency_key cron_job_id trigger";
+
+// Codex state/runtime/memories.rs::try_claim_stage1_job checks the original
+// watermark under lock. Only a strictly newer slot may replace settled work.
+// None requires a conflict response, never a replay with a different payload.
+pub fn advance<E>(
+    locked: bool,
+    same_instant: bool,
+    changed: bool,
+    newer: impl FnOnce() -> Result<bool, E>,
+    state: impl FnOnce() -> Result<String, E>,
+) -> Result<Option<bool>, E> {
+    if same_instant && changed {
+        return Ok(None);
+    }
+    if locked && !newer()? {
+        return Ok(Some(false));
+    }
+    let status = state()?;
+    Ok(Some(
+        status == "completed" || crate::task::TERMINAL.contains(&status.as_str()),
+    ))
+}
+
 type Keys = (String, String, String);
 
 pub fn correlated<V: Source>(
@@ -225,9 +251,91 @@ pub fn notice_event<V: crate::dimensions::RunData + crate::context::Meter>(
 
 #[cfg(feature = "python")]
 mod host {
-    use crate::context::View;
+    use crate::{context::View, memory_graph::object, schema::clone_contract, verification::Row};
     use pyo3::{intern, prelude::*, types::PyDict};
     type Obj<'p> = Bound<'p, PyAny>;
+
+    #[pyfunction]
+    fn employee_cron_advance<'p>(
+        original: &Obj<'p>,
+        candidate: &Obj<'p>,
+        automatic: bool,
+        locked: bool,
+        parse: &Obj<'p>,
+        classify: &Obj<'p>,
+    ) -> PyResult<Option<bool>> {
+        let before = original.getattr("metadata")?;
+        let after = candidate.getattr("metadata")?;
+        let slot = |m: &Obj<'p>| m.get_item("cron_occurrence")?.get_item("scheduled_for");
+        let (a, b) = (slot(&before)?, slot(&after)?);
+        if automatic && a.eq(&b)? {
+            return Ok(Some(false));
+        }
+        let (a, b) = (parse.call1((a,))?, parse.call1((b,))?);
+        super::advance(
+            locked,
+            a.eq(&b)?,
+            before
+                .field("task_request_fingerprint")?
+                .ne(after.field("task_request_fingerprint")?)?,
+            || a.lt(&b),
+            || classify.call1((original,))?.extract(),
+        )
+    }
+
+    // The series and key are host digests of the original tenant and UTC slot.
+    // Keep the task payload separate from all actor, session and replay fields.
+    #[pyfunction]
+    fn employee_cron_request<'p>(
+        job: &Obj<'p>,
+        task: &Obj<'p>,
+        payload: &Obj<'p>,
+        context: &Row<'p>,
+        binding: (&str, &str, &str),
+        platform: &Obj<'p>,
+    ) -> PyResult<(Row<'p>, Row<'p>, Row<'p>, bool)> {
+        let py = job.py();
+        let (series, slot, key) = binding;
+        let employee = job.getattr(intern!(py, "employee_id"))?;
+        let occurrence = object!(py; job_id:job.getattr(intern!(py,"job_id"))?, employee_id:&employee, scheduled_for:slot);
+        let ctx = context.copy()?;
+        let fields = object!(py; source:"employee_cron", task_type:"employee", task_id:series,
+            task_attempt:1, conversation_id:series, session_id:series, turn_id:key, idempotency_key:key);
+        ctx.update(fields.as_mapping())?;
+        let input = clone_contract(payload)?.cast_into::<PyDict>()?;
+        for field in super::RESERVED.split_ascii_whitespace() {
+            if input.contains(field)? {
+                input.del_item(field)?;
+            }
+        }
+        let managed = platform.call1((&employee, &ctx))?.is_truthy()?;
+        if managed {
+            ctx.del_item("session_id")?;
+            ctx.del_item("conversation_id")?;
+        }
+        let params = object!(py; employee_id:employee, task:task, input:input);
+        Ok((occurrence, ctx, params, managed))
+    }
+
+    #[pyfunction]
+    fn employee_cron_receipt<'p>(
+        run: &Obj<'p>,
+        state: &str,
+        dimensions: &Obj<'p>,
+        replay: bool,
+    ) -> PyResult<Row<'p>> {
+        let py = run.py();
+        let id = run.getattr(intern!(py, "run_id"))?;
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        Ok(
+            object!(py; success:state == "completed", execution_state:state, run_id:&id, agent_run_id:&id,
+            task_id:meta.field("task_context")?.field("task_id")?,
+            scheduled_for:meta.field("cron_occurrence")?.field("scheduled_for")?,
+            state_dimensions:dimensions, deduplicated:replay, retryable:false,
+            requires_reconciliation:state == "unknown",
+            final_output:clone_contract(&run.getattr(intern!(py,"final_output"))?)?),
+        )
+    }
 
     type Legacy<'p> = (Obj<'p>, Obj<'p>, Obj<'p>, Obj<'p>);
 
@@ -353,6 +461,7 @@ mod host {
         native_functions!(m;
             super::employee_notice_outcome, employee_notice_grant, employee_notice_event,
             employee_cron_correlation, employee_cron_matches, employee_cron_stats,
+            employee_cron_request, employee_cron_receipt, employee_cron_advance,
         )
     }
 }

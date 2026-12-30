@@ -752,9 +752,78 @@ fn tool_model_fields<'py>(row: &Bound<'py, PyAny>, kind: &str) -> PyResult<Bound
     Ok(view)
 }
 
+/// Codex ToolSearchHandler resolves registered entries before exposure. Match
+/// the first exact pair before filtering, even when a component contains dots.
+/// The host still reauthorizes each ranked batch against live Mod policy.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_search_candidates<'py>(
+    registry: &Bound<'py, PyDict>,
+    exact: &Bound<'py, PyAny>,
+    allowed: &Bound<'py, PyAny>,
+    inline: &Bound<'py, PyAny>,
+    preferred: &Bound<'py, PyAny>,
+    score: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    let py = registry.py();
+    let mut entries = Vec::with_capacity(registry.len());
+    for (key, spec) in registry {
+        let (tool, action): (&str, &str) = key.extract()?;
+        let id = PyString::new(py, &format!("{tool}.{action}"));
+        let hit = !exact.is_none() && id.as_any().eq(exact)?;
+        if hit {
+            entries.clear();
+        }
+        entries.push((id, key, spec));
+        if hit {
+            break;
+        }
+    }
+    let candidates = PyDict::new(py);
+    let rows = PyList::empty(py);
+    for (id, key, spec) in entries {
+        if (allowed.is_none() || allowed.contains(&id)?)
+            && (inline.is_none() || inline.call1((&spec,))?.is_truthy()?)
+        {
+            candidates.set_item(key, &spec)?;
+            if !score.is_none() {
+                rows.append((id, spec))?;
+            }
+        }
+    }
+    if score.is_none() {
+        return Ok((candidates, PyDict::new(py)));
+    }
+    let scores = score.call1((&rows, false))?.cast_into::<PyDict>()?;
+    let matched = |id: &Bound<'py, PyAny>| match scores.get_item(id)? {
+        Some(weight) => weight.gt(0),
+        None => Ok(false),
+    };
+    if !inline.is_none() {
+        // Prior user context can only restore an unmatched, host-approved read.
+        let prior = score.call1((&rows, true))?;
+        for (key, weight) in prior.cast::<PyDict>()? {
+            if weight.gt(0)?
+                && !scores
+                    .call_method1(intern!(py, "get"), (&key,))?
+                    .is_truthy()?
+            {
+                scores.set_item(key, 1)?;
+            }
+        }
+    }
+    for (key, row) in candidates.keys().iter().zip(rows.iter()) {
+        let id = row.get_item(0)?;
+        if !preferred.contains(&id)? && !matched(&id)? {
+            candidates.del_item(key)?;
+        }
+    }
+    Ok((candidates, scores))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    native_functions!(m; normalize_action, tool_projection, tool_model_fields, model_authority_override)?;
+    native_functions!(m; normalize_action, tool_projection, tool_model_fields, tool_search_candidates, model_authority_override)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

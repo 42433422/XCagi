@@ -28,6 +28,7 @@ from xcagi_core import (
     published_digest,
     tool_model_fields,
     tool_projection,
+    tool_search_candidates,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
@@ -497,48 +498,35 @@ class XiaoxToolBridge:
         preferred_actions = preferred_actions or set()
         candidates = None
         scores: dict[str, int] = {}
-        matched: set[str] = set()
         if allowed_actions is not None or words or preferred_actions:
-            # Filter static text first. Every candidate still passes live projection.
-            allowed = set(allowed_actions) if allowed_actions is not None else None
-            registry = tool_spec.build_tool_specs_v2()
             query = " ".join(words)
-            # Resolve exact identities before scope filtering to avoid substituting other actions.
-            exact_key = None
-            if exact_lookup:
-                exact_key = next((key for key in registry if ".".join(key) == query), None)
-            candidates = {
-                key: spec for key, spec in registry.items()
-                if (exact_key is None or key == exact_key)
-                and (allowed is None or ".".join(key) in allowed)
-                and (not inline_only or inline_contract_supported(spec))
-            }
-            if words:
-                def search(text, *, reads_only=False):
-                    return capability_search_scores(text, (
-                        (".".join(key), spec.description, spec.owner_mod_id or "")
-                        for key, spec in candidates.items() if not reads_only or host_read_eligible(spec)
-                    ))
 
-                scores = search(query)
-                # Resolve omitted subjects only for the initial read projection.
-                # Earlier messages never rank writes or change an explicit search.
-                history = binding.run.metadata.get("_xiaox_history")
-                if inline_only and not binding.run.metadata.get("runtime_hierarchy") and isinstance(history, list):
-                    prior = " ".join(
-                        str(turn.get("content") or "")[:80] for turn in reversed(history[-16:])
+            def search(rows, reads_only):
+                text = query
+                if reads_only:
+                    previous = binding.run.metadata.get("_xiaox_history")
+                    if binding.run.metadata.get("runtime_hierarchy") or not isinstance(previous, list):
+                        return {}
+                    text = " ".join(
+                        str(turn.get("content") or "")[:80] for turn in reversed(previous[-16:])
                         if isinstance(turn, dict) and turn.get("role") == "user"
                     )[:200]
-                    if prior:
-                        for key, weight in search(prior, reads_only=True).items():
-                            if weight > 0 and not scores.get(key):
-                                scores[key] = 1
-                matched = {name for name, score in scores.items() if score > 0}
-                selected = matched | preferred_actions
-                candidates = {k: spec for k, spec in candidates.items() if ".".join(k) in selected}
+                    if not text:
+                        return {}
+                return capability_search_scores(text, (
+                    (name, spec.description, spec.owner_mod_id or "")
+                    for name, spec in rows if not reads_only or host_read_eligible(spec)
+                ))
+
+            candidates, scores = tool_search_candidates(
+                tool_spec.build_tool_specs_v2(), query if exact_lookup else None,
+                set(allowed_actions) if allowed_actions is not None else None,
+                inline_contract_supported if inline_only else None, preferred_actions, search if words else None,
+            )
             if not candidates:
                 return
 
+        matched = {name for name, score in scores.items() if score > 0}
         history = capability_history_rates(binding.context, matched) if words else {}
 
         def ordered_keys(items):

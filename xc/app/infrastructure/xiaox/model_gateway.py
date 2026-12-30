@@ -32,7 +32,6 @@ from xcagi_core import (
     EventSequence,
     GatewayAttempts,
     admit_sampling,
-    gateway_completion,
     gateway_rejection,
     gateway_settlement,
     gateway_terminal,
@@ -41,6 +40,7 @@ from xcagi_core import (
     original_request,
     prepare_provider_request,
     provider_identity,
+    provider_rejection,
     reconcile_provider_receipt,
     remediation_budget,
     reserve_sample,
@@ -96,23 +96,6 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 MODEL_PATH = "/api/agent-runtime/xiaox/responses"
 
-# These standard SSE events carry their own delta/item facts, not a response
-# identity envelope. Explicit null is equivalent to an omitted optional field;
-# identity- and terminal-bearing events must still provide the original object.
-_NULLABLE_NONIDENTITY_EVENTS = frozenset({
-    "response.output_item.added",
-    "response.output_item.done",
-    "response.function_call_arguments.delta",
-    "response.function_call_arguments.done",
-    "response.output_text.delta",
-    "response.output_text.done",
-    "response.content_part.added",
-    "response.content_part.done",
-    "response.reasoning_summary_text.delta",
-    "response.reasoning_summary_text.done",
-    "response.reasoning_summary_part.added",
-    "response.reasoning_summary_part.done",
-})
 _REJECTION_CODES = (
     retry_policy.MODEL_PLAN_UNAVAILABLE,
     retry_policy.MODEL_QUOTA_EXHAUSTED,
@@ -1231,7 +1214,10 @@ async def forward_responses(request: Request):
         assert upstream is not None and client is not None
         slot_failure = None
 
-        async def settle_response(response, usage, envelope=None):
+        terminal = False
+
+        async def settle_response(response, usage, envelope=None, output_started=False) -> bool:
+            nonlocal finished, terminal
             # A streaming provider can put usage on the event envelope.
             if envelope is not None and response.get("usage") is None:
                 usage = response_usage(envelope)
@@ -1243,18 +1229,21 @@ async def forward_responses(request: Request):
                     inventory_response=response if inventory_job and envelope is None else None,
                 )
             )
-            return usage
-
-        async def check_completion(response, output_started=False):
-            rejection = gateway_completion(response)
+            # A settled JSON call must not be reconciled again on auth failure.
+            # SSE retains cleanup ownership until it has a verified receipt.
+            if envelope is None:
+                finished = True
+                if usage is None:
+                    raise HTTPException(502, "Gateway response omitted verified usage")
+                _remaining(await authenticate())
+            elif usage is None:
+                raise ModelReservationError("Gateway stream omitted verified usage")
+            terminal = True
+            rejection = provider_rejection(response)
             if rejection is None:
                 return True
-            reason, withheld = rejection
-            status = response["status"]
-            error = ModelGatewayContractError(
-                f"model_response_{status if status != 'completed' else reason}",
-                f"Gateway response ended as {reason}",
-            )
+            code, reason, withheld = rejection
+            error = ModelGatewayContractError(code, f"Gateway response ended as {reason}")
             await record_failure(error, output_started=output_started)
             if withheld:
                 raise error
@@ -1265,29 +1254,20 @@ async def forward_responses(request: Request):
                 response = strict_json_loads(await upstream.aread())
             measured = await observe_identity(response)
             _validate_model_output(response, tools)
-            status = response.get("status")
-            if status not in _TERMINAL_STATES:
+            if response.get("status") not in _TERMINAL_STATES:
                 raise ModelGatewayContractError(
                     "model_terminal_state_invalid", "Gateway response has no valid terminal state"
                 )
-            usage = await settle_response(response, measured)
-            finished = True
-            if usage is None:
-                raise HTTPException(502, "Gateway response omitted verified usage")
-            _remaining(await authenticate())
-            await check_completion(response)
+            await settle_response(response, measured)
             return JSONResponse(response)
 
         async def events() -> AsyncGenerator[bytes, None]:
-            completed = False
-            terminal = False
-            failure = None
+            completed = failure = None
             output_visible = False
             stream = EventSequence(route.upstream_vendor)
             limit = route.max_request_bytes
-            reject_custom = partial(
-                _ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call"
-            )
+            validate_item = partial(_validate_output_item, tools=tools)
+            reject_custom = partial(_ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call")
 
             async def publish(piece: tuple[str, str] | None = None) -> None:
                 if delta := stream.publish(time.monotonic(), piece):
@@ -1297,13 +1277,10 @@ async def forward_responses(request: Request):
                         pass
 
             try:
-                # The parent owns the execution lease. A live stream uses its existing
-                # event idle clock after the first accepted event, without a new request.
+                # A single parent lease bounds the stream, including generator cleanup.
                 async with AsyncExitStack() as reads:
                     reads.enter_context(anyio.fail_after(_remaining(binding)))
-                    source = await reads.enter_async_context(
-                        aclosing(EventSource(upstream).aiter_sse())
-                    )
+                    source = await reads.enter_async_context(aclosing(EventSource(upstream).aiter_sse()))
                     read_deadline = min(
                         inference_deadline, time.monotonic() + model_phase_timeout_seconds("first_event")
                     )
@@ -1317,21 +1294,9 @@ async def forward_responses(request: Request):
                         if payload is None:
                             continue
                         kind = payload.get("type", event.event)
-                        measured = None
-                        if "response" in payload:
-                            if (
-                                payload["response"] is None
-                                and isinstance(kind, str)
-                                and kind in _NULLABLE_NONIDENTITY_EVENTS
-                            ):
-                                # EventSequence still requires a prior authenticated
-                                # response identity. Never normalize terminal frames.
-                                payload.pop("response")
-                            else:
-                                measured = await observe_identity(payload["response"])
+                        measured = await observe_identity(payload["response"]) if "response" in payload else None
                         channel, ending, done = stream.stage_event(
-                            payload, kind, partial(_validate_output_item, tools=tools),
-                            reject_custom, ModelGatewayContractError
+                            payload, kind, validate_item, reject_custom, ModelGatewayContractError
                         )
                         if channel:
                             await publish((channel, payload["delta"]))
@@ -1343,20 +1308,14 @@ async def forward_responses(request: Request):
                                 kind, response, partial(_validate_model_output, tools=tools),
                                 partial(_validated_tool_frames, decode=json.loads, tools=tools), ModelGatewayContractError,
                             )
-                            usage = await settle_response(response, measured, payload)
-                            if usage is None:
-                                raise ModelReservationError("Gateway stream omitted verified usage")
-                            terminal = True
-                            completed = await check_completion(response, output_visible)
+                            completed = await settle_response(response, measured, payload, output_visible)
                         # Re-check token/session revocation before tool proposals become visible.
                         if done or terminal:
                             _remaining(await authenticate())
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
-                        frames, progress = stream.forward(
-                            frame, completed if terminal else None, limit, ModelGatewayContractError
-                        )
-                        for channel, piece in progress:
-                            await publish((channel, piece))
+                        frames, progress = stream.forward(frame, completed, limit, ModelGatewayContractError)
+                        for piece in progress:
+                            await publish(piece)
                         if progress:
                             await publish()
                         for item_frame in frames:
@@ -1370,23 +1329,15 @@ async def forward_responses(request: Request):
             except BOUNDARY_ERRORS as exc:
                 failure = exc
                 if isinstance(exc, TimeoutError) and stream.phase in {"first_event", "stream_idle"}:
-                    # The parent task deadline may expire before
-                    # the per-event timer while the upstream read is pending.
+                    # The parent deadline can expire before the pending event timer.
                     failure = ModelStreamInterrupted("inference_deadline")
                     failure.__cause__ = exc
                 await record_failure(
-                    failure,
-                    output_started=output_visible,
-                    stream_phase=stream.phase,
-                    stream_frame=stream.frame,
+                    failure, output_started=output_visible, stream_phase=stream.phase, stream_frame=stream.frame,
                 )
                 error_payload = {
                     "code": getattr(failure, "code", "model_stream_error"),
-                    "message": (
-                        "Model stream output was rejected"
-                        if terminal
-                        else "Model stream requires reconciliation"
-                    ),
+                    "message": "Model stream output was rejected" if terminal else "Model stream requires reconciliation",
                 }
                 yield f"data: {json.dumps({'type': 'error', 'error': error_payload})}\n\n".encode()
             finally:

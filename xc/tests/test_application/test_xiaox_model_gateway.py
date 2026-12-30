@@ -758,6 +758,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
         return
 
     assert row["state"] == "failed" and row["usage"]["total_tokens"] == 2000
+    assert row["diagnostic"]["failure_kind"] == f"model_response_{terminal}"
     assert not store.binding.metadata.get("model_reconciliation_required")
     assert ledger.get_model_wallet("71")["balance_units"] == 98
     assert store.run.metadata["reserved_cost_units"] == 0
@@ -824,6 +825,8 @@ def test_unadvertised_native_or_forged_tool_proposals_never_reach_runtime(gatewa
     ("bad_event", "phase"),
     [
         ([], "event_shape"),
+        ({"type": "response.completed", "response": None}, "event_identity"),
+        ({"type": "response.output_text.added", "response": None}, "event_identity"),
         ({"type": "response.output_item.added", "item": []}, "delta_item"),
         ({"type": "response.completed", "response": {"output": {}}}, "terminal_output"),
         ({"type": "response.completed", "response": {"usage": None}}, "settlement"),
@@ -832,7 +835,7 @@ def test_unadvertised_native_or_forged_tool_proposals_never_reach_runtime(gatewa
 def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad_event, phase):
     client, store, calls, model_response, app = gateway
     created = {"type": "response.created", "response": {**model_response, "status": "in_progress"}}
-    if isinstance(bad_event, dict) and "response" in bad_event:
+    if isinstance(bad_event, dict) and isinstance(bad_event.get("response"), dict):
         bad_event = {**bad_event, "response": {**model_response, **bad_event["response"]}}
 
     provider.mock(app, calls, lambda _: provider.sse([created, bad_event]))

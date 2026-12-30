@@ -99,6 +99,22 @@ pub fn response_terminal_status(kind: &str) -> Option<&'static str> {
     }
 }
 
+type Rejection = (String, &'static str, bool);
+
+/// Both the private gateway and its native consumer use the same terminal
+/// failure code. Text-only failures still have a billable response to retain.
+fn rejection<V: crate::context::View>(response: &V) -> Result<Option<Rejection>, V::Error> {
+    let Some((reason, withheld)) = crate::request::completion(response)? else {
+        return Ok(None);
+    };
+    let status = response.field("status")?;
+    let code = status
+        .string()
+        .filter(|s| *s != "completed")
+        .unwrap_or(reason);
+    Ok(Some((format!("model_response_{code}"), reason, withheld)))
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum End {
     Open,
@@ -480,6 +496,21 @@ mod python {
 
     type Obj<'py> = Bound<'py, PyAny>;
 
+    fn optional_response(kind: &str) -> bool {
+        let Some((event, action)) = kind.rsplit_once('.') else {
+            return false;
+        };
+        match event {
+            "response.output_item"
+            | "response.content_part"
+            | "response.reasoning_summary_part" => matches!(action, "added" | "done"),
+            "response.function_call_arguments"
+            | "response.output_text"
+            | "response.reasoning_summary_text" => matches!(action, "delta" | "done"),
+            _ => false,
+        }
+    }
+
     impl StreamError {
         fn exception(self, error: &Bound<'_, PyType>) -> PyErr {
             let args = match self {
@@ -626,6 +657,17 @@ mod python {
                         .inspect_err(|_| self.inner.phase = "event_shape")?;
                 }
                 _ => {}
+            }
+            // Only optional item/delta envelopes can omit identity. Hash the
+            // original event first, so null and absent are distinct replays.
+            let response = intern!(py, "response");
+            if payload.get_item(response)?.is_some_and(|v| v.is_none()) {
+                let kind = payload
+                    .get_item(intern!(py, "type"))?
+                    .unwrap_or(event.getattr("event")?);
+                if kind.extract::<&str>().is_ok_and(optional_response) {
+                    payload.del_item(response)?;
+                }
             }
             Ok(Some(payload))
         }
@@ -979,9 +1021,14 @@ mod python {
         Ok(true)
     }
 
+    #[pyfunction]
+    fn provider_rejection(response: &Obj<'_>) -> PyResult<Option<Rejection>> {
+        rejection(response)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
-        native_functions!(m; single_gateway_attempt)?;
+        native_functions!(m; single_gateway_attempt, provider_rejection)?;
         m.add_class::<PyGatewayAttempts>()?;
         native_functions!(m; provider_identity, response_terminal_status, reconcile_provider_receipt)?;
         m.add_class::<EventSequence>()

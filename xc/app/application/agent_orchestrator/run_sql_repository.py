@@ -19,12 +19,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from xcagi_core import (
     check_complexity_commit,
-    child_receipt_updates,
     clone_contract,
     complexity_changes,
     hierarchy_change,
     merge_actions,
     merge_run_events,
+    merge_run_receipts,
     planning_replacement,
     preserve_llm_receipts,
     queue_enqueue,
@@ -396,57 +396,10 @@ def preserve_run_evidence(
 
     settled_para = allow_planning_replacement and can_settle(run, previous)
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    resolved = settled_para or settled_xiaox
-    retain = not (resolved or settled_pending)
-    if retain and not allow_plan_revision and old.get("non_retryable"):
-        run.metadata["non_retryable"] = True
-    original = old.get("recovery") or {}
-    manual = original.get("state") == "manual_reconciliation_required"
-    retained = clone_contract(original) if retain else {}
-    recovery = {**retained, **(run.metadata.get("recovery") or {})}
-    if manual and not resolved:
-        recovery["state"] = "manual_reconciliation_required"
-    if recovery:
-        run.metadata["recovery"] = recovery
-    interruption = old.get("stream_interruption")
-    if interruption:
-        incoming = run.metadata.get("stream_interruption") or interruption
-        state = clone_contract(interruption if not interruption.get("worker_pending") else incoming)
-        state.update(business_outcome="unknown", replay_allowed=False)
-        run.metadata["stream_interruption"] = state
-        run.metadata["non_retryable"] = True
-        run.metadata.setdefault("recovery", {}).update(
-            state="manual_reconciliation_required", stream_interruption=clone_contract(state)
-        )
-        run.final_output["stream_interruption"] = clone_contract(state)
-    audit = {item["sequence"]: clone_contract(item) for item in old.get("stream_tool_audit", [])}
-    for item in run.metadata.get("stream_tool_audit", []):
-        if item["sequence"] in audit and audit[item["sequence"]] != item:
-            raise ValueError("stream tool receipt sequence already has different evidence")
-        audit[item["sequence"]] = item
-    if audit:
-        run.metadata["stream_tool_audit"] = [audit[key] for key in sorted(audit)]
-    if "receipt" in previous.final_output:
-        run.final_output.setdefault("receipt", clone_contract(previous.final_output["receipt"]))
-    originals = old.get("child_results") or {}
-    incoming = run.metadata.get("child_results")
-    children = child_receipt_updates(
-        run.run_id, tenant_id_of_run(run), originals, incoming, AGENT_TERMINAL_STATES
-    ) if incoming else {}
-    if originals and children:
-        # Keep SQL order and shared references, copying only retained evidence.
-        merged = {**originals, **children}
-        memo = {id(originals): merged}
-        for key, value in originals.items():
-            if key not in children:
-                merged[key] = copy.deepcopy(value, memo)
-        children = merged
-    if originals or children:
-        run.metadata["child_results"] = children or clone_contract(originals)
-    if not allow_safe_retry and previous.status in AGENT_TERMINAL_STATES and "control" in old:
-        # A delayed whole-run save may contribute receipts, but it cannot erase
-        # or replace the command that permanently stopped the original run.
-        run.metadata["control"] = clone_contract(old["control"])
+    locked = merge_run_receipts(
+        run, previous, tenant_id_of_run(run), AGENT_TERMINAL_STATES,
+        settled_para or settled_xiaox, settled_pending, (allow_safe_retry, allow_plan_revision),
+    )
     from app.application.agent_orchestrator.result_verification import (
         preview_continuation_params,
     )
@@ -470,13 +423,13 @@ def preserve_run_evidence(
     reopening = previous.status in {"paused", "blocked"} and run.status in {"queued", "planning", "running", "retrying"}
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
         (final and run.status != previous.status)
-        or (reopening and (interruption or old.get("non_retryable") or manual))
+        or (reopening and locked)
     ):
         run.status, run.error = previous.status, previous.error
         run.final_output = {**run.final_output, **clone_contract(previous.final_output)}
     if run.status == "cancelled" and (
         run.metadata.get("non_retryable")
-        or recovery.get("state") == "manual_reconciliation_required"
+        or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
     ):
         run.error = "任务已停止继续执行；已有调用结果仍需人工核对"
     if any(call.metadata.get("verification_contract") for call in run.tool_calls):

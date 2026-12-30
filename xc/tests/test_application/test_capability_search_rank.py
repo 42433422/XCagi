@@ -90,11 +90,10 @@ def test_exact_identity_retains_priority():
 
 
 def test_registered_domain_and_business_synonyms_are_searchable():
-    assert capability_search_score(
-        "查询存货", "industry_warehouse.report", "月度明细", domain="库存"
-    ) > capability_search_score(
-        "查询存货", "customer.report", "月度明细", domain="客户"
-    )
+    def monthly_report(tool, domain):
+        return capability_search_score("查询存货", tool, "月度明细", domain=domain)
+
+    assert monthly_report("industry_warehouse.report", "库存") > monthly_report("customer.report", "客户")
     assert capability_search_score("采购单", "purchase.query", "采购订单")
 
 
@@ -108,47 +107,42 @@ def test_plural_entity_ids_expose_write_actions_for_chinese_domain_queries():
 
 
 def test_business_write_and_finance_queries_rank_entity_action_first():
-    assert capability_search_score(
-        "记录一笔收入", "finance.create_transaction", "登记收入、支出等财务交易"
-    ) > capability_search_score("记录一笔收入", "market.overview", "市场总览")
-    assert capability_search_score(
-        "入库", "inventory.stock_in", "库存仓库、库位、入库、出库与调拨管理"
-    ) > capability_search_score("入库", "market.overview", "市场总览")
-    assert capability_search_score(
-        "给晨光电子下订单，产品C300，数量5",
-        "sales.create_order",
-        "销售订单与销售到收款闭环管理",
-    ) > capability_search_score(
-        "给晨光电子下订单，产品C300，数量5", "mrp.create_order", "物料订单"
-    )
+    score = capability_search_score
+    market = ("market.overview", "市场总览")
+    assert score("记录一笔收入", "finance.create_transaction", "登记收入、支出等财务交易") > score("记录一笔收入", *market)
+    assert score("入库", "inventory.stock_in", "库存仓库、库位、入库、出库与调拨管理") > score("入库", *market)
+    order = "给晨光电子下订单，产品C300，数量5"
+    assert score(order, "sales.create_order", "销售订单与销售到收款闭环管理") > score(order, "mrp.create_order", "物料订单")
 
 
 def _binding(message="", **metadata):
     return XiaoxBinding(AgentRun("fixture", message, metadata={"xiaox_runtime": {}, **metadata}))
 
 
-def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
+def _catalog(monkeypatch, rows, allowed=None):
     specs = {
-        (f"fixture_{i:02d}", "query"): tool_spec.ToolActionSpecV2(
-            tool_id=f"fixture_{i:02d}", action="query", description="库存查询",
-            input_schema={"type": "object", "properties": {}},
+        (tool, action): tool_spec.ToolActionSpecV2(
+            tool_id=tool, action=action, description=description, input_schema={"type": "object", "properties": {}},
         )
-        for i in range(30)
+        for tool, action, description in rows
     }
-    permitted = ("fixture_29", "query")
+
+    def authorized(context, *, specs, **kwargs):
+        return {k: v for k, v in specs.items() if allowed is None or k in allowed}
+
     monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kwargs: specs)
-    monkeypatch.setattr(
-        capability_catalog, "authorized_tool_specs",
-        lambda context, **kwargs: {
-            key: value for key, value in kwargs["specs"].items() if key == permitted
-        },
-    )
+    monkeypatch.setattr(capability_catalog, "authorized_tool_specs", authorized)
     monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = _binding()
-    found = list(XiaoxToolBridge.visible_actions(
-        binding, ["库存查询"], candidate_limit=8, inline_only=True,
-    ))
-    assert [(spec.tool_id, spec.action) for spec in found] == [permitted]
+
+
+def _pairs(binding, query, **kwargs):
+    return [(s.tool_id, s.action) for s in XiaoxToolBridge.visible_actions(binding, [query], **kwargs)]
+
+
+def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
+    permitted = ("fixture_29", "query")
+    _catalog(monkeypatch, ((f"fixture_{i:02d}", "query", "库存查询") for i in range(30)), {permitted})
+    assert _pairs(_binding(), "库存查询", candidate_limit=8, inline_only=True) == [permitted]
 
 
 def test_employee_history_breaks_only_relevance_ties():
@@ -175,37 +169,31 @@ def test_employee_history_breaks_only_relevance_ties():
 
 
 def test_semantic_domain_matches_bilingual_paraphrases():
-    assert capability_search_score(
-        "仓里还有多少货", "inventory.balance", "stock on hand"
-    ) > capability_search_score(
-        "仓里还有多少货", "payroll.count", "salary total"
-    )
+    query = "仓里还有多少货"
+    inventory = capability_search_score(query, "inventory.balance", "stock on hand")
+    assert inventory > capability_search_score(query, "payroll.count", "salary total")
     assert capability_search_score("迟到记录", "attendance.list", "timekeeping entries") > 0
     assert capability_search_score("看看", "inventory.read", "stock on hand") == 0
 
 
 def test_hybrid_search_recovers_semantic_only_paraphrase(monkeypatch):
-    from app.application import capability_catalog as ranking
-
     rows = [
         ("fixture.alpha", "处理周转异常", ""),
         ("fixture.beta", "登记新员工", ""),
     ]
-    monkeypatch.setattr(ranking, "_semantic_scores", lambda query, rows: {"fixture.alpha": 0.92})
-    assert ranking.capability_search_score("解决积压", "fixture.alpha", "处理周转异常") == 0
-    scores = ranking.capability_search_scores("解决积压", rows)
+    monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda query, rows: {"fixture.alpha": 0.92})
+    assert capability_catalog.capability_search_score("解决积压", "fixture.alpha", "处理周转异常") == 0
+    scores = capability_catalog.capability_search_scores("解决积压", rows)
     assert scores["fixture.alpha"] > 0
     assert scores["fixture.beta"] == 0
-    assert ranking.capability_search_scores("fixture.beta", rows)["fixture.beta"] == 1000
+    assert capability_catalog.capability_search_scores("fixture.beta", rows)["fixture.beta"] == 1000
 
 
 def test_hybrid_search_unavailable_preserves_lexical_results(monkeypatch):
-    from app.application import capability_catalog as ranking
-
-    monkeypatch.setattr(ranking, "_semantic_scores", lambda query, rows: {})
+    monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda query, rows: {})
     rows = [("inventory.balance", "库存明细", ""), ("payroll.list", "薪资明细", "")]
-    assert ranking.capability_search_scores("存货", rows) == {
-        identity: ranking.capability_search_score("存货", identity, description, domain=domain)
+    assert capability_catalog.capability_search_scores("存货", rows) == {
+        identity: capability_catalog.capability_search_score("存货", identity, description, domain=domain)
         for identity, description, domain in rows
     }
 
@@ -225,68 +213,28 @@ def test_cached_local_embedding_never_uses_remote_or_unloaded_models(monkeypatch
 
 
 def test_dense_recall_does_not_bypass_live_scope(monkeypatch):
-    spec = tool_spec.ToolActionSpecV2(
-        tool_id="fixture_alpha", action="query", description="处理周转异常",
-        input_schema={"type": "object", "properties": {}},
-    )
-    monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kwargs: {
-        (spec.tool_id, spec.action): spec,
-    })
-    monkeypatch.setattr(
-        capability_catalog, "_semantic_scores", lambda *_: {"fixture_alpha.query": 0.95}
-    )
-    monkeypatch.setattr(capability_catalog, "authorized_tool_specs", lambda *a, **kw: {})
-    binding = _binding()
-    assert list(XiaoxToolBridge.visible_actions(binding, ["解决积压"])) == []
+    _catalog(monkeypatch, [("fixture_alpha", "query", "处理周转异常")], set())
+    monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda *_: {"fixture_alpha.query": 0.95})
+    assert _pairs(_binding(), "解决积压") == []
 
 
 def test_business_history_breaks_only_relevance_ties(monkeypatch):
-    specs = {
-        (name, "query"): tool_spec.ToolActionSpecV2(
-            tool_id=name, action="query", description="库存查询",
-            input_schema={"type": "object", "properties": {}},
-        )
-        for name in ("fixture_a", "fixture_b", "fixture_c")
-    }
-    monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kwargs: specs)
+    _catalog(monkeypatch, ((name, "query", "库存查询") for name in ("fixture_a", "fixture_b", "fixture_c")))
     monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda *_: {})
-    monkeypatch.setattr(
-        capability_catalog, "authorized_tool_specs",
-        lambda context, **kwargs: kwargs["specs"],
-    )
-    monkeypatch.setattr(
-        capability_catalog, "capability_history_rates",
-        lambda context, identities: {"fixture_a.query": 0.2, "fixture_b.query": 0.9},
-    )
-    monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
-    binding = _binding()
-    found = list(XiaoxToolBridge.visible_actions(binding, ["库存"]))
-    assert [spec.tool_id for spec in found] == ["fixture_b", "fixture_c", "fixture_a"]
+    rates = {"fixture_a.query": 0.2, "fixture_b.query": 0.9}
+    monkeypatch.setattr(capability_catalog, "capability_history_rates", lambda context, identities: rates)
+    assert [tool for tool, _ in _pairs(_binding(), "库存")] == ["fixture_b", "fixture_c", "fixture_a"]
 
 
 def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch):
     from app.domain.task_lifecycle import hierarchy
 
-    specs = {
-        (name, "query"): tool_spec.ToolActionSpecV2(
-            tool_id=name, action="query", description=description,
-            input_schema={"type": "object", "properties": {}},
-        )
-        for name, description in (
-            ("fixture_inventory", "库存查询"),
-            ("fixture_delivery", "客户交付记录"),
-            ("fixture_denied", "无关能力"),
-        )
-    }
-    monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kwargs: specs)
+    _catalog(monkeypatch, [
+        ("fixture_inventory", "query", "库存查询"),
+        ("fixture_delivery", "query", "客户交付记录"),
+        ("fixture_denied", "query", "无关能力"),
+    ], {("fixture_inventory", "query"), ("fixture_delivery", "query")})
     monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda *_: {})
-    monkeypatch.setattr(
-        capability_catalog, "authorized_tool_specs",
-        lambda context, **kwargs: {
-            key: value for key, value in kwargs["specs"].items() if key[0] != "fixture_denied"
-        },
-    )
-    monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
     monkeypatch.setattr(hierarchy, "hierarchy_snapshot", lambda *_: {
         "ready_node_ids": ["next", "denied"],
         "nodes": {
@@ -299,41 +247,21 @@ def test_ready_hierarchy_projection_prioritizes_authorized_contracts(monkeypatch
         "fixture_delivery", "fixture_inventory",
     ]
 
+
 def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkeypatch):
     target = ("super_employee", "develop")
     other = ("employee", "context")
-    specs = {
-        key: tool_spec.ToolActionSpecV2(
-            tool_id=key[0], action=key[1], description="研发任务",
-            input_schema={"type": "object", "properties": {}},
-        )
-        for key in (target, other)
-    }
-    monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kwargs: specs)
+    permitted = {other}
+    _catalog(monkeypatch, [(*key, "研发任务") for key in (target, other)], permitted)
     monkeypatch.setattr(capability_catalog, "capability_history_rates", lambda *args: {})
     monkeypatch.setattr(capability_catalog, "_semantic_scores", lambda *args: {})
-    permitted = {other}
-    monkeypatch.setattr(
-        capability_catalog, "authorized_tool_specs",
-        lambda context, **kwargs: {
-            key: value for key, value in kwargs["specs"].items() if key in permitted
-        },
-    )
-    monkeypatch.setattr(XiaoxToolBridge, "_allowed", classmethod(lambda cls, *a, **kw: True))
     binding = _binding()
-
-    def pairs(words, **kwargs):
-        return [
-            (spec.tool_id, spec.action)
-            for spec in XiaoxToolBridge.visible_actions(binding, words, **kwargs)
-        ]
-
-    assert pairs(["super_employee.develop"], exact_lookup=True) == []
-    assert pairs(["研发任务"], exact_lookup=True) == [other]
+    assert _pairs(binding, "super_employee.develop", exact_lookup=True) == []
+    assert _pairs(binding, "研发任务", exact_lookup=True) == [other]
     permitted.add(target)
-    assert pairs(["super_employee.develop"], exact_lookup=True) == [target]
+    assert _pairs(binding, "super_employee.develop", exact_lookup=True) == [target]
     binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["employee.context"]
-    assert pairs(["super_employee.develop"], exact_lookup=True) == []
+    assert _pairs(binding, "super_employee.develop", exact_lookup=True) == []
 
 
 def test_dense_index_reuses_only_compatible_descriptors_and_requeries_each_turn(monkeypatch):

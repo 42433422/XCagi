@@ -183,77 +183,28 @@ def test_run_unknown_job_returns_error() -> None:
     assert "unknown employee cron job" in out["error"]
 
 
-# ---------------------------------------------------------------------------
-# 多 job 动态加载
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("scheduled,enabled", [(True, True), (False, True), (True, False)])
+def test_manifest_jobs_are_discovered(monkeypatch, tmp_path, scheduled, enabled):
+    """Read the real manifest so the per-employee switch cannot be bypassed by a fake job."""
+    import json
 
-
-def test_manifest_jobs_are_discovered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """manifest 声明 schedule 的员工应被加入调度。"""
-    tz = ZoneInfo("Asia/Shanghai")
-    fake_jobs = {
-        "test-qa-runner": scheduler.EmployeeCronJob(
-            job_id="test-qa-runner",
-            employee_id="test-qa-runner",
-            task="每日定时跑测试",
-            schedule="daily",
-            hour=9,
-            minute=0,
-            timezone="Asia/Shanghai",
-            enabled=True,
-            source="manifest",
-            next_run_at=datetime.now(tz) + timedelta(days=1),
-        )
-    }
-    monkeypatch.setattr(scheduler, "_discover_manifest_jobs", lambda: fake_jobs)
+    worker = "test-qa-runner"
+    folder = tmp_path / worker
+    folder.mkdir()
+    rule = {"enabled": True, "hour": 9, "minute": 0, "timezone": "Asia/Shanghai", "task": "每日定时跑测试"}
+    metadata = {"schedule": rule} if scheduled else {}
+    manifest = {"id": worker, "employee_config_v2": {"metadata": metadata}}
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(scheduler, "_employees_root", lambda: tmp_path)
+    monkeypatch.setattr("app.mod_sdk.product_plane.automatic_employee_runtime_enabled", lambda: True)
+    monkeypatch.setattr("app.mod_sdk.product_plane.employee_pack_allowed_in_runtime", lambda *_: True)
+    monkeypatch.setenv("MODSTORE_EMPLOYEE_CRON_TEST_QA_RUNNER_ENABLED", "1" if enabled else "0")
     scheduler.refresh_employee_scheduler_jobs()
     jobs = scheduler.get_employee_cron_jobs()
-    ids = [j["job_id"] for j in jobs]
-    assert "daily-orchestrator" in ids
-    assert "test-qa-runner" in ids
-    # daily-orchestrator 始终第一个（向后兼容）
-    assert jobs[0]["job_id"] == "daily-orchestrator"
-    # manifest job 带来源标记
-    manifest_job = next(j for j in jobs if j["job_id"] == "test-qa-runner")
-    assert manifest_job["source"] == "manifest"
-    assert manifest_job["next_run_time"]
-
-
-def test_manifest_job_without_schedule_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
-    """无 schedule 声明的员工不应进入调度。"""
-    monkeypatch.setattr(scheduler, "_discover_manifest_jobs", lambda: {})
-    scheduler.refresh_employee_scheduler_jobs()
-    jobs = scheduler.get_employee_cron_jobs()
-    assert all(j["job_id"] == "daily-orchestrator" for j in jobs)
-
-
-def test_per_employee_env_disable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MODSTORE_EMPLOYEE_CRON_<ID>_ENABLED=0 应禁用 manifest job。"""
-    fake_jobs = {
-        "test-qa-runner": scheduler.EmployeeCronJob(
-            job_id="test-qa-runner",
-            employee_id="test-qa-runner",
-            task="每日定时跑测试",
-            schedule="daily",
-            hour=9,
-            minute=0,
-            timezone="Asia/Shanghai",
-            enabled=True,
-            source="manifest",
-        )
-    }
-    monkeypatch.setattr(scheduler, "_discover_manifest_jobs", lambda: fake_jobs)
-    monkeypatch.setenv("MODSTORE_EMPLOYEE_CRON_TEST_QA_RUNNER_ENABLED", "0")
-    # 重新走 _discover_manifest_jobs 逻辑验证 per_emp_flag
-    # 由于 fake_jobs 已绕过 _discover_manifest_jobs 内部，直接验证 _configured_jobs 不受影响
-    scheduler.refresh_employee_scheduler_jobs()
-    jobs = scheduler.get_employee_cron_jobs()
-    assert any(j["job_id"] == "daily-orchestrator" for j in jobs)
-
-
-# ---------------------------------------------------------------------------
-# 失败重试
-# ---------------------------------------------------------------------------
+    assert [j["job_id"] for j in jobs] == ["daily-orchestrator"] + ([worker] if scheduled and enabled else [])
+    if scheduled and enabled:
+        assert jobs[1]["source"] == "manifest" and jobs[1]["next_run_time"]
+        assert jobs[1]["task"] == rule["task"]
 
 
 def test_cron_failure_does_not_add_an_independent_retry_loop(monkeypatch):
