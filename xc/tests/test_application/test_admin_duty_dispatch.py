@@ -387,6 +387,8 @@ def test_registered_platform_cron_transfers_one_original_occurrence_to_xiaox(
 def test_platform_event_revalidates_original_subscription_before_xiaox_dispatch(
     runtime_entry, monkeypatch
 ):
+    from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
     from app.application.employee_runtime import triggers
     from app.application.employee_runtime.loader import load_employee_pack_from_disk
     from app.application.employee_runtime.triggers import EVENT_TASK_FAILED
@@ -410,7 +412,25 @@ def test_platform_event_revalidates_original_subscription_before_xiaox_dispatch(
     originals = state.repository.list_recent()
     assert len(originals) == 1, sealed
     original = originals[0]
-    child = _dispatch_original_event(state, original, context)
+    signed = issue_approval_grant(original, principal_id=context["user_id"])
+    approve_and_enqueue(
+        state.repository,
+        state.queue,
+        run_id=original.run_id,
+        token=signed["grant"],
+        principal_id=context["user_id"],
+        runtime_context=context,
+        authenticated_actor_binding=context["_actor_authorization"],
+    )
+    observed = state.drain(original.run_id)
+    assert observed.tool_calls, observed.error
+    output = observed.tool_calls[0].output
+    child = state.repository.get(str(output.get("agent_run_id") or ""))
+    assert child is not None, output
+    assert (
+        child.intent == "xiaox.runtime"
+        and child.metadata["runtime_context"]["parent_run_id"] == original.run_id
+    )
     assert (
         child.metadata["_xiaox_input_data"]["employee_call"]["input"]["management_skill_id"]
         == "seo-sitemap-curator"
@@ -970,79 +990,3 @@ def test_partner_manager_original_management_dispatch(dynamic_chat_runtime, monk
     assert verify_independent_result(run=observed, step=step, call=call, output={**output,"message":"altered"}, context=read_scope)["status"] == "failed"
     parent = drain_original(state, parent_id, monkeypatch)
     assert parent.status == "completed", (parent.status, parent.error)
-
-
-def _dispatch_original_event(state, original, context):
-    from app.application.agent_orchestrator.approval_grant import issue_approval_grant
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-
-    signed = issue_approval_grant(original, principal_id=context["user_id"])
-    approve_and_enqueue(
-        state.repository,
-        state.queue,
-        run_id=original.run_id,
-        token=signed["grant"],
-        principal_id=context["user_id"],
-        runtime_context=context,
-        authenticated_actor_binding=context["_actor_authorization"],
-    )
-    observed = state.drain(original.run_id)
-    assert observed.tool_calls, observed.error
-    output = observed.tool_calls[0].output
-    child = state.repository.get(str(output.get("agent_run_id") or ""))
-    assert child is not None, output
-    assert (
-        child.intent == "xiaox.runtime"
-        and child.metadata["runtime_context"]["parent_run_id"] == original.run_id
-    )
-    return child
-
-
-def test_campus_report_owner_subscription(runtime_entry, monkeypatch, tmp_path):
-    from app.application.admin_control.duty_dispatch import original_automation_params
-    from app.application.employee_runtime import triggers
-    from app.application import wechat_reception
-    from app.infrastructure.auth.agent_mod_scope import primary_admin
-
-    state = runtime_entry
-    _set_host(monkeypatch, "enterprise")
-    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
-    with state.actor.factory.begin() as db:
-        row = db.get(UserSession, state.actor.session_row_id)
-        row.user.tenant_id, row.user.tier, row.user.role = 7, "admin", "admin"
-        row.tenant_id, row.account_kind, row.market_is_admin, row.market_user_id = 7, "admin", True, 41
-    context = request_runtime_context(state.actor.request)
-    assert primary_admin(context)
-    receiver = "intake-dispatcher"
-    report = "a" * 16
-    record = {"id": report, "status": "awaiting_xiaox",
-              "xiaox_report_scope": {"tenant": "7", "owner": str(context["user_id"])}}
-    module = wechat_reception._campus_module()
-    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
-    uid = int(context["user_id"])
-    module.store.update(uid, lambda data: data.update(outbox=[record]))
-    result = triggers.publish_campus_report_ready(report, receiver, context)
-    assert result["ok"], result
-    duplicate = triggers.publish_campus_report_ready(report, receiver, context)
-    assert duplicate["run_id"] == result["run_id"] and duplicate["deduplicated"]
-    runs = state.repository.list_recent()
-    assert len(runs) == 1
-    params = original_automation_params(runs[0])
-    assert params and params["input"]["report_id"] == report
-    bound = runs[0].metadata["runtime_context"]
-    for key in ("tenant_id", "workspace_id", "turn_id"):
-        original = bound[key]
-        bound[key] = "other"
-        assert original_automation_params(runs[0]) is None
-        bound[key] = original
-    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:42")
-    assert original_automation_params(runs[0]) is None
-    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
-    assert original_automation_params(runs[0]) == params
-
-    _configure_isolated_worker(state, monkeypatch)
-    original = runs[0]
-    child = _dispatch_original_event(state, original, context)
-    assert child.metadata["_xiaox_input_data"]["employee_call"]["input"]["report_id"] == report
-    module.store.update(uid, lambda data: data["outbox"][0].update(status="xiaox_received"))
-    assert original_automation_params(runs[0]) is None

@@ -17,7 +17,6 @@ from app.application.employee_runtime.loader import (
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.session import get_host_db
 from app.domain.employee.events import (
-    EVENT_CAMPUS_REPORT_READY,
     EVENT_COVERAGE_MISSED,
     EVENT_QUALITY_FAILED,
     EVENT_TASK_FAILED,
@@ -40,8 +39,6 @@ _ACTIVE_SUBSCRIPTIONS: dict[str, list[tuple[str, Any]]] = {}
 
 
 def _event_recipient_matches(event_type: str, data: dict[str, Any], employee_id: str) -> bool:
-    if event_type == EVENT_CAMPUS_REPORT_READY:
-        return data.get("employee_id") == employee_id == "intake-dispatcher"
     return employee_event_recipient(event_type == EVENT_TASK_FAILED, data, employee_id)
 
 
@@ -53,7 +50,6 @@ def _event_matches_employee(event: Any, employee_id: str) -> bool:
 
 
 _SOURCE = "employee_trigger"
-_CAMPUS_REPORT_TASK = "校园员工报告待小X汇总：只按原报告编号读取受信回执，不直接微信外发。"
 EVENT_RECEIPT = "_employee_event_receipt"
 
 
@@ -79,20 +75,8 @@ def _eligible_binding(employee: str, manifest: dict[str, Any], pack_dir: Any) ->
 
 
 def _trigger_recipient_bindings(
-    event_type: str, data: dict[str, Any], context=None
+    event_type: str, data: dict[str, Any]
 ) -> dict[str, tuple[str, TriggerBinding]]:
-    if event_type == EVENT_CAMPUS_REPORT_READY:
-        from app.application.employee_runtime.loader import company_duty_pack
-
-        employee = "intake-dispatcher"
-        if data.get("employee_id") != employee or not context:
-            return {}
-        pack = company_duty_pack(employee, context)
-        if not pack or not verify_direct_python_pack_trust(pack["pack_dir"], context=context)[0]:
-            return {}
-        manifest = pack["manifest"]
-        binding = TriggerBinding.from_manifest(employee, manifest)
-        return {employee: (canonical_hash(manifest), binding)} if event_type in binding.event_types else {}
     recipients = {}
     for employee, manifest, pack_dir in _installed_employees():
         if not _event_recipient_matches(event_type, data, employee):
@@ -151,7 +135,7 @@ def queued_employee_event_allowed(
     ):
         return False
     try:
-        current = _trigger_recipient_bindings(event_type, {"employee_id": employee}, context).get(employee)
+        current = _trigger_recipient_bindings(event_type, {"employee_id": employee}).get(employee)
         if current is None or current[0] != policy.get("manifest_sha256"):
             return False
         binding = current[1]
@@ -167,60 +151,6 @@ def queued_employee_event_allowed(
         return _autonomy_event_allowed(context, level, policy.get("life_id"))
     except RECOVERABLE_ERRORS:
         return False
-
-
-def queued_campus_report_allowed(context: dict[str, Any], params: dict[str, Any]) -> bool:
-    """Additional original receipt check for this one tenant-owned management event."""
-    from app.application.wechat_reception import _campus_module
-    from app.infrastructure.auth.agent_mod_scope import primary_admin
-
-    policy = context.get(EVENT_BINDING_KEY) or {}
-    inputs = params.get("input") or {}
-    employee = params.get("employee_id")
-    if not isinstance(inputs, dict) or not isinstance(policy, dict):
-        return False
-    report = inputs.get("report_id")
-    locator = policy.get("campus_report_receipt")
-    expected_id = "employee_event_" + canonical_hash(["campus_report", str(context.get("user_id")), str(context.get("tenant_id")), report, employee])
-    if (set(params) != {"employee_id", "task", "input"} or params.get("task") != _CAMPUS_REPORT_TASK
-            or any(context.get(key) != expected_id for key in ("task_id", "turn_id", "idempotency_key"))
-            or context.get("source") != _SOURCE or policy.get("event_type") != EVENT_CAMPUS_REPORT_READY
-            or not isinstance(locator, str) or len(locator) != 32 or not isinstance(report, str)
-            or set(inputs) != {"employee_id", "origin_employee_id", "report_id", "trigger_event"}
-            or inputs.get("employee_id") != employee or inputs.get("origin_employee_id") != "campus-sales-employee"
-            or inputs.get("trigger_event") != EVENT_CAMPUS_REPORT_READY or not primary_admin(context)
-            or not queued_employee_event_allowed(context, params)):
-        return False
-    payload = {key: inputs[key] for key in ("employee_id", "origin_employee_id", "report_id")}
-    with get_host_db() as db:
-        row = db.query(NeuroEventLog).filter_by(
-            correlation_id=locator, event_type=EVENT_CAMPUS_REPORT_READY, source=_SOURCE,
-            domain="employee", side_effect="authorized",
-        ).one_or_none()
-        if row is None:
-            return False
-        source = json.loads(row.payload)
-        if (source.get("event_digest") != canonical_hash([EVENT_CAMPUS_REPORT_READY, payload])
-                or (source.get("recipients") or {}).get(employee) != policy.get("manifest_sha256")):
-            return False
-        original = _original_trigger_context(source, db)
-        if original is None:
-            return False
-        # create_unified_task assigns the task ID only for a missing workspace.
-        if not str(original.get("workspace_id") or "").strip():
-            original["workspace_id"] = expected_id
-        # life_id is intentionally moved to the signed current event policy.
-        if any(value != (policy.get("life_id") if key == "life_id" else context.get(key))
-               for key, value in original.items()):
-            return False
-        security_keys = ("_actor_authorization", "_mod_authorization", "_credential_authorization",
-                         "user_id", "actor_id", "tenant_id", "mod_id", "active_mod_id",
-                         "employee_id", "employee_tool_allowlist", "mutation_policy", "workspace_id",
-                         "workspace_path", "service_source", "template_base_dir", "route_module", "trigger_origin")
-        if any(original.get(key) != context.get(key) for key in security_keys):
-            return False
-    check = getattr(_campus_module(), "has_pending_xiaox_report", None)
-    return bool(callable(check) and check(int(context["user_id"]), str(context["tenant_id"]), report))
 
 
 def recheck_employee_event_admission(run: Any) -> bool:
@@ -257,7 +187,7 @@ def bind_employee_event(
     platform = platform_employee_actor(runtime_context) if not runtime_context.get("tenant_id") else False
     if (not runtime_context.get("tenant_id") and not platform) or validate_actor_context(runtime_context):
         raise AgentModAuthorizationError("员工事件需要有效的原租户与登录授权")
-    bindings = _trigger_recipient_bindings(event_type, data, runtime_context)
+    bindings = _trigger_recipient_bindings(event_type, data)
     if platform:
         bindings = {owner: binding for owner, binding in bindings.items() if management_dispatch_target(owner)}
     if not bindings:
@@ -358,7 +288,7 @@ def _original_trigger_context(source: dict[str, Any], db) -> dict[str, Any] | No
 
 
 def _make_handler(employee_id: str, binding: TriggerBinding):
-    def handle(event: Any):
+    def handle(event: Any) -> None:
         from app.application.agent_orchestrator import AgentOrchestrator
         from app.application.agent_orchestrator.runtime_context import without_runtime_identity
         from app.application.agent_orchestrator.tool_permission import actor_tool_denial
@@ -393,8 +323,7 @@ def _make_handler(employee_id: str, binding: TriggerBinding):
             if row is None:
                 return
             source = json.loads(row.payload)
-            context = _original_trigger_context(source, db)
-            current = _trigger_recipient_bindings(event_type, payload, context).get(employee_id)
+            current = _trigger_recipient_bindings(event_type, payload).get(employee_id)
             if (
                 source["event_digest"] != canonical_hash([event_type, payload])
                 or employee_id not in source["recipients"]
@@ -402,31 +331,16 @@ def _make_handler(employee_id: str, binding: TriggerBinding):
                 or current[0] != source["recipients"][employee_id]
             ):
                 return
+            context = _original_trigger_context(source, db)
         if context is None or validate_actor_context(context):
             return
         # Re-read the installed policy, not the stale subscription or payload.
         original_life_id = context.pop("life_id", None)
         if not _autonomy_event_allowed(context, current[1].required_autonomy_level, original_life_id):
             return
-        if event_type == EVENT_CAMPUS_REPORT_READY:
-            from app.application.wechat_reception import _campus_module
-            from app.infrastructure.auth.agent_mod_scope import primary_admin
-            import re
-
-            if (set(payload) != {"employee_id", "origin_employee_id", "report_id"}
-                    or payload.get("origin_employee_id") != "campus-sales-employee"
-                    or not isinstance(payload.get("report_id"), str)
-                    or not re.fullmatch(r"[0-9a-f]{16}", payload["report_id"])
-                    or not primary_admin(context)):
-                return
-            check = getattr(_campus_module(), "has_pending_xiaox_report", None)
-            if not callable(check) or not check(int(context["user_id"]), str(context["tenant_id"]), payload["report_id"]):
-                return
-            task = _CAMPUS_REPORT_TASK
-        else:
-            task = str(
-                payload.get("task") or payload.get("message") or f"事件触发 remediation：{event_type}"
-            )
+        task = str(
+            payload.get("task") or payload.get("message") or f"事件触发 remediation：{event_type}"
+        )
         inputs = {
             key: value for key, value in without_runtime_identity(payload).items()
             if key not in {
@@ -437,10 +351,7 @@ def _make_handler(employee_id: str, binding: TriggerBinding):
         }
         inputs.update(employee_id=employee_id, trigger_event=event_type)
         params = {"employee_id": employee_id, "task": task, "input": inputs}
-        identifier = "employee_event_" + canonical_hash(
-            ["campus_report", str(context["user_id"]), str(context["tenant_id"]), payload.get("report_id"), employee_id]
-            if event_type == EVENT_CAMPUS_REPORT_READY else [locator, employee_id]
-        )
+        identifier = "employee_event_" + canonical_hash([locator, employee_id])
         context[EVENT_BINDING_KEY] = {
             "employee_id": employee_id,
             "event_type": event_type,
@@ -448,8 +359,6 @@ def _make_handler(employee_id: str, binding: TriggerBinding):
             "required_autonomy_level": current[1].required_autonomy_level,
             **current[1].repair_limits(),
         }
-        if event_type == EVENT_CAMPUS_REPORT_READY:
-            context[EVENT_BINDING_KEY]["campus_report_receipt"] = locator
         if current[1].required_autonomy_level is not None:
             context[EVENT_BINDING_KEY]["life_id"] = original_life_id
         context.update(
@@ -473,11 +382,9 @@ def _make_handler(employee_id: str, binding: TriggerBinding):
                 params=params,
                 runtime_context=context,
                 dispatch_ready=True,
-                bind_task_conversation=event_type != EVENT_CAMPUS_REPORT_READY,
             )
         if not admission.deduplicated:
             record_employee_trigger(employee_id, event_type)
-        return admission
 
     return handle
 
@@ -539,45 +446,6 @@ def refresh_employee_triggers(pack_id: str | None = None) -> dict[str, Any]:
     if enterprise_plane:
         result["disabled_by_product_plane"] = not bool(_ACTIVE_SUBSCRIPTIONS)
     return result
-
-
-def publish_campus_report_ready(report_id: str, receiver_employee_id: str, runtime_context: dict[str, Any]) -> dict[str, Any]:
-    """Publish only a scoped report reference to an already-authorized signed subscriber.
-    The receiver must come from host-managed subscription configuration, never from a chat label.
-    """
-    from app.application.admin_control.duty_dispatch import management_dispatch_target
-    from app.application.wechat_reception import _campus_module
-    from app.infrastructure.auth.agent_mod_scope import primary_admin, validate_actor_context
-    import re
-
-    if not re.fullmatch(r"[0-9a-f]{16}", report_id or "") or not runtime_context.get("tenant_id"):
-        return {"ok": False, "status": "unbound_report"}
-    if validate_actor_context(runtime_context) or not primary_admin(runtime_context):
-        return {"ok": False, "status": "owner_authorization_missing"}
-    if not management_dispatch_target(receiver_employee_id):
-        return {"ok": False, "status": "receiver_not_authorized"}
-    module = _campus_module()
-    check = getattr(module, "has_pending_xiaox_report", None)
-    if not callable(check) or not check(int(runtime_context["user_id"]), str(runtime_context["tenant_id"]), report_id):
-        return {"ok": False, "status": "unbound_report"}
-    payload = {"employee_id": receiver_employee_id, "origin_employee_id": "campus-sales-employee",
-               "report_id": report_id}
-    recipients = _trigger_recipient_bindings(EVENT_CAMPUS_REPORT_READY, payload, runtime_context)
-    if receiver_employee_id not in recipients:
-        return {"ok": False, "status": "signed_subscription_missing"}
-    bound = bind_employee_event(EVENT_CAMPUS_REPORT_READY, payload, runtime_context)
-    if not bound.get(EVENT_RECEIPT):
-        return {"ok": False, "status": "event_authority_missing"}
-    from app.neuro_bus.events.events_base import NeuroEvent
-
-    # Tool workers have no long-lived bus. Deliver the sealed event to its
-    # scoped subscriber before the process exits, using the same SQL admission.
-    handler = _make_handler(receiver_employee_id, recipients[receiver_employee_id][1])
-    admission = handler(NeuroEvent(EVENT_CAMPUS_REPORT_READY, bound))
-    if admission is None:
-        return {"ok": False, "status": "event_not_accepted"}
-    return {"ok": True, "status": "task_created", "run_id": admission.run.run_id,
-            "deduplicated": admission.deduplicated}
 
 
 def publish_employee_task_failed(
