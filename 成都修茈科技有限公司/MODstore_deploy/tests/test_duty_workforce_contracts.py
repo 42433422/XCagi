@@ -335,9 +335,12 @@ def test_scheduler_registers_contract_cron_jobs(monkeypatch) -> None:
     }
     # The marketing manager prepares a draft. Approval-only jobs stay deferred.
     assert {
-        "site-content-editor", "site-content-editor.seo-sitemap-curator",
-        "payment-billing-reconciler", "employee-interview-assistant",
-        "daily-orchestrator.llm-ops-engineer", "top-architect",
+        "site-content-editor",
+        "site-content-editor.seo-sitemap-curator",
+        "payment-billing-reconciler",
+        "employee-interview-assistant",
+        "daily-orchestrator.llm-ops-engineer",
+        "top-architect",
     } <= scheduled.keys() - high_risk_cron_ids
     assert len(employee_jobs) == 20
     assert {job["id"] for job in employee_jobs} == {
