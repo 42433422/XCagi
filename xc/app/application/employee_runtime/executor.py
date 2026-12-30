@@ -244,6 +244,8 @@ def _action_direct_python_module(
     skill_id: str | None = None,
     skill_manifest: dict[str, Any] | None = None,
     audit_runner: Any = None,
+    campus_parent_owner: int | None = None,
+    campus_parent_scope: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     direct_cfg = _get_section(actions_cfg,"direct_python")
     module_name = str(direct_cfg.get("module") or "worker").strip() or "worker"
@@ -291,6 +293,9 @@ def _action_direct_python_module(
         str(workspace_root or os.getcwd()) if pack_request else payload["workspace_root"],
     )
     ctx["employee_id"] = employee_id
+    if campus_parent_owner is not None:
+        ctx["campus_parent_receipt_owner"] = campus_parent_owner
+        ctx["campus_parent_scope"] = campus_parent_scope
     if audit_runner is not None:
         ctx["run_data_key_audit"] = audit_runner
     # 拦截 specialized handler：直接走专属工具调度，不调用员工 run()
@@ -446,6 +451,25 @@ def _actions_fhd(
             options["pack_request"] = True
         if skill_id:
             options.update(skill_id=skill_id, skill_manifest=skill_manifest)
+        if employee_id == "campus-sales-employee" and (runtime_context or {}).get("parent_run_id"):
+            from app.application.employee_runtime.management_skills import verify_management_call
+
+            try:
+                verified_scope: dict[str, str] = {}
+                verified_input = verify_management_call(
+                    employee_id, task, dict(reasoning.get("input") or {}), dict(runtime_context or {}), verified_scope=verified_scope
+                )
+                owner = int((runtime_context or {}).get("user_id") or 0)
+                if owner <= 0:
+                    raise ValueError("missing owner")
+                if verified_input.get("user_id") not in (None, owner, str(owner)):
+                    raise ValueError("employee owner mismatch")
+            except (PermissionError, ValueError):
+                return {"handler": "direct_python", "ok": False, "error": "小X父任务绑定核验失败，未执行员工外发"}
+            options["campus_parent_owner"] = owner
+            if verified_scope.get("owner") != str(owner) or not verified_scope.get("tenant") or not verified_scope.get("parent_run") or not verified_scope.get("child_run"):
+                return {"handler": "direct_python", "ok": False, "error": "小X原任务报告归属不完整"}
+            options["campus_parent_scope"] = verified_scope
         return trust_error or _action_direct_python_module(
             pack_root, employee_id, actions_cfg, reasoning, task, workspace_root, **options
         )

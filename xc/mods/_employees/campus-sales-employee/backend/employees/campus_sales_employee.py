@@ -111,7 +111,7 @@ def status_text(user_id: int) -> str:
         f"我是校园业务员。当前单：{s['topic']}（附录A第01题）。"
         f"封面待补：{'、'.join(s['missing_cover']) or '无'}。"
         f"已生成可交付文件：{'、'.join(files) if files else '尚未生成'}。"
-        f"微信外发队列：待发{oc['pending']}、发送中{oc['sending']}、已确认发出{oc['sent']}、失败{oc['failed']}。"
+        f"微信外发队列：待发{oc['pending']}、发送中{oc['sending']}、已确认发出{oc['sent']}、失败{oc['failed']}；待小X汇报{oc.get('awaiting_xiaox', 0)}、已交小X{oc.get('xiaox_received', 0)}。"
         f"交付目录：{s['deliverables_dir']}"
     )
 
@@ -143,6 +143,22 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
     ctx = ctx or {}
     user_id = int(payload.get("user_id") or ctx.get("user_id") or 0)
     op = str(payload.get("op") or payload.get("mode") or ("handle_message" if payload.get("message") else "status")).strip()
+    parent_owner = ctx.get("campus_parent_receipt_owner")
+    parent_receipt = type(parent_owner) is int and parent_owner > 0
+    if parent_receipt:
+        if payload.get("user_id") not in (None, parent_owner, str(parent_owner)):
+            return {"ok": False, "error": "父任务员工所有者不匹配"}
+        user_id = parent_owner
+        if op not in ("status", "chat", "run_deliverables", "ack_xiaox_report"):
+            return {"ok": False, "error": "父任务须由小X统一回报，员工不得直接外发"}
+
+
+    def _retain_parent_report(text: str, files: list[str] | None = None) -> dict[str, Any]:
+        scope = ctx.get("campus_parent_scope")
+        if not parent_receipt or not isinstance(scope, dict):
+            return {"ok": False, "error": "缺少已核验原父任务范围"}
+        boss = str(store.load(user_id)["config"]["boss_contact"]).strip()
+        return store.enqueue_outbox(user_id, boss, text, files, source="xiaox_parent_result", verified_report_scope=scope)
 
     def _llm_from_ctx() -> brain.LlmFn | None:
         call_llm = ctx.get("call_llm")
@@ -164,8 +180,15 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
         return _invoke
 
     async def _go() -> dict[str, Any]:
+        if op == "ack_xiaox_report":
+            if not parent_receipt or not isinstance(ctx.get("campus_parent_scope"), dict):
+                return {"ok": False, "error": "报告回执需要小X可信父任务"}
+            return store.acknowledge_xiaox_report(user_id, ctx["campus_parent_scope"], str(payload.get("report_id") or ""))
         if op == "status":
-            return {"ok": True, "handler": "direct_python", "output": status_text(user_id), "data": status_snapshot(user_id)}
+            result = {"ok": True, "handler": "direct_python", "output": status_text(user_id), "data": status_snapshot(user_id)}
+            if parent_receipt:
+                result["pending_xiaox_reports"] = store.pending_xiaox_reports(user_id, ctx.get("campus_parent_scope") or {}, str(payload.get("report_cursor") or ""))
+            return result
         if op == "queue_message":
             out = queue_message(
                 user_id,
@@ -187,6 +210,10 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
         if op == "retry_failed":
             return {"ok": True, "output": store.retry_failed(user_id, payload.get("item_ids"))}
         if op == "run_deliverables":
+            if parent_receipt:
+                res = brain.generate_parent_receipt(user_id, to_client=bool(payload.get("to_client", True)))
+                report = _retain_parent_report("校园资料生成成功，详见本次员工任务回执。" if res.get("ok") else "校园资料生成或入队未成功，详见员工回执。")
+                return {"ok": bool(res.get("ok")), "output": res, "status": status_snapshot(user_id), "xiaox_report": report}
             res = brain.kick_generate(
                 user_id,
                 to_client=bool(payload.get("to_client", True)),
@@ -202,8 +229,11 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
             text = str(payload.get("message") or payload.get("user_request") or payload.get("task") or "").strip()
             if not text:
                 return {"ok": True, "handler": "direct_python", "output": status_text(user_id)}
-            out = await chat_reply(user_id, text, llm)
-            return {"ok": bool(out.get("ok", True)), "handler": "direct_python", "output": out.get("reply") or "", "reply": out.get("reply") or "", "data": out}
+            out = await brain.chat_reply(user_id, text, llm, parent_receipt=True) if parent_receipt else await chat_reply(user_id, text, llm)
+            result = {"ok": bool(out.get("ok", True)), "handler": "direct_python", "output": out.get("reply") or "", "reply": out.get("reply") or "", "data": out}
+            if parent_receipt:
+                result["xiaox_report"] = _retain_parent_report(str(out.get("reply") or "校园员工已返回任务回执。"), out.get("files") or [])
+            return result
         if op == "handle_message" and str(payload.get("message") or "").strip():
             contact = str(payload.get("contact") or payload.get("target") or store.load(user_id)["config"]["client_contact"])
             role = store.role_for_contact(user_id, contact) or str(payload.get("role") or "client")
