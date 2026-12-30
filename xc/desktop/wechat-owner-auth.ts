@@ -58,3 +58,34 @@ export function ownerPeer(item: ObjectRecord): string {
 export function ownerChatBody(message: string, turnId: string) {
   return { message, context: { turn_id: turnId }, source: 'wechat_owner' }
 }
+
+export function ownerAnswer(result: ObjectRecord): string {
+  if (result.success === false || result.error) return ''
+  const answer = [result.response, result.message].find(v => typeof v === 'string' && v.trim())
+  if (typeof answer !== 'string' || /<\s*\/?\s*(?:tool_call|function|parameter|think)\b/i.test(answer)) return ''
+  return answer.trim()
+}
+
+export function answerParts(text: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  while (text.length - start > 1800) {
+    const end = start + 1800
+    const newline = text.lastIndexOf('\n', end - 1)
+    const cut = newline >= start + 900 ? newline + 1 :
+      end - (/[\uD800-\uDBFF]/.test(text[end - 1]) ? 1 : 0)
+    parts.push(text.slice(start, cut))
+    start = cut
+  }
+  if (start < text.length) parts.push(text.slice(start))
+  return parts
+}
+
+export function ownerPreview(data: ObjectRecord, peer: string, text: string): boolean {
+  if (data.ok !== true || !Array.isArray(data.items)) return false
+  const matches = data.items.filter(item => item?.username === peer && item.is_group === false)
+  const preview = matches.length === 1 ? matches[0].summary : ''
+  const normalized = (s: string) => s.replace(/\s+/g, ' ').trim()
+  return typeof preview === 'string' && !!normalized(text) &&
+    normalized(preview).startsWith(normalized(text).slice(0, 60))
+}

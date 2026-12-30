@@ -58,3 +58,22 @@ it('binds both ends of a private event and never projects external context into 
  }
  expect(ownerChatBody('你可以派工不','turn')).toEqual({message:'你可以派工不',context:{turn_id:'turn'},source:'wechat_owner'})
 })
+
+import { answerParts, ownerAnswer, ownerPreview } from './wechat-owner-auth'
+it('delivers the answer verbatim in bounded Unicode-safe messages and rejects internal calls', () => {
+ const text = '好'.repeat(1799) + '🧑‍💻\n' + '第一行\n第二行'.repeat(800)
+ const parts = answerParts(ownerAnswer({response:text, message:'已受理'}))
+ expect(parts.join('')).toBe(text)
+ expect(parts.every(s=>s.length <= 1800 && !/[\uD800-\uDBFF]$/.test(s))).toBe(true)
+ expect(ownerAnswer({response:'<tool_call><function=example>'})).toBe('')
+ expect(ownerAnswer({success:false, message:'error'})).toBe('')
+ expect(ownerAnswer({message:'正文'})).toBe('正文')
+})
+it('checks the actual bound chat rather than just the display name', () => {
+ const entry = {username:'a',name:'同名',is_group:false,summary:'小X · 112233'}
+ const data = {ok:true,items:[entry]}
+ expect(ownerPreview(data,'a',entry.summary)).toBe(true)
+ expect(ownerPreview(data,'b',entry.summary)).toBe(false)
+ expect(ownerPreview(data,'a','小X · 113344')).toBe(false)
+ expect(ownerPreview({ok:true,items:[{...entry,is_group:true}]},'a',entry.summary)).toBe(false)
+})

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
-import { ownerPeer, ownerChatBody, receptionCookie, receptionOwner, sameReceptionOwner, ReceptionLease, type ReceptionShell } from './wechat-owner-auth'
+import { ownerAnswer, answerParts, ownerPeer, ownerChatBody, receptionCookie, receptionOwner, sameReceptionOwner, ReceptionLease, type ReceptionShell } from './wechat-owner-auth'
 
 type Data = Record<string, unknown>
 type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
@@ -521,13 +521,34 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const turn = randomUUID()
     addLog('管理端小X开始处理 turn=' + turn)
     const result = await callBackendAuthed('POST', '/api/ai/chat', ownerChatBody(text, turn), '', 180000)
-    if (result.success === false || result.error || !(result.response || result.message)) {
-      addLog('管理端小X未返回有效结果 turn=' + turn)
-      return skip('管理端未完成，请查看本机小X记录')
+    const reply = ownerAnswer(result)
+    if (!reply || link !== ownerLink) {
+      addLog('管理端小X未返回可发送的正文或连接已变更 turn=' + turn)
+      return skip('管理端回复未发送，请查看本机小X记录')
     }
     addLog('管理端小X已返回 turn=' + turn)
-    // The native sender addresses chats by title. Do not export private admin data.
-    return { action: 'send', reply: '老板，小X已回复，请在管理端查看结果和待审批项。' }
+    return { action: 'send', reply, ownerLink: link, turn }
+  }
+
+  async function deliverOwnerAnswer(title: string, decision: Data) {
+    const link = ownerLink
+    const fail = (error: string) => ({ ok: false, error, detail: '' })
+    if (!link || link !== decision.ownerLink || link.title !== title) return fail('绑定已变化')
+    const parts = answerParts(String(decision.reply))
+    const check = async () => {
+      await assertSendOwner()
+      if (link !== ownerLink || !(await readAllowlist()).includes(title)) throw new Error('接待绑定已解除')
+    }
+    try {
+      for (const part of parts) {
+        await check()
+        const sent = await deliverTextAndFiles(title, part, [], true)
+        if (!sent.ok) return fail(sent.error)
+      }
+      const detail = '管理端完整正文已分段发送并核验预览 · ' + parts.length + '段 turn=' + decision.turn
+      addLog(detail)
+      return { ok: true, detail, error: '' }
+    } catch { return fail('管理端正文未确认送达，已停止') }
   }
 
   async function assertSendOwner() {
@@ -681,10 +702,10 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     return false
   }
 
-  async function deliverTextAndFiles(targetTitle: string, reply: string, files: string[] = []): Promise<{ ok: boolean; error: string; detail: string }> {
+  async function deliverTextAndFiles(targetTitle: string, reply: string, files: string[] = [], strict = false): Promise<{ ok: boolean; error: string; detail: string }> {
     await assertSendOwner()
     const cleanFiles = files.map(f => String(f || '').trim()).filter(Boolean).slice(0, 8)
-    const text = String(reply || '').trim().slice(0, 1800)
+    const text = strict ? reply : String(reply || '').trim().slice(0, 1800)
     if (!text && !cleanFiles.length) return { ok: false, error: '无正文且无附件', detail: '' }
 
     const first = await scanFresh()
@@ -704,7 +725,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       const sc = await scanFresh()
       pl = findPaneLeft(sc)
       const pr = chatPaneRight(sc, pl)
-      if (!titleMatches(targetTitle, cleanTitle(headerTitle(sc, pl)))) {
+      if (strict ? targetTitle !== cleanTitle(headerTitle(sc, pl)) : !titleMatches(targetTitle, cleanTitle(headerTitle(sc, pl)))) {
         return { ok: false, error: '发送文字前会话标题不一致，已拦截', detail: '' }
       }
       const x = Math.round((pl + pr) / 2)
@@ -722,7 +743,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           await delay(1300)
           v = await verifyTextDelivery(text)
         }
-        if (v.goneFromInput) {
+        if (v.goneFromInput && (!strict || v.confirmed)) {
           textOk = true
           notes.push(v.confirmed ? '文字已发出并回读到己方气泡/预览' : '文字已离开输入框')
         } else {
@@ -821,7 +842,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       return `${title}：${String(decision.reason || '小X未生成回复').slice(0, 36)}`
     }
 
-    const sent = await deliverTextAndFiles(title, reply, [])
+    const sent = decision.ownerLink ? await deliverOwnerAnswer(title, decision) : await deliverTextAndFiles(title, reply, [])
     state.processed[title] = { fp, ts: now, text: incoming.text }
     await writeState(state)
     lastHandledText.set(title, { text: incoming.text, ts: now })
@@ -833,6 +854,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       setStatus(`回复「${title}」发送未成功：${sent.error.slice(0, 30)}`)
       return `回复「${title}」未确认送达`
     }
+    if (decision.ownerLink) return '已自动回复管理端正文'
     setStatus(`已自动回复 ${title}：${reply.slice(0, 18)}`, `已发送给 ${title}（已回读校验）：${reply.slice(0, 24)}`)
     return `已自动回复 ${title}：${reply.slice(0, 18)}`
   }
