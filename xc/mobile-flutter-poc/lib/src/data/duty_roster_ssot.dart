@@ -52,9 +52,9 @@ const adminDutyRosterEmployees = <DutyRosterEmployee>[
   ),
   DutyRosterEmployee(
     id: 'top-architect',
-    label: '顶级架构师员工',
+    label: '顶级架构全栈',
     summary:
-        '掌握 XCMAX/xc/MODstore/移动端/员工体系的全局架构地图，负责架构答疑、学习辅导、升级路线、ADR、跨端影响评审与风险拆解；默认只读分析，变更需派发给对应岗位执行。',
+        '负责全栈软件研发与架构评审，按小X确认的任务、原工程授权及独立工作区准备限定范围补丁，真实执行、测试与提交沿用原工程工具；独立QA和发布岗位不变。',
   ),
   DutyRosterEmployee(
     id: 'employee-interview-assistant',
