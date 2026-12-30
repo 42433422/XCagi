@@ -29,6 +29,11 @@ def test_prompt_and_clean_reply():
     p = build_wechat_prompt("张三", "在吗", ["对方: 你好", "我: 在"], False)
     assert "张三" in p and "在吗" in p and "微信好友" in p
     assert "收钱" in p and "发钱" in p and "已收款/已到账" in p
+    message = "老板，派工请在管理端安排。"
+    wire = f"<tool_call><function=respond_to_message><parameter=message>{message}</parameter></function></tool_call>"
+    assert clean_wechat_reply(wire) == message
+    for invalid in (wire[:-12], wire * 2, wire.replace("respond_to_message", "dispatch"), "回复" + wire):
+        assert clean_wechat_reply(invalid) == ""
     assert clean_wechat_reply("```\n你好呀！  \n```") == "你好呀！"
 
 
@@ -179,6 +184,12 @@ async def test_signed_admin_owner_with_local_user_role(monkeypatch):
     body = {"contact":"合成老板","message":"在不","is_group":False,"history":["对方：上一轮对话"]}
     token = gate.local_admin_request.set(True)
     try:
+        check = {**body, "action": "owner_check", "message": ""}
+        assert await generate_reply(req, context, check) == {"eligible": True}
+        for changes in ({"tenant_id": "9"}, {"actor_id": 99}, {"mod_id": "unrelated"}):
+            assert await generate_reply(req, {**context, **changes}, check) == {"eligible": False}
+        assert await generate_reply(req, context, {**check, "is_group": True}) == {"eligible": False}
+        llm.assert_not_called()
         result = await generate_reply(req,context,body)
         assert result["action"] == "send" and result["boss_route_target"] == "xiaox_text"
         campus.assert_not_called()

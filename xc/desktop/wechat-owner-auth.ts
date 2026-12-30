@@ -45,3 +45,16 @@ export class ReceptionLease {
     if (this.owns(token)) this.active = undefined
   }
 }
+
+// The desktop holds the approved peer for one signed reception run only.
+// Never derive the peer from a display name, OCR text or a model response.
+export function ownerPeer(item: ObjectRecord): string {
+  const peer = identityKey(item.verified_peer)
+  const account = identityKey(item.receiving_account)
+  return item.is_group === false && peer && account && peer !== account &&
+    peer === item.username && !peer.includes('@chatroom') ? JSON.stringify([account, peer]) : ''
+}
+
+export function ownerChatBody(message: string, turnId: string) {
+  return { message, context: { turn_id: turnId }, source: 'wechat_owner' }
+}

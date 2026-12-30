@@ -47,3 +47,14 @@ describe('single physical listener',()=>{
   expect(()=>lease.claim()).toThrow()
  })
 })
+
+import { ownerPeer, ownerChatBody } from './wechat-owner-auth'
+it('binds both ends of a private event and never projects external context into admin chat', () => {
+ const item = {is_group:false, verified_peer:'a', username:'a', receiving_account:'b'}
+ expect(ownerPeer(item)).toBeTruthy()
+ expect(ownerPeer({...item, receiving_account:'c'})).not.toBe(ownerPeer(item))
+ for(const changed of [{is_group:true},{username:'x'},{verified_peer:''},{receiving_account:'a'}, {verified_peer:'x@chatroom',username:'x@chatroom'}]){
+   expect(ownerPeer({...item,...changed})).toBe('')
+ }
+ expect(ownerChatBody('你可以派工不','turn')).toEqual({message:'你可以派工不',context:{turn_id:'turn'},source:'wechat_owner'})
+})

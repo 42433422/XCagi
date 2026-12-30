@@ -1,4 +1,4 @@
-import { app, type Session, type WebContents } from 'electron'
+import { app, dialog, type Session, type WebContents } from 'electron'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHmac, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, promises as fs } from 'node:fs'
@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
-import { receptionCookie, receptionOwner, sameReceptionOwner, ReceptionLease, type ReceptionShell } from './wechat-owner-auth'
+import { ownerPeer, ownerChatBody, receptionCookie, receptionOwner, sameReceptionOwner, ReceptionLease, type ReceptionShell } from './wechat-owner-auth'
 
 type Data = Record<string, unknown>
 type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
@@ -413,6 +413,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   // Do not read historical or other-channel auth caches; their owner is not established.
   let boundOwner: ReturnType<typeof receptionOwner> | undefined
   let lastIdentityCheck = 0
+  let ownerLink: { title: string; peer: string; since: number } | undefined
   let verifiedSid = ''
 
   function assertActive() {
@@ -423,6 +424,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (running || busy || starting) return
     receptionLease.release(activation)
     activation = undefined
+    ownerLink = undefined
     boundOwner = undefined
     verifiedSid = ''
     lastIdentityCheck = 0
@@ -449,6 +451,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         throw new Error('微信接待账号已变化，请在正确工作台重新开启接待')
       }
       lastIdentityCheck = Date.now()
+      if (verifiedSid !== auth.sid) ownerLink = undefined
       verifiedSid = auth.sid
       return auth
     } catch (err) {
@@ -478,6 +481,53 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     const result = await callBackend(method, path, body, auth.cookie, auth.csrf, modId, timeoutMs, shell)
     if (!drainingAck) await sessionAuth()
     return result
+  }
+
+  async function ownerTurn(title: string, text: string, group: boolean, item: Data,
+                           consume: () => Promise<void>): Promise<Data | undefined> {
+    if (shell !== 'admin' || group || !(await readAllowlist()).includes(title)) return
+    const pair = text === '连接管理端'
+    const link = ownerLink
+    if (!pair && link?.title !== title) return
+    const peer = ownerPeer(item)
+    const skip = (reason: string) => ({ action: 'skip', reason })
+    if (link && (link.title !== title || link.peer !== peer)) return skip('微信账号不匹配，已阻止管理端转交')
+    const check = await callBackendAuthed('POST', MODEL_PATH, {
+      action: 'owner_check', contact: title, is_group: false,
+    }, '', 10000)
+    if (check.eligible !== true || link !== ownerLink) return skip('管理端会话或老板配置已变化')
+    const auth = await sessionAuth()
+    if (pair) {
+      await consume()
+      const choice = await dialog.showMessageBox({
+        type: 'question', title: '本机小X · 微信连接', message: '将「' + title + '」接入当前管理端？',
+        detail: peer ? '微信账号 ' + item.verified_peer + '。确认后，该账号后续私信可使用管理端记忆并发起派工，仍遵循审批。停止接待即解绑。请核对账号后确认。'
+          : '当前只有屏幕识别。每条消息都必须在本机确认后才能转交管理端。',
+        buttons: ['取消', '确认连接'], defaultId: 0, cancelId: 0, noLink: true,
+      })
+      if (choice.response !== 1 || (await sessionAuth()).sid !== auth.sid) return skip('未确认连接')
+      ownerLink = { title, peer, since: Date.now() }
+      addLog('微信已连接本机小X管理端 · ' + (peer ? '账号已核对' : '逐条确认'))
+      return { action: 'send', reply: '老板，已连接本机小X。管理端可查看完整结果。' }
+    }
+    if (!link || (peer && !(Number(item.create_time) * 1000 > link.since))) return skip('不转交连接前的消息')
+    await consume() // reserve before dispatch; never replay on a timeout or a failed receipt
+    if (!peer) {
+      const choice = await dialog.showMessageBox({ type: 'question', message: '将以下微信原文提交给管理端小X？',
+        detail: text, buttons: ['取消', '提交这条消息'], defaultId: 0, cancelId: 0, noLink: true })
+      if (choice.response !== 1) return skip('未确认本条消息')
+    }
+    if ((await sessionAuth()).sid !== auth.sid || link !== ownerLink) return skip('管理端账号已变化')
+    const turn = randomUUID()
+    addLog('管理端小X开始处理 turn=' + turn)
+    const result = await callBackendAuthed('POST', '/api/ai/chat', ownerChatBody(text, turn), '', 180000)
+    if (result.success === false || result.error || !(result.response || result.message)) {
+      addLog('管理端小X未返回有效结果 turn=' + turn)
+      return skip('管理端未完成，请查看本机小X记录')
+    }
+    addLog('管理端小X已返回 turn=' + turn)
+    // The native sender addresses chats by title. Do not export private admin data.
+    return { action: 'send', reply: '老板，小X已回复，请在管理端查看结果和待审批项。' }
   }
 
   async function assertSendOwner() {
@@ -732,7 +782,10 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     setStatus(`收到「${title}」新消息，正在处理…`, `收到「${title}」：${incoming.text.slice(0, 24)}`)
     let decision: Data = {}
     try {
-      decision = await callBackendAuthed('POST', MODEL_PATH, {
+      decision = await ownerTurn(title, incoming.text, isGroup, {}, async () => {
+        state.processed[title] = { fp, ts: now }
+        await writeState(state)
+      }) ?? await callBackendAuthed('POST', MODEL_PATH, {
         action: 'reply', event: randomUUID(), contact: title,
         is_group: isGroup,
         message: incoming.text, history: incoming.history,
