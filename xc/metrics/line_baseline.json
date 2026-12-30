@@ -1,5 +1,5 @@
 {
-  "lines": 3170957,
+  "lines": 3171328,
   "updated": "2026-12-31",
-  "note": "Separate ledger permissions from source outages in original finance mutation tests"
+  "note": "校园报告按原父任务持久化、租户隔离接收、撤权复核与 SQL 到小X子任务回归，合计净增371行；原平台无租户调度不能复用为企业授权。保留现有工作流与回执核验。"
 }
