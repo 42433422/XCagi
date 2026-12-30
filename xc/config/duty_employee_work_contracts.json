@@ -57,7 +57,7 @@
     },
     {
       "employee_id": "deploy-release-officer",
-      "mission": "执行受控发布派发并关联部署后验证回执",
+      "mission": "每15分钟核查每日候选、各平台构建和发布清单，跟进异常修复并关联受控发布及验证回执",
       "mode": "event",
       "risk_level": "high",
       "trigger": {
