@@ -57,7 +57,20 @@ class ContactRoutes:
 
             _, denied = ports.require_mobile_admin(request, user)
             side = "admin" if denied is None else "enterprise"
-            return format_mobile_response(data=ports.fixed_contacts(side))
+            from app.mod_sdk.super_employee_market import (
+                market_only_enabled,
+                visible_super_employee_ids,
+            )
+
+            super_ids = visible_super_employee_ids(request) if side == "admin" else frozenset()
+            payload = dict(ports.fixed_contacts(side))
+            payload["super_employee_market_only"] = market_only_enabled()
+            payload["super_employee_ids"] = sorted(super_ids)
+            if market_only_enabled():
+                from app.application.surface_contacts import mobile_fixed_contacts
+
+                payload.update(mobile_fixed_contacts(side, super_ids=super_ids))
+            return format_mobile_response(data=payload)
 
         self.get_mobile_fixed_contacts = get_mobile_fixed_contacts
 

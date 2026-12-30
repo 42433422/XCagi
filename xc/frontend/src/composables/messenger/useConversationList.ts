@@ -5,9 +5,6 @@ import type { AiGroup } from '@/api/aiGroups'
 import { EMPLOYEE_AVATAR_POOL } from '@/utils/employeeAvatar'
 import {
   AI_GROUP_CHAT_ENTRY,
-  CLAUDE_SUPER_EMPLOYEE_ENTRY,
-  CODEX_SUPER_EMPLOYEE_ENTRY,
-  CURSOR_SUPER_EMPLOYEE_ENTRY,
   KELLAI_CUSTOMER_IM_ENTRY,
   SUPER_CLI_TOOLS,
   avatarText,
@@ -34,6 +31,7 @@ export type UseConversationListParams = {
   conversations: Ref<ImConversationSummary[]>
   contacts: Ref<ImContact[]>
   dutyEmployees: Ref<DutyEmployeeEntry[]>
+  legacySuperEmployeeIds?: Ref<string[]>
   activeConversationId: Ref<number | null>
   activeSystemEntry: Ref<SystemEmployeeEntry | null>
   activeExternalEntry: Ref<ExternalAppEntry | null>
@@ -50,6 +48,7 @@ export function useConversationList(params: UseConversationListParams) {
     conversations,
     contacts,
     dutyEmployees,
+    legacySuperEmployeeIds,
     activeConversationId,
     activeSystemEntry,
     activeExternalEntry,
@@ -73,10 +72,12 @@ export function useConversationList(params: UseConversationListParams) {
     conversations.value.filter((c) => !isAdminCustomerServiceConsole.value || !isEnterpriseDedicatedConversation(c)),
   )
 
+  const allowedLegacySuper = computed(() => SUPER_CLI_TOOLS.filter(entry =>
+    legacySuperEmployeeIds === undefined || legacySuperEmployeeIds.value.includes(String(entry.id))))
   const pinnedContacts = computed<PinnedImEntry[]>(() => {
     if (isAdminCustomerServiceConsole.value) {
       return [...groups.value.map(group => ({ ...AI_GROUP_CHAT_ENTRY, id: `ai-group-${group.id}`, group_id: group.id, members: group.members,
-        display_name: group.name, subtitle: group.last_message_preview || `${group.member_count} 个 AI 成员` })), CODEX_SUPER_EMPLOYEE_ENTRY, CURSOR_SUPER_EMPLOYEE_ENTRY, CLAUDE_SUPER_EMPLOYEE_ENTRY, ...dutyEmployees.value]
+        display_name: group.name, subtitle: group.last_message_preview || `${group.member_count} 个 AI 成员` })), ...allowedLegacySuper.value, ...dutyEmployees.value]
     }
     // 企业专属客服固定顶置，其余编制员工排在其后。
     return [
@@ -125,7 +126,7 @@ export function useConversationList(params: UseConversationListParams) {
     ]
   })
 
-  const superCliTools = computed(() => (isAdminCustomerServiceConsole.value ? SUPER_CLI_TOOLS : []))
+  const superCliTools = computed(() => (isAdminCustomerServiceConsole.value ? allowedLegacySuper.value : []))
 
   function isPinnedContactActive(contact: PinnedImEntry): boolean {
     if (isExternalAppEntry(contact)) return activeExternalEntry.value?.id === contact.id

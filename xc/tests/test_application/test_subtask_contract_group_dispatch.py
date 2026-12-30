@@ -140,6 +140,41 @@ def super_group(core, trusted_actor, local_tools, monkeypatch, tmp_path):
     with core.actor.factory.begin() as db:
         session = db.get(UserSession, core.actor.session_row_id)
         session.account_kind, session.market_is_admin = "admin", True
+        session.market_user_id = core.actor.user_id
+        session.tenant_id = core.actor.tenant_id
+        session.user.market_user_id = core.actor.user_id
+        session.entitled_mod_ids_json = json.dumps(["xcagi-super-codex"])
+    # Real signed install on the isolated host; external CLI effects remain fixtures.
+    from pathlib import Path
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.enterprise.mod_entitlements import request_entitlement_scope, set_session_entitlements
+    from app.infrastructure.mods import mod_manager
+    from app.infrastructure.mods.package import ModPackage
+    from app.infrastructure.mods.registry import ModRegistry
+
+    module_id = "xcagi-super-codex"
+    root = tmp_path / "mods"
+    root.mkdir()
+    manager = mod_manager.ModManager(str(root))
+    monkeypatch.setattr(mod_manager, "get_mod_manager", lambda: manager)
+    monkeypatch.setattr(ModRegistry, "_instance", ModRegistry())
+    monkeypatch.setenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", "1")
+    key = Ed25519PrivateKey.generate()
+    pem = tmp_path / "fixture.pem"
+    pem.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    monkeypatch.setattr("app.infrastructure.mods.trusted_keys.load_trusted_public_keys", lambda: [key.public_key()])
+    with request_entitlement_scope():
+        set_session_entitlements(market_user_id=core.actor.user_id, market_username="fixture",
+                                 entitled_client_mod_ids={module_id})
+        mod = Path(__file__).resolve().parents[2] / "mods" / "tools" / module_id
+        package = ModPackage(str(mod)).create_package(str(tmp_path / "packages"), True, str(pem))
+        ok, detail, _ = manager.install_mod_package(package, owner_scope="tenant:7")
+        assert ok, detail
+        from fastapi import FastAPI
+        assert mod_manager._register_single_mod_http_routes(FastAPI(), manager, module_id)
+    core.mod_manager = manager
     core.context = {**request_runtime_context(core.actor.request), "force_cli_direct": True}
     assert str(core.context.get("tenant_id")) == "7"
     core.queue = SQLAlchemyTaskExecutionRepository(session_factory=core.actor.factory)
@@ -563,6 +598,14 @@ def test_group_super_employee_keeps_its_own_contract_approval_and_original_outbo
     service.get_messages(user_id=core.actor.user_id, group_id=group["id"])
     assert service._read_messages() == rows
     assert len(effects) == 1
+    # Uninstall is prospective: completed child receipt and original history survive.
+    original_child = core.repo.get(child.run_id).to_dict()
+    ok, detail = core.mod_manager.uninstall_mod("xcagi-super-codex")
+    assert ok, detail
+    service.get_messages(user_id=core.actor.user_id, group_id=group["id"])
+    assert core.repo.get(child.run_id).to_dict() == original_child
+    assert service._read_messages() == rows
+    assert len(effects) == 1
 
 
 @pytest.mark.parametrize(
@@ -654,6 +697,8 @@ def test_super_admission_keeps_original_running_parent_authorization(
     with current.factory.begin() as db:
         session = db.get(UserSession, current.session_row_id)
         session.account_kind, session.market_is_admin = "admin", True
+        session.market_user_id = core.actor.user_id
+        session.tenant_id = core.actor.tenant_id
     renewed = request_runtime_context(current.request)
     original = employee_transport.submit_super_employee_assignment
     observed = []
@@ -844,3 +889,41 @@ def test_original_turn_with_unreadable_order_cannot_be_dispatched_again(native_g
     assert state.service._read_messages() == rows
     assert [run.run_id for run in state.repository.list_recent()] == [parent.run_id]
     assert not state.transports
+
+
+@pytest.mark.parametrize("revoke", ["uninstall", "entitlement"])
+def test_queued_super_group_rechecks_install_before_external_effect(super_group, revoke):
+    core = super_group
+    order, parent, child = _pending_super_group(core)
+    assert not core.effects and child.status == "waiting_user"
+    if revoke == "uninstall":
+        ok, detail = core.mod_manager.uninstall_mod("xcagi-super-codex")
+        assert ok, detail
+    else:
+        from app.db.models.user import Session as UserSession
+        with core.actor.factory.begin() as db:
+            db.get(UserSession, core.actor.session_row_id).entitled_mod_ids_json = "[]"
+    result = _approve(core.repo, child, core.actor, core.context)
+    assert result.status != "completed" and not core.effects
+    assert any(step.output.get("error_code") == "super_employee_install_required"
+               for step in result.steps), result.to_dict()
+    assert core.repo.get(parent.run_id) is not None
+    assert any(row.get("work_order_id") == order["work_order_id"]
+               for row in core.group_service._read_messages())
+
+
+def test_group_revocation_before_child_submission_keeps_original_order(super_group):
+    core = super_group
+    result = _post_super(core.group_service, core.actor, core.group, "原工作",
+                         mentions=["codex-super-employee"])
+    order, parent = _root(core.repo, core.group_service, result)
+    assert parent.status == "queued" and not core.effects
+    ok, detail = core.mod_manager.uninstall_mod("xcagi-super-codex")
+    assert ok, detail
+    parent = _drain_original(core.repo, core.queue, parent.run_id)
+    if parent.status == "waiting_user":
+        parent = _approve(core.repo, parent, core.actor, core.context)
+    assert parent.status != "completed" and not core.effects
+    assert not parent.metadata.get("child_results")
+    assert any(row.get("work_order_id") == order["work_order_id"]
+               for row in core.group_service._read_messages())

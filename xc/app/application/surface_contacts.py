@@ -47,11 +47,18 @@ def _dedicated_cs_entry() -> dict[str, Any]:
     }
 
 
-def _super_entries() -> list[dict[str, Any]]:
+def _super_entries(super_ids: frozenset[str] | None = None) -> list[dict[str, Any]]:
     # 身份取自 ai_workforce SSOT(super_employees);运行配置仍在 super_employee_service。
+    from app.mod_sdk.super_employee_market import market_only_enabled
+
+    if super_ids is None:
+        super_ids = frozenset() if market_only_enabled() else frozenset(("claude-super-employee", "codex-super-employee"))
     registry = assistant_ssot.super_employees()
     out: list[dict[str, Any]] = []
-    for emp_id in ("claude-super-employee", "codex-super-employee"):
+    order = ("claude-super-employee", "codex-super-employee", "cursor-super-employee", "trae-super-employee")
+    for emp_id in order:
+        if emp_id not in super_ids:
+            continue
         meta = registry.get(emp_id)
         if not isinstance(meta, dict):
             continue
@@ -74,17 +81,17 @@ def _super_entries() -> list[dict[str, Any]]:
     return out
 
 
-def _resolve_kind(kind: str, side: str) -> list[dict[str, Any]]:
+def _resolve_kind(kind: str, side: str, super_ids: frozenset[str] | None = None) -> list[dict[str, Any]]:
     if kind == "assistant":
         return [_assistant_entry(side)]
     if kind == "dedicated_cs":
         return [_dedicated_cs_entry()]
     if kind == "super":
-        return _super_entries()
+        return _super_entries(super_ids)
     return []  # platform 由各端动态提供,不在此解析
 
 
-def fixed_contacts(device: str, side: str) -> dict[str, Any]:
+def fixed_contacts(device: str, side: str, *, super_ids: frozenset[str] | None = None) -> dict[str, Any]:
     """返回某端固定联系人,按 platform 切分为 top/bottom 两段。"""
     sd = "admin" if str(side or "").strip().lower() == "admin" else "enterprise"
     comp = assistant_ssot.surface_composition(device, sd)
@@ -95,14 +102,14 @@ def fixed_contacts(device: str, side: str) -> dict[str, Any]:
         if kind == "platform":
             seen_platform = True
             continue
-        entries = _resolve_kind(kind, sd)
+        entries = _resolve_kind(kind, sd, super_ids)
         (bottom if seen_platform else top).extend(entries)
     return {"device": device, "side": sd, "top": top, "bottom": bottom}
 
 
-def mobile_fixed_contacts(side: str) -> dict[str, Any]:
+def mobile_fixed_contacts(side: str, *, super_ids: frozenset[str] | None = None) -> dict[str, Any]:
     """手机端固定联系人(便捷封装)。"""
-    return fixed_contacts("mobile", side)
+    return fixed_contacts("mobile", side, super_ids=super_ids)
 
 
 __all__ = ["fixed_contacts", "mobile_fixed_contacts"]

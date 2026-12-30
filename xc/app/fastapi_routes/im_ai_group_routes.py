@@ -85,8 +85,10 @@ def admin_ai_group_candidates(
     if denied is not None:
         return denied
     try:
+        from app.mod_sdk.super_employee_market import filter_group_candidates
+
         candidates = _facade().AiGroupChatService().list_member_candidates()
-        return {"success": True, "candidates": candidates}
+        return {"success": True, "candidates": filter_group_candidates(request, candidates, admin=True)}
     except _facade().RECOVERABLE_ERRORS:
         _facade().logger.exception("admin_ai_group_candidates")
         return _facade().JSONResponse(
@@ -157,10 +159,18 @@ async def admin_ai_group_post(
         return JSONResponse({"success": False, "message": "group actor mismatch"}, status_code=403)
     try:
         mentions = body.get("mentions")
+        from app.mod_sdk.super_employee_market import (
+            market_only_enabled,
+            require_group_members_installed,
+        )
+
+        service = _facade().AiGroupChatService(runtime_context=runtime_context)
+        if market_only_enabled():
+            require_group_members_installed(
+                request, service.owned_super_member_ids(user_id=user_id, group_id=group_id), admin=True
+            )
         result = (
-            await _facade()
-            .AiGroupChatService(runtime_context=runtime_context)
-            .post_message(
+            await service.post_message(
                 user_id=user_id,
                 group_id=group_id,
                 text=str(body.get("message") or ""),
@@ -188,6 +198,10 @@ def admin_ai_group_add_member(
     if denied is not None:
         return denied
     try:
+        from app.mod_sdk.super_employee_market import required_group_member_mod
+
+        employee_id = str(body.get("employee_id") or "")
+        mod_id = required_group_member_mod(request, employee_id, str(body.get("mod_id") or ""), admin=True)
         group = (
             _facade()
             .AiGroupChatService()
@@ -195,8 +209,8 @@ def admin_ai_group_add_member(
                 user_id=_facade()._uid(user),
                 group_id=group_id,
                 member={
-                    "employee_id": str(body.get("employee_id") or ""),
-                    "mod_id": str(body.get("mod_id") or ""),
+                    "employee_id": employee_id,
+                    "mod_id": mod_id,
                     "name": str(body.get("name") or ""),
                     "avatar": str(body.get("avatar") or ""),
                     "summary": str(body.get("summary") or ""),

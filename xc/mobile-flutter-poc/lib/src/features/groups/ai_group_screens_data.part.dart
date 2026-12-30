@@ -14,7 +14,7 @@ AiGroupCandidate _coreGroupCandidate(bool adminMode) => AiGroupCandidate(
 const _fixedSuperGroupCandidates = <AiGroupCandidate>[
   AiGroupCandidate(
     employeeId: AiGroupMemberIds.codexSuperEmployee,
-    modId: 'super-employee',
+    modId: 'xcagi-super-codex',
     name: '超级员工-Codex',
     summary: 'Codex CLI 超级员工，支持代码任务、测试和汇报。',
     departmentKey: '工程协作',
@@ -22,7 +22,7 @@ const _fixedSuperGroupCandidates = <AiGroupCandidate>[
   ),
   AiGroupCandidate(
     employeeId: AiGroupMemberIds.cursorSuperEmployee,
-    modId: 'super-employee',
+    modId: 'xcagi-super-cursor',
     name: '超级员工-Cursor',
     summary: 'Cursor Agent 超级员工，支持工程修改和上下文协作。',
     departmentKey: '工程协作',
@@ -30,7 +30,7 @@ const _fixedSuperGroupCandidates = <AiGroupCandidate>[
   ),
   AiGroupCandidate(
     employeeId: AiGroupMemberIds.claudeSuperEmployee,
-    modId: 'super-employee',
+    modId: 'xcagi-super-claude',
     name: '超级员工-Claude',
     summary: 'Claude CLI 超级员工，支持分析、编写和任务复盘。',
     departmentKey: '工程协作',
@@ -38,7 +38,7 @@ const _fixedSuperGroupCandidates = <AiGroupCandidate>[
   ),
   AiGroupCandidate(
     employeeId: AiGroupMemberIds.traeSuperEmployee,
-    modId: 'super-employee',
+    modId: 'xcagi-super-trae',
     name: '超级员工-Trae',
     summary: 'Trae CLI 超级员工，支持 IDE 执行端、备用额度和补位协作。',
     departmentKey: '工程协作',
@@ -53,9 +53,10 @@ Future<List<AiGroupCandidate>> _mobileGroupMemberCatalog(
   final adminMode = MobileConversationRuntimePolicy.isAdminAccountKind(
     repository.client.authenticatedAccountKind,
   );
+  final visibleSuperIds = adminMode ? await repository.loadVisibleSuperEmployeeIds() : <String>{};
   final catalog = <AiGroupCandidate>[
     _coreGroupCandidate(adminMode),
-    ..._fixedSuperGroupCandidates,
+    ..._fixedSuperGroupCandidates.where((candidate) => visibleSuperIds.contains(candidate.employeeId)),
     for (final employee in employees) _candidateFromEmployee(employee),
   ];
   final seen = <String>{};

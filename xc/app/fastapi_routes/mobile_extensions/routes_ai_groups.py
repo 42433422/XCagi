@@ -162,7 +162,12 @@ class GroupRoutes:
                     format_mobile_response(None, "未授权", success=False, code=401), status_code=401
                 )
             try:
-                candidates = self._service(request, meta).list_member_candidates()
+                from app.mod_sdk.super_employee_market import filter_group_candidates
+
+                candidates = filter_group_candidates(
+                    request, self._service(request, meta).list_member_candidates(),
+                    admin=self.ports.mobile_group_mode(request) == "admin",
+                )
                 return format_mobile_response(
                     data={
                         "candidates": candidates,
@@ -262,9 +267,18 @@ class GroupRoutes:
                 if str(runtime_context.get("user_id")) != str(uid):
                     raise ValueError("group actor mismatch")
                 branch_context = _mobile_branch_context_from_body(body)
-                result = await self._service(
-                    request, meta, runtime_context=runtime_context
-                ).post_message(
+                from app.mod_sdk.super_employee_market import (
+                    market_only_enabled,
+                    require_group_members_installed,
+                )
+
+                service = self._service(request, meta, runtime_context=runtime_context)
+                if market_only_enabled():
+                    require_group_members_installed(
+                        request, service.owned_super_member_ids(user_id=uid, group_id=group_id),
+                        admin=self.ports.mobile_group_mode(request) == "admin",
+                    )
+                result = await service.post_message(
                     user_id=uid,
                     group_id=group_id,
                     text=body.message,
@@ -305,12 +319,17 @@ class GroupRoutes:
                     format_mobile_response(None, "未授权", success=False, code=401), status_code=401
                 )
             try:
+                from app.mod_sdk.super_employee_market import required_group_member_mod
+
+                mod_id = required_group_member_mod(
+                    request, body.employee_id, body.mod_id, admin=self.ports.mobile_group_mode(request) == "admin"
+                )
                 group = self._service(request, meta).add_member(
                     user_id=uid,
                     group_id=group_id,
                     member={
                         "employee_id": body.employee_id,
-                        "mod_id": body.mod_id,
+                        "mod_id": mod_id,
                         "name": body.name,
                         "avatar": body.avatar,
                         "summary": body.summary,

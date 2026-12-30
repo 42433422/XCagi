@@ -230,6 +230,7 @@ async function createGroupConversation() {
   }
 }
 const dutyEmployees = ref<DutyEmployeeEntry[]>([])
+const legacySuperEmployeeIds = ref<string[]>([])
 const messages = ref<ImMessage[]>([])
 const draft = ref('')
 const busy = ref(false)
@@ -344,6 +345,7 @@ const {
   isAdminCustomerServiceConsole,
   imApiReachable,
   dutyEmployees,
+  legacySuperEmployeeIds,
   closeContactPicker,
   startChatWith,
   closeOverlappingAssistantFloat,
@@ -401,6 +403,7 @@ const {
   conversations,
   contacts,
   dutyEmployees,
+  legacySuperEmployeeIds,
   activeConversationId,
   activeSystemEntry,
   activeExternalEntry,
@@ -589,11 +592,14 @@ onMounted(() => {
     connectWs()
     const initialLoads = [contactsPromise, loadConversations(), loadDutyEmployees()]
     if (isAdminCustomerServiceConsole.value) {
-      closeOverlappingAssistantFloat()
-      activeSystemEntry.value = CODEX_SUPER_EMPLOYEE_ENTRY
-      initialLoads.push(loadCodexConversation(), loadGroupConversations())
+      initialLoads.push(loadGroupConversations())
     }
     await Promise.all(initialLoads)
+    if (isAdminCustomerServiceConsole.value && legacySuperEmployeeIds.value.includes('codex-super-employee')) {
+      closeOverlappingAssistantFloat()
+      activeSystemEntry.value = CODEX_SUPER_EMPLOYEE_ENTRY
+      await loadCodexConversation()
+    }
   })()
 })
 

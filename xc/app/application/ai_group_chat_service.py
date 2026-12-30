@@ -300,6 +300,26 @@ class AiGroupChatService:
             return []
         return self._catalog.list_groups(user_id=user_id, include_hidden=include_hidden)
 
+    @_with_bound_tenant
+    def owned_super_member_ids(self, *, user_id: int, group_id: str) -> set[str]:
+        """Read the actual membership without seeding, merging or rewriting history."""
+        from app.application.group_chat.employee_registry import (
+            _active_group_members,
+            _member_employee_id,
+        )
+        from app.mod_sdk.super_employee_market import SUPER_CONTACT_TO_MOD
+
+        if self._deny_unscoped():
+            raise ValueError("群不存在")
+        resolved = self._resolve_group_id(user_id=user_id, group_id=group_id)
+        group = next((g for g in self._user_groups(user_id) if str(g.get("id")) == resolved), None)
+        if group is None:
+            raise ValueError("群不存在")
+        return {
+            eid for member in _active_group_members(group.get("members", []))
+            if (eid := _member_employee_id(member)) in SUPER_CONTACT_TO_MOD
+        }
+
     def _ensure_required_members(self, user_id: int) -> None:
         return self._catalog.ensure_required_members(user_id)
 

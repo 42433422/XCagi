@@ -34,6 +34,8 @@ export type EmployeeSsotContact = {
 }
 
 export type EmployeeSsotPayload = {
+  super_employee_market_only?: boolean
+  super_employee_ids?: string[]
   contacts?: EmployeeSsotContactRecord[]
   employee_labels?: Record<string, string>
   employee_descriptions?: Record<string, string>

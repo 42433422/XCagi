@@ -262,6 +262,11 @@ def submit(
             len(previous.steps) != 1 or previous.steps[0].params != params
         ):
             return _failure("execution_idempotency_conflict", "原请求已绑定其他任务参数")
+        if previous is None:
+            from app.mod_sdk.super_employee_market import group_install_denial
+
+            if denial := group_install_denial(trusted, params):
+                return denial
         run = AgentOrchestrator(repository=repository).start_run_from_plan(
             user_id=str(user_id),
             message=text,
@@ -371,6 +376,10 @@ def execute(action: str, params: dict[str, Any], context: dict[str, Any]):
     )
     if params["scope"] == "factory":
         native = factory_context(workspace_id=params["workspace_id"], base=native)
+    from app.mod_sdk.super_employee_market import group_install_denial
+
+    if denial := group_install_denial(context, params):
+        return denial
     service = external_service(params["tool"])
     if params["transport"] == "host_cli":
         result = service._invoke_native(

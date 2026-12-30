@@ -323,7 +323,9 @@ def derive_admin_duty_roster(
 # ---------------------------------------------------------------------------
 # 顶层聚合 —— 给 API / 前端的完整派生包
 # ---------------------------------------------------------------------------
-def derive_employee_ssot(installed_ids: set[str] | frozenset[str] | None = None) -> dict[str, Any]:
+def derive_employee_ssot(
+    installed_ids: set[str] | frozenset[str] | None = None, *, super_ids: frozenset[str] | None = None
+) -> dict[str, Any]:
     """完整派生包：管理端 6 部门(上岗) + 企业端 4 部门(上架/未上架) + 统一联系人。"""
     from app.mod_sdk.employee_ssot_contacts import derive_employee_contacts, employee_label_maps
 
@@ -332,7 +334,7 @@ def derive_employee_ssot(installed_ids: set[str] | frozenset[str] | None = None)
         "schema_version": int(load_duty_roster_document().get("schema_version") or 0),
         "admin": derive_admin_duty_roster(installed_ids),
         "enterprise": derive_enterprise_org(),
-        "contacts": derive_employee_contacts(installed_ids),
+        "contacts": derive_employee_contacts(installed_ids, super_ids=super_ids),
         "employee_labels": employee_labels,
         "employee_descriptions": employee_descriptions,
     }

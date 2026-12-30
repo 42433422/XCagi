@@ -74,6 +74,7 @@ export type UseSuperEmployeeDispatchParams = {
   isAdminCustomerServiceConsole: Ref<boolean>
   imApiReachable: Ref<boolean>
   dutyEmployees: Ref<DutyEmployeeEntry[]>
+  legacySuperEmployeeIds?: Ref<string[]>
   closeContactPicker: () => void
   startChatWith: (contact: ImContact) => Promise<void>
   closeOverlappingAssistantFloat: () => void
@@ -92,6 +93,7 @@ export function useSuperEmployeeDispatch(params: UseSuperEmployeeDispatchParams)
     isAdminCustomerServiceConsole,
     imApiReachable,
     dutyEmployees,
+    legacySuperEmployeeIds,
     closeContactPicker,
     startChatWith,
     closeOverlappingAssistantFloat,
@@ -388,6 +390,7 @@ export function useSuperEmployeeDispatch(params: UseSuperEmployeeDispatchParams)
     rosterRead?.abort()
     rosterRead = undefined
     dutyEmployees.value = []
+    if (legacySuperEmployeeIds) legacySuperEmployeeIds.value = []
     for (const wait of submitting.values()) wait.abort()
     submitting.clear()
     unresolved.clear()
@@ -521,6 +524,7 @@ export function useSuperEmployeeDispatch(params: UseSuperEmployeeDispatchParams)
 
   async function loadDutyEmployees(): Promise<void> {
     rosterStarted = true
+    if (legacySuperEmployeeIds) legacySuperEmployeeIds.value = []
     const version = ++rosterVersion
     rosterRead?.abort()
     const current = () => version === rosterVersion
@@ -550,6 +554,15 @@ export function useSuperEmployeeDispatch(params: UseSuperEmployeeDispatchParams)
     try {
       const ssot = (await read(signal => fetchEmployeeSsot(false, signal))) as EmployeeSsotPayload
       if (!current()) return
+      if (legacySuperEmployeeIds && isAdminCustomerServiceConsole.value) {
+        // New market modules use their own signed menu/runtime, not the legacy factory chat.
+        legacySuperEmployeeIds.value = ssot.super_employee_market_only === false
+          ? (ssot.super_employee_ids || []) : []
+        if (activeSystemEntry.value && isSuperEmployeeEntry(activeSystemEntry.value)
+          && !legacySuperEmployeeIds.value.includes(String(activeSystemEntry.value.id))) {
+          activeSystemEntry.value = null
+        }
+      }
       const fromSsot = dutyEmployeesFromEmployeeSsot(ssot)
       if (fromSsot.length) {
         const normalized = uniqueDutyEmployees(fromSsot as DutyEmployeeEntry[])

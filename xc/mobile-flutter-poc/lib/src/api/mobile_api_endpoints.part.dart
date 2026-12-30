@@ -15,6 +15,7 @@ class XcagiMobileEndpoints {
   static const registerEmailCode = 'api/auth/send-register-code';
   /// 与桌面端 / 员工工作台共用的统一员工目录。
   static const employeeDirectory = 'api/platform-shell/employee-directory';
+  static const fixedContacts = '$base/contacts/fixed';
   static const lanAccessRequests = 'api/lan/access-requests';
   static const lanStatus = 'api/lan/status';
   static const hostDiscoverHint = '$base/host/discover-hint';

@@ -4,14 +4,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.mod_sdk.runtime_frontend import authorized_runtime
+from app.mod_sdk.super_employee_market import SUPER_MOD_TO_TOOL as _TOOLS
 
 API_VERSION = 1
-_TOOLS = {
-    "xcagi-super-codex": "codex",
-    "xcagi-super-cursor": "cursor_agent",
-    "xcagi-super-claude": "claude_code",
-    "xcagi-super-trae": "trae",
-}
+
 
 
 class Task(BaseModel):

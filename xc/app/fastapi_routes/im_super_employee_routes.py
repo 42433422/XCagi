@@ -44,7 +44,7 @@ def _arguments(request, body, *, factory: bool):
     return message, request_runtime_context(request, context)
 
 
-def _invoke(request, user, body, service, operation, *, factory: bool):
+def _invoke(request, user, body, service, operation, *, factory: bool, tool: str):
     host = _facade()
     uid = host._uid(user)
     db = host.HostSessionLocal()
@@ -52,6 +52,9 @@ def _invoke(request, user, body, service, operation, *, factory: bool):
         denied = host._require_admin_customer_service_session(request, db)
         if denied is not None:
             return denied
+        from app.mod_sdk.super_employee_market import require_super_install
+
+        require_super_install(request, tool)
         text, context = _arguments(request, body, factory=factory)
         return {"success": True, **service().invoke(user_id=uid, message=text, context=context)}
     except ValueError as exc:
@@ -99,6 +102,9 @@ async def codex_super_employee_invoke(
             payload = dict(body["durable_request"])
             payload["message"] = str(body.get("message") or "").strip()
             return await proxy(request, "POST", "tasks", payload)
+        from app.mod_sdk.super_employee_market import require_super_install
+
+        require_super_install(request, "codex")
         text, context = _arguments(request, body, factory=True)
         result = await run_in_threadpool(
             _facade().CodexSuperEmployeeService().invoke,
@@ -136,7 +142,7 @@ def claude_super_employee_invoke(
 ):
     """管理端 Claude 超级员工软件内调用入口。"""
     return _invoke(
-        request, user, body, _facade().ClaudeSuperEmployeeService, "claude_super_employee_invoke", factory=True
+        request, user, body, _facade().ClaudeSuperEmployeeService, "claude_super_employee_invoke", factory=True, tool="claude"
     )
 
 
@@ -188,6 +194,9 @@ def admin_factory_employees(request: Request, user: CurrentUser = Depends(requir
             "Cursor": "/api/admin/cursor-super-employee/messages",
             "Trae": "/api/admin/trae-super-employee/messages",
         }
+        from app.mod_sdk.super_employee_market import visible_super_employee_ids
+
+        visible = visible_super_employee_ids(request)
         items = [
             {
                 "id": meta.get("id"),
@@ -199,6 +208,7 @@ def admin_factory_employees(request: Request, user: CurrentUser = Depends(requir
                 "endpoint": tool_endpoint.get(str(meta.get("display_tool") or "")),
             }
             for meta in _facade().assistant_ssot.factory_employees().values()
+            if f"{str(meta.get('display_tool') or '').lower()}-super-employee" in visible
         ]
         return {"success": True, "employees": items}
     except _facade().RECOVERABLE_ERRORS:
@@ -230,7 +240,7 @@ def cursor_super_employee_invoke(
 ):
     """管理端 Cursor 超级员工软件内调用入口。"""
     return _invoke(
-        request, user, body, _facade().CursorSuperEmployeeService, "cursor_super_employee_invoke", factory=False
+        request, user, body, _facade().CursorSuperEmployeeService, "cursor_super_employee_invoke", factory=False, tool="cursor"
     )
 
 
@@ -254,5 +264,5 @@ def trae_super_employee_invoke(
 ):
     """管理端 Trae 超级员工软件内调用入口。"""
     return _invoke(
-        request, user, body, _facade().TraeSuperEmployeeService, "trae_super_employee_invoke", factory=True
+        request, user, body, _facade().TraeSuperEmployeeService, "trae_super_employee_invoke", factory=True, tool="trae"
     )

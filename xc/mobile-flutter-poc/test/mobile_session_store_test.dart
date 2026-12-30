@@ -786,6 +786,25 @@ void main() {
     },
   );
 
+  test('Market-only fixed contacts reflect install and revocation, never offline', () async {
+    final store = MemoryMobileSessionStore(const MobileSessionData(accountKind: 'admin'));
+    final api = _FailingModsApi(store: store);
+    final repository = MobileRepository(client: api);
+    Future<Set<String>> shortcuts() async => (await repository.loadConversations(
+      adminMode: true,
+      enterpriseMode: false,
+    )).map((item) => item.id).where((id) => const {
+      'pinned:codex', 'pinned:cursor', 'pinned:claude', 'pinned:trae',
+    }.contains(id)).toSet();
+    expect(await shortcuts(), isEmpty);
+    api.superIds = ['claude-super-employee'];
+    expect(await shortcuts(), {'pinned:claude'});
+    final cached = await repository.loadCachedConversations(adminMode: true, enterpriseMode: false);
+    expect(cached.map((item) => item.id), isNot(contains('pinned:claude')));
+    api.superIds = [];
+    expect(await shortcuts(), isEmpty);
+  });
+
   test(
     'MobileRepository routes LAN super employees to their desktop backend',
     () async {
@@ -1691,7 +1710,7 @@ void main() {
       final expectedYear = (previousYear % 100).toString().padLeft(2, '0');
       final store = MemoryMobileSessionStore(
         MobileSessionData(
-          accountKind: 'enterprise',
+          accountKind: 'admin',
           conversationListStates: {
             'pinned:codex': {
               'last_message_preview': '我: 继续',
@@ -1702,7 +1721,7 @@ void main() {
       );
       await _seedScopedPreviews(store);
       final repository = MobileRepository(
-        client: _FailingModsApi(store: store),
+        client: _FailingModsApi(store: store, superIds: const ['codex-super-employee']),
       );
 
       final conversations = await repository.loadConversations(
@@ -1722,10 +1741,10 @@ void main() {
     'MobileRepository fixed conversations do not use fake preview seeds',
     () async {
       final store = MemoryMobileSessionStore(
-        const MobileSessionData(accountKind: 'enterprise'),
+        const MobileSessionData(accountKind: 'admin'),
       );
       final repository = MobileRepository(
-        client: _FailingModsApi(store: store),
+        client: _FailingModsApi(store: store, superIds: const ['codex-super-employee']),
       );
 
       final conversations = await repository.loadConversations(
@@ -1933,6 +1952,15 @@ Future<MobileOfflineStore> _sharedStore() => MobileOfflineStore.open();
 class _CancelAwareSuperEmployeeApi extends MobileApiClient {
   _CancelAwareSuperEmployeeApi(MobileSessionStore store)
       : super(sessionStore: store);
+
+  @override
+  Future<MobileEnvelope<Map<String, Object?>>> fixedContacts() async =>
+      const MobileEnvelope<Map<String, Object?>>(
+        success: true,
+        message: '',
+        data: {'super_employee_ids': ['codex-super-employee']},
+        raw: {'success': true},
+      );
 
   @override
   Future<MobileEnvelope<Map<String, Object?>>> relayDesktops() async {
@@ -2556,8 +2584,19 @@ class _EmployeeDirectoryApi extends MobileApiClient {
 }
 
 class _FailingModsApi extends MobileApiClient {
-  _FailingModsApi({required MobileSessionStore store})
+  _FailingModsApi({required MobileSessionStore store, this.superIds = const []})
       : super(sessionStore: store);
+
+  List<String> superIds;
+
+  @override
+  Future<MobileEnvelope<Map<String, Object?>>> fixedContacts() async =>
+      MobileEnvelope<Map<String, Object?>>(
+        success: true,
+        message: '',
+        data: {'super_employee_ids': superIds},
+        raw: {'success': true},
+      );
 
   @override
   Future<MobileEnvelope<List<Map<String, Object?>>>> employeeDirectory() async {
