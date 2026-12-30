@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -74,10 +74,8 @@ def _worker_loop(executor_type, folder, commands, control, start, stream, scope,
             )
             first = False
     except BOUNDARY_ERRORS:
-        try:
+        with suppress(OSError):
             control.send_bytes(b"x")
-        except OSError:
-            pass
     finally:
         # Retain ancestry even after a protocol failure until the parent reaps it.
         start.clear()
@@ -124,15 +122,15 @@ class _BrowserWorker:
             owns_process = False
             try:
                 with _startup_resources(executor) as child_ends:
-                    commands, self.commands = ctx.Pipe(duplex=False)
-                    child_ends.callback(commands.close)
-                    unstarted.callback(self.commands.close)
-                    self.control, control = ctx.Pipe(duplex=False)
-                    unstarted.callback(self.control.close)
-                    child_ends.callback(control.close)
-                    self.stream, stream = ctx.Pipe(duplex=False)
-                    unstarted.callback(self.stream.close)
-                    child_ends.callback(stream.close)
+                    def pipe(reader, writer):
+                        rx, tx = ctx.Pipe(duplex=False)
+                        reader.callback(rx.close)
+                        writer.callback(tx.close)
+                        return rx, tx
+
+                    commands, self.commands = pipe(child_ends, unstarted)
+                    self.control, control = pipe(unstarted, child_ends)
+                    self.stream, stream = pipe(unstarted, child_ends)
                     self._owned: boundary._OwnedWorker = boundary._OwnedWorker(
                         ctx,
                         _worker_loop,
@@ -229,15 +227,13 @@ class _BrowserWorker:
 
     def _send_request(self, payload: bytes, deadline: float) -> None:
         """Bound pipe backpressure by the action deadline; never spool credentials."""
-        sent, failed = threading.Event(), threading.Event()
+        failed = threading.Event()
 
         def send() -> None:
             try:
                 self.commands.send_bytes(payload)
             except BOUNDARY_ERRORS:
                 failed.set()
-            finally:
-                sent.set()
 
         sender = threading.Thread(target=send, daemon=True, name="browser-tool-send")
         with self.cleanup_lock:
@@ -245,8 +241,6 @@ class _BrowserWorker:
                 raise RuntimeError("browser worker lifetime ended")
             self.sender = sender
             sender.start()
-        if not sent.wait(max(0, deadline - time.monotonic())):
-            raise TimeoutError("browser worker request deadline")
         sender.join(timeout=max(0, deadline - time.monotonic()))
         if sender.is_alive():
             raise TimeoutError("browser worker sender deadline")
@@ -308,11 +302,7 @@ class _BrowserWorker:
             return output if self.clean is not False else _failure("tool_cleanup_unresolved")
         except BOUNDARY_ERRORS as exc:
             self.close()
-            code = (
-                "tool_browser_memory_exceeded"
-                if isinstance(exc, MemoryError)
-                else self.failure_code
-            )
+            code = "tool_browser_memory_exceeded" if isinstance(exc, MemoryError) else self.failure_code
             return _failure(code if self.clean else "tool_cleanup_unresolved")
         finally:
             stopped.set()
@@ -372,15 +362,8 @@ def execute_browser_isolated(
                 return _failure("mcp_session_lost", session_id=original_session)
             if step.action not in config.session_start_tools:
                 return _failure("mcp_session_not_started", unknown=False)
-            if (
-                sum(
-                    server == config.name and row.clean is not True
-                    for (server, _), row in _WORKERS.items()
-                )
-                >= config.max_sessions
-                or sum(row.clean is not True for row in _WORKERS.values()) >= 32
-                or len(_WORKERS) >= 256
-            ):
+            active = [server for (server, _), row in _WORKERS.items() if row.clean is not True]
+            if active.count(config.name) >= config.max_sessions or len(active) >= 32 or len(_WORKERS) >= 256:
                 return _failure("mcp_session_limit", unknown=False)
             if time.monotonic() >= deadline:
                 return _failure("mcp_session_busy", unknown=False)
@@ -462,20 +445,18 @@ class _BrowserReadbackExecutor:
         _bound_actor(context)
         run = get_agent_run_repository().get(str(context.get("run_id") or ""))
         request = context.get("_surface_readback") or {}
-        call = (
-            next((item for item in run.tool_calls if item.call_id == request.get("call_id")), None)
-            if run
-            else None
-        )
+        calls = run.tool_calls if run else ()
+        call = next((item for item in calls if item.call_id == request.get("call_id")), None)
+        if call is None:
+            return _failure("surface_readback_not_authorized", unknown=False)
         from app.domain.autonomy.browser_policy import browser_action_allowed
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
         arguments = {}
         if request.get("original_observation") is True:
-            contract = (call.metadata.get("verification_contract") or {}) if call else {}
+            contract = call.metadata.get("verification_contract") or {}
             if (
-                call is None
-                or call.action != "browser_snapshot"
+                call.action != "browser_snapshot"
                 or contract.get("read_only") is not True
                 or (contract.get("surface_acceptance") or {}).get("scope") != "live_page_observation"
                 or contract.get("input_sha256") != canonical_digest(call.params)
@@ -486,8 +467,7 @@ class _BrowserReadbackExecutor:
 
         spec = get_tool_action_spec(step.tool_id, "browser_snapshot")
         if (
-            call is None
-            or not _scope_matches(run, step, call, context)
+            not _scope_matches(run, step, call, context)
             or (call.metadata.get("verification_contract") or {}).get("contract_sha256")
             != request.get("contract_sha256")
             or call.output.get("session_id") != request.get("session_id")

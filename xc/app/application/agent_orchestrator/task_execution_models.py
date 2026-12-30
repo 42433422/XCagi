@@ -114,16 +114,8 @@ def execution_identity(run: AgentRun) -> dict[str, Any]:
 
 
 def same_execution_run(run: AgentRun | None, execution: Any) -> bool:
-    return run is not None and (
-        run.run_id,
-        run.user_id,
-        tenant_id_of_run(run),
-        task_id_of_run(run),
-    ) == (
-        execution.run_id,
-        execution.user_id,
-        str(execution.tenant_id or ""),
-        execution.task_id,
+    return run is not None and xcagi_core.queue_same_run(
+        execution, run.run_id, run.user_id, tenant_id_of_run(run), task_id_of_run(run)
     )
 
 
@@ -147,6 +139,15 @@ def cancellation_preserves_unknown(row: Any) -> bool:
     if not execution_transition_allowed(state, "cancelled"):
         raise ExecutionControlConflict("已有执行回执不允许取消，请核对原任务")
     return False
+
+
+def approval_window(
+    body: dict[str, Any], updated_at: str | None, current: str, timeout: float, scan: bool
+) -> tuple[str, bool] | None:
+    """Skip future deadlines only on sweeps. Direct decisions must verify the parent."""
+    started = approval_request_time(body, updated_at)
+    due = approval_deadline_elapsed(started, current, timeout, expiry_scan=scan)
+    return (started, due) if due or not scan else None
 
 
 def approval_expiry(

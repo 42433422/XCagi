@@ -18,12 +18,11 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
-    approval_deadline_elapsed,
     approval_expiry,
     approval_outcome,
-    approval_request_time,
     approval_timeout_fields,
     approval_timeout_run,
+    approval_window,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
     claim_enqueue_key,
@@ -298,11 +297,7 @@ class InMemoryTaskExecutionRepository:
                 require_execution_identity(expected_run, row)
             if row is None:
                 return None
-            if (
-                expected_run is not None
-                and state == "cancelled"
-                and cancellation_preserves_unknown(row)
-            ):
+            if expected_run is not None and state == "cancelled" and cancellation_preserves_unknown(row):
                 return copy.deepcopy(row)
             return self._transition_locked(row, state, error_code=error_code)
 
@@ -321,14 +316,8 @@ class InMemoryTaskExecutionRepository:
             return copy.deepcopy(row)
         body = self._book.get("agent", row.tenant_id, row.run_id)
         values = execution_update(
-            row,
-            body,
-            requested,
-            error_code,
-            utc_now_iso(),
-            jitter_ratio=self._jitter_ratio,
-            rng=self._rng,
-            approver=approver,
+            row, body, requested, error_code, utc_now_iso(),
+            jitter_ratio=self._jitter_ratio, rng=self._rng, approver=approver,
             preserve_paused_deadline=True,
         )
         _apply(row, values)
@@ -396,12 +385,10 @@ class InMemoryTaskExecutionRepository:
             if row.state not in APPROVAL_STATES:
                 continue
             body = self._book.get("agent", row.tenant_id, row.run_id)
-            started = approval_request_time(body, row.updated_at)
-            due = approval_deadline_elapsed(
-                started, current, self._approval_timeout_seconds, expiry_scan=expiry_scan
-            )
-            if not due and expiry_scan:
+            window = approval_window(body, row.updated_at, current, self._approval_timeout_seconds, expiry_scan)
+            if window is None:
                 continue
+            started, due = window
             run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
             action = approval_expiry(run, row, standalone=run is None, due=due, expiry_scan=expiry_scan)
             if action == "pending":

@@ -26,12 +26,11 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionControlConflict,
     ExecutionStorage,
-    approval_deadline_elapsed,
     approval_expiry,
     approval_outcome,
-    approval_request_time,
     approval_timeout_fields,
     approval_timeout_run,
+    approval_window,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
     claim_enqueue_key,
@@ -236,9 +235,7 @@ def _elapsed_approval_rows(
         except TaskLifecycleError:
             # Keep corrupt receipts pending without blocking unrelated work.
             continue
-        if approval_deadline_elapsed(
-            approval_request_time(body, updated_at), current, timeout_seconds, expiry_scan=True
-        ):
+        if approval_window(body, updated_at, current, timeout_seconds, True) is not None:
             due_ids.append(run_id)
     # Only due rows need full queue objects. Re-read their current state here
     # and their original clock again under the normal settlement transaction.
@@ -332,12 +329,10 @@ def expire_sql_approvals(
             if candidate is not None:
                 raise
             continue
-        started = approval_request_time(body, record.updated_at)
-        due = approval_deadline_elapsed(
-            started, current, timeout_seconds, expiry_scan=candidate is None
-        )
-        if not due and candidate is None:
+        window = approval_window(body, record.updated_at, current, timeout_seconds, candidate is None)
+        if window is None:
             continue
+        started, due = window
         if has_runs and not background_pg:
             saved = _locked_run(db, record.run_id)
         parent = _record_to_run(saved, require_object_metadata=True) if saved is not None else None
@@ -754,12 +749,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         error_code: str = "",
     ) -> AgentTaskExecution | None:
         return self._transition(
-            run_id,
-            state,
-            error_code=error_code,
-            owner_id=owner_id,
-            execution_count=execution_count,
-            require_claim=True,
+            run_id, state, error_code=error_code, owner_id=owner_id, execution_count=execution_count, require_claim=True
         )
 
     def transition(
@@ -826,12 +816,8 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
             if require_claim and not owns_lease(existing, owner_id, execution_count, now):
                 return None
             book = SessionBook(db)
-            body = book.get(
-                "agent",
-                str(existing.tenant_id or ""),
-                str(existing.run_id),
-                strict=approval_actor is not None,
-            )
+            scope = ("agent", str(existing.tenant_id or ""), str(existing.run_id))
+            body = book.get(*scope, strict=approval_actor is not None)
             if approval_actor is not None:
                 if existing.state not in APPROVAL_STATES:
                     return None
@@ -870,14 +856,8 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
                     # reduction before the worker's queue CAS wins below.
                     body["effects"] = unresolved_effects(db, persisted, clear_confirmed=False)
             values = execution_update(
-                existing,
-                body,
-                requested,
-                error_code,
-                now,
-                jitter_ratio=self._jitter_ratio,
-                rng=self._rng,
-                approver=approver,
+                existing, body, requested, error_code, now,
+                jitter_ratio=self._jitter_ratio, rng=self._rng, approver=approver,
             )
             query = queue_snapshot(db, existing)
             if approval_actor is not None:
@@ -899,7 +879,7 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
             # A rejected/expired worker must not publish lifecycle history or
             # erase the replacement worker's unresolved business effects.
             # A stale owner must not clear receipts even when its row CAS fails.
-            book.put("agent", str(existing.tenant_id or ""), str(existing.run_id), body)
+            book.put(*scope, body)
             if session is not None:
                 db.refresh(existing)
                 return self._to_model(existing)
@@ -975,8 +955,8 @@ class SQLAlchemyTaskExecutionRepository(ExecutionStorage):
         # existing pause or block, while refusing an overdue approval.
         if record.state in {"paused", "blocked"}:
             body = book.get("agent", str(record.tenant_id or ""), str(record.run_id), strict=True)
-            started = approval_request_time(body, record.updated_at)
-            return approval_deadline_elapsed(started, current, self._approval_timeout_seconds)
+            window = approval_window(body, record.updated_at, current, self._approval_timeout_seconds, False)
+            return window is not None and window[1]
         return False
 
     def _expire_approvals(self, db: Session, book: Any, current: str) -> None:

@@ -50,6 +50,59 @@ fn tool_context_fields<'py>(
     Ok(out)
 }
 
+#[cfg(feature = "python")]
+macro_rules! scope_field {
+    ($py:expr; $($source:ident => $key:literal),+) => { 'first: {
+        $(if let Ok(row) = $source.cast::<PyDict>() {
+            let value = dict_field!(row, $key);
+            if value.is_truthy()? {
+                break 'first value.str()?;
+            }
+        })+
+        intern!($py, "").clone()
+    }};
+}
+
+// Client intent can span runs. Server intent always retains the original attempt.
+// Use Python string operations to preserve historical whitespace and Unicode keys.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn idempotency_scope_keys<'py>(
+    context: &Fields<'py>,
+    tool_id: &Bound<'py, PyAny>,
+    action: &Bound<'py, PyAny>,
+    params: &Fields<'py>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let py = context.py();
+    let strip = intern!(py, "strip");
+    let client = scope_field!(py; params => "idempotency_key").call_method0(strip)?;
+    let host = scope_field!(py; context => "idempotency_key").call_method0(strip)?;
+    let tenant = scope_field!(py; context => "tenant_id");
+    let task = scope_field!(py; context => "task_id").call_method0(strip)?;
+    let run = scope_field!(py; context => "run_id").call_method0(strip)?;
+    let empty = intern!(py, "").as_any();
+    let address = |scope, key| {
+        intern!(py, "{}:{}:{}:{}:{}").call_method1(
+            intern!(py, "format"),
+            (&tenant, scope, tool_id, action, key),
+        )
+    };
+    let attempt = if task.is_truthy()? { &task } else { &run };
+    let server = if host.is_truthy()? {
+        address(attempt, &host)?
+    } else {
+        empty.clone()
+    };
+    let key = if client.is_truthy()? {
+        address(if task.eq(&run)? { empty } else { &task }, &client)?
+    } else if server.is_truthy()? {
+        server.clone()
+    } else {
+        address(attempt, empty)?
+    };
+    Ok((key, server))
+}
+
 /// The scope-v2 order is durable. A renewed session must address the original
 /// effect while a different principal or Mod must not inherit its receipt.
 #[cfg(feature = "python")]
@@ -62,21 +115,9 @@ fn replay_scope_fields<'py>(
     let py = ctx.py();
     let actor = dict_field!(ctx, "_actor_authorization");
     let module = dict_field!(ctx, "_mod_authorization");
-    macro_rules! first {
-        ($($source:ident => $key:literal),+) => { 'first: {
-            $(if let Ok(row) = $source.cast::<PyDict>() {
-                let value = dict_field!(row, $key);
-                if value.is_truthy()? {
-                    break 'first value.str()?;
-                }
-            })+
-            intern!(py, "").clone()
-        }};
-    }
-    let tenant = first!(ctx => "tenant_id");
-    let user = first!(actor => "user_id", ctx => "actor_id", ctx => "user_id");
-    let tenant_mod =
-        first!(module => "mod_id", actor => "mod_id", ctx => "mod_id", ctx => "active_mod_id");
+    let tenant = scope_field!(py; ctx => "tenant_id");
+    let user = scope_field!(py; actor => "user_id", ctx => "actor_id", ctx => "user_id");
+    let tenant_mod = scope_field!(py; module => "mod_id", actor => "mod_id", ctx => "mod_id", ctx => "active_mod_id");
     let fields = PyList::new(py, [tenant, user, tenant_mod])?;
     fields.append(tool_context_fields(params, skip, None)?)?;
     Ok(fields)
@@ -938,7 +979,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     turn::register(m)?;
     m.add_class::<ledger::ToolLedger>()?;
     native_functions!(m;
-        tool_context_fields, replay_scope_fields, tool_http_error, tool_permission,
+        tool_context_fields, replay_scope_fields, idempotency_scope_keys, tool_http_error, tool_permission,
         tool_action_policy, tool_cost_units, aiopen_tool_risk, tool_approval_review,
         replay_scope_denial, retained_tool_result, approval_subject_denial, memory_owner_matches,
         actor_access_denial, tool_session_granted, tool_effect_summary, execution_scope_matches,

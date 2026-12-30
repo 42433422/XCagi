@@ -37,6 +37,7 @@ from xcagi_core import (
     tool_session_granted,
     tool_turn_context,
 )
+from xcagi_core import idempotency_scope_keys as _idempotency_scope_keys
 from xcagi_core import redact as redact
 from xcagi_core import (
     reject_empty_business_result as reject_empty_business_result,
@@ -382,22 +383,6 @@ def _fingerprint(params: dict[str, Any], context: dict[str, Any] | None = None) 
     ctx = context if context is not None else params.get("_runtime_context")
     ctx = ctx if isinstance(ctx, dict) else {}
     return "scope-v2:" + canonical_hash(replay_scope_fields(ctx, params, _FINGERPRINT_SKIP))
-
-
-def _idempotency_scope_keys(
-    context: dict[str, Any], tool_id: str, action: str, params: dict[str, Any]
-) -> tuple[str, str]:
-    client_key = str(params.get("idempotency_key") or "").strip()
-    server_key = str(context.get("idempotency_key") or "").strip()
-    tenant = str(context.get("tenant_id") or "")
-    task = str(context.get("task_id") or "").strip()
-    run_id = str(context.get("run_id") or "").strip()
-    # Client intent can span runs while the host also binds the specific attempt.
-    server_scope = f"{tenant}:{task or run_id}:{tool_id}:{action}:{server_key}" if server_key else ""
-    if client_key:
-        scope = task if task != run_id else ""
-        return f"{tenant}:{scope}:{tool_id}:{action}:{client_key}", server_scope
-    return server_scope or f"{tenant}:{task or run_id}:{tool_id}:{action}:", server_scope
 
 
 def _ledger(path: Path | None) -> ToolLedger:

@@ -20,7 +20,7 @@ from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_models import utc_now_iso
+from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import (
     AgentRunRepository,
     get_agent_run_repository,
@@ -604,6 +604,10 @@ class AgentTaskDispatcher:
             with self._active_lock:
                 self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
 
+    def _run_for_execution(self, row: AgentTaskExecution) -> AgentRun | None:
+        run = self._run_repo.get(row.run_id)
+        return run if same_execution_run(run, row) else None
+
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
         from app.application.agent_orchestrator import cross_module_chain as chain
         from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
@@ -621,8 +625,7 @@ class AgentTaskDispatcher:
             from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
             from app.node_role import company_platform_host
 
-            preview = self._run_repo.get(execution.run_id)
-            if preview is None or not same_execution_run(preview, execution):
+            if (preview := self._run_for_execution(execution)) is None:
                 outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             if company_platform_host():
@@ -732,8 +735,7 @@ class AgentTaskDispatcher:
         def learn() -> None:
             from app.application.agent_orchestrator import recovery_learning
 
-            committed = self._run_repo.get(finished.run_id)
-            if committed is not None and same_execution_run(committed, finished):
+            if (committed := self._run_for_execution(finished)) is not None:
                 if self._coordinator is not None and (
                     committed.metadata.get("runtime_context") or {}
                 ).get("parent_run_id"):

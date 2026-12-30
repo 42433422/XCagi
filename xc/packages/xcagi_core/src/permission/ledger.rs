@@ -16,36 +16,42 @@ fn claim(row: &Row<'_>) -> Result<Claim> {
 }
 
 fn classified(db: &Connection) -> Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_idempotency') WHERE name='effect_kind')",[],|r|r.get(0))
+    db.column_exists(None, "tool_idempotency", "effect_kind")
 }
 
 fn indexed(db: &Connection) -> Result<bool> {
     db.table_exists(None, "tool_idempotency_bindings")
 }
 
+// Server-only receipts predate the index. A new client key must not move them.
 fn resolve(db: &Connection, key: &str, server: &str) -> Result<String> {
-    if !server.is_empty() {
-        if indexed(db)? {
-            if let Some(scope) = db
-                .query_row(
-                    "SELECT scope_key FROM tool_idempotency_bindings WHERE server_scope_key=?",
-                    [server],
-                    |r| r.get(0),
-                )
-                .optional()?
-            {
-                return Ok(scope);
-            }
-        }
-        // Server-only claims predate the index. A new client key must not move them.
-        if db
-            .prepare("SELECT 1 FROM tool_idempotency WHERE scope_key=?")?
-            .exists([server])?
+    if server.is_empty() {
+        return Ok(key.into());
+    }
+    if indexed(db)? {
+        if let Some(scope) = db
+            .prepare_cached(
+                "SELECT scope_key FROM tool_idempotency_bindings WHERE server_scope_key=?",
+            )?
+            .query_row([server], |r| r.get(0))
+            .optional()?
         {
-            return Ok(server.into());
+            return Ok(scope);
         }
     }
-    Ok(key.into())
+    legacy_or_new(db, key, server)
+}
+
+fn legacy_or_new(db: &Connection, key: &str, server: &str) -> Result<String> {
+    Ok(if db
+        .prepare_cached("SELECT 1 FROM tool_idempotency WHERE scope_key=?")?
+        .exists([server])?
+    {
+        server
+    } else {
+        key
+    }
+    .into())
 }
 
 #[cfg_attr(feature = "python", pyo3::pyclass(frozen))]
@@ -87,7 +93,7 @@ impl ToolLedger {
         }
         let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        if write {
+        if write && !(classified(&db)? && indexed(&db)?) {
             db.execute_batch("CREATE TABLE IF NOT EXISTS tool_idempotency(
                 scope_key TEXT PRIMARY KEY, fingerprint TEXT, owner TEXT, inflight INTEGER, output_json TEXT, effect_kind TEXT);
                 CREATE TABLE IF NOT EXISTS tool_idempotency_bindings(
@@ -123,35 +129,38 @@ impl ToolLedger {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Check the bound receipt under the same write fence before attempting
             // either insert. A released binding without a claim must still reacquire.
-            if !server.is_empty() {
-                let bound = tx.query_row(
-                    "SELECT fingerprint,owner,inflight,output_json,b.scope_key
-                     FROM tool_idempotency_bindings b JOIN tool_idempotency t USING(scope_key)
-                     WHERE b.server_scope_key=?",
-                    [server],
-                    |row| Ok((row.get(4)?, Some(claim(row)?))),
-                ).optional()?;
-                if let Some(existing) = bound {
-                    tx.commit()?;
-                    return Ok(existing);
+            let scope = if server.is_empty() {
+                key.into()
+            } else {
+                let bound = tx.prepare_cached(
+                    "SELECT fingerprint,owner,inflight,output_json,b.scope_key,t.scope_key IS NOT NULL
+                     FROM tool_idempotency_bindings b LEFT JOIN tool_idempotency t USING(scope_key)
+                     WHERE b.server_scope_key=?"
+                )?.query_row([server], |row| {
+                    let present = row.get::<_,bool>(5)?;
+                    Ok((row.get::<_, String>(4)?, present.then(|| claim(row)).transpose()?))
+                }).optional()?;
+                match bound {
+                    Some(existing @ (_, Some(_))) => {
+                        tx.commit()?;
+                        return Ok(existing);
+                    }
+                    Some((released, None)) => released,
+                    None => {
+                        let scope = legacy_or_new(&tx, key, server)?;
+                        tx.prepare_cached("INSERT INTO tool_idempotency_bindings(server_scope_key,scope_key) VALUES(?,?)")?.execute(params![server, scope])?;
+                        scope
+                    }
                 }
-            }
-            let scope = resolve(&tx, key, server)?;
-            if !server.is_empty() {
-                tx.execute(
-                    "INSERT INTO tool_idempotency_bindings(server_scope_key,scope_key)
-                    VALUES(?,?) ON CONFLICT(server_scope_key) DO NOTHING",
-                    params![server, scope],
-                )?;
-            }
-            let changed = tx.prepare(
+            };
+            let changed = tx.prepare_cached(
                 "INSERT INTO tool_idempotency(scope_key,fingerprint,owner,inflight,output_json,effect_kind)
                 VALUES(?,?,?,1,'',?) ON CONFLICT(scope_key) DO NOTHING",
             )?.execute(params![scope, digest, owner, kind])?;
             let existing = if changed == 1 {
                 None
             } else {
-                Some(tx.query_row(READ, [&scope], claim)?)
+                Some(tx.prepare_cached(READ)?.query_row( [&scope], claim)?)
             };
             tx.commit()?;
             Ok((scope, existing))
@@ -190,7 +199,9 @@ impl ToolLedger {
     }
 
     pub fn lookup(&self, key: &str, readonly: bool) -> Result<Option<Claim>> {
-        self.with_db(!readonly, |db| db.query_row(READ, [key], claim).optional())
+        self.with_db(!readonly, |db| {
+            db.prepare_cached(READ)?.query_row([key], claim).optional()
+        })
     }
 
     pub fn matched(&self, prefix: &str, suffix: &str) -> Result<Vec<(Claim, Option<String>)>> {

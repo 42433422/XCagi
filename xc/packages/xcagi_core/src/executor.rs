@@ -163,7 +163,8 @@ pub(crate) use python::register;
 mod python {
     use super::*;
     use crate::{
-        runtime_receipts::unknown_output,
+        memory_graph::object,
+        runtime_receipts::{attr, unknown_output},
         step::receipt_retention,
         verification::{flag, text, Row},
     };
@@ -207,7 +208,6 @@ mod python {
         received: bool,
         resource: Option<Witnesses<'py>>,
     ) -> PyResult<Option<Row<'py>>> {
-        use crate::memory_graph::object;
         let status = worker_disposition(clean, early_exit, resource.is_some(), received, armed);
         let result = match (status, resource) {
             ("receipt", _) => return Ok(None),
@@ -234,7 +234,6 @@ mod python {
         validate: &Value<'py>,
         digest: &Value<'py>,
     ) -> PyResult<bool> {
-        use crate::runtime_receipts::attr;
         let (tool, action, params) = &request;
         employee_call(
             run,
@@ -308,16 +307,12 @@ mod python {
         let code = receipt
             .map(|row| row.call_method1(intern!(py, "get"), ("error_code",)))
             .transpose()?;
-        let token = code
-            .as_ref()
-            .map(|value| value.extract::<&str>().unwrap_or_default());
+        let token = code.as_ref().map(|v| v.extract().unwrap_or_default());
         let mut timeout = false;
         if timely {
             for item in io.iter() {
-                if item
-                    .call_method1(intern!(py, "get"), ("kind",))?
-                    .eq("http_timeout")?
-                {
+                let kind = item.call_method1(intern!(py, "get"), ("kind",))?;
+                if kind.eq("http_timeout")? {
                     timeout = true;
                     break;
                 }
@@ -368,7 +363,7 @@ mod python {
         exception_type: &str,
         category: Option<&str>,
     ) -> PyResult<Row<'py>> {
-        use crate::{execution::tool_failure_policy, memory_graph::object};
+        use crate::execution::tool_failure_policy;
         let py = failure.py();
         let out = if let Some(category) = category {
             let field = |key: &str| failure.as_any().get_item(key)?.extract::<bool>();
@@ -434,11 +429,48 @@ mod python {
         }
     }
 
+    // The original deadline wins over cancellation. As in Codex run_attempt,
+    // this check precedes dispatch and cannot settle a previous attempt.
+    #[pyfunction]
+    fn executor_interruption<'py>(
+        context: &Value<'py>,
+        clock: &Value<'py>,
+        messages: &Row<'py>,
+    ) -> PyResult<Option<Row<'py>>> {
+        let py = context.py();
+        let get = |key| context.call_method1(intern!(py, "get"), (key,));
+        let deadline = get("deadline_monotonic")?;
+        if (deadline.is_instance_of::<PyInt>() || deadline.is_instance_of::<PyFloat>())
+            && clock.call0()?.extract::<f64>()? > deadline.extract::<f64>()?
+        {
+            let code = tool_return(false, false, false, None);
+            return Ok(Some(
+                object!(py; success: false, error_code: code, outcome: "unknown",
+                retryable: false, execution_status: "timeout", message: messages.as_any().get_item(code)?),
+            ));
+        }
+        if get("cancel_requested")?.is(PyBool::new(py, true)) {
+            return Ok(Some(
+                object!(py; success: false, error_code: "tool_cancelled", retryable: false,
+                execution_status: "cancelled", message: "工具调用已取消"),
+            ));
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
+    fn executor_validation_failure<'py>(check: &Value<'py>) -> PyResult<Row<'py>> {
+        Ok(
+            object!(check.py(); success: false, error_code: attr!(check, "error_code"),
+            message: attr!(check, "message"), tool_id: attr!(check, "tool_id"), action: attr!(check, "action")),
+        )
+    }
+
     /// Classify the original return before schema diagnostics replace its evidence.
     /// Only an uninterrupted, certain read can release a malformed receipt.
     #[pyfunction]
     fn executor_output<'py>(
-        output: &Row<'py>,
+        output: &Value<'py>,
         tool: &Bound<'py, PyString>,
         action: &Bound<'py, PyString>,
         read_only: bool,
@@ -447,11 +479,20 @@ mod python {
         witnesses: Witnesses<'py>,
     ) -> PyResult<Row<'py>> {
         use crate::{
-            envelopes::python_rows, memory_graph::object, outcomes::Outcome,
-            permission::turn::reject_empty_business_result, runtime_receipts::attr,
+            envelopes::python_rows, outcomes::Outcome,
+            permission::turn::reject_empty_business_result,
         };
         let (recover, validate, interrupted) = witnesses;
         let py = output.py();
+        let Ok(output) = output.cast::<PyDict>() else {
+            let result = unresolved.copy()?;
+            result.set_item("error_code", "tool_result_not_object")?;
+            result.set_item("message", "工具返回值必须是 object")?;
+            result.set_item("tool_id", tool)?;
+            result.set_item("action", action)?;
+            result.set_item("raw_result_type", output.get_type().name()?)?;
+            return Ok(result);
+        };
         let mut result = output.clone();
         if let Some((code, retry)) = http_failure(output)? {
             result = output.copy()?;
@@ -484,11 +525,16 @@ mod python {
         }
         keys.sort()?;
         let message = dict_field!(&result, "message");
-        let failure = object!(py; success: false, error_code: attr!(check, "error_code"),
-            message: attr!(check, "message"), tool_id: attr!(check, "tool_id"),
-            action: attr!(check, "action"), raw_success: dict_field!(&result, "success"),
-            raw_message: if message.is_truthy()? { message } else { dict_field!(&result, "error") },
-            raw_error_code: dict_field!(&result, "error_code"), output_keys: keys);
+        let failure = executor_validation_failure(&check)?;
+        failure.set_item("raw_success", dict_field!(&result, "success"))?;
+        let detail = if message.is_truthy()? {
+            message
+        } else {
+            dict_field!(&result, "error")
+        };
+        failure.set_item("raw_message", detail)?;
+        failure.set_item("raw_error_code", dict_field!(&result, "error_code"))?;
+        failure.set_item("output_keys", keys)?;
         if retain {
             failure.update(unresolved.as_mapping())?;
         }
@@ -508,9 +554,8 @@ mod python {
         witnesses: Witnesses<'py>,
     ) -> PyResult<Row<'py>> {
         let (interrupted, attest, context) = witnesses;
-        let py = step.py();
-        let tool = step.getattr(intern!(py, "tool_id"))?;
-        let requested = step.getattr(intern!(py, "action"))?;
+        let tool = attr!(step, "tool_id");
+        let requested = attr!(step, "action");
         let attempt = Settlement {
             tool: tool.extract().unwrap_or_default(),
             action: requested.extract().unwrap_or_default(),
@@ -546,6 +591,7 @@ mod python {
         super::process::register(m)?;
         native_functions!(m;
             executor_employee_call, executor_deadline, executor_unknown, executor_settlement,
+            executor_interruption, executor_validation_failure,
             worker_disposition, executor_receipt, executor_failure, worker_environment, worker_interruption, executor_output,
         )
     }

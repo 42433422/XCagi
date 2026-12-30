@@ -100,6 +100,29 @@ mod python {
     };
     pub(super) type Value<'py> = Bound<'py, PyAny>;
 
+    /// Codex fences the job key and worker token. The same XCAGI job
+    /// must also match its persisted user, tenant and owning task.
+    #[pyfunction]
+    fn queue_same_run<'py>(
+        row: &Value<'py>,
+        run_id: &Value<'py>,
+        user_id: &Value<'py>,
+        tenant_id: &Value<'py>,
+        task_id: &Value<'py>,
+    ) -> PyResult<bool> {
+        let py = row.py();
+        let id = row.getattr(intern!(py, "run_id"))?;
+        let user = row.getattr(intern!(py, "user_id"))?;
+        let tenant = row.getattr(intern!(py, "tenant_id"))?;
+        let tenant = if tenant.is_truthy()? {
+            tenant.str()?
+        } else {
+            intern!(py, "").clone()
+        };
+        let task = row.getattr(intern!(py, "task_id"))?;
+        Ok(run_id.eq(id)? && user_id.eq(user)? && tenant_id.eq(tenant)? && task_id.eq(task)?)
+    }
+
     /// A live claim defers startup (None), a parked state never dispatches
     /// (false). Check the retry budget only after proving the checkpoint safe.
     #[pyfunction(signature=(row, *, now=None, limit=None))]
@@ -490,7 +513,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change, queue_takeover, queue_approval_expiry,
+            queue_change, queue_takeover, queue_approval_expiry, queue_same_run,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

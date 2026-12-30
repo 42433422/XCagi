@@ -90,5 +90,79 @@ fn worker_session_id<'py>(
     )
 }
 
+// As in unified_exec, an exit notification can race the final frame. Inspect
+// buffered receipts before settling. Only a one-shot worker may close its pipe
+// before the sentinel, and neither path reaps the process from this wait.
 #[cfg(feature = "python")]
-native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain);
+#[pyfunction(signature = (control, process, marker, deadline, *, renew=None, memory_guard=None, retained=None))]
+fn worker_acknowledged(
+    control: &Bound<'_, PyAny>,
+    process: &Bound<'_, PyAny>,
+    marker: &Bound<'_, PyAny>,
+    mut deadline: f64,
+    renew: Option<&Bound<'_, PyAny>>,
+    memory_guard: Option<&Bound<'_, PyAny>>,
+    retained: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(bool, bool)> {
+    use pyo3::exceptions::{PyEOFError, PyTimeoutError};
+    let py = control.py();
+    let wait = py.import("multiprocessing.connection")?.getattr("wait")?;
+    let clock = py.import("time")?.getattr("monotonic")?;
+    let now = || clock.call0()?.extract::<f64>();
+    let sentinel = process.getattr("sentinel")?;
+    let guard = || memory_guard.map(|g| g.call_method0("check")).transpose();
+    let interval = match (retained, memory_guard) {
+        (Some(_), _) => 0.2,
+        (_, Some(_)) => 0.1,
+        _ => f64::INFINITY,
+    };
+    loop {
+        if let Some(worker) = retained {
+            if worker.getattr("lost")?.is_truthy()? || now()? >= deadline {
+                return Err(PyTimeoutError::new_err(
+                    "browser worker deadline or lifetime ended",
+                ));
+            }
+        }
+        guard()?;
+        let timeout = (deadline - now()?).max(0.).min(interval);
+        let ready = wait.call1(((control, &sentinel), timeout))?;
+        if let Some(worker) = retained {
+            worker.call_method0("_check_memory")?;
+        }
+        if !ready.is_truthy()? && interval.is_finite() && now()? < deadline {
+            continue;
+        }
+        let mut exited = ready.contains(&sentinel)?;
+        if !(ready.contains(control)?
+            || exited && retained.is_none() && control.call_method0("poll")?.is_truthy()?)
+        {
+            return Ok((false, exited));
+        }
+        let frame = match control.call_method1("recv_bytes", (1,)) {
+            Err(e) if retained.is_none() && e.is_instance_of::<PyEOFError>(py) => {
+                while !exited && now()? < deadline {
+                    guard()?;
+                    let timeout = (deadline - now()?).clamp(0., 0.1);
+                    exited = wait.call1(((&sentinel,), timeout))?.is_truthy()?;
+                }
+                return Ok((false, exited));
+            }
+            result => result?,
+        };
+        if frame.eq(marker)? {
+            guard()?;
+            return Ok((true, exited));
+        }
+        deadline = match renew {
+            Some(renew) => renew.call1((frame,))?.extract()?,
+            None => 0.,
+        };
+        if deadline == 0. {
+            return Ok((false, exited));
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain, worker_acknowledged);

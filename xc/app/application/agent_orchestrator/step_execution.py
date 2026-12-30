@@ -8,7 +8,14 @@ import threading
 import time
 from typing import Any, cast
 
-from xcagi_core import receipt_retention, step_completion, step_receipt_reusable, step_recovery
+from xcagi_core import (
+    executor_failure,
+    executor_validation_failure,
+    receipt_retention,
+    step_completion,
+    step_receipt_reusable,
+    step_recovery,
+)
 
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
@@ -32,11 +39,7 @@ from app.application.agent_orchestrator.runtime_dependencies import (
 )
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.task_context import ensure_run_trace
-from app.application.agent_orchestrator.tool_executor import (
-    AgentToolExecutor,
-    _execution_failure,
-    _validation_failure,
-)
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
     verified_plan_admission,
@@ -540,7 +543,7 @@ class StepExecution:
             tool_call.metadata["idempotency_key"] = ctx["idempotency_key"]
             validation = self.dependencies.validate(step.tool_id, step.action, step.params)
             if not validation.ok:
-                output = _validation_failure(validation)
+                output = executor_validation_failure(validation)
             elif not self.usage.record_tool_usage_entry(run, tool_call):
                 output = {
                     "success": False,
@@ -592,7 +595,7 @@ class StepExecution:
                     logger.error("agent tool execution failed: %s", type(exc).__name__)
                     read_only = getattr(spec, "is_read_only_call", None)
                     failure = failure_details(exc, read_only=bool(callable(read_only) and read_only(step.params or {})))
-                    output = _execution_failure(exc, failure)
+                    output = executor_failure(failure, type(exc).__name__)
             step.output = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),
