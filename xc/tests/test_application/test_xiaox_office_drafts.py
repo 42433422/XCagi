@@ -791,3 +791,440 @@ def test_failed_native_turn_keeps_previously_published_files(office, monkeypatch
                 hashlib.sha256(response.content).hexdigest()
                 == item["metadata"]["sha256"]
             )
+
+
+@pytest.fixture
+def cooperation_office(trusted_actor, monkeypatch, tmp_path, request):
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
+    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
+    monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "idempotency.sqlite"))
+    from app.db.models.user import Session as UserSession
+    from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+    from app.infrastructure.auth.agent_principal import require_agent_principal
+    from tests.test_application.test_admin_duty_dispatch import _set_host
+
+    _set_host(monkeypatch, "enterprise")
+    kind = getattr(request, "param", "owner")
+    tenant = 8 if kind == "peer" else 7
+    admin = kind != "ordinary"
+    actor = trusted_actor(
+        role="admin" if admin else "user",
+        tier="admin" if admin else "enterprise",
+        tenant_id=tenant,
+        permissions=["tool.generate_office_document.execute", "tool.employee.execute"],
+    )
+    with actor.factory.begin() as db:
+        row = db.get(UserSession, actor.session_row_id)
+        row.tenant_id, row.account_kind, row.market_is_admin, row.market_user_id = (
+            tenant,
+            "admin" if admin else "enterprise",
+            admin,
+            41 if kind == "owner" else 42,
+        )
+    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
+    actor.context = request_runtime_context(actor.request)
+    actor.principal = require_agent_principal(actor.request, x_user_id=None)
+    brief = "核对内部合成渠道合作条款并撰写非绑定合作意向Word草案"
+    session, turn = "office-draft-conversation", "first-agenda"
+    with tenant_scope(actor.tenant_id):
+        TaskConversationStore().save_message(
+            session_id=session, user_id=actor.user_id, role="user", content=brief
+        )
+    parent = AgentRun(str(actor.user_id), brief, status="running", intent="xiaox.runtime")
+    parent.metadata.update(
+        runtime_type="xiaox",
+        runtime_context={
+            **actor.context,
+            "execution_autonomy_level": 3,
+            "local_user_id": actor.user_id,
+            "session_id": session,
+            "conversation_id": session,
+            "turn_id": turn,
+            "_conversation_revision": 0,
+        },
+    )
+    contract = build_goal_contract(parent)
+    parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    repository.save(parent)
+    store = XiaoxBindingStore(repository)
+    runtime = original_goal_runtime_config(tmp_path / "runtime")
+    runtime.runtime_config.update(inventory_route().runtime_identity())
+    grant = store.create(parent.run_id, runtime_config=runtime.runtime_config)
+    key = canonical_digest({"turn_id": turn, "owner": parent.user_id})
+
+    def register(run, metadata):
+        pin_planning_instructions(
+            run,
+            "Review this original task using its current host receipts.",
+            source_sha=None,
+            strategy_sha256=None,
+        )
+        admit_runtime_request(run, key, "original", turn)
+        stage_queued_request(run, key, {})
+        run.status = "running"
+        run.metadata["_xiaox_system_prompt"] = "继续原任务"
+        metadata["deadline_at"] = time.time() + runtime.config.turn_timeout_seconds
+
+    store.update(parent.run_id, register)
+    settle_original_goal(store, grant, [{"source": brief, "kind": "write"}])
+    bridge, queue, invoke, approve = approved_native_actions(repository, store, actor, grant)
+    set_agent_run_repository_for_tests(repository)
+    try:
+        yield SimpleNamespace(
+            actor=actor,
+            goal_runtime=runtime,
+            parent=parent,
+            repository=repository,
+            store=store,
+            queue=queue,
+            invoke=invoke,
+            approve=approve,
+            discover=lambda query: bridge.invoke(
+                grant.mcp_token, "capability_search", {"query": query, "employees_only": True}
+            ),
+            key=key,
+            turn=turn,
+            session=session,
+        )
+    finally:
+        set_agent_run_repository_for_tests(None)
+
+
+@pytest.mark.parametrize("model", ["reseller", "asset_acquisition", "equity_investment"])
+def test_original_partner_receipt_to_private_versioned_word(
+    cooperation_office, trusted_actor, monkeypatch, model
+):
+    state = cooperation_office
+    roster = state.discover("生态合作经理")
+    matches = [
+        row
+        for row in roster["employees"]
+        if row["employee_id"] == "ecosystem-partner-onboard-officer"
+    ]
+    assert len(matches) == 1
+    assert matches[0].get("actions_status") == "observed"
+    assert (
+        "prepare_cooperation_proposal"
+        in matches[0]["employee_input_schema"]["properties"]["action"]["enum"]
+    )
+    exact_id = state.discover("ecosystem-partner-onboard-officer")
+    selected = [
+        row
+        for row in exact_id["employees"]
+        if row["employee_id"] == "ecosystem-partner-onboard-officer"
+    ]
+    assert (
+        len(selected) == 1
+        and selected[0]["employee_input_schema"] == matches[0]["employee_input_schema"]
+    )
+    broad = state.discover("")
+    assert all("employee_input_schema" not in item for item in broad["employees"])
+    assert roster.get("employee_execution_contract")
+    terms = {
+        "reseller": {
+            "gross_revenue": "100.05",
+            "delivery_cost": "20",
+            "partner_share_percent": "12.50",
+            "minimum_company_net": "60",
+            "partner_budget": "120",
+            "customer_total": "100.05",
+        },
+        "asset_acquisition": {
+            "proposed_price": "500000",
+            "asset_scope": "合成资产",
+            "exclusive_scope": "待谈",
+            "retained_rights": "待谈",
+            "ip_ownership_evidence": "待核实",
+        },
+        "equity_investment": {
+            "investment_amount": "800000",
+            "equity_percent": "20",
+            "investment_structure": "new_equity",
+        },
+    }[model]
+    params = {
+        "employee_id": "ecosystem-partner-onboard-officer",
+        "task": "核对内部合成合作条款",
+        "input": {
+            "action": "prepare_cooperation_proposal",
+            "partner_profile": {
+                "partner_name": "合成伙伴",
+                "goal": "内部模拟合作",
+                "model": model,
+                "terms": terms,
+            },
+        },
+    }
+    receipt = state.invoke("partner-scenario", params, "employee", "execute")
+    assert receipt.get("pending_approval"), receipt
+    child = state.approve(receipt)
+    assert child.status == "completed", (
+        child.status,
+        child.error,
+        child.tool_calls[0].metadata.get("verification"),
+    )
+    original = next(
+        row["receipt"]
+        for row in state.store.receipt_snapshot(state.parent.run_id)
+        if row["child_run_id"] == child.run_id
+    )
+    assert original.get("verified"), original
+    actual = child.tool_calls[0].output["data"]["result"]["outputs"][0]["output"]
+    assert actual["model"] == model and actual["read_only"]
+    if model == "reseller":
+        assert actual["may_make_binding_offer"] is False
+    else:
+        assert (
+            actual["meta"]["binding_offer"] is False and "owner_review_required" in actual["issues"]
+        )
+    paragraphs = [
+        "对方：" + actual["partner_name"],
+        actual["external_draft"],
+        "未决条件：公司负责人审批。此为非绑定意向，不是签约或付款承诺。",
+    ]
+    doc_params = {
+        "user_request": f"合作意向草案（原员工回执：{child.run_id}）",
+        "output_format": "docx",
+        DRAFT: {
+            "title": "合成渠道合作意向草案",
+            "paragraphs": paragraphs,
+            "previous_version": None,
+        },
+    }
+    doc = publish(state, "partner-draft", doc_params)
+    parent = state.repository.get(state.parent.run_id)
+    (row,) = published_drafts(parent, state.repository.get)
+    assert row["publication_status"] == "draft" and row["version"] == 1
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app, headers=state.actor.headers) as client:
+        retrieved = client.get(row["uri"])
+    assert retrieved.status_code == 200
+    assert hashlib.sha256(retrieved.content).hexdigest() == row["metadata"]["sha256"]
+    assert [p.text for p in Document(BytesIO(retrieved.content)).paragraphs] == [
+        doc_params[DRAFT]["title"],
+        *paragraphs,
+    ]
+    other = trusted_actor(tenant_id=8, permissions=["tool.generate_office_document.execute"])
+    with TestClient(app, headers=other.headers) as client:
+        assert client.get(row["uri"]).status_code in (403, 404)
+    assert doc.run_id != child.run_id and parent.status != "completed"  # draft != deal
+    from app.application.admin_control.cooperation_intent import (
+        confirmation_text,
+        invitation_text,
+        notify_confirmed_intent,
+    )
+    from app.application.admin_control.solution_reception import PARTNER
+    from app.application.im_app_service import ImApplicationService
+    from app.db.models.im import ImMessage
+
+    version = {
+        "run_id": row["run_id"],
+        "artifact_id": row["artifact_id"],
+        "sha256": row["metadata"]["sha256"],
+    }
+    colleague = trusted_actor(tenant_id=7, role="user")
+    uninvited = trusted_actor(tenant_id=7, role="user")
+    published = []
+    monkeypatch.setattr(
+        "app.application.employee_runtime.scheduler_failure_notice._publish",
+        lambda report: published.append(report),
+    )
+    with state.actor.factory() as db:
+        svc = ImApplicationService(db)
+        conv = svc.get_or_create_direct(state.actor.user_id, colleague.user_id)["id"]
+        invite = svc.send_message(
+            conv,
+            state.actor.user_id,
+            invitation_text(version, [doc_params[DRAFT]["title"], *paragraphs]),
+        )["message"]["id"]
+        wrong = svc.send_message(conv, colleague.user_id, "同意，但没确认具体版本")["message"]["id"]
+        accepted = svc.send_message(conv, colleague.user_id, confirmation_text(version))["message"][
+            "id"
+        ]
+        own = svc.send_message(conv, state.actor.user_id, confirmation_text(version))["message"][
+            "id"
+        ]
+        uninvited_conv = svc.get_or_create_direct(state.actor.user_id, uninvited.user_id)["id"]
+        otherconv = svc.get_or_create_direct(state.actor.user_id, other.user_id)["id"]
+        otherinvite = svc.send_message(
+            otherconv,
+            state.actor.user_id,
+            invitation_text(version, [doc_params[DRAFT]["title"], *paragraphs]),
+        )["message"]["id"]
+        otheranswer = svc.send_message(otherconv, other.user_id, confirmation_text(version))[
+            "message"
+        ]["id"]
+
+    def notify(i, a, v=version, context=state.actor.context):
+        return notify_confirmed_intent(
+            state.repository, parent.run_id, v, invitation_id=i, confirmation_id=a, context=context
+        )
+
+    # No owner mapping, no notice.
+    with pytest.raises(PermissionError):
+        notify(invite, accepted)
+    with state.actor.factory() as db:
+        ImApplicationService(db).ensure_employee_user(PARTNER, owner_user_id=state.actor.user_id)
+    for i, a in ((invite, wrong), (invite, own), (otherinvite, otheranswer)):
+        with pytest.raises(PermissionError):
+            notify(i, a)
+    with pytest.raises(PermissionError):
+        notify(invite, accepted, {**version, "sha256": "a" * 64})
+    with pytest.raises(PermissionError):
+        notify(invite, accepted, context=other.context)
+    assert published == []
+    # Existing authenticated mobile IM inbound now consumes the exact version reply.
+    from unittest.mock import AsyncMock
+
+    from app.fastapi_routes import internal_im
+
+    monkeypatch.setattr(internal_im, "HostSessionLocal", state.actor.factory)
+    monkeypatch.setattr(internal_im, "get_host_engine", lambda: state.actor.factory.kw["bind"])
+    monkeypatch.setattr(internal_im, "_push_mobile_im_message", AsyncMock())
+    mobile = FastAPI()
+    mobile.include_router(internal_im.router)
+    url = f"/api/mobile/v1/im/conversations/{conv}/messages"
+    with TestClient(mobile) as client:
+        denied = client.post(url, json={"body": confirmation_text(version)})
+        assert denied.status_code == 401
+        no_version = client.post(url, headers=colleague.headers, json={"body": "同意"})
+        assert no_version.status_code == 200 and not no_version.json().get("cooperation_intent")
+        wrong_version = client.post(
+            url,
+            headers=colleague.headers,
+            json={"body": confirmation_text({**version, "sha256": "a" * 64})},
+        )
+        assert (
+            wrong_version.status_code == 200
+            and wrong_version.json()["cooperation_intent"]["status"]
+            == "awaiting_authorized_confirmation"
+        )
+        not_invited = client.post(
+            f"/api/mobile/v1/im/conversations/{uninvited_conv}/messages",
+            headers=uninvited.headers,
+            json={"body": confirmation_text(version)},
+        )
+        assert (
+            not_invited.status_code == 200
+            and not_invited.json()["cooperation_intent"]["status"]
+            == "awaiting_authorized_confirmation"
+        )
+        assert not published
+        if model != "asset_acquisition":
+            result = client.post(
+                url, headers=colleague.headers, json={"body": confirmation_text(version)}
+            )
+    if model == "asset_acquisition":
+        from app.fastapi_routes import im_routes
+
+        monkeypatch.setattr(im_routes, "HostSessionLocal", state.actor.factory)
+        monkeypatch.setattr(im_routes, "_ensure_schema", lambda: None)
+        # Preserve actual authenticated route and SQL message/notice; no external fanout.
+        monkeypatch.setattr(im_routes, "push_im_message_to_members", AsyncMock(return_value=[]))
+        monkeypatch.setattr(im_routes, "_notify_offline_im_members", AsyncMock())
+        web = FastAPI()
+        web.include_router(im_routes.router)
+        with TestClient(web) as client:
+            result = client.post(
+                f"/api/im/conversations/{conv}/messages",
+                headers=colleague.headers,
+                json={"body": confirmation_text(version)},
+            )
+    assert (
+        result.status_code == 200 and result.json()["cooperation_intent"]["status"] == "notified"
+    ), result.text
+    accepted_api = result.json()["message"]["id"]
+    replay = notify(invite, accepted_api)
+    assert (
+        replay["status"] == "already_notified"
+        and replay["receipt"]["binding_offer"] is False
+        and len(published) == 1
+    )
+    notice_id = replay["receipt"]["notice_message_id"]
+    with state.actor.factory() as db:
+        msg = db.get(ImMessage, notice_id)
+        svc = ImApplicationService(db)
+        notices = svc.list_messages(msg.conversation_id, state.actor.user_id)
+        assert len(notices) == 1 and notices[0]["id"] == notice_id
+        assert notices[0]["origin"] == "ai" and "非绑定意向" in notices[0]["body"]
+        assert version["sha256"] in notices[0]["body"]
+        if model != "reseller":
+            assert "须由您最终决定" in notices[0]["body"]
+        with pytest.raises(PermissionError):
+            svc.list_messages(msg.conversation_id, other.user_id)
+    final = state.repository.get(parent.run_id)
+    assert (
+        final.status != "completed"
+        and sum(event.event_type == "cooperation.intent.confirmed" for event in final.events) == 1
+    )
+    if model == "reseller":
+        # A genuinely revised original Word version supersedes the first exact
+        # invite; neither the old exact digest nor a second old reply may notify.
+        from copy import deepcopy
+
+        from app.infrastructure.xiaox.lifecycle import begin_runtime_attempt
+        from app.infrastructure.xiaox.queued_runtime import bind_worker_feedback_window
+        from tests.fixtures.xiaox_runtime import event
+
+        claimed = activate_worker(state)
+        with TestClient(app, headers=state.actor.headers) as client:
+            received = client.post(
+                f"/api/agent/runs/{parent.run_id}/resume",
+                json={
+                    "request_id": "revise-cooperation-v1",
+                    "message": "请另注明待负责人审核。",
+                    "runtime_context": {
+                        "queued_feedback_for_turn": state.turn,
+                        "artifact_version": version,
+                    },
+                },
+            )
+            assert received.status_code == 202, received.text
+        terminal = event(
+            "turn/completed",
+            {"turn": {"id": "turn-initial", "status": "completed"}},
+            turn_id="turn-initial",
+        )
+        assert state.store.record_runtime_event(
+            parent.run_id,
+            terminal,
+            generation=state.store.get(parent.run_id).metadata["generation"],
+            host_attempt=1,
+        )
+
+        def next_attempt(run, ledger):
+            begin_runtime_attempt(run, ledger, generation=ledger["generation"], host_attempt=2)
+            bind_worker_feedback_window(claimed, ledger, ledger["generation"], 2)
+
+        state.store.update(parent.run_id, next_attempt)
+        revised = deepcopy(doc_params)
+        revised[DRAFT]["previous_version"] = version
+        revised[DRAFT]["paragraphs"].append("修订：待负责人审核。")
+        v2 = publish(state, "partner-draft-revised", revised)
+        drafts = published_drafts(state.repository.get(parent.run_id), state.repository.get)
+        assert sorted(row["version"] for row in drafts) == [1, 2]
+        assert v2.run_id != version["run_id"]
+        with TestClient(mobile) as client:
+            stale = client.post(
+                url, headers=colleague.headers, json={"body": confirmation_text(version)}
+            )
+            assert (
+                stale.status_code == 200
+                and stale.json()["cooperation_intent"]["status"]
+                == "awaiting_authorized_confirmation"
+            )
+        assert len(published) == 1
+
+
+@pytest.mark.parametrize("cooperation_office", ["ordinary", "peer"], indirect=True)
+def test_targeted_schema_never_exposes_company_role_to_ordinary_or_peer_actor(cooperation_office):
+    for query in ("生态合作经理", "ecosystem-partner-onboard-officer", ""):
+        result = cooperation_office.discover(query)
+        assert all(
+            row["employee_id"] != "ecosystem-partner-onboard-officer" for row in result["employees"]
+        )

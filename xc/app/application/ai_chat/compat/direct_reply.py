@@ -164,6 +164,31 @@ def _scoped_douyin_history(body: XcagiCompatChatBody, context: Context) -> list[
     return [{"role": role, "content": content} for role, content in bound[3]]
 
 
+def _management_negotiation_needs_employee(
+    body: XcagiCompatChatBody, context: Context, *, history: list[dict[str, str]] | None = None,
+) -> bool:
+    """Route explicit company negotiations to existing runtime, never authorize a transaction."""
+    if body.source not in ("normal", "pro") or not (_bound_chat(body, context) or _trusted_local_history(context, body)):
+        return False
+
+    def explicit(text):
+        category = re.search(r"渠道代理|经销代理|联合方案|转介分成|合作分成|商务合作|合作条件|怎么合作|投资入股|股权投资|融资|投资|收购|买断|技术资产", text)
+        proposal = re.search(r"(?:想|希望|打算|愿意|计划|要求|提出|我出|我们出|报价|反报价|洽谈|谈谈|谈判|投资多少|投多少钱|怎么合作|多少.*分成|合作意向)", text)
+        counterparty = re.search(r"XCAGI|修茈|你们|贵司|贵公司|本公司|我司|我方|合作方|伙伴|合作商", text, re.I)
+        return bool(category and proposal and counterparty)
+
+    text = str(body.message or "").strip()
+    # A short follow-up may refer to the preceding negotiation. Only server-loaded
+    # last user turn is used to route; old assistant opinions never authorize terms.
+    prior = next((item.get("content", "") for item in reversed(history or []) if item.get("role") == "user"), "")
+    followup = re.search(r"(?:反报价|最低报价|底线|成交|压价|再加|再降|再便宜|我出|我们出|[0-9]+(?:[.][0-9]+)?\s*(?:万|元|%))", text) and re.search(r"(?:接受|愿意|可以吗|谈|报价|底线|成交|降|便宜|再加|我出|我们出)", text)
+    if not (explicit(text) or (followup and explicit(prior))):
+        return False
+    from app.application.admin_control.duty_dispatch import platform_employee_actor
+
+    return platform_employee_actor(context, interactive=True)
+
+
 def direct_reply_eligible(body: XcagiCompatChatBody, context: Context) -> bool:
     """Cheap prefilter; the model still owns the final lane decision."""
     from app.application.agent_runtime.chat import is_offline
@@ -174,6 +199,8 @@ def direct_reply_eligible(body: XcagiCompatChatBody, context: Context) -> bool:
     if not text or len(text) > MAX_DIRECT_CHARS:
         return False
     if any(context.get(key) for key in _BLOCKING_CONTEXT_KEYS):
+        return False
+    if _management_negotiation_needs_employee(body, context):
         return False
     if not _bound_chat(body, context) and (
         context.get("idempotency_key")
@@ -747,6 +774,8 @@ async def direct_reply(
 
             if context.get("local_user_id") and context.get("conversation_id"):
                 history = await asyncio.to_thread(owned_recent_history, str(context["local_user_id"]), body)
+        if not visual and _management_negotiation_needs_employee(body, context, history=history):
+            return None
         messages = _messages(
             body, context, platform and not visual, history=history, capabilities=capabilities
         )

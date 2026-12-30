@@ -1001,13 +1001,29 @@ class XiaoxToolBridge:
                         ) if local_input_session(binding.run) else hint
                     else:
                         next_step += "当前任务没有发布桌面观察能力。若确需界面操作，请检查本次登录的本机控制授权。"
+            employee_rows = [tool_model_fields(row, "employee") for row in employee_page]
+            # A targeted authorized employee search can expose its release-owned
+            # declared input schema; broad roster searches keep the compact view.
+            if staff_only and words and employee_contract:
+                exact_query = " ".join(words)
+                exact_roles = [
+                    row for row in employees
+                    if exact_query in {str(row.get(key) or "").strip().casefold() for key in ("employee_id", "label")}
+                ]
+                if len(exact_roles) == 1:
+                    selected = exact_roles[0]
+                    contract = selected.get("employee_input_schema")
+                    if isinstance(contract, dict):
+                        for row in employee_rows:
+                            if row.get("employee_id") == selected["employee_id"]:
+                                row["employee_input_schema"] = copy.deepcopy(contract)
             return {
                 "success": True,
                 "capabilities": capabilities,
                 "next_step": next_step,
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
-                "employees": [tool_model_fields(row, "employee") for row in employee_page],
+                "employees": employee_rows,
                 "employee_total": len(employees),
                 "employee_next_offset": end if end < len(employees) else None,
                 **({"employee_execution_contract": employee_contract} if employee_contract else {}),

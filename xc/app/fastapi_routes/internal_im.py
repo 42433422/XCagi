@@ -240,6 +240,16 @@ def im_post_message(
         # 实时推送给会话其他成员（与网页端 im_routes.im_send_message 共用同一扇出逻辑）。
         # 放在后台任务里：响应先返回，WS 推送失败不影响已落库的消息。
         background_tasks.add_task(_push_mobile_im_message, uid, conversation_id, result)
+    if not is_enterprise_cs and not emp_id:
+        from app.application.admin_control.cooperation_intent import (
+            consume_authenticated_im_confirmation,
+        )
+
+        confirmation = consume_authenticated_im_confirmation(
+            conversation_id, uid, result.get("message") or {}
+        )
+        if confirmation:
+            result["cooperation_intent"] = confirmation
     if is_enterprise_cs and background_tasks is not None:
         background_tasks.add_task(
             process_enterprise_cs_customer_message,
