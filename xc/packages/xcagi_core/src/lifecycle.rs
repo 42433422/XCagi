@@ -799,22 +799,23 @@ mod python {
         now: Option<&Obj<'py>>,
         clock: &Obj<'py>,
     ) -> PyResult<()> {
-        let dispatch = PyDict::new(meta.py());
+        let py = meta.py();
+        let dispatch = PyDict::new(py);
         if step.is_truthy()? {
             let prior = meta.field("dispatch")?;
             if prior.is_truthy()? {
-                dispatch.call_method1("update", (prior,))?;
+                dispatch.call_method1(intern!(py, "update"), (prior,))?;
             }
         }
         let now = match now {
             Some(at) if at.is_truthy()? => at.clone(),
             _ => clock.call0()?,
         };
-        dispatch.set_item("state", "queued")?;
-        dispatch.set_item("approved_step_id", step)?;
-        dispatch.set_item("requested_by", actor)?;
-        dispatch.set_item("queued_at", now)?;
-        meta.set_item("dispatch", dispatch)
+        dispatch.set_item(intern!(py, "state"), intern!(py, "queued"))?;
+        dispatch.set_item(intern!(py, "approved_step_id"), step)?;
+        dispatch.set_item(intern!(py, "requested_by"), actor)?;
+        dispatch.set_item(intern!(py, "queued_at"), now)?;
+        meta.set_item(intern!(py, "dispatch"), dispatch)
     }
 
     #[pyfunction]
@@ -825,10 +826,11 @@ mod python {
         step: &Obj<'py>,
         clock: &Obj<'py>,
     ) -> PyResult<()> {
+        let py = run.py();
         let completed = rewind_continuation(run, clock)?;
-        run.setattr("status", "queued")?;
-        run.setattr("error", "")?;
-        let meta = run.getattr("metadata")?;
+        run.setattr(intern!(py, "status"), intern!(py, "queued"))?;
+        run.setattr(intern!(py, "error"), "")?;
+        let meta = run.getattr(intern!(py, "metadata"))?;
         queue_resume(&meta, actor, step, None, clock)?;
         meta.set_item(
             "recovery",
@@ -836,10 +838,10 @@ mod python {
         )?;
         let data = crate::memory_graph::object!(run.py(); requested_by: actor, reason: reason, completed_step_ids: completed);
         run.call_method1(
-            "add_event",
+            intern!(py, "add_event"),
             (
-                "run.continuation_queued",
-                "保留已完成步骤，等待继续执行剩余安全步骤",
+                intern!(py, "run.continuation_queued"),
+                intern!(py, "保留已完成步骤，等待继续执行剩余安全步骤"),
                 data,
             ),
         )?;
@@ -856,20 +858,31 @@ mod python {
         clock: &Obj<'py>,
     ) -> PyResult<()> {
         let py = run.py();
-        let by = command.getattr("requested_by")?;
-        let id = command.getattr("command_id")?;
-        let meta = run.getattr("metadata")?;
-        let state = if queued { "queued" } else { "running" };
-        meta.set_item("runtime_context", context)?;
+        let by = command.getattr(intern!(py, "requested_by"))?;
+        let id = command.getattr(intern!(py, "command_id"))?;
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let state = if queued {
+            intern!(py, "queued")
+        } else {
+            intern!(py, "running")
+        };
+        meta.set_item(intern!(py, "runtime_context"), context)?;
         meta.set_item(
-            "control",
+            intern!(py, "control"),
             crate::memory_graph::object!(py; state: state, requested_by: &by, command_id: &id),
         )?;
-        if queued && run.getattr("status")?.eq("queued")? {
+        if queued && run.getattr(intern!(py, "status"))?.eq(state)? {
             queue_resume(&meta, &by, intern!(py, "").as_any(), Some(now), clock)?;
         }
         let data = crate::memory_graph::object!(py; requested_by: by, command_id: id);
-        run.call_method1("add_event", ("run.resumed", "Agent run 已恢复", data))?;
+        run.call_method1(
+            intern!(py, "add_event"),
+            (
+                intern!(py, "run.resumed"),
+                intern!(py, "Agent run 已恢复"),
+                data,
+            ),
+        )?;
         Ok(())
     }
 

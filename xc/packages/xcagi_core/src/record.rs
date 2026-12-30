@@ -703,6 +703,54 @@ mod python {
     // strings. All attempts contribute to authority, even a previously denied Mod.
     type Identity<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
 
+    type Scope<'py> = (Obj<'py>, Obj<'py>, Obj<'py>);
+
+    // Legacy runs may lack a Mod, never an owner or tenant check.
+    #[pyfunction]
+    fn run_scope_owned(actor: Scope<'_>, run: Scope<'_>) -> PyResult<bool> {
+        Ok(run.1.eq(&actor.1)? && owner_and_mod(&actor, &run)?)
+    }
+
+    fn owner_and_mod(actor: &Scope<'_>, run: &Scope<'_>) -> PyResult<bool> {
+        Ok(run.0.eq(&actor.0)? && (!run.2.is_truthy()? || run.2.eq(&actor.2)?))
+    }
+
+    // Check every same-tenant attempt before applying the public page limit.
+    // A lazy reader must never be called on another owner's task.
+    #[pyfunction]
+    fn visible_task_page<'py>(
+        tasks: &Obj<'py>,
+        actor: Scope<'py>,
+        scopes: &Obj<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = tasks.py();
+        let visible = PyList::empty(py);
+        let indexed = scopes.cast::<PyDict>().ok();
+        'tasks: for task in tasks.try_iter()? {
+            let task = task?;
+            if task.getattr(intern!(py, "user_id"))?.ne(&actor.0)?
+                || task.getattr(intern!(py, "tenant_id"))?.ne(&actor.1)?
+            {
+                continue;
+            }
+            let id = task.getattr(intern!(py, "task_id"))?;
+            let attempts = match indexed {
+                Some(index) => index.get_item(&id)?,
+                None => Some(scopes.call1((&id,))?),
+            };
+            if let Some(attempts) = attempts {
+                for row in attempts.try_iter()? {
+                    let scope: Scope = row?.extract()?;
+                    if scope.1.eq(&actor.1)? && !owner_and_mod(&actor, &scope)? {
+                        continue 'tasks;
+                    }
+                }
+            }
+            visible.append(task)?;
+        }
+        Ok(visible)
+    }
+
     #[pyfunction]
     fn task_run_scopes<'py>(rows: &Obj<'py>, wanted: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
         let scopes = PyDict::new(rows.py());
@@ -842,7 +890,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        native_functions!(m; task_run_scopes, recent_run_refs)?;
+        native_functions!(m; task_run_scopes, recent_run_refs, run_scope_owned, visible_task_page)?;
         m.add_class::<RecordLayout>()?;
         native_functions!(m; merge_actions, request_merge_allowed, event_offset, same_run_generation, planning_replacement)
     }

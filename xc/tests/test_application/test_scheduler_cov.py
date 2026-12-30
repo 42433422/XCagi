@@ -511,4 +511,4 @@ def test_same_slot_in_another_zone_cannot_change_input():
     original.metadata = {"cron_occurrence": {"scheduled_for": "2026-11-01T05:30:00+00:00"}, "task_request_fingerprint": "a"}
     other.metadata = {"cron_occurrence": {"scheduled_for": "2026-11-01T01:30:00-04:00"}, "task_request_fingerprint": "b"}
     with pytest.raises(cron.UnifiedTaskConflictError, match="不同输入"):
-        cron._slot_advances(original, other, automatic=False, locked=True)
+        cron._slot_decision(original, other, automatic=False, locked=True)

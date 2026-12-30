@@ -41,6 +41,23 @@ from app.utils.time import utc_now_naive
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+def _freeze_scheduler(monkeypatch, now, *components):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now().astimezone(tz)
+
+    for component in components:
+        monkeypatch.setattr(component, "datetime", Clock)
+
+
+def _submit(case, job, days):
+    return submit_occurrence(
+        job, task=job.task, payload={}, context=case.actor.context,
+        scheduled_for=job.next_run_at + timedelta(days=days), repository=case.repository, queue=case.queue,
+    )
+
+
 def _reopen_repository(case):
     reopened = SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
     set_agent_run_repository_for_tests(reopened)
@@ -796,15 +813,7 @@ def test_cron_different_due_dates_cannot_race_past_pending_predecessor(canonical
 
     def submit(days):
         try:
-            return scheduler_canonical.submit_occurrence(
-                job,
-                task=job.task,
-                payload={},
-                context=case.actor.context,
-                scheduled_for=job.next_run_at + timedelta(days=days),
-                repository=case.repository,
-                queue=case.queue,
-            )
+            return _submit(case, job, days)
         except UnifiedTaskConflictError:
             return None
 
@@ -875,14 +884,9 @@ def test_automatic_cron_waits_for_scheduled_dependency(canonical_cron, monkeypat
 def test_scheduler_start_before_todays_slot_does_not_dispatch_yesterday(monkeypatch):
     from unittest.mock import MagicMock
 
-    class FrozenClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 12, 6, 7, 0, tzinfo=UTC).astimezone(tz)
-
     job = scheduler.EmployeeCronJob("daily", "daily", "task", "daily", 8, 0, "UTC", True)
     job.next_run_at = datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
-    monkeypatch.setattr(scheduler, "datetime", FrozenClock)
+    _freeze_scheduler(monkeypatch, lambda: datetime(2026, 12, 6, 7, 0, tzinfo=UTC), scheduler)
     monkeypatch.setattr(scheduler, "_jobs", {job.job_id: job})
     monkeypatch.setattr(scheduler, "_thread", None)
     monkeypatch.setattr(scheduler, "_started", False)
@@ -960,14 +964,7 @@ def test_delayed_dependency_uses_only_original_settled_slot(
     case = canonical_cron
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
     clock = datetime(2026, 1, 1, 6, tzinfo=UTC)
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock.astimezone(tz)
-
-    for component in (scheduler, scheduler_canonical, scheduler_execution):
-        monkeypatch.setattr(component, "datetime", Clock)
+    _freeze_scheduler(monkeypatch, lambda: clock, scheduler, scheduler_canonical, scheduler_execution)
     up = scheduler.EmployeeCronJob(
         "up", "csv-generate-employee", "check", "daily", 8, 0, "UTC", True
     )
@@ -1106,14 +1103,7 @@ def test_restart_recovers_today_slot_without_consuming_future_manual_slot():
 def test_fall_back_restart_reuses_daily_sql_run(canonical_cron, monkeypatch, restart_minute):
     case = canonical_cron
     clock = datetime(2026, 10, 31, 12, tzinfo=UTC)
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock.astimezone(tz)
-
-    for component in (scheduler, scheduler_discovery, scheduler_execution, scheduler_canonical):
-        monkeypatch.setattr(component, "datetime", Clock)
+    _freeze_scheduler(monkeypatch, lambda: clock, scheduler, scheduler_discovery, scheduler_execution, scheduler_canonical)
     monkeypatch.setenv("MODSTORE_DAILY_ORCHESTRATOR_TZ", "America/New_York")
     monkeypatch.setenv("MODSTORE_DAILY_ORCHESTRATOR_HOUR", "1")
     monkeypatch.setenv("MODSTORE_DAILY_ORCHESTRATOR_MINUTE", "30")
@@ -1153,16 +1143,10 @@ def test_fall_back_restart_reuses_daily_sql_run(canonical_cron, monkeypatch, res
 def test_fall_back_admission_recheck_uses_elapsed_seconds(canonical_cron, monkeypatch):
     instant = datetime(2026, 11, 1, 6, 45, tzinfo=UTC)
 
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return instant.astimezone(tz)
-
     def unavailable(*args):
         raise UnifiedTaskConflictError("registration lookup unavailable")
 
-    monkeypatch.setattr(scheduler_execution, "datetime", Clock)
-    monkeypatch.setattr(scheduler, "datetime", Clock)
+    _freeze_scheduler(monkeypatch, lambda: instant, scheduler_execution, scheduler)
     monkeypatch.setattr(scheduler_canonical, "registered_contexts", unavailable)
     job = scheduler._jobs["daily-orchestrator"]
     job.timezone = "America/New_York"
@@ -1190,7 +1174,13 @@ def test_daily_schedule_recovers_across_spring_gap():
 def test_cron_scope_counts_are_durable(canonical_cron):
     case = canonical_cron
     original = case.invoke()["result"]
-    listed = scheduler.get_employee_cron_jobs(runtime_context=case.actor.context)[0]
+    other = copy.deepcopy(scheduler._jobs["daily-orchestrator"])
+    other.job_id = "other"
+    scheduler._jobs[other.job_id] = other
+    with patch.object(case.repository, "transaction", wraps=case.repository.transaction) as tx:
+        listed, empty = scheduler.get_employee_cron_jobs(runtime_context=case.actor.context)
+    tx.assert_called_once_with(read_only=True)
+    assert "result" not in empty and empty["registration_required"]
     assert listed["runs_total"] == 1
     assert listed["success_count"] == listed["failure_count"] == 0
     assert listed["result"]["run_id"] == original["run_id"]
@@ -1219,12 +1209,7 @@ def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, m
     job.next_run_at += timedelta(days=1)
     due = job.next_run_at
 
-    class AtDue(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return due.astimezone(tz)
-
-    monkeypatch.setattr(scheduler_execution, "datetime", AtDue)
+    _freeze_scheduler(monkeypatch, lambda: due, scheduler_execution)
     tick = scheduler.run_employee_cron_job(job.job_id, source="cron")
     assert tick["registered_scopes"] == 1 and tick["admitted"], tick
     _assert_run_count(case, 1)
@@ -1331,15 +1316,7 @@ def test_cron_publish_contention_preserves_original_without_replay(
     job = copy.deepcopy(scheduler._jobs["daily-orchestrator"])
     expected = OperationalError if kind == "08006" else UnifiedTaskConflictError
     with pytest.raises(expected) as caught:
-        scheduler_canonical.submit_occurrence(
-            job,
-            task=job.task,
-            payload={},
-            context=case.actor.context,
-            scheduled_for=job.next_run_at + timedelta(days=1),
-            repository=case.repository,
-            queue=case.queue,
-        )
+        _submit(case, job, 1)
     assert calls == [True]
     if kind == "08006":
         assert caught.value is error
@@ -1348,30 +1325,15 @@ def test_cron_publish_contention_preserves_original_without_replay(
     _assert_run_count(case, 1)
 
 
-@pytest.mark.parametrize("weekdays", [[], [True], [0], [8], [1, 1], ["1"], None])
-def test_manifest_rejects_invalid_weekdays(weekdays):
-    manifest = {"employee_config_v2": {"metadata": {"schedule": {
-        "enabled": True, "weekdays": weekdays,
-    }}}}
-    with pytest.raises(ValueError, match="weekdays"):
-        scheduler._job_from_manifest("weekday-test", manifest, ZoneInfo("UTC"))
-
-
-@pytest.mark.parametrize("monthdays", [[], None, [True], [1, 1], [0], [32], ["1"], [1.0], "1", 1])
-def test_manifest_does_not_silently_downgrade_monthdays(monthdays):
-    manifest = {"employee_config_v2": {"metadata": {"schedule": {
-        "enabled": True, "monthdays": monthdays,
-    }}}}
-    with pytest.raises(ValueError, match="monthdays"):
-        scheduler._job_from_manifest("monthday-test", manifest, ZoneInfo("UTC"))
-
-
-def test_manifest_rejects_monthdays_with_weekdays():
-    manifest = {"employee_config_v2": {"metadata": {"schedule": {
-        "enabled": True, "monthdays": [1, 15], "weekdays": [1, 3],
-    }}}}
-    with pytest.raises(ValueError, match="monthdays"):
-        scheduler._job_from_manifest("monthday-test", manifest, ZoneInfo("UTC"))
+@pytest.mark.parametrize("field, fields", [
+    *(("weekdays", {"weekdays": d}) for d in ([], [True], [0], [8], [1, 1], ["1"], None)),
+    *(("monthdays", {"monthdays": d}) for d in ([], None, [True], [1, 1], [0], [32], ["1"], [1.0], "1", 1)),
+    ("monthdays", {"monthdays": [1, 15], "weekdays": [1, 3]}),
+])
+def test_manifest_rejects_invalid_calendar(field, fields):
+    manifest = {"employee_config_v2": {"metadata": {"schedule": {"enabled": True, **fields}}}}
+    with pytest.raises(ValueError, match=field):
+        scheduler._job_from_manifest("calendar-test", manifest, ZoneInfo("UTC"))
 
 
 def test_weekday_manifest_and_slot_calculation():

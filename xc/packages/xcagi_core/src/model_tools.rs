@@ -799,9 +799,9 @@ fn tool_search_candidates<'py>(
     if !inline.is_none() {
         // Prior user context can only restore an unmatched, host-approved read.
         let prior = score.call1((&rows, true))?;
-        let get = scores.getattr(intern!(py, "get"))?;
         for (key, weight) in prior.cast::<PyDict>()? {
-            if weight.gt(0)? && !get.call1((&key,))?.is_truthy()? {
+            let current = scores.get_item(&key)?;
+            if weight.gt(0)? && !current.map(|v| v.is_truthy()).transpose()?.unwrap_or(false) {
                 scores.set_item(key, 1)?;
             }
         }
@@ -816,9 +816,43 @@ fn tool_search_candidates<'py>(
     Ok((candidates, scores))
 }
 
+/// Rank the current projection using the same tie-breaks as employee discovery.
+/// Keep the original pair objects and borrow the score tables, including on a
+/// narrowly authorized batch drawn from a much larger catalog.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_search_keys<'py>(
+    items: &Bound<'py, PyDict>,
+    scores: &Bound<'py, PyDict>,
+    history: &Bound<'py, PyDict>,
+    preferred: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = items.py();
+    let keys: Vec<_> = items.iter().map(|(key, _)| key).collect();
+    let mut ranked = Vec::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        let (tool, action): (&str, &str) = key.extract()?;
+        let id = if action.is_empty() {
+            key.get_item(0)?
+        } else {
+            intern!(py, ".").call_method1(intern!(py, "join"), (key,))?
+        };
+        let score = scores
+            .get_item(&id)?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or(0);
+        let rate = history.get_item(&id)?.map(|v| v.extract()).transpose()?;
+        let rank = crate::discovery::priority(preferred.contains(&id)?, score, rate);
+        ranked.push((rank, tool, action, i));
+    }
+    ranked.sort_unstable();
+    PyList::new(py, ranked.into_iter().map(|(_, _, _, i)| &keys[i]))
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    native_functions!(m; normalize_action, tool_projection, tool_model_fields, tool_search_candidates, model_authority_override)?;
+    native_functions!(m; normalize_action, tool_projection, tool_model_fields, tool_search_candidates, tool_search_keys, model_authority_override)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

@@ -4,14 +4,12 @@ import copy
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from xcagi_core import (
-    can_replay_interrupted_read as can_replay_interrupted_read,
-)
+from xcagi_core import can_replay_interrupted_read as can_replay_interrupted_read
 from xcagi_core import (
     cancellation_cursor,
     continuation_blocked,
+    continuation_error,
     continuation_requires_history,
-    continuation_steps,
     control_phase,
     control_rebase,
     control_result,
@@ -232,25 +230,15 @@ def safe_continuation_error(
     """Check persisted receipts and today's registry before any automatic replay."""
     from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
 
+    from .result_verification import verified_step_output
     from .tool_spec import get_tool_action_spec
     from .verification_integrity import verified_execution_frontier
 
-    if run.metadata.get("compensated_node_ids"):
-        return "原任务已有核验通过的补偿，不能复用已撤销的步骤；请按当前业务状态新建任务"
-    if requires_retry_reconciliation(run):
-        return "任务执行结果尚需人工核对，不能恢复执行"
-    if str(run.metadata.get("trace_mode") or "").startswith("legacy_planner_run"):
-        return "旧执行观察记录不能自动续跑，需要人工核对"
-    plan = plan_from_dict(run.metadata.get("plan"))
-    if plan is None or not plan.nodes or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
-        return "持久化计划缺失或无效，不能自动恢复"
-    from .result_verification import verified_step_output
-
-    reason: str = continuation_steps(
-        run, plan, approved_unsubmitted_step_id, elt_checkpoint_step_id,
+    return continuation_error(
+        run, approved_unsubmitted_step_id, elt_checkpoint_step_id,
+        (requires_retry_reconciliation, plan_from_dict, validate_plan_graph),
         (verified_execution_frontier, verified_step_output, execution_result_envelopes, get_tool_action_spec),
     )
-    return reason
 
 
 def prepare_safe_continuation(

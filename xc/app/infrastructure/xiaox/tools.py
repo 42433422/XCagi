@@ -20,7 +20,6 @@ from xcagi_core import EMPLOYEE_DISPATCH_HINT as _EMPLOYEE_DISPATCH_HINT
 from xcagi_core import (
     XIAOX_INLINE_LIMIT,
     XIAOX_TOOL_NAMES,
-    discovery_order,
     last_desktop_change,
     model_authority_override,
     parallel_read_eligible,
@@ -29,6 +28,7 @@ from xcagi_core import (
     tool_model_fields,
     tool_projection,
     tool_search_candidates,
+    tool_search_keys,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
@@ -529,21 +529,16 @@ class XiaoxToolBridge:
         matched = {name for name, score in scores.items() if score > 0}
         history = capability_history_rates(binding.context, matched) if words else {}
 
-        def ordered_keys(items):
-            keys = list(items)
-            return [keys[i] for i in discovery_order(keys, scores, history, preferred_actions)]
-
         if candidate_limit is not None and candidate_limit <= 0:
             return
-        batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None]
+        batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None] = iter((candidates,))
         if candidates is not None and candidate_limit is not None:
-            ordered = ordered_keys(candidates)
+            ordered = tool_search_keys(candidates, scores, history, preferred_actions)
             batches = (
                 {key: candidates[key] for key in ordered[index:index + candidate_limit]}
                 for index in range(0, len(ordered), candidate_limit)
             )
-        else:
-            batches = iter((candidates,))
+
         def within_scope(spec, actor):
             return (not inline_only or inline_contract_supported(spec)) and cls._allowed(
                 spec, binding, resolved_actor=actor if resolved_actor is None else resolved_actor
@@ -557,7 +552,9 @@ class XiaoxToolBridge:
                     raise_on_unavailable=True, within_scope=within_scope,
                 )
                 # Live projection can only narrow a ranked batch. Count authorized entries only.
-                keys = batch if batch is not None and remaining is not None else ordered_keys(specs)
+                keys = batch if batch is not None and remaining is not None else tool_search_keys(
+                    specs, scores, history, preferred_actions,
+                )
                 for key in keys:
                     if key not in specs:
                         continue
@@ -577,10 +574,7 @@ class XiaoxToolBridge:
         if not query:
             return []
         words = query.split()
-        # Prefer the original hierarchy's ready leaf contracts rather than
-        # repeatedly exposing only tools for the initial user message.
-        # This is a presentation hint; authorization and plan admission remain
-        # mandatory, and the full catalog remains reachable through search.
+        # Ready leaves affect presentation only. Authorization and plan admission stay live.
         from app.domain.task_lifecycle.hierarchy import HierarchyError, hierarchy_snapshot
 
         preferred = {f"{tool}.query" for tool in batches}
@@ -594,7 +588,7 @@ class XiaoxToolBridge:
             if (actor.get("market_authorization") or {}).get("account_kind") == "admin":
                 preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
             preferred.add("internet_search.query")
-        if plan:
+        else:
             try:
                 snapshot = hierarchy_snapshot(plan, binding.metadata.get("calls", {}))
                 for node_id in snapshot["ready_node_ids"]:
@@ -938,18 +932,17 @@ class XiaoxToolBridge:
             if type(offset) is not int or offset < 0:
                 raise XiaoxBindingError("invalid_arguments", "能力检索起点必须为非负整数")
             matches = [] if staff_only else list(self.visible_actions(binding, words, exact_lookup=True))
-            employees, employee_spec = self._discover_employees(binding, " ".join(words))
+            query = " ".join(words)
+            employees, employee_spec = self._discover_employees(binding, query)
             end = offset + limit
             # These are display-only rows from this run's renderer. Describe and
             # _execute resolve exclusive authority from the server tool catalog.
-            navigation = [] if staff_only else [
-                row
-                for row in desktop_navigation_items(binding.context.get("desktop_navigation"))
-                if all(
-                    word in " ".join([row["id"], *row["breadcrumb"], row["label"]]).casefold()
-                    for word in words
-                )
-            ]
+            navigation = []
+            if not staff_only:
+                for row in desktop_navigation_items(binding.context.get("desktop_navigation")):
+                    label = " ".join([row["id"], *row["breadcrumb"], row["label"]]).casefold()
+                    if all(word in label for word in words):
+                        navigation.append(row)
             page = matches[offset:end]
             capabilities = [self._contract_for_run(binding, spec) for spec in page]
             published = [(s, c["schema_digest"]) for s, c in zip(page, capabilities, strict=True)]
@@ -982,10 +975,9 @@ class XiaoxToolBridge:
             # A targeted authorized employee search can expose its release-owned
             # declared input schema; broad roster searches keep the compact view.
             if staff_only and words and employee_contract:
-                exact_query = " ".join(words)
                 exact_roles = [
                     row for row in employees
-                    if exact_query in {str(row.get(key) or "").strip().casefold() for key in ("employee_id", "label")}
+                    if query in {str(row.get(key) or "").strip().casefold() for key in ("employee_id", "label")}
                 ]
                 if len(exact_roles) == 1:
                     selected = exact_roles[0]

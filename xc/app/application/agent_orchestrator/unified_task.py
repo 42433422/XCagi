@@ -9,9 +9,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from xcagi_core import run_scope_owned, visible_task_page
+
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.task_models import task_from_run, tenant_id_of_run
+from app.application.agent_orchestrator.task_models import (
+    mod_id_of_run,
+    task_from_run,
+    tenant_id_of_run,
+)
 from app.application.agent_orchestrator.tool_spec import validate_tool_call
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.infrastructure.auth.agent_principal import AgentPrincipal
@@ -31,28 +37,30 @@ class UnifiedTaskResult:
     deduplicated: bool = False
 
 
+Scope = tuple[str, str, str]
+RunScopeMap = dict[str, list[Scope]]
+
+
+def _actor_scope(principal: AgentPrincipal) -> Scope:
+    mod = str((principal.mod_authorization or {}).get("mod_id") or "")
+    return principal.user_id, principal.tenant_id, mod
+
+
 def run_owned_by(run: Any, principal: AgentPrincipal) -> bool:
-    runtime_context = run.metadata.get("runtime_context") or {}
-    binding = runtime_context.get("_mod_authorization") or {}
-    requested_binding = principal.mod_authorization or {}
-    run_mod = str(binding.get("mod_id") or "")
-    requested_mod = str(requested_binding.get("mod_id") or "")
-    # Legacy unbound runs still require the authenticated owner and tenant.
-    # Platform administration is not a grant to access customer task data.
-    same_mod = (not run_mod) or run_mod == requested_mod
-    return (
-        same_mod
-        and run.user_id == principal.user_id
-        and tenant_id_of_run(run) == principal.tenant_id
-    )
-
-
-RunScopeMap = dict[str, list[tuple[str, str, str]]]
+    return run_scope_owned(_actor_scope(principal), (run.user_id, tenant_id_of_run(run), mod_id_of_run(run)))
 
 
 def _tenant_runs(orchestrator, user_id, task_id, tenant_id) -> list[AgentRun]:
     runs = orchestrator.list_task_runs(user_id=user_id, task_id=task_id)
     return [run for run in runs if tenant_id_of_run(run) == tenant_id]
+
+
+def _visible(orchestrator, tasks, principal, scopes):
+    def read(task_id):
+        runs = _tenant_runs(orchestrator, principal.user_id, task_id, principal.tenant_id)
+        return ((run.user_id, principal.tenant_id, mod_id_of_run(run)) for run in runs)
+
+    return visible_task_page(tasks, _actor_scope(principal), read if scopes is None else scopes)
 
 
 def task_scope_matches(
@@ -61,23 +69,7 @@ def task_scope_matches(
     principal: AgentPrincipal,
     scopes: RunScopeMap | None = None,
 ) -> bool:
-    if task.user_id != principal.user_id or task.tenant_id != principal.tenant_id:
-        return False
-    if scopes is None:
-        runs = _tenant_runs(orchestrator, task.user_id, task.task_id, task.tenant_id)
-        return all(run_owned_by(run, principal) for run in runs)
-    matching_scopes = [
-        scope for scope in scopes.get(task.task_id, ()) if scope[1] == task.tenant_id
-    ]
-    # Historical task rows without run records remain readable by their owner
-    # and tenant; they contain no authenticated Mod binding to override.
-    requested_mod = str((principal.mod_authorization or {}).get("mod_id") or "")
-    return all(
-        (not run_mod or run_mod == requested_mod)
-        and run_user == principal.user_id
-        and run_tenant == principal.tenant_id
-        for run_user, run_tenant, run_mod in matching_scopes
-    )
+    return bool(_visible(orchestrator, (task,), principal, scopes))
 
 
 def scoped_tasks(
@@ -106,9 +98,7 @@ def scoped_tasks(
             if hasattr(orchestrator, "list_run_scopes")
             else None
         )
-        result.extend(
-            task for task in page if task_scope_matches(orchestrator, task, principal, scopes)
-        )
+        result.extend(_visible(orchestrator, page, principal, scopes))
         if len(page) < 100:
             break
         offset += len(page)
@@ -239,7 +229,7 @@ def owned_task_receipt_ids(
             mod_authorization=runtime_context.get("_mod_authorization"),
         )
         original = run.metadata.get("runtime_context") or {}
-        original_mod = str((original.get("_mod_authorization") or {}).get("mod_id") or "")
+        original_mod = mod_id_of_run(run)
         current_mod = str((runtime_context.get("_mod_authorization") or {}).get("mod_id") or "")
         if (
             not run_owned_by(run, principal)
@@ -278,7 +268,7 @@ def prepare_task_request_params(
         runs = _tenant_runs(orchestrator, user, task_id, tenant)
         if not runs:
             return prepare_params(None), None
-        run = runs[-1]
+        run: AgentRun | None = runs[-1]
     else:
         run = orchestrator.get_run(task.active_run_id)
     if run is None or (run.metadata.get("task_context") or {}).get("task_id") != task_id:
@@ -425,14 +415,14 @@ def create_unified_task(
         # projection so a duplicate request cannot publish an old run snapshot.
         existing = _tenant_runs(orchestrator, user_id, normalized_task_id, tenant_id)
         if existing:
-            previous = existing[-1]
+            historical = existing[-1]
             _assert_reused_run_scope(
-                previous, user_id=user_id, tenant_id=tenant_id, runtime_context=context
+                historical, user_id=user_id, tenant_id=tenant_id, runtime_context=context
             )
-            if _run_request_fingerprint(previous) != fingerprint:
+            if _run_request_fingerprint(historical) != fingerprint:
                 raise UnifiedTaskConflictError("task_id 已绑定到不同的任务内容")
             try:
-                task = orchestrator.save_task(task_from_run(previous))
+                task = orchestrator.save_task(task_from_run(historical))
             except ValueError as exc:
                 raise UnifiedTaskConflictError("任务账本无法确认当前执行记录") from exc
 

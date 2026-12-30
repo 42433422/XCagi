@@ -69,16 +69,9 @@ def _binding(actor, *, context=None):
 def test_actual_installed_employee_guidance_crosses_original_mcp_wire(employee_account):
     from types import SimpleNamespace
 
-    from fastapi.testclient import TestClient
-
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
-    from tests.test_application.test_xiaox_mcp_tools import (
-        MCP_PATH,
-        _initialize_mcp,
-        _mcp_app,
-        _tool_call,
-    )
+    from tests.test_application.test_xiaox_mcp_tools import _mcp_client, _tool_call
 
     binding = _binding(employee_account.actor)
     run = binding.run
@@ -90,9 +83,7 @@ def test_actual_installed_employee_guidance_crosses_original_mcp_wire(employee_a
     grant = store.create(run.run_id, allowed_actions=["employee.execute"],
                          runtime_config={"max_model_calls": 12, "max_cost_units": 25})
     setup = SimpleNamespace(run=run, store=store, grant=grant, bridge=XiaoxToolBridge(store))
-    app, headers = _mcp_app(setup)
-    with TestClient(app) as client:
-        _initialize_mcp(client, MCP_PATH, headers)
+    with _mcp_client(setup) as (client, headers):
         result = _tool_call(client, headers, 1, "assess_task")
     assert result["isError"] is False
     content = result["structuredContent"]

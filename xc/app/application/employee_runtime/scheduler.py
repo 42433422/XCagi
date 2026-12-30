@@ -334,11 +334,7 @@ def get_employee_cron_jobs(
         return [job.to_dict() for job in jobs]
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.employee_runtime.scheduler_canonical import (
-        occurrence_stats,
-        read_occurrence,
-        registration_details,
-    )
+    from app.application.employee_runtime.scheduler_canonical import occurrence_evidence
     from app.application.employee_runtime.scheduler_scoped_admission import scoped_status
     from app.domain.task_lifecycle.results import execution_result_pending_state
 
@@ -346,9 +342,7 @@ def get_employee_cron_jobs(
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
         raise ValueError("定时任务需要统一 SQL 事实源")
     result = []
-    for job in jobs:
-        original = read_occurrence(job, runtime_context, repository)
-        registration = registration_details(job, runtime_context, repository)
+    for job, original, registration, stats in occurrence_evidence(jobs, runtime_context, repository):
         registered = registration.get("registration_enabled")
         prior = None if original is None else bool(original.pop("requires_explicit_registration", False))
         displayed, required, confirm = employee_cron_enrollment(
@@ -357,7 +351,6 @@ def get_employee_cron_jobs(
         if confirm:
             registration["registration_status"] = "confirmation_required"
         if original is not None:
-            stats = occurrence_stats(job, runtime_context, repository)
             job.runs_total = stats["runs_total"]
             job.success_count = stats["success_count"]
             job.failure_count = stats["failure_count"]

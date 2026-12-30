@@ -265,6 +265,20 @@ mod host {
         parse: &Obj<'p>,
         classify: &Obj<'p>,
     ) -> PyResult<Option<bool>> {
+        Ok(employee_cron_decision(original, candidate, automatic, locked, parse, classify)?.0)
+    }
+
+    // A replay needs the same evidence that stopped advancement. Return it to
+    // the caller without keeping it across a SQL transaction or lock boundary.
+    #[pyfunction]
+    fn employee_cron_decision<'p>(
+        original: &Obj<'p>,
+        candidate: &Obj<'p>,
+        automatic: bool,
+        locked: bool,
+        parse: &Obj<'p>,
+        classify: &Obj<'p>,
+    ) -> PyResult<(Option<bool>, Option<Obj<'p>>)> {
         let py = original.py();
         let metadata = intern!(py, "metadata");
         let (before, after) = (original.getattr(metadata)?, candidate.getattr(metadata)?);
@@ -273,17 +287,20 @@ mod host {
         let slot = |m: &Obj<'p>| m.get_item(cron)?.get_item(time);
         let (a, b) = (slot(&before)?, slot(&after)?);
         if automatic && a.eq(&b)? {
-            return Ok(Some(false));
+            return Ok((Some(false), None));
         }
         let (a, b) = (parse.call1((a,))?, parse.call1((b,))?);
+        let same = a.eq(&b)?;
         let fingerprint = "task_request_fingerprint";
-        super::advance(
+        let mut state = None;
+        let verdict = super::advance(
             locked,
-            a.eq(&b)?,
-            before.field(fingerprint)?.ne(after.field(fingerprint)?)?,
+            same,
+            same && before.field(fingerprint)?.ne(after.field(fingerprint)?)?,
             || a.lt(&b),
-            || classify.call1((original,))?.extract(),
-        )
+            || state.insert(classify.call1((original,))?).extract(),
+        )?;
+        Ok((verdict, state))
     }
 
     // The series and key are host digests of the original tenant and UTC slot.
@@ -307,6 +324,9 @@ mod host {
         ctx.update(fields.as_mapping())?;
         let input = clone_contract(payload)?.cast_into::<PyDict>()?;
         for field in super::RESERVED.split_ascii_whitespace() {
+            if input.is_empty() {
+                break;
+            }
             if input.contains(field)? {
                 input.del_item(field)?;
             }
@@ -323,19 +343,20 @@ mod host {
     #[pyfunction]
     fn employee_cron_receipt<'p>(
         run: &Obj<'p>,
-        state: &str,
+        state: &Bound<'p, pyo3::types::PyString>,
         dimensions: &Obj<'p>,
         replay: bool,
     ) -> PyResult<Row<'p>> {
         let py = run.py();
+        let label = state.to_str()?;
         let id = run.getattr(intern!(py, "run_id"))?;
         let meta = run.getattr(intern!(py, "metadata"))?;
         Ok(
-            object!(py; success:state == "completed", execution_state:state, run_id:&id, agent_run_id:&id,
+            object!(py; success:label == "completed", execution_state:state, run_id:&id, agent_run_id:&id,
             task_id:meta.field("task_context")?.field("task_id")?,
             scheduled_for:meta.field("cron_occurrence")?.field("scheduled_for")?,
             state_dimensions:dimensions, deduplicated:replay, retryable:false,
-            requires_reconciliation:state == "unknown",
+            requires_reconciliation:label == "unknown",
             final_output:clone_contract(&run.getattr(intern!(py,"final_output"))?)?),
         )
     }
@@ -464,7 +485,7 @@ mod host {
         native_functions!(m;
             super::employee_notice_outcome, employee_notice_grant, employee_notice_event,
             employee_cron_correlation, employee_cron_matches, employee_cron_stats,
-            employee_cron_request, employee_cron_receipt, employee_cron_advance,
+            employee_cron_request, employee_cron_receipt, employee_cron_advance, employee_cron_decision,
         )
     }
 }

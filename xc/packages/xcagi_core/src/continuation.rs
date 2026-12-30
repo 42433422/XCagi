@@ -118,6 +118,54 @@ mod python {
     type Value<'py> = Bound<'py, PyAny>;
     type Readers<'py> = (Value<'py>, Value<'py>, Value<'py>, Value<'py>);
 
+    // Recheck the original graph before inspecting step contracts. Never
+    // consult the current registry for a compensated or unsettled attempt.
+    #[pyfunction]
+    fn continuation_error<'py>(
+        run: &Value<'py>,
+        approved: &Value<'py>,
+        checkpoint: &Value<'py>,
+        checks: (Value<'py>, Value<'py>, Value<'py>),
+        readers: Readers<'py>,
+    ) -> PyResult<&'static str> {
+        let (unresolved, decode, validate) = checks;
+        let py = run.py();
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let get =
+            |key: &Bound<'py, pyo3::types::PyString>| meta.call_method1(intern!(py, "get"), (key,));
+        if get(intern!(py, "compensated_node_ids"))?.is_truthy()? {
+            return Ok("原任务已有核验通过的补偿，不能复用已撤销的步骤；请按当前业务状态新建任务");
+        }
+        if unresolved.call1((run,))?.is_truthy()? {
+            return Ok(crate::lifecycle::UNSETTLED);
+        }
+        let trace = get(intern!(py, "trace_mode"))?;
+        if trace.is_truthy()?
+            && trace
+                .str()?
+                .to_string_lossy()
+                .starts_with("legacy_planner_run")
+        {
+            return Ok("旧执行观察记录不能自动续跑，需要人工核对");
+        }
+        let plan = decode.call1((get(intern!(py, "plan"))?,))?;
+        let id = intern!(py, "plan_id");
+        if plan.is_none()
+            || !plan.getattr(intern!(py, "nodes"))?.is_truthy()?
+            || validate.call1((&plan,))?.is_truthy()?
+            || plan.getattr(id)?.ne(run.getattr(id)?)?
+        {
+            return Ok("持久化计划缺失或无效，不能自动恢复");
+        }
+        continuation_steps(
+            run,
+            &plan,
+            approved.extract()?,
+            checkpoint.extract()?,
+            readers,
+        )
+    }
+
     #[pyfunction]
     fn continuation_steps<'py>(
         run: &Value<'py>,
@@ -178,7 +226,7 @@ mod python {
             |latest| latest.iter().map(|(_, v)| v),
         )
     }
-    native_functions!(pub(crate) register; continuation_steps, continuation_blocked);
+    native_functions!(pub(crate) register; continuation_steps, continuation_blocked, continuation_error);
 }
 #[test]
 fn uncertain_receipt_vetoes_authorization() {

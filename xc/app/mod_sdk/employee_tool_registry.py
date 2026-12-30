@@ -9,13 +9,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from app.application.employee_runtime import loader
 from app.application.employee_runtime.loader import (
     _employee_roots,
     list_installed_pack_records,
     manifest_actions_handlers,
-    pack_has_direct_python_runtime,
     parse_employee_config_v2,
-    resolve_pack_dir,
 )
 from app.mod_sdk.product_plane import is_enterprise_client_plane
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -77,8 +76,8 @@ def _cached_tool_rows(_enterprise: bool, _roots: tuple[Path, ...]) -> tuple[dict
         manifest = pack.get("manifest") if isinstance(pack.get("manifest"), dict) else {}
         if not pack_id or not manifest:
             continue
-        pdir = resolve_pack_dir(pack_id)
-        runtime_ok = pack_has_direct_python_runtime(pdir) if pdir else False
+        pdir = loader.resolve_pack_dir(pack_id)
+        runtime_ok = loader.pack_has_direct_python_runtime(pdir) if pdir else False
         handlers = manifest_actions_handlers(manifest)
         rows.append(
             {
