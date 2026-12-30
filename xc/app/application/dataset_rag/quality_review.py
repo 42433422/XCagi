@@ -15,8 +15,8 @@ from app.application.dataset_rag.feedback import DatasetFeedbackStore, feedback_
 from app.application.dataset_rag.models import DatasetAccessContext, _clean_key
 from app.application.dataset_rag.query_gaps import DatasetQueryGapStore
 from app.application.dataset_rag.repository import DatasetRepository
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +62,8 @@ class DatasetQualityReview:
                 actor_id=str(getattr(context, "actor_id", "") or ""),
             )
         except ValueError as exc:
-            return {"success": False, "dataset_id": dataset_key, "message": str(exc)}
-        return {"success": True, "dataset_id": dataset_key, "feedback": record}
+            return service_failure(dataset_id=dataset_key, message=str(exc))
+        return service_success(dataset_id=dataset_key, feedback=record)
 
     def feedback_summary(
         self,
@@ -108,12 +108,7 @@ class DatasetQualityReview:
         if denied is not None:
             return denied
         rows = self._query_gaps.list(dataset_id=dataset_key, tenant_id=tenant_key, limit=limit)
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "gaps": rows,
-            "total": len(rows),
-        }
+        return service_success(dataset_id=dataset_key, gaps=rows, total=len(rows))
 
     def clear_query_gaps(
         self,
@@ -134,7 +129,7 @@ class DatasetQualityReview:
         if denied is not None:
             return denied
         removed = self._query_gaps.clear(dataset_id=dataset_key, tenant_id=tenant_key)
-        return {"success": True, "dataset_id": dataset_key, "removed": removed}
+        return service_success(dataset_id=dataset_key, removed=removed)
 
     def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool:
         """Return False on an exception; True does not certify a durable write."""

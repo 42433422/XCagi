@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.application.shipment_elt_profile import ShipmentEltProfile
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .notes import _notes_to_product_records
@@ -260,12 +261,7 @@ class WorkbookReader:
         try:
             path = resolve_elt_path(file_path, must_exist=False)
         except ShipmentEltPathError:
-            return {
-                "success": False,
-                "message": "非法文件路径",
-                "notes": [],
-                "error_code": "unsafe_path",
-            }
+            return service_failure(message="非法文件路径", notes=[], error_code="unsafe_path")
         if allow_ocr:
             try:
                 from app.application.shipment_excel_elt_ocr import is_ocr_source, parse_ocr_document
@@ -283,7 +279,7 @@ class WorkbookReader:
         try:
             from openpyxl import load_workbook
         except ImportError:
-            return {"success": False, "message": "缺少 openpyxl，无法解析 Excel", "notes": []}
+            return service_failure(message="缺少 openpyxl，无法解析 Excel", notes=[])
         try:
             with open_elt_input_file(path) as source_file:
                 workbook = load_workbook(source_file, data_only=True)
@@ -316,49 +312,43 @@ class WorkbookReader:
                         if len(profiles) == 1
                         else "auto"
                     )
-                    return {
-                        "success": True,
-                        "file_path": str(path),
-                        "file_name": path.name,
-                        "profile_id": result_profile,
-                        "profile_ids": used_profiles,
-                        "profiles_available": [p.id for p in profiles],
-                        "profile_hits": parsed.profile_hits,
-                        "sheet_roles": parsed.roles,
-                        "mixed_workbook": len({r.get("role") for r in parsed.roles}) > 1,
-                        "note_count": len(notes),
-                        "delivery_note_count": delivery_count,
-                        "ledger_note_count": ledger_count,
-                        "ledger_available_count": len(parsed.ledger),
-                        "include_ledger_mode": mode if mode in (True, False) else "auto",
-                        "notes": notes,
-                        "skipped_sheets": parsed.skipped,
-                        "assist": {
+                    return service_success(
+                        file_path=str(path),
+                        file_name=path.name,
+                        profile_id=result_profile,
+                        profile_ids=used_profiles,
+                        profiles_available=[p.id for p in profiles],
+                        profile_hits=parsed.profile_hits,
+                        sheet_roles=parsed.roles,
+                        mixed_workbook=len({r.get("role") for r in parsed.roles}) > 1,
+                        note_count=len(notes),
+                        delivery_note_count=delivery_count,
+                        ledger_note_count=ledger_count,
+                        ledger_available_count=len(parsed.ledger),
+                        include_ledger_mode=mode if mode in (True, False) else "auto",
+                        notes=notes,
+                        skipped_sheets=parsed.skipped,
+                        assist={
                             "used_llm": any(
                                 bool(a.get("used_llm") and a.get("ok")) for a in parsed.assists
                             ),
                             "sheets": parsed.assists,
                         },
-                        "message": (
+                        message=(
                             f"识别到 {len(notes)} 张单据（主表 {delivery_count} / 流水分组 {ledger_count}）"
                             + (f"；profile={','.join(used_profiles)}" if used_profiles else "")
                         )
                         if notes
                         else "未识别到可匹配的单据模板（可自定义 YAML profile）",
-                    }
+                    )
                 finally:
                     workbook.close()
         except FileNotFoundError:
-            return {"success": False, "message": "文件不存在", "notes": []}
+            return service_failure(message="文件不存在", notes=[])
         except ShipmentEltPathError:
-            return {
-                "success": False,
-                "message": "非法文件路径",
-                "notes": [],
-                "error_code": "unsafe_path",
-            }
+            return service_failure(message="非法文件路径", notes=[], error_code="unsafe_path")
         except RECOVERABLE_ERRORS:
-            return {"success": False, "message": "无法读取 Excel 文件", "notes": []}
+            return service_failure(message="无法读取 Excel 文件", notes=[])
 
 
 def preview(
@@ -381,12 +371,7 @@ def preview(
     try:
         path = resolve_elt_path(file_path, workspace_root=workspace_root, must_exist=True)
     except ShipmentEltPathError:
-        return {
-            "success": False,
-            "message": "非法文件路径",
-            "error_code": "unsafe_path",
-            "notes": [],
-        }
+        return service_failure(message="非法文件路径", error_code="unsafe_path", notes=[])
     parsed = parse_notes(
         path,
         include_ledger=include_ledger,

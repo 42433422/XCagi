@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from app.application import shipment_excel_elt_security as elt_security
 from app.application.shipment_elt_profile import ShipmentEltProfile
+from app.domain.shared_services import service_failure, service_success
 
 from .workbook import ParseNotes
 
@@ -65,7 +66,7 @@ def write_delivery(
     try:
         from openpyxl import Workbook
     except ImportError:
-        return {"success": False, "message": "缺少 openpyxl，无法解析 Excel"}
+        return service_failure(message="缺少 openpyxl，无法解析 Excel")
     prof = resolve_profile(profile, profile_id)
     config = prof.write or {}
     title = str(seller_title if seller_title is not None else config.get("seller_title") or "")
@@ -81,11 +82,7 @@ def write_delivery(
     try:
         path = elt_security.resolve_elt_output_path(output_path)
     except elt_security.ShipmentEltPathError:
-        return {
-            "success": False,
-            "message": "非法输出路径",
-            "error_code": "unsafe_path",
-        }
+        return service_failure(message="非法输出路径", error_code="unsafe_path")
     workbook = Workbook()
     default = cast("Worksheet", workbook.active or workbook.create_sheet(default_sheet[:31]))
     created = 0
@@ -138,13 +135,12 @@ def write_delivery(
             workbook.save(output_file)
     finally:
         workbook.close()
-    return {
-        "success": True,
-        "file_path": str(path),
-        "sheet_count": created,
-        "profile_id": prof.id,
-        "message": f"已生成送货单模板 {path.name}（{created} 张表）",
-    }
+    return service_success(
+        file_path=str(path),
+        sheet_count=created,
+        profile_id=prof.id,
+        message=f"已生成送货单模板 {path.name}（{created} 张表）",
+    )
 
 
 def write_ledger(
@@ -160,7 +156,7 @@ def write_ledger(
     try:
         from openpyxl import Workbook
     except ImportError:
-        return {"success": False, "message": "缺少 openpyxl，无法解析 Excel"}
+        return service_failure(message="缺少 openpyxl，无法解析 Excel")
     prof = resolve_profile(profile, profile_id)
     config = prof.write or {}
     default_sheet = str(sheet_name or config.get("ledger_sheet_name") or "ledger")
@@ -172,11 +168,7 @@ def write_ledger(
     try:
         path = elt_security.resolve_elt_output_path(output_path)
     except elt_security.ShipmentEltPathError:
-        return {
-            "success": False,
-            "message": "非法输出路径",
-            "error_code": "unsafe_path",
-        }
+        return service_failure(message="非法输出路径", error_code="unsafe_path")
     workbook = Workbook()
     sheet = cast("Worksheet", workbook.active)
     assert sheet is not None
@@ -197,14 +189,13 @@ def write_ledger(
             workbook.save(output_file)
     finally:
         workbook.close()
-    return {
-        "success": True,
-        "file_path": str(path),
-        "unit_name": resolved_unit,
-        "row_count": len(samples),
-        "profile_id": prof.id,
-        "message": f"已生成出货流水模板 {path.name}",
-    }
+    return service_success(
+        file_path=str(path),
+        unit_name=resolved_unit,
+        row_count=len(samples),
+        profile_id=prof.id,
+        message=f"已生成出货流水模板 {path.name}",
+    )
 
 
 def regenerate(
@@ -224,20 +215,19 @@ def regenerate(
         return source
     notes = source.get("notes") or []
     if not notes:
-        return {"success": False, "message": "无可反推的单据", "error_code": "no_delivery_notes"}
+        return service_failure(message="无可反推的单据", error_code="no_delivery_notes")
     generated = write_notes(notes, output_path, profile=prof)
     if not generated.get("success"):
         return generated
     reparsed = parse_notes(output_path, include_ledger=False, profile=prof)
-    return {
-        "success": True,
-        "source": source,
-        "generated": generated,
-        "reparsed": reparsed,
-        "fingerprint_match": {note.get("fingerprint") for note in notes}
+    return service_success(
+        source=source,
+        generated=generated,
+        reparsed=reparsed,
+        fingerprint_match={note.get("fingerprint") for note in notes}
         == {note.get("fingerprint") for note in reparsed.get("notes") or []}
         if reparsed.get("success")
         else False,
-        "profile_id": prof.id,
-        "message": "模板反推完成",
-    }
+        profile_id=prof.id,
+        message="模板反推完成",
+    )

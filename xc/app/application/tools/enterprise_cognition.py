@@ -11,6 +11,7 @@ from app.application.enterprise_cognition.service import (
     get_cognition_service,
 )
 from app.domain.enterprise_cognition.goals import GoalDispatchReceiptError
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -30,15 +31,14 @@ def execute_enterprise_cognition(action: str, params: dict, context: dict) -> di
             from app.application.agent_orchestrator.business_harness import harness_event_context
 
             identity = harness_event_context(result)
-            return {
-                "success": True,
-                "pending_approval": result.status == "waiting_user",
-                "execution_state": "waiting_approval"
+            return service_success(
+                pending_approval=result.status == "waiting_user",
+                execution_state="waiting_approval"
                 if result.status == "waiting_user"
                 else result.status,
-                "message": "方案已进入原任务链；实际执行和指标变化以该任务审批及回执为准。",
-                "data": {**identity, "status": result.status},
-            }
+                message="方案已进入原任务链；实际执行和指标变化以该任务审批及回执为准。",
+                data={**identity, "status": result.status},
+            )
         verified = cognition_result_verified(action, params, result)
         # An authorized scope that holds no visible record is a completed read
         # with unknown knowledge, not an execution failure. A stale or invalid
@@ -64,24 +64,20 @@ def execute_enterprise_cognition(action: str, params: dict, context: dict) -> di
             "data": result,
         }
     except (AgentModAuthorizationError, PermissionError):
-        return {
-            "success": False,
-            "error_code": "enterprise_access_denied",
-            "message": "当前账号无权访问该企业状态或任务。",
-        }
+        return service_failure(
+            error_code="enterprise_access_denied", message="当前账号无权访问该企业状态或任务。"
+        )
     except (ValidationError, ValueError):
-        return {
-            "success": False,
-            "error_code": "enterprise_contract_rejected",
-            "message": "企业实体、目标或请求与已有证据不一致；本次未派发新业务动作。",
-        }
+        return service_failure(
+            error_code="enterprise_contract_rejected",
+            message="企业实体、目标或请求与已有证据不一致；本次未派发新业务动作。",
+        )
     except (GoalDispatchReceiptError, *RECOVERABLE_ERRORS):
         logger.exception("enterprise cognition receipt unavailable")
-        return {
-            "success": False,
-            "error_code": "enterprise_receipt_unavailable",
-            "execution_state": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-            "message": "企业状态或任务回执暂不可读，请按原任务核对结果。",
-        }
+        return service_failure(
+            error_code="enterprise_receipt_unavailable",
+            execution_state="unknown",
+            retryable=False,
+            reconciliation_required=True,
+            message="企业状态或任务回执暂不可读，请按原任务核对结果。",
+        )

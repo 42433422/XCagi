@@ -2,6 +2,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -100,25 +101,20 @@ class CustomerTransferMixin:
 
                 session.commit()
 
-                return {
-                    "success": True,
-                    "imported": imported,
-                    "skipped": skipped,
-                    "failed": failed,
-                    "details": {"failed_items": failed_items, "skipped_items": skipped_items},
-                }
+                return service_success(
+                    imported=imported,
+                    skipped=skipped,
+                    failed=failed,
+                    details={"failed_items": failed_items, "skipped_items": skipped_items},
+                )
             finally:
                 session.close()
 
         except RECOVERABLE_ERRORS as e:
             logger.exception("导入客户数据失败: %s", e)
-            return {
-                "success": False,
-                "imported": 0,
-                "skipped": 0,
-                "failed": 0,
-                "details": {"failed_items": [], "skipped_items": []},
-            }
+            return service_failure(
+                imported=0, skipped=0, failed=0, details={"failed_items": [], "skipped_items": []}
+            )
 
     def import_from_excel(self, file) -> dict[str, Any]:
         """从 Excel 导入购买单位"""
@@ -129,13 +125,9 @@ class CustomerTransferMixin:
                 return self._import_from_excel_locked(file)
         except RECOVERABLE_ERRORS as e:
             logger.exception("导入客户数据失败: %s", e)
-            return {
-                "success": False,
-                "imported": 0,
-                "skipped": 0,
-                "failed": 0,
-                "details": {"failed_items": [], "skipped_items": []},
-            }
+            return service_failure(
+                imported=0, skipped=0, failed=0, details={"failed_items": [], "skipped_items": []}
+            )
 
     def _import_from_excel_locked(self, file) -> dict[str, Any]:
         try:
@@ -188,25 +180,15 @@ class CustomerTransferMixin:
 
                 session.commit()
 
-                return {
-                    "success": True,
-                    "message": "导入完成",
-                    "updated": updated,
-                    "inserted": inserted,
-                    "skipped": skipped,
-                }
+                return service_success(
+                    message="导入完成", updated=updated, inserted=inserted, skipped=skipped
+                )
             finally:
                 session.close()
 
         except RECOVERABLE_ERRORS:
             logger.exception("导入失败")
-            return {
-                "success": False,
-                "message": "客户导入失败",
-                "updated": 0,
-                "inserted": 0,
-                "skipped": 0,
-            }
+            return service_failure(message="客户导入失败", updated=0, inserted=0, skipped=0)
 
     def export_to_excel(
         self,
@@ -346,4 +328,4 @@ class CustomerTransferMixin:
 
         except RECOVERABLE_ERRORS:
             logger.exception("导出失败")
-            return {"success": False, "message": "客户导出失败"}
+            return service_failure(message="客户导出失败")

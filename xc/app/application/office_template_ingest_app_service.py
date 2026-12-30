@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -124,7 +125,7 @@ def ingest_office_bytes_to_template_library(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("办公文件解析失败")
-        return {"success": False, "message": "办公文件解析失败", "ingested": False}, 500
+        return service_failure(message="办公文件解析失败", ingested=False), 500
 
     if not isinstance(analyzed, dict) or not analyzed.get("success"):
         payload = dict(analyzed or {})
@@ -144,41 +145,38 @@ def ingest_office_bytes_to_template_library(
         created, create_code = run_archive_template_create(create_payload)
     except RECOVERABLE_ERRORS:
         logger.exception("模版库入库失败")
-        return {
-            "success": False,
-            "message": "解析成功但模版库入库失败",
-            "ingested": False,
-            "analyzed": analyzed,
-            "task_id": analyzed.get("task_id"),
-        }, 500
+        return service_failure(
+            message="解析成功但模版库入库失败",
+            ingested=False,
+            analyzed=analyzed,
+            task_id=analyzed.get("task_id"),
+        ), 500
 
     if not isinstance(created, dict) or not created.get("success"):
-        return {
-            "success": False,
-            "message": str((created or {}).get("message") or "模版库入库失败"),
-            "ingested": False,
-            "analyzed": analyzed,
-            "create": created,
-            "task_id": analyzed.get("task_id"),
-            "missing_terms": (created or {}).get("missing_terms"),
-            "business_scope": (created or {}).get("business_scope"),
-        }, int(create_code or 400)
+        return service_failure(
+            message=str((created or {}).get("message") or "模版库入库失败"),
+            ingested=False,
+            analyzed=analyzed,
+            create=created,
+            task_id=analyzed.get("task_id"),
+            missing_terms=(created or {}).get("missing_terms"),
+            business_scope=(created or {}).get("business_scope"),
+        ), int(create_code or 400)
 
-    return {
-        "success": True,
-        "message": "解析并入库模版库成功",
-        "ingested": True,
-        "template": created.get("template"),
-        "analyzed": {
+    return service_success(
+        message="解析并入库模版库成功",
+        ingested=True,
+        template=created.get("template"),
+        analyzed={
             "task_id": analyzed.get("task_id"),
             "template_name": analyzed.get("template_name"),
             "template_type": analyzed.get("template_type"),
             "fields": analyzed.get("fields") or [],
             "preview_data": analyzed.get("preview_data") or {},
         },
-        "task_id": analyzed.get("task_id"),
-        "source": create_payload.get("source"),
-    }, 200
+        task_id=analyzed.get("task_id"),
+        source=create_payload.get("source"),
+    ), 200
 
 
 def ingest_office_path_to_template_library(
@@ -191,21 +189,15 @@ def ingest_office_path_to_template_library(
     """从本地路径读取办公文件并入库模版库。"""
     path = Path(str(file_path or "")).expanduser()
     if not path.is_file():
-        return {
-            "success": False,
-            "message": f"文件不存在：{path}",
-            "ingested": False,
-            "error_code": "missing_file",
-        }, 400
+        return service_failure(
+            message=f"文件不存在：{path}", ingested=False, error_code="missing_file"
+        ), 400
     try:
         body = path.read_bytes()
     except OSError:
-        return {
-            "success": False,
-            "message": "读取办公文件失败",
-            "ingested": False,
-            "error_code": "read_failed",
-        }, 400
+        return service_failure(
+            message="读取办公文件失败", ingested=False, error_code="read_failed"
+        ), 400
     return ingest_office_bytes_to_template_library(
         file_body=body,
         filename=path.name,

@@ -104,7 +104,7 @@ mod host {
     use pyo3::{
         intern,
         prelude::*,
-        types::{PyDict, PyString},
+        types::{PyDict, PyList, PySet, PyString},
     };
     type Obj<'a> = Bound<'a, PyAny>;
 
@@ -114,6 +114,79 @@ mod host {
             .iter()
             .map(|n| n.extract::<&str>().unwrap_or(""))
             .collect()
+    }
+
+    #[pyfunction]
+    fn employee_capability_text<'py>(manifest: &Row<'py>, config: &Row<'py>) -> PyResult<Obj<'py>> {
+        use crate::context::View;
+        let py = manifest.py();
+        let cognition = config.as_any().field("cognition")?;
+        let role = cognition.field("agent")?.field("role")?;
+        let mut parts = Vec::new();
+        let mut push = |value: Obj<'py>| -> PyResult<()> {
+            let text = value.str()?;
+            if text.is_truthy()? {
+                parts.push(text);
+            }
+            Ok(())
+        };
+        let mut append = |row: Obj<'py>, keys: &[&'static str]| -> PyResult<()> {
+            if keys.is_empty() || !row.is_object() {
+                return push(row);
+            }
+            for &key in keys {
+                let value = row.field(key)?;
+                if value.is_truthy()? {
+                    push(value)?;
+                }
+            }
+            Ok(())
+        };
+        for (rows, keys) in [
+            (
+                manifest.as_any().field("employee")?.field("capabilities")?,
+                &["label", "description"][..],
+            ),
+            (role.field("expertise")?, &[]),
+            (cognition.field("skills")?, &["name", "brief"]),
+        ] {
+            if rows.is_truthy()? {
+                for row in rows.try_iter()? {
+                    append(row?, keys)?;
+                }
+            }
+        }
+        let identity = config.as_any().field("identity")?;
+        if identity.is_object() {
+            append(identity, &["domain", "area", "description", "name"])?;
+        }
+        append(manifest.clone().into_any(), &["description"])?;
+        intern!(py, " ")
+            .call_method1("join", (parts,))?
+            .call_method0("lower")
+    }
+
+    // Codex core-plugins/src/loader.rs intersects the declared and allowed
+    // tools. Only an absent declaration may consult the employee role hints.
+    #[pyfunction(signature = (manifest, config, *, chat=false))]
+    fn employee_tool_scope<'py>(
+        manifest: &Row<'py>,
+        config: &Row<'py>,
+        chat: bool,
+    ) -> PyResult<Row<'py>> {
+        use super::super::{employee_default_tools, employee_explicit_tools, employee_read_only};
+        let py = manifest.py();
+        let allowed = match employee_explicit_tools(config, manifest)? {
+            Some(tools) => Some(PyList::new(py, tools)?),
+            None if chat => None,
+            None => {
+                let hints = employee_capability_text(manifest, config)?;
+                Some(PyList::new(py, employee_default_tools(hints.extract()?))?)
+            }
+        };
+        let readonly = chat || employee_read_only(manifest, config)?;
+        Ok(object!(py; allowed_tools:allowed,read_only:readonly,
+            exclude_tools:PySet::new(py, ["employee"])?))
     }
 
     #[pyfunction]
@@ -240,7 +313,7 @@ mod host {
     }
     native_functions!(pub(crate) register;
         employee_cognition, employee_management_call, employee_handlers_conflict,
-        employee_local_actions, employee_handler_receipt,
+        employee_local_actions, employee_handler_receipt, employee_capability_text, employee_tool_scope,
     );
 }
 

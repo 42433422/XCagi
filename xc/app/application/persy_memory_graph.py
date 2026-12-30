@@ -24,6 +24,7 @@ from app.application.persy_memory_utils import (
     _truncate,
 )
 from app.application.user_memory.relation_retrieval import entity_identity
+from app.domain.shared_services import service_failure
 from app.domain.shared_services.user_memory_service import UserMemoryService
 
 
@@ -114,19 +115,15 @@ class PersyMemoryGraphMixin:
             return access
         target_id = str(memory_id or "").strip()
         if not target_id:
-            return {
-                "success": False,
-                "message": "memory_id is required",
-                "error_code": "persy_memory_id_required",
-            }
+            return service_failure(
+                message="memory_id is required", error_code="persy_memory_id_required"
+            )
         with self._lock:
             owner = self._find_memory_owner(access, target_id)
             if owner is None:
-                return {
-                    "success": False,
-                    "message": "memory not found",
-                    "error_code": "persy_memory_not_found",
-                }
+                return service_failure(
+                    message="memory not found", error_code="persy_memory_not_found"
+                )
             scope_name, owner_id = owner
             normalized_action = str(action or "").strip().lower()
             if scope_name == "global_preference" and normalized_action in {"confirm", "correct"}:
@@ -136,11 +133,10 @@ class PersyMemoryGraphMixin:
                     if row.get("memory_id") == target_id
                 )
                 if not _personal_preference({**current, **(patch or {})}):
-                    return {
-                        "success": False,
-                        "error_code": "global_preference_only",
-                        "message": "跨企业共享仅适用于明确声明的个人偏好",
-                    }
+                    return service_failure(
+                        error_code="global_preference_only",
+                        message="跨企业共享仅适用于明确声明的个人偏好",
+                    )
             if normalized_action in {"confirm", "correct"}:
                 # Confirming a pending ERP claim is a new trust decision. A
                 # source may change or lose permission before the user confirms,
@@ -157,18 +153,16 @@ class PersyMemoryGraphMixin:
                 )
                 if is_erp_bound_memory(original):
                     if normalized_action == "correct" or patch:
-                        return {
-                            "success": False,
-                            "error_code": "persy_erp_fact_immutable_source",
-                            "message": "ERP 字段只能从权威来源重新捕获，不可手工改写",
-                        }
+                        return service_failure(
+                            error_code="persy_erp_fact_immutable_source",
+                            message="ERP 字段只能从权威来源重新捕获，不可手工改写",
+                        )
                     checked, _ = revalidate_erp_memory(original, access)
                     if checked is None:
-                        return {
-                            "success": False,
-                            "error_code": "persy_erp_fact_source_changed",
-                            "message": "ERP 来源已变更、撤销或不可访问，请重新核验",
-                        }
+                        return service_failure(
+                            error_code="persy_erp_fact_source_changed",
+                            message="ERP 来源已变更、撤销或不可访问，请重新核验",
+                        )
             if normalized_action == "confirm":
                 result = self.memory_service.confirm_memory_candidate(
                     owner_id,
@@ -193,11 +187,10 @@ class PersyMemoryGraphMixin:
                     reason=reason,
                 )
             else:
-                return {
-                    "success": False,
-                    "message": f"unsupported memory action: {normalized_action}",
-                    "error_code": "persy_memory_action_invalid",
-                }
+                return service_failure(
+                    message=f"unsupported memory action: {normalized_action}",
+                    error_code="persy_memory_action_invalid",
+                )
         memory = result.get("memory") if isinstance(result, dict) else None
         if isinstance(memory, dict):
             from app.application.enterprise_cognition.memory_reference import (

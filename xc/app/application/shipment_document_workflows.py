@@ -14,6 +14,7 @@ from app.application.ports import (
     ShipmentRecordQueryPort,
     ShipmentRecordStorePort,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -54,21 +55,18 @@ class ShipmentDocumentWorkflowMixin:
             row = self._record_query.find_document_by_order_number(number)
         except RECOVERABLE_ERRORS:
             logger.exception("Cannot establish whether shipment document already exists")
-            return {
-                "success": False,
-                "error_code": "SHIPMENT_LOOKUP_FAILED",
-                "message": "无法核对已有发货单，请稍后重试",
-            }
+            return service_failure(
+                error_code="SHIPMENT_LOOKUP_FAILED", message="无法核对已有发货单，请稍后重试"
+            )
         if row is None:
             return None
         # Editing a shipment does not grant permission to download existing files.
         # Keep this receipt opaque; the normal download route enforces view access.
-        return {
-            "success": True,
-            "duplicate": True,
-            "order_number": number,
-            "message": "该订单编号已有发货单，未重复生成；请从出货记录查看",
-        }
+        return service_success(
+            duplicate=True,
+            order_number=number,
+            message="该订单编号已有发货单，未重复生成；请从出货记录查看",
+        )
 
     def record_created_shipment(
         self,
@@ -80,7 +78,7 @@ class ShipmentDocumentWorkflowMixin:
     ) -> dict[str, Any]:
         _ = contact_person or contact_phone
         if self._record_store is None:
-            return {"success": False, "message": "record_store 未配置"}
+            return service_failure(message="record_store 未配置")
         from app.domain.shipment.shipment_quantities import (
             ShipmentQuantityValidationError,
             validate_shipment_products,
@@ -162,13 +160,12 @@ class ShipmentDocumentWorkflowMixin:
                         (t for t in templates if str(t.get("id")) == str(template_id)), None
                     )
                     if not target:
-                        return {
-                            "success": False,
-                            "message": "导出失败：所选模板不存在，请重新选择模板",
-                            "file_path": None,
-                            "filename": None,
-                            "count": 0,
-                        }
+                        return service_failure(
+                            message="导出失败：所选模板不存在，请重新选择模板",
+                            file_path=None,
+                            filename=None,
+                            count=0,
+                        )
                     target_scope = str(target.get("business_scope") or "").strip()
                     target_type = str(target.get("template_type") or "").strip()
                     if (
@@ -176,32 +173,29 @@ class ShipmentDocumentWorkflowMixin:
                         and target_scope != "shipmentRecords"
                         and target_type != "出货记录"
                     ):
-                        return {
-                            "success": False,
-                            "message": "导出失败：所选模板不属于出货记录范围，请重新选择",
-                            "file_path": None,
-                            "filename": None,
-                            "count": 0,
-                        }
+                        return service_failure(
+                            message="导出失败：所选模板不属于出货记录范围，请重新选择",
+                            file_path=None,
+                            filename=None,
+                            count=0,
+                        )
                     candidate_path = str(
                         target.get("path") or target.get("file_path") or ""
                     ).strip()
                     if not candidate_path:
-                        return {
-                            "success": False,
-                            "message": "导出失败：所选模板未绑定 Excel 文件，请先在业务对接中上传并替换",
-                            "file_path": None,
-                            "filename": None,
-                            "count": 0,
-                        }
+                        return service_failure(
+                            message="导出失败：所选模板未绑定 Excel 文件，请先在业务对接中上传并替换",
+                            file_path=None,
+                            filename=None,
+                            count=0,
+                        )
                     if not os.path.exists(candidate_path):
-                        return {
-                            "success": False,
-                            "message": "导出失败：所选模板文件不存在，请重新上传模板后重试",
-                            "file_path": None,
-                            "filename": None,
-                            "count": 0,
-                        }
+                        return service_failure(
+                            message="导出失败：所选模板文件不存在，请重新上传模板后重试",
+                            file_path=None,
+                            filename=None,
+                            count=0,
+                        )
                     template_path = candidate_path
                     preview_data = (
                         target.get("preview_data")
@@ -221,13 +215,9 @@ class ShipmentDocumentWorkflowMixin:
                     ).strip()
                 except RECOVERABLE_ERRORS:
                     logger.exception("读取出货记录模板信息失败")
-                    return {
-                        "success": False,
-                        "message": "导出失败：读取模板信息异常",
-                        "file_path": None,
-                        "filename": None,
-                        "count": 0,
-                    }
+                    return service_failure(
+                        message="导出失败：读取模板信息异常", file_path=None, filename=None, count=0
+                    )
 
             if template_path:
                 header_alias = {
@@ -361,13 +351,9 @@ class ShipmentDocumentWorkflowMixin:
             return result
         except RECOVERABLE_ERRORS:
             logger.exception("导出出货记录失败")
-            return {
-                "success": False,
-                "message": "导出失败，请稍后重试",
-                "file_path": None,
-                "filename": None,
-                "count": 0,
-            }
+            return service_failure(
+                message="导出失败，请稍后重试", file_path=None, filename=None, count=0
+            )
 
     @staticmethod
     def _export_saved_delivery_note(
@@ -405,13 +391,12 @@ class ShipmentDocumentWorkflowMixin:
         except EltError:
             logger.exception("填充送货单版式失败")
             return {**failure, "message": "导出失败：送货单版式无法填充"}
-        return {
-            "success": True,
-            "file_path": str(file_path),
-            "filename": filename,
-            "count": len(ordered),
-            "template_used": template_id,
-        }
+        return service_success(
+            file_path=str(file_path),
+            filename=filename,
+            count=len(ordered),
+            template_used=template_id,
+        )
 
     def generate_shipment_document(
         self,
@@ -434,13 +419,12 @@ class ShipmentDocumentWorkflowMixin:
         ingest → templates → 打单 断点。
         """
         if not self._document_generator:
-            return {
-                "success": False,
-                "message": "document_generator 未配置",
-                "error_code": "DOCUMENT_GENERATOR_MISSING",
-                "doc_name": None,
-                "file_path": None,
-            }
+            return service_failure(
+                message="document_generator 未配置",
+                error_code="DOCUMENT_GENERATOR_MISSING",
+                doc_name=None,
+                file_path=None,
+            )
         reused = self._reused_shipment_document(order_number)
         if reused is not None:
             return reused
@@ -454,13 +438,12 @@ class ShipmentDocumentWorkflowMixin:
             if product_rows:
                 products_source = "db_latest_shipment"
         if not product_rows:
-            return {
-                "success": False,
-                "message": "产品列表不能为空",
-                "error_code": "PRODUCTS_REQUIRED",
-                "doc_name": None,
-                "file_path": None,
-            }
+            return service_failure(
+                message="产品列表不能为空",
+                error_code="PRODUCTS_REQUIRED",
+                doc_name=None,
+                file_path=None,
+            )
 
         from app.domain.shipment.shipment_quantities import (
             ShipmentQuantityValidationError,
@@ -494,29 +477,27 @@ class ShipmentDocumentWorkflowMixin:
             if resolved.get("path"):
                 resolved_template = str(resolved["path"])
             elif strict and not str(template_name or "").strip():
-                return {
-                    "success": False,
-                    "message": "未找到可用发货单模版，请先入库或指定 template_id",
-                    "error_code": resolved.get("error_code") or "TEMPLATE_NOT_FOUND",
-                    "template_resolution": {
+                return service_failure(
+                    message="未找到可用发货单模版，请先入库或指定 template_id",
+                    error_code=resolved.get("error_code") or "TEMPLATE_NOT_FOUND",
+                    template_resolution={
                         "template_id": resolved.get("template_id"),
                         "template_name": resolved.get("template_name"),
                         "reason": resolved.get("reason"),
                         "error_code": resolved.get("error_code"),
                     },
-                    "doc_name": None,
-                    "file_path": None,
-                }
+                    doc_name=None,
+                    file_path=None,
+                )
         except RECOVERABLE_ERRORS:
             logger.exception("模版库解析失败，回退 legacy")
             if strict:
-                return {
-                    "success": False,
-                    "message": "模版解析失败，请稍后重试",
-                    "error_code": "TEMPLATE_RESOLVE_FAILED",
-                    "doc_name": None,
-                    "file_path": None,
-                }
+                return service_failure(
+                    message="模版解析失败，请稍后重试",
+                    error_code="TEMPLATE_RESOLVE_FAILED",
+                    doc_name=None,
+                    file_path=None,
+                )
 
         result = self._document_generator.generate(
             unit_name=unit_name,

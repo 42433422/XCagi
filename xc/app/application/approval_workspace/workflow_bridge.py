@@ -15,6 +15,7 @@ from app.application.workflow.approval_persistence import (
     canonical_workflow_outcome,
     closed_loop_setup_failure_code,
 )
+from app.domain.shared_services import service_failure
 
 from .outcomes import run_execution_receipt, run_outcome_unknown
 from .protocols import JsonObject, PendingApprovals, WorkflowBackends
@@ -209,13 +210,12 @@ class WorkflowApprovalBridge:
                 "code": "outcome_unknown",
             }
         approvals.remove_pending_workflow(request_id)
-        return {
-            "success": False,
-            "workflow_executed": False,
-            "execution_accepted": True,
-            "approval_request_id": request_id,
-            "message": "审批已通过，入库任务已交付执行；结果以任务回执为准。",
-        }
+        return service_failure(
+            workflow_executed=False,
+            execution_accepted=True,
+            approval_request_id=request_id,
+            message="审批已通过，入库任务已交付执行；结果以任务回执为准。",
+        )
 
     def _continue_agent(
         self,
@@ -365,21 +365,18 @@ class WorkflowApprovalBridge:
             output = dict(getattr(decision_step, "output", None) or {})
             if output.get("requires_user_decision"):
                 # 预演需要用户确认目标表/字段，不是审批失败，也不该取消审批。
-                return {
-                    "success": False,
-                    "workflow_executed": False,
-                    "execution_accepted": True,
-                    "waiting_user_decision": True,
-                    "approval_request_id": request_id,
-                    "agent_run_id": run.run_id,
-                    "message": str(
+                return service_failure(
+                    workflow_executed=False,
+                    execution_accepted=True,
+                    waiting_user_decision=True,
+                    approval_request_id=request_id,
+                    agent_run_id=run.run_id,
+                    message=str(
                         output.get("question") or output.get("message") or "需要你确认后才能继续。"
                     ),
-                    "nodes_executed": len(
-                        [step for step in run.steps if step.status == "completed"]
-                    ),
-                    "nodes_total": len(run.steps),
-                }
+                    nodes_executed=len([step for step in run.steps if step.status == "completed"]),
+                    nodes_total=len(run.steps),
+                )
             return self._request_next_approval(request_id, workflow, run, approvals, approved)
         receipt = run_execution_receipt(run)
         if (

@@ -1,5 +1,5 @@
 {
-  "lines": 3171797,
+  "lines": 3171592,
   "updated": "2026-12-31",
-  "note": "Retire repeated business response construction and migrate dispatcher, calendars and revision accounting"
+  "note": "Unify tool discovery, employee scope, goal dependency scheduling and shared service responses"
 }

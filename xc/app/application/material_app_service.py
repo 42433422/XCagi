@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -53,8 +54,8 @@ class MaterialApplicationService:
     def get_material(self, material_id: int) -> dict[str, Any]:
         result = self._repository.find_by_id(material_id)
         if result is None:
-            return {"success": False, "message": "原材料不存在"}
-        return {"success": True, "data": result}
+            return service_failure(message="原材料不存在")
+        return service_success(data=result)
 
     def get_material_by_id(self, material_id: int) -> dict[str, Any]:
         return self.get_material(material_id)
@@ -67,13 +68,13 @@ class MaterialApplicationService:
         material_name = data.get("material_name") or data.get("name")
 
         if not material_name:
-            return {"success": False, "message": "原材料名称不能为空"}
+            return service_failure(message="原材料名称不能为空")
 
         if "price" in data and data["price"] < 0:
-            return {"success": False, "message": "价格不能为负数"}
+            return service_failure(message="价格不能为负数")
 
         if "unit_price" in data and data["unit_price"] < 0:
-            return {"success": False, "message": "价格不能为负数"}
+            return service_failure(message="价格不能为负数")
 
         create_data = {
             "material_code": data.get("material_code", ""),
@@ -105,13 +106,13 @@ class MaterialApplicationService:
         update_data = data or kwargs
 
         if not update_data:
-            return {"success": False, "message": "更新数据不能为空"}
+            return service_failure(message="更新数据不能为空")
 
         if "price" in update_data and update_data["price"] < 0:
-            return {"success": False, "message": "价格不能为负数"}
+            return service_failure(message="价格不能为负数")
 
         if "unit_price" in update_data and update_data["unit_price"] < 0:
-            return {"success": False, "message": "价格不能为负数"}
+            return service_failure(message="价格不能为负数")
 
         result = self._repository.update(material_id, update_data)
 
@@ -124,36 +125,33 @@ class MaterialApplicationService:
         success = self._repository.delete(material_id)
         if success:
             self._log_action("delete_material", material_id=material_id)
-            return {"success": True, "message": "原材料删除成功"}
-        return {"success": False, "message": "删除失败"}
+            return service_success(message="原材料删除成功")
+        return service_failure(message="删除失败")
 
     def batch_delete_materials(self, ids: list[int]) -> dict[str, Any]:
         deleted_count = self._repository.batch_delete(ids)
-        return {
-            "success": True,
-            "message": f"已删除 {deleted_count} 条记录",
-            "deleted_count": deleted_count,
-        }
+        return service_success(
+            message=f"已删除 {deleted_count} 条记录", deleted_count=deleted_count
+        )
 
     def get_low_stock_materials(self, threshold: float | None = None) -> dict[str, Any]:
         try:
             materials = self._repository.find_low_stock(threshold)
         except (SQLAlchemyTimeoutError, *RECOVERABLE_ERRORS):
-            return {"success": False, "message": "原材料服务暂时不可用"}
-        return {"success": True, "data": materials, "count": len(materials)}
+            return service_failure(message="原材料服务暂时不可用")
+        return service_success(data=materials, count=len(materials))
 
     def get_material_statistics(self, category: str | None = None) -> dict[str, Any]:
         result = self._repository.find_all(category=category, page=1, per_page=1)
         total = result.get("total", 0)
 
-        return {
-            "success": True,
-            "data": {
+        return service_success(
+            data={
                 "total_materials": total,
                 "category": category or "全部",
                 "statistics_time": datetime.now().isoformat(),
-            },
-        }
+            }
+        )
 
     def export_to_excel(
         self,

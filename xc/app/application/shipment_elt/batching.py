@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 from app.application import shipment_excel_elt_security as security
 from app.application.shipment_elt_profile import ShipmentEltProfile
+from app.domain.shared_services import service_failure, service_success
 
 from .writing import ResolveProfile
 
@@ -54,22 +55,17 @@ def _scan(
     workspace_root: str | Path | None,
 ) -> DirectoryFiles | dict[str, Any]:
     if not pattern or any(char in pattern for char in ("/", "\\", "\x00")):
-        return {
-            "success": False,
-            "message": "非法文件模式",
-            "error_code": "unsafe_pattern",
-            "files": [],
-        }
+        return service_failure(message="非法文件模式", error_code="unsafe_pattern", files=[])
     try:
         root = security.resolve_elt_path(directory, workspace_root=workspace_root, must_exist=True)
     except security.ShipmentEltPathError:
-        return {"success": False, "message": "非法目录", "error_code": "unsafe_path", "files": []}
+        return service_failure(message="非法目录", error_code="unsafe_path", files=[])
     try:
         root, names = security.list_elt_directory_names(root, workspace_root=workspace_root)
     except security.ShipmentEltPathError:
-        return {"success": False, "message": "非法目录", "error_code": "unsafe_path", "files": []}
+        return service_failure(message="非法目录", error_code="unsafe_path", files=[])
     except (FileNotFoundError, NotADirectoryError):
-        return {"success": False, "message": f"目录不存在: {root}", "files": []}
+        return service_failure(message=f"目录不存在: {root}", files=[])
     # Match only entry names. Letting a caller-supplied glob reach Path.glob would
     # allow directory traversal patterns such as ../*.xlsx. Revalidate every
     # selected entry after enumeration; actual reads pin and validate the file
@@ -87,7 +83,7 @@ def _scan(
                 raise security.ShipmentEltPathError("batch entry escaped selected directory")
             paths.append(path)
     except security.ShipmentEltPathError:
-        return {"success": False, "message": "非法目录项", "error_code": "unsafe_path", "files": []}
+        return service_failure(message="非法目录项", error_code="unsafe_path", files=[])
     return DirectoryFiles(root, sorted(paths))
 
 
@@ -131,15 +127,14 @@ def preview_directory(
                 "notes": result.get("notes") or [],
             }
         )
-    return {
-        "success": True,
-        "directory": str(scan.root),
-        "file_count": len(results),
-        "note_count": total_notes,
-        "files": results,
-        "profile_id": prof.id,
-        "message": f"批量预览完成：{len(results)} 个文件，共 {total_notes} 张单据",
-    }
+    return service_success(
+        directory=str(scan.root),
+        file_count=len(results),
+        note_count=total_notes,
+        files=results,
+        profile_id=prof.id,
+        message=f"批量预览完成：{len(results)} 个文件，共 {total_notes} 张单据",
+    )
 
 
 def execute_directory(
@@ -160,22 +155,20 @@ def execute_directory(
 ) -> dict[str, Any]:
     prof = resolve_profile(profile, profile_id)
     if not dry_run and not security.batch_execute_allowed():
-        return {
-            "success": False,
-            "message": "批量入库默认关闭。需设置环境变量 FHD_SHIPMENT_ELT_ALLOW_BATCH=1",
-            "error_code": "batch_disabled",
-            "files": [],
-        }
+        return service_failure(
+            message="批量入库默认关闭。需设置环境变量 FHD_SHIPMENT_ELT_ALLOW_BATCH=1",
+            error_code="batch_disabled",
+            files=[],
+        )
     scan = _scan(directory, pattern, workspace_root)
     if not isinstance(scan, DirectoryFiles):
         return scan
     if len(scan.paths) > 50:
-        return {
-            "success": False,
-            "message": f"批量文件过多（{len(scan.paths)}），上限 50，请缩小范围",
-            "error_code": "batch_too_large",
-            "files": [],
-        }
+        return service_failure(
+            message=f"批量文件过多（{len(scan.paths)}），上限 50，请缩小范围",
+            error_code="batch_too_large",
+            files=[],
+        )
     results = []
     created = skipped = failed = failed_files = 0
     for path in scan.paths:

@@ -5,11 +5,12 @@ from __future__ import annotations
 from functools import partial
 from typing import Any
 
-from xcagi_core import employee_default_tools
-from xcagi_core import employee_explicit_tools as _explicit_allowlist
-from xcagi_core import employee_read_only as is_read_only
+import xcagi_core
 
-from app.application.employee_runtime.config_v2_adapter import _mapping
+_capability_text = xcagi_core.employee_capability_text
+_explicit_allowlist = xcagi_core.employee_explicit_tools
+_employee_scope = xcagi_core.employee_tool_scope
+is_read_only = xcagi_core.employee_read_only
 
 
 def __getattr__(name: str):
@@ -18,34 +19,6 @@ def __getattr__(name: str):
     from resources.config.risk_actions_loader import list_code_write_tools, list_write_tools
 
     return list_write_tools() if name == "WRITE_TOOLS" else list_code_write_tools()
-
-
-def _capability_text(manifest: dict[str, Any], config: dict[str, Any]) -> str:
-    def descriptions(rows, *keys):
-        for row in rows or ():
-            if isinstance(row, dict):
-                yield from (str(row.get(key) or "") for key in keys)
-            else:
-                yield str(row)
-
-    emp = _mapping(manifest, "employee")
-    cog = _mapping(config, "cognition")
-    role = _mapping(cog, "agent", "role")
-    identity = _mapping(config, "identity")
-    parts = list(descriptions(emp.get("capabilities"), "label", "description"))
-    parts.extend(map(str, role.get("expertise") or ()))
-    parts.extend(descriptions(cog.get("skills"), "name", "brief"))
-    parts.extend(descriptions([identity], "domain", "area", "description", "name"))
-    parts.append(str(manifest.get("description") or ""))
-    return " ".join(p for p in parts if p).lower()
-
-
-def _employee_scope(manifest: dict[str, Any], config: dict[str, Any], *, chat: bool = False) -> dict[str, Any]:
-    allow = _explicit_allowlist(config, manifest)
-    if allow is None and not chat:
-        allow = employee_default_tools(_capability_text(manifest, config))
-    readonly = chat or is_read_only(manifest, config)
-    return {"allowed_tools": allow, "read_only": readonly, "exclude_tools": {"employee"}}
 
 
 def _resolve_employee_tools(

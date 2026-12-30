@@ -18,6 +18,7 @@ from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.document_parsing.source_refresh import source_coordinates
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.session import get_host_db
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.time import utc_now_naive
 
@@ -523,27 +524,26 @@ def rollback_document_version_impl(
     with service._repository.lock:
         state = service._repository.datasets.get(dataset_key)
         if state is None:
-            return {"success": False, "dataset_id": dataset_key, "message": "dataset not found"}
+            return service_failure(dataset_id=dataset_key, message="dataset not found")
         original = rollback_snapshot(state, target_version)
         if original is None:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "source": source_label,
-                "tenant_id": tenant_key,
-                "message": "document version not found",
-                "target_version": str(target_version),
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                source=source_label,
+                tenant_id=tenant_key,
+                message="document version not found",
+                target_version=str(target_version),
+            )
         target_doc = original[0]
         try:
             rollback_text = _document_text_locked(state, target_doc["document_id"])
         except ValueError:
-            return {"success": False, "error_code": "dataset_version_text_integrity_unavailable"}
+            return service_failure(error_code="dataset_version_text_integrity_unavailable")
         supplied_metadata = dict(metadata or {})
         if ACL_METADATA_KEY in supplied_metadata and (
             supplied_metadata.pop(ACL_METADATA_KEY) != target_doc["metadata"].get(ACL_METADATA_KEY)
         ):
-            return {"success": False, "error_code": "dataset_rollback_acl_conflict"}
+            return service_failure(error_code="dataset_rollback_acl_conflict")
         rollback_metadata = {
             **target_doc["metadata"],
             **supplied_metadata,
@@ -624,7 +624,7 @@ def diff_versions_impl(
     with self._repository.lock:
         state = self._repository.datasets.get(dataset_key)
         if state is None:
-            return {"success": False, "dataset_id": dataset_key, "message": "dataset not found"}
+            return service_failure(dataset_id=dataset_key, message="dataset not found")
         from_doc = _resolve_document_for_version(
             state, source=source_label, tenant_id=tenant_key, version=from_version
         )
@@ -637,27 +637,26 @@ def diff_versions_impl(
             or not visible(from_doc.metadata)
             or not visible(to_doc.metadata)
         ):
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "source": source_label,
-                "tenant_id": tenant_key,
-                "message": "document version not found",
-                "from_version": str(from_version),
-                "to_version": str(to_version),
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                source=source_label,
+                tenant_id=tenant_key,
+                message="document version not found",
+                from_version=str(from_version),
+                to_version=str(to_version),
+            )
         if any(
             not visible(chunk.metadata)
             for chunk in state.chunks
             if (chunk.metadata or {}).get("document_id")
             in {from_doc.document_id, to_doc.document_id}
         ):
-            return {"success": False, "message": "document version not found"}
+            return service_failure(message="document version not found")
         try:
             from_text = _document_text_locked(state, from_doc.document_id)
             to_text = _document_text_locked(state, to_doc.document_id)
         except ValueError:
-            return {"success": False, "error_code": "dataset_version_text_integrity_unavailable"}
+            return service_failure(error_code="dataset_version_text_integrity_unavailable")
     return build_document_version_diff(
         dataset_key, source_label, tenant_key, from_doc, to_doc, from_text, to_text
     )
@@ -691,17 +690,16 @@ def build_document_version_diff(
     removed = [
         line[1:] for line in diff_lines if line.startswith("-") and (not line.startswith("---"))
     ]
-    return {
-        "success": True,
-        "dataset_id": dataset_key,
-        "source": source_label,
-        "tenant_id": tenant_key,
-        "from_document": from_doc.to_dict(),
-        "to_document": to_doc.to_dict(),
-        "from_version": from_doc.version,
-        "to_version": to_doc.version,
-        "changed": from_text != to_text,
-        "added_lines": added,
-        "removed_lines": removed,
-        "diff": diff_lines,
-    }
+    return service_success(
+        dataset_id=dataset_key,
+        source=source_label,
+        tenant_id=tenant_key,
+        from_document=from_doc.to_dict(),
+        to_document=to_doc.to_dict(),
+        from_version=from_doc.version,
+        to_version=to_doc.version,
+        changed=from_text != to_text,
+        added_lines=added,
+        removed_lines=removed,
+        diff=diff_lines,
+    )

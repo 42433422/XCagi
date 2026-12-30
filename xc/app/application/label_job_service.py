@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator
 from sqlalchemy import text
 
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.document_templates.crud import _build_template_payload_from_row
 from app.domain.task_lifecycle.results import execution_result_requires_reconciliation
 from app.infrastructure.printing.label_dispatch_guard import (
@@ -144,13 +145,9 @@ class LabelJobService:
                 .mappings()
                 .all()
             )
-        return {
-            "success": True,
-            "data": [dict(row) for row in rows],
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-        }
+        return service_success(
+            data=[dict(row) for row in rows], total=total, page=page, per_page=per_page
+        )
 
     def generate(self, owner: tuple[int, int], payload: dict) -> dict:
         product_id = payload["product_id"]
@@ -343,12 +340,9 @@ def submit_agent_label_job(params: dict[str, Any], runtime_context: dict[str, An
 
     actor = _bound_actor(runtime_context)
     if type(actor.tenant_id) is not int or actor.tenant_id < 1 or actor.id < 1:
-        return {
-            "success": False,
-            "error_code": "label_owner_required",
-            "execution_status": "not_started",
-            "http_status_code": 403,
-        }
+        return service_failure(
+            error_code="label_owner_required", execution_status="not_started", http_status_code=403
+        )
     owner = (actor.tenant_id, actor.id)
     service = LabelJobService()
     job_id = str(params.get("job_id") or "")
@@ -363,14 +357,13 @@ def submit_agent_label_job(params: dict[str, Any], runtime_context: dict[str, An
             ),
         )
     except LabelJobError as exc:
-        return {
-            "success": False,
-            "error_code": "label_submission_rejected",
-            "execution_status": "not_started",
-            "http_status_code": exc.status,
-            "message": str(exc),
-            "job_id": job_id,
-        }
+        return service_failure(
+            error_code="label_submission_rejected",
+            execution_status="not_started",
+            http_status_code=exc.status,
+            message=str(exc),
+            job_id=job_id,
+        )
     status = str(job.get("status") or "")
     result = {
         "success": False,

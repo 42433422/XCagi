@@ -10,7 +10,7 @@ import unicodedata
 from typing import Any, NoReturn
 
 from pydantic import ValidationError
-from xcagi_core import GoalTree, clone_contract, dependency_order, hierarchy_bound_receipt
+from xcagi_core import GoalTree, clone_contract, hierarchy_bound_receipt
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.hierarchy_models import (  # noqa: F401 - public proposal types
@@ -115,9 +115,9 @@ def _validate_replacement_receipts(plan, by_goal) -> None:
             _reject("hierarchy_replacement_unsafe", "仅确定未产生效果的原失败调用可以前向修复")
 
 
-def _validate_tree(plan: dict[str, Any], tree: GoalTree):
+def _validated_edges(plan: dict[str, Any], tree: GoalTree, children):
     nodes = plan["nodes"]
-    children, parents, resolved = tree.children, tree.ancestors, tree.resolved
+    parents, resolved = tree.ancestors, tree.resolved
     replacements = plan.get("replacements", {})
     seen: dict[str, str] = {}
     requirement_ids = {row["requirement_id"] for row in plan["requirements"]}
@@ -126,9 +126,6 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
         set(root["covers"]) != requirement_ids
     ):
         _reject("hierarchy_goal_changed", "根目标或必要需求覆盖范围已改变")
-    dependencies: dict[str, set[str]] = {
-        key: set() for key in nodes if not children[key] and key != ROOT_NODE_ID
-    }
     # A persisted JSON object may be read back in a different key order.
     # The direct atomic resolution exception must see its parent first.
     for key in sorted(nodes, key=lambda key: (len(parents[key]), key)):
@@ -180,16 +177,20 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
             action = f"{capability['tool_id']}.{capability['action']}"
             if action not in node["allowed_actions"]:
                 _reject("hierarchy_permission_expansion", "原子目标能力不在继承的授权范围内")
-        if issue := tree.expand_dependencies(key, node["depends_on"], dependencies):
-            _reject("hierarchy_dependency_invalid", issue)
-    order = dependency_order(dependencies)
-    if order is None:
-        raise HierarchyError("hierarchy_dependency_cycle", "执行依赖形成循环")
+        yield key, node["depends_on"]
+
+
+def _validate_tree(plan: dict[str, Any], tree: GoalTree):
+    children = tree.children
     try:
-        schedule = tree.schedule(order, dependencies, nodes)
+        dependencies, schedule = tree.execution_schedule(
+            plan["nodes"], _validated_edges(plan, tree, children), ROOT_NODE_ID
+        )
     except ValueError as exc:
+        if len(exc.args) != 2:
+            raise
         raise HierarchyError(*exc.args) from exc
-    return {key: sorted(value) for key, value in dependencies.items()}, schedule, children
+    return dependencies, schedule, children
 
 
 def derive_run_hierarchy(run: Any, runtime: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any]:

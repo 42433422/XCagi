@@ -15,6 +15,7 @@ from typing import Any, BinaryIO
 
 from app.application.template_mutation_receipt import record_template_mutation
 from app.domain.shared_services import document_templates as _tpl
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.templates.template_discovery import template_path_key
 from app.infrastructure.tenant_scope import current_tenant_id, owned_tenant_id
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -75,7 +76,7 @@ def _unpack_response(raw: Any) -> tuple[dict, int]:
         data = get_json(silent=True)
         if isinstance(data, dict):
             return data, code
-    return {"success": False, "message": "invalid templates response"}, 500
+    return service_failure(message="invalid templates response"), 500
 
 
 @contextmanager
@@ -514,15 +515,15 @@ def run_archive_template_delete(
     raw_id = str(data.get("id") or "")
     template_id = raw_id if raw_id.startswith("fs:") else raw_id.strip()
     if not template_id:
-        return {"success": False, "message": "缺少模板 id"}, 400
+        return service_failure(message="缺少模板 id"), 400
     tenant_id = current_tenant_id()
     if tenant_id is None:
-        return {"success": False, "message": "缺少租户上下文，无法删除模板"}, 403
+        return service_failure(message="缺少租户上下文，无法删除模板"), 403
 
     if template_id.startswith("fs:"):
         raw_filename = template_id.split(":", 1)[1]
         if not raw_filename:
-            return {"success": False, "message": "模板文件名无效"}, 400
+            return service_failure(message="模板文件名无效"), 400
 
         filename = os.path.basename(raw_filename)
         if (
@@ -538,7 +539,7 @@ def run_archive_template_delete(
             or os.sep in raw_filename
             or (os.altsep and os.altsep in raw_filename)
         ):
-            return {"success": False, "message": "模板文件名无效"}, 400
+            return service_failure(message="模板文件名无效"), 400
 
         root = str(base_dir or get_base_dir())
         # fs IDs contain only a filename: a built-in collision cannot identify
@@ -551,7 +552,7 @@ def run_archive_template_delete(
                 os.path.join(root, "resources", "templates"),
             )
         ):
-            return {"success": False, "message": "内置模板不可删除，请先另存为自定义模板"}, 403
+            return service_failure(message="内置模板不可删除，请先另存为自定义模板"), 403
         runtime_root = get_app_data_dir()
         runtime = os.path.realpath(runtime_root)
         tenant_root = os.path.join(runtime, "tenants", str(tenant_id))
@@ -559,11 +560,11 @@ def run_archive_template_delete(
         for folder in ("templates", "document_templates"):
             path = os.path.join(tenant_root, folder, filename)
             if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.abspath(path)):
-                return {"success": False, "message": "模板路径包含符号链接，无法删除"}, 403
+                return service_failure(message="模板路径包含符号链接，无法删除"), 403
             if os.path.isfile(path):
                 candidates.append(path)
         if not candidates:
-            return {"success": False, "message": f"模板文件不存在: {filename}"}, 404
+            return service_failure(message=f"模板文件不存在: {filename}"), 404
         from sqlalchemy import text
 
         from app.db.init_db import init_template_tables
@@ -625,25 +626,21 @@ def run_archive_template_delete(
                         state["marker_id"] is not None and not state["referenced"]
                         for state in states
                     ):
-                        return {
-                            "success": True,
-                            "message": "模板已移除",
-                            "deleted": {
+                        return service_success(
+                            message="模板已移除",
+                            deleted={
                                 "id": template_id,
                                 "soft_deleted": True,
                                 "already_removed": True,
                             },
-                        }, 200
+                        ), 200
                 targets = visible or states
                 if len(targets) != 1:
-                    return {"success": False, "message": "存在同名模板，无法确定删除目标"}, 409
+                    return service_failure(message="存在同名模板，无法确定删除目标"), 409
                 state = targets[0]
                 target_path, marker_key, marker_id = state["path"], state["key"], state["marker_id"]
                 if state["referenced"]:
-                    return {
-                        "success": False,
-                        "message": "模板文件仍被引用，请通过已保存模板移除",
-                    }, 409
+                    return service_failure(message="模板文件仍被引用，请通过已保存模板移除"), 409
                 if marker_id is None:
                     result = db.execute(
                         text(
@@ -663,17 +660,16 @@ def run_archive_template_delete(
                 record_template_mutation(db, marker_id, "delete")
                 db.commit()
         except RECOVERABLE_ERRORS:
-            return {"success": False, "message": "无法安全删除模板，请稍后重试"}, 503
-        return {
-            "success": True,
-            "message": "模板删除成功",
-            "deleted": {
+            return service_failure(message="无法安全删除模板，请稍后重试"), 503
+        return service_success(
+            message="模板删除成功",
+            deleted={
                 "id": template_id,
                 "path": target_path,
                 "db_id": marker_id,
                 "soft_deleted": True,
             },
-        }, 200
+        ), 200
 
     db_id = None
     if template_id.startswith("db:"):
@@ -692,14 +688,13 @@ def run_archive_template_delete(
         except RECOVERABLE_ERRORS:
             pass
         if not deactivate_template_row(db_id, allow_unassigned=False, log_usage=False):
-            return {"success": False, "message": "模板不存在"}, 404
-        return {
-            "success": True,
-            "message": "模板删除成功",
-            "deleted": {"id": template_id, "db_id": db_id, "soft_deleted": True},
-        }, 200
+            return service_failure(message="模板不存在"), 404
+        return service_success(
+            message="模板删除成功",
+            deleted={"id": template_id, "db_id": db_id, "soft_deleted": True},
+        ), 200
 
-    return {"success": False, "message": f"暂不支持删除该模板类型: {template_id}"}, 400
+    return service_failure(message=f"暂不支持删除该模板类型: {template_id}"), 400
 
 
 def run_archive_template_analyze(

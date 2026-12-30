@@ -20,6 +20,7 @@ import pandas as pd
 
 from app.application import excel_export_limits
 from app.application.tools.workflow_tools.contracts import ExcelIO, Payload
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.excel.date_norm import cn_date, date_like_columns, to_number
 from app.infrastructure.excel.schema_service import dataframe_schema_snapshot, suspected_total_rows
 from app.utils.json_safe import json_safe
@@ -437,19 +438,15 @@ def physical_range_sum(
                         if value.data_type == "e"
                         else "sum_formula_value_unavailable"
                     )
-                    return {"success": False, "error": error, "cell": f"{column}{row}"}
+                    return service_failure(error=error, cell=f"{column}{row}")
                 if value.data_type == "d":
-                    return {
-                        "success": False,
-                        "error": "sum_range_date_cell",
-                        "cell": f"{column}{row}",
-                    }
+                    return service_failure(error="sum_range_date_cell", cell=f"{column}{row}")
                 if type(value.value) is int or type(value.value) is float:
                     numbers.append(value.value)
                 elif value.value is not None:
                     ignored.append(row - 1)
     except read_errors:
-        return {"success": False, "error": "read_excel_failed"}
+        return service_failure(error="read_excel_failed")
     evidence = {
         "cell_range": f"{column}{start}:{column}{stop}",
         "source_rows": _row_evidence(pd.RangeIndex(start - 1, stop), 0),
@@ -559,62 +556,54 @@ class ExcelAnalysis:
         if (args.get("value_match") is not None or args.get("style_id") is not None) and (
             action != "read" or args.get("view") != "cells"
         ):
-            return {"success": False, "error": "native_lookup_requires_cells_read"}
+            return service_failure(error="native_lookup_requires_cells_read")
         sheet = args.get("sheet_name")
         raw_header = args.get("header_row")
         if raw_header is not None and (type(raw_header) is not int or raw_header < 0):
-            return {"success": False, "error": "invalid_header_row", "required_field": "header_row"}
+            return service_failure(error="invalid_header_row", required_field="header_row")
         header = self.io.header(args)
         if type(args.get("header_row")) is int and args["header_row"] == 0:
             header = 0
         if not file_path:
-            return {"success": False, "error": "file_path is required"}
+            return service_failure(error="file_path is required")
         expression = args.get("query_expression")
         question = args.get("question")
         if action == "query" and "query_expression" in args and "question" in args:
-            return {
-                "success": False,
-                "error_code": "ambiguous_query_input",
-                "message": "查询问题与筛选表达式只能选择一种",
-            }
+            return service_failure(
+                error_code="ambiguous_query_input", message="查询问题与筛选表达式只能选择一种"
+            )
         if action == "query" and not (
             isinstance(expression, str)
             and expression.strip()
             or isinstance(question, str)
             and question.strip()
         ):
-            return {
-                "success": False,
-                "error_code": "missing_query_expression",
-                "message": "查询需要非空的问题或受限筛选表达式",
-            }
+            return service_failure(
+                error_code="missing_query_expression", message="查询需要非空的问题或受限筛选表达式"
+            )
         root = workspace_root or str(Path.cwd())
         if action == "export":
             return self.export_table(args, root)
         try:
             path = self.io.resolve(root, file_path)
         except RECOVERABLE_ERRORS:
-            return {
-                "success": False,
-                "error": "invalid_excel_path",
-                "workspace_root": root,
-                "file_path": file_path,
-            }
+            return service_failure(
+                error="invalid_excel_path", workspace_root=root, file_path=file_path
+            )
         if not path.exists():
-            return {
-                "success": False,
-                "error": "file not found",
-                "file_path": file_path,
-                "workspace_root": root,
-                "resolved_path": str(path),
-            }
+            return service_failure(
+                error="file not found",
+                file_path=file_path,
+                workspace_root=root,
+                resolved_path=str(path),
+            )
         if action == "read" and args.get("view", "table") != "table":
             if args.get("view") not in {"cells", "sheets"}:
-                return {"success": False, "error": "invalid_read_view"}
+                return service_failure(error="invalid_read_view")
             try:
                 return _native_workbook_page(path, args)
             except (ValueError, OSError, zipfile.BadZipFile) as exc:
-                return {"success": False, "error": "native_facts_read_failed", "message": str(exc)}
+                return service_failure(error="native_facts_read_failed", message=str(exc))
         try:
             _guard_dense_workbook_read(path, sheet)
             infer_header = action in _AUTO_HEADER_ACTIONS or (
@@ -631,30 +620,25 @@ class ExcelAnalysis:
                 **exc.details,
             }
         except HeaderConfirmationRequired as exc:
-            return {
-                "success": False,
-                "error": "header_confirmation_required",
-                "message": str(exc),
-                "required_field": "header_row",
-                "header_candidates": list(exc.candidate_rows),
-                "physical_preview": exc.sample_rows,
-            }
+            return service_failure(
+                error="header_confirmation_required",
+                message=str(exc),
+                required_field="header_row",
+                header_candidates=list(exc.candidate_rows),
+                physical_preview=exc.sample_rows,
+            )
         except HeaderDetectionFailed as exc:
-            return {
-                "success": False,
-                "error": "header_detection_failed",
-                "message": str(exc),
-                "required_field": "header_row",
-            }
+            return service_failure(
+                error="header_detection_failed", message=str(exc), required_field="header_row"
+            )
         except RECOVERABLE_ERRORS:
-            return {
-                "success": False,
-                "error": "read_excel_failed",
-                "file_path": file_path,
-                "resolved_path": str(path),
-                "sheet_name": sheet,
-                "header_row": header,
-            }
+            return service_failure(
+                error="read_excel_failed",
+                file_path=file_path,
+                resolved_path=str(path),
+                sheet_name=sheet,
+                header_row=header,
+            )
         offset, max_rows = page_budget(args)
         sheets = workbook_sheet_names(path) if action == "structure" or not sheet else []
         source_sheet = str(sheet).strip() if sheet else next(iter(sheets), None)
@@ -714,11 +698,7 @@ class ExcelAnalysis:
             try:
                 result = self.filter_frame(df, str(expression).strip())
             except ValueError as exc:
-                return {
-                    "success": False,
-                    "error_code": "invalid_query_expression",
-                    "message": str(exc),
-                }
+                return service_failure(error_code="invalid_query_expression", message=str(exc))
             return {**base, **table_result(result, offset=offset, max_rows=max_rows)}
         if action == "aggregate":
             if any(
@@ -742,7 +722,7 @@ class ExcelAnalysis:
                     "sum_requires_numeric_conversion",
                 }:
                     code = "aggregation_failed"
-                return {"success": False, "error": code}
+                return service_failure(error=code)
             return {
                 **base,
                 **table_result(result, offset=offset, max_rows=max_rows),
@@ -771,7 +751,7 @@ class ExcelAnalysis:
                 "dtypes": {str(k): str(v) for k, v in df.dtypes.items()},
                 "numeric_summary": numeric_summary,
             }
-        return {"success": False, "error": f"unsupported_action:{action}"}
+        return service_failure(error=f"unsupported_action:{action}")
 
     def export_table(self, args: Payload, workspace_root: str) -> Payload:
         """Write a small csv or xlsx under the task workspace and return its on-disk path."""
@@ -780,11 +760,11 @@ class ExcelAnalysis:
         rows = args.get("rows")
         relative = str(args.get("file_path") or "").strip()
         if not relative or Path(relative).is_absolute():
-            return {"success": False, "error": "invalid_excel_path", "message": "文件路径无效"}
+            return service_failure(error="invalid_excel_path", message="文件路径无效")
         root = Path(workspace_root).resolve()
         path = (root / relative).resolve()
         if root != path and root not in path.parents:
-            return {"success": False, "error": "invalid_excel_path", "message": "文件路径无效"}
+            return service_failure(error="invalid_excel_path", message="文件路径无效")
         staging: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -804,20 +784,18 @@ class ExcelAnalysis:
             return exc.result()
         except RECOVERABLE_ERRORS as exc:
             self.logger.exception("excel export failed")
-            return {
-                "success": False,
-                "error_code": "file_write_failed",
-                "message": "文件写入失败",
-                "exception_type": type(exc).__name__,
-            }
+            return service_failure(
+                error_code="file_write_failed",
+                message="文件写入失败",
+                exception_type=type(exc).__name__,
+            )
         finally:
             if staging is not None:
                 staging.unlink(missing_ok=True)
-        return {
-            "success": True,
-            "data": {
+        return service_success(
+            data={
                 "file_path": str(path),
                 "row_count": int(len(frame)),
                 "columns": [str(column) for column in frame.columns],
-            },
-        }
+            }
+        )

@@ -145,6 +145,28 @@ def test_denied_candidates_do_not_consume_projection_budget(monkeypatch):
     assert _pairs(_binding(), "库存查询", candidate_limit=8, inline_only=True) == [permitted]
 
 
+def test_projection_rechecks_each_page_and_keeps_only_ranked_grants(monkeypatch):
+    _catalog(monkeypatch, ((f"tool{i}", "query", "库存查询") for i in range(6)))
+    checked, revoked = [], set()
+
+    def authorize(context, *, specs, **kwargs):
+        checked.append(list(specs))
+        # An unrelated grant must never replace a denied ranked entry.
+        extra = {("other", "query"): object()}
+        return extra | {k: v for k, v in reversed(specs.items()) if k not in revoked}
+
+    monkeypatch.setattr(capability_catalog, "authorized_tool_specs", authorize)
+    revoked.add(("tool0", "query"))
+    stream = XiaoxToolBridge.visible_actions(_binding(), ["库存查询"], candidate_limit=2)
+    assert next(stream).tool_id == "tool1"
+    assert len(checked) == 1
+    revoked.update({("tool2", "query"), ("tool3", "query")})
+    assert [spec.tool_id for spec in stream] == ["tool4"]
+    assert checked == [[(f"tool{i}", "query"), (f"tool{i+1}", "query")] for i in (0, 2, 4)]
+    assert not _pairs(_binding(), "库存查询", candidate_limit=0)
+    assert len(checked) == 3
+
+
 def test_employee_history_breaks_only_relevance_ties():
     from app.application.capability_catalog import rank_available_employees
 

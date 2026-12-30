@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import text
 
 from app.domain.app_pure import excel_template_decompose as _decompose
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.path_utils import get_app_data_dir
 
@@ -84,7 +85,7 @@ _pick_sheet_name = _decompose.pick_sheet_name
 def _decompose_template(file_path, sheet_name=None, sample_rows=5) -> tuple[dict, int]:
     try:
         if not os.path.exists(file_path):
-            return {"success": False, "message": "模板文件不存在"}, 404
+            return service_failure(message="模板文件不存在"), 404
 
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".xls":
@@ -94,44 +95,38 @@ def _decompose_template(file_path, sheet_name=None, sample_rows=5) -> tuple[dict
             return _decompose_template_openpyxl(file_path, sheet_name, sample_rows)
         except RECOVERABLE_ERRORS as error:
             if _is_unreadable_workbook_error(str(error)):
-                return {
-                    "success": False,
-                    "message": "模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
-                    "error_code": "UNREADABLE_WORKBOOK",
-                }, 200
+                return service_failure(
+                    message="模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
+                    error_code="UNREADABLE_WORKBOOK",
+                ), 200
             raise
     except RECOVERABLE_ERRORS as error:
         logger.exception("分解 Excel 模板失败")
         if _is_unreadable_workbook_error(str(error)):
-            return {
-                "success": False,
-                "message": "模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
-                "error_code": "UNREADABLE_WORKBOOK",
-            }, 200
-        return {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, 500
+            return service_failure(
+                message="模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
+                error_code="UNREADABLE_WORKBOOK",
+            ), 200
+        return service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), 500
 
 
 def list_templates_get():
     """与归档中后注册的 list_templates 一致（规范化 DTO）。"""
     try:
         templates = [_normalize_template_dto(t) for t in _get_template_list()]
-        return JSONResponse({"success": True, "templates": templates}, status_code=200)
+        return JSONResponse(service_success(templates=templates), status_code=200)
     except RECOVERABLE_ERRORS:
         logger.exception("获取模板列表失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def get_templates_list():
     try:
         templates = _get_template_list()
-        return JSONResponse({"success": True, "templates": templates})
+        return JSONResponse(service_success(templates=templates))
     except RECOVERABLE_ERRORS:
         logger.exception("获取模板列表失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def list_templates_by_type(
@@ -145,13 +140,11 @@ def list_templates_by_type(
         svc = get_template_app_service()
         templates = [_normalize_template_dto(t) for t in svc.list_by_type(type, active_only=active)]
         return JSONResponse(
-            {"success": True, "templates": templates, "count": len(templates)}, status_code=200
+            service_success(templates=templates, count=len(templates)), status_code=200
         )
     except RECOVERABLE_ERRORS:
         logger.exception("按类型获取模板列表失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def get_default_template(type: str = Query(default="发货单")):
@@ -161,15 +154,11 @@ def get_default_template(type: str = Query(default="发货单")):
         svc = get_template_app_service()
         tpl = svc.get_default_for_type(type)
         if not tpl:
-            return JSONResponse({"success": False, "message": "暂无可用模板"}, status_code=404)
-        return JSONResponse(
-            {"success": True, "template": _normalize_template_dto(tpl)}, status_code=200
-        )
+            return JSONResponse(service_failure(message="暂无可用模板"), status_code=404)
+        return JSONResponse(service_success(template=_normalize_template_dto(tpl)), status_code=200)
     except RECOVERABLE_ERRORS:
         logger.exception("获取默认模板失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def get_template_file(template_id: str):
@@ -177,9 +166,9 @@ def get_template_file(template_id: str):
         templates = _get_template_list()
         template = next((t for t in templates if t["id"] == template_id), None)
         if not template:
-            return JSONResponse({"success": False, "message": "模板不存在"}, status_code=404)
+            return JSONResponse(service_failure(message="模板不存在"), status_code=404)
         if not template.get("exists") or not template.get("path"):
-            return JSONResponse({"success": False, "message": "模板文件不存在"}, status_code=404)
+            return JSONResponse(service_failure(message="模板文件不存在"), status_code=404)
         return FileResponse(
             template["path"],
             filename=template["filename"],
@@ -187,9 +176,7 @@ def get_template_file(template_id: str):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("获取模板文件失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def save_template(data: dict[str, Any] = Body(default_factory=dict)):
@@ -204,9 +191,7 @@ def save_template(data: dict[str, Any] = Body(default_factory=dict)):
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("保存模板失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def decompose_template(data: dict[str, Any] = Body(default_factory=dict)):
@@ -221,26 +206,24 @@ def decompose_template(data: dict[str, Any] = Body(default_factory=dict)):
             target_path = _resolve_template_path(filename)
         else:
             return JSONResponse(
-                {"success": False, "message": "请提供 filename 或 file_path"}, status_code=400
+                service_failure(message="请提供 filename 或 file_path"), status_code=400
             )
         if not target_path or not os.path.exists(target_path):
-            return JSONResponse({"success": False, "message": "模板文件不存在"}, status_code=404)
+            return JSONResponse(service_failure(message="模板文件不存在"), status_code=404)
         result, status = _decompose_template(target_path, sheet_name, sample_rows)
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("分解模板失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 async def upload_excel(excel_file: UploadFile | None = File(default=None)):
     try:
         if excel_file is None or not excel_file.filename:
-            return JSONResponse({"success": False, "message": "请上传 Excel 文件"}, status_code=400)
+            return JSONResponse(service_failure(message="请上传 Excel 文件"), status_code=400)
         if not excel_file.filename.lower().endswith((".xlsx", ".xls")):
             return JSONResponse(
-                {"success": False, "message": "只支持 .xlsx 和 .xls 格式"}, status_code=400
+                service_failure(message="只支持 .xlsx 和 .xls 格式"), status_code=400
             )
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"excel_{timestamp}_{excel_file.filename}"
@@ -250,27 +233,18 @@ async def upload_excel(excel_file: UploadFile | None = File(default=None)):
             f.write(body)
         logger.info("Excel 文件已上传: %s", file_path)
         return JSONResponse(
-            {
-                "success": True,
-                "file_path": file_path,
-                "filename": excel_file.filename,
-                "message": "文件上传成功",
-            }
+            service_success(
+                file_path=file_path, filename=excel_file.filename, message="文件上传成功"
+            )
         )
     except RECOVERABLE_ERRORS:
         logger.exception("上传 Excel 文件失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def excel_templates_test():
     return JSONResponse(
-        {
-            "success": True,
-            "message": "Excel 模板服务运行正常",
-            "timestamp": datetime.now().isoformat(),
-        }
+        service_success(message="Excel 模板服务运行正常", timestamp=datetime.now().isoformat())
     )
 
 
@@ -289,7 +263,7 @@ def get_template(template_id: int):
             )
             row = result.fetchone()
             if not row:
-                return JSONResponse({"success": False, "message": "模板不存在"}, status_code=404)
+                return JSONResponse(service_failure(message="模板不存在"), status_code=404)
             template = {
                 "id": row.id,
                 "template_key": row.template_key,
@@ -307,12 +281,10 @@ def get_template(template_id: int):
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,
             }
-            return JSONResponse({"success": True, "template": template})
+            return JSONResponse(service_success(template=template))
     except RECOVERABLE_ERRORS:
         logger.exception("获取模板详情失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def update_template(template_id: int, data: dict[str, Any] = Body(default_factory=dict)):
@@ -332,15 +304,13 @@ def update_template(template_id: int, data: dict[str, Any] = Body(default_factor
                 fields[key] = json.dumps(data[key], ensure_ascii=False)
         with get_db() as db:
             if not update_template_fields(db, template_id, fields):
-                return JSONResponse({"success": False, "message": "模板不存在"}, status_code=404)
+                return JSONResponse(service_failure(message="模板不存在"), status_code=404)
             append_template_update_log(db, template_id)
             db.commit()
-        return JSONResponse({"success": True, "message": "模板更新成功"})
+        return JSONResponse(service_success(message="模板更新成功"))
     except RECOVERABLE_ERRORS:
         logger.exception("更新模板失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)
 
 
 def delete_template(template_id: int):
@@ -348,10 +318,8 @@ def delete_template(template_id: int):
 
     try:
         if not deactivate_template_row(template_id, allow_unassigned=True, log_usage=True):
-            return JSONResponse({"success": False, "message": "模板不存在"}, status_code=404)
-        return JSONResponse({"success": True, "message": "模板删除成功"})
+            return JSONResponse(service_failure(message="模板不存在"), status_code=404)
+        return JSONResponse(service_success(message="模板删除成功"))
     except RECOVERABLE_ERRORS:
         logger.exception("删除模板失败")
-        return JSONResponse(
-            {"success": False, "message": _TEMPLATE_SERVICE_UNAVAILABLE}, status_code=500
-        )
+        return JSONResponse(service_failure(message=_TEMPLATE_SERVICE_UNAVAILABLE), status_code=500)

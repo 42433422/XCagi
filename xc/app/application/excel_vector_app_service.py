@@ -13,6 +13,7 @@ from app.application.excel_vector_access import excel_vector_denied, excel_vecto
 from app.domain.excel.ports import VectorStorePort
 from app.domain.excel.vector_scope import ScopedExcelVectorStore
 from app.domain.ports.embedder import EmbedderPort, HashEmbedder
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.persistence.pg_vector_store import PgVectorStore
 from app.infrastructure.persistence.sqlite_vector_store import SQLiteVectorStore
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -82,7 +83,7 @@ class ExcelVectorIngestApplicationService:
             return excel_vector_denied()
         path = Path(file_path)
         if not path.exists():
-            return {"success": False, "message": f"文件不存在: {file_path}"}
+            return service_failure(message=f"文件不存在: {file_path}")
 
         target_index_id = index_id or uuid.uuid4().hex
         name = (index_name or path.stem or target_index_id).strip()
@@ -90,7 +91,7 @@ class ExcelVectorIngestApplicationService:
         sheets = read_excel_sheets(file_path)
         chunks = self._build_chunks(sheets, source_file=path.name)
         if not chunks:
-            return {"success": False, "message": "Excel 中没有可索引的有效数据"}
+            return service_failure(message="Excel 中没有可索引的有效数据")
 
         texts = [chunk.content for chunk in chunks]
         embeddings = self._embedder.embed_texts(texts)
@@ -103,7 +104,7 @@ class ExcelVectorIngestApplicationService:
                 for vector in embeddings
             )
         ):
-            return {"success": False, "message": "向量生成不完整或维度不一致，原索引未变更"}
+            return service_failure(message="向量生成不完整或维度不一致，原索引未变更")
         store_payload: list[dict[str, Any]] = []
         for chunk, embedding in zip(chunks, embeddings):
             store_payload.append(
@@ -128,19 +129,14 @@ class ExcelVectorIngestApplicationService:
         except PermissionError:
             return excel_vector_denied()
         if written != len(store_payload):
-            return {
-                "success": False,
-                "index_id": target_index_id,
-                "message": "向量持久化数量与待写入数量不一致",
-                "chunk_count": written,
-            }
-        return {
-            "success": True,
-            "index_id": target_index_id,
-            "index_name": name,
-            "source_file": path.name,
-            "chunk_count": written,
-        }
+            return service_failure(
+                index_id=target_index_id,
+                message="向量持久化数量与待写入数量不一致",
+                chunk_count=written,
+            )
+        return service_success(
+            index_id=target_index_id, index_name=name, source_file=path.name, chunk_count=written
+        )
 
     def _build_chunks(
         self, sheets: dict[str, pd.DataFrame], source_file: str
@@ -257,9 +253,9 @@ class ExcelVectorSearchApplicationService:
         except PermissionError:
             return excel_vector_denied()
         if not index_id:
-            return {"success": False, "message": "缺少 index_id"}
+            return service_failure(message="缺少 index_id")
         if not query_text:
-            return {"success": False, "message": "缺少 query"}
+            return service_failure(message="缺少 query")
 
         query_vector = self._embedder.embed_query(query_text)
         try:
@@ -272,13 +268,7 @@ class ExcelVectorSearchApplicationService:
                 return excel_vector_denied()
         except PermissionError:
             return excel_vector_denied()
-        return {
-            "success": True,
-            "index_id": index_id,
-            "query": query_text,
-            "top_k": top_k,
-            "hits": hits,
-        }
+        return service_success(index_id=index_id, query=query_text, top_k=top_k, hits=hits)
 
     def list_indexes(self, *, runtime_context: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
@@ -288,7 +278,7 @@ class ExcelVectorSearchApplicationService:
                 return excel_vector_denied()
         except PermissionError:
             return excel_vector_denied()
-        return {"success": True, "indexes": indexes}
+        return service_success(indexes=indexes)
 
     def delete_index(
         self, index_id: str, *, runtime_context: dict[str, Any] | None = None

@@ -38,6 +38,7 @@ _PLANNER_SYSTEM = (
 
 from app.application.dataset_rag.sheet_calc_ops import (
     _cell_at,
+    _col_letter,
     _col_to_idx,
     _excel_serial_to_iso,
     _fmt_dec,
@@ -793,11 +794,3 @@ def compute_sheet_evidence(
         plan_block = _format_evidence(filtered_results, [])
         parts.append("【按条件筛选的精确计算结果】（仅用于回答对应筛选条件，不要与上方整列口径混用）\n" + plan_block)
     return "\n\n".join(parts)[:11500], filtered_results
-
-
-def _col_letter(index: int) -> str:
-    letters = ""
-    while index > 0:
-        index, rem = divmod(index - 1, 26)
-        letters = chr(65 + rem) + letters
-    return letters

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from app.application import shipment_excel_elt_security as elt_security
+from app.domain.shared_services import service_failure, service_success
 from app.utils.excel.elt_env import elt_getenv
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -402,13 +403,11 @@ def ocr_source_to_workbook(
     try:
         path = elt_security.resolve_elt_path(file_path)
     except elt_security.ShipmentEltPathError:
-        return {"success": False, "message": "非法输入路径", "error_code": "unsafe_path"}
+        return service_failure(message="非法输入路径", error_code="unsafe_path")
     if not is_ocr_source(path):
-        return {
-            "success": False,
-            "message": f"不是 OCR 源（支持图片/PDF）: {path.suffix}",
-            "error_code": "not_ocr_source",
-        }
+        return service_failure(
+            message=f"不是 OCR 源（支持图片/PDF）: {path.suffix}", error_code="not_ocr_source"
+        )
 
     try:
         from app.application.elt.table_structure_ocr import (
@@ -536,48 +535,45 @@ def ocr_source_to_workbook(
                     }
                 )
         if failures or not tables:
-            return {
-                "success": False,
-                "message": "OCR 未取得全部页面的表格候选；不能静默丢页",
-                "error_code": "ocr_incomplete_pages",
-                "failed_pages": failures,
-                "pages": page_evidence,
-                "source_sha256": source_sha256,
-                "structure_status": "blocked",
-            }
+            return service_failure(
+                message="OCR 未取得全部页面的表格候选；不能静默丢页",
+                error_code="ocr_incomplete_pages",
+                failed_pages=failures,
+                pages=page_evidence,
+                source_sha256=source_sha256,
+                structure_status="blocked",
+            )
         xlsx = tables_to_workbook_path(tables, output_path=output_path, sheet_name=source_name)
         partial = any(page["structure_status"] == "partial" for page in page_evidence)
-        return {
-            "success": True,
-            "file_path": str(xlsx),
-            "source_path": str(path),
-            "source_sha256": source_sha256,
-            "structure_status": "partial" if partial else "candidate",
-            "requires_confirmation": True,
-            "pages": page_evidence,
-            "block_count": block_count,
-            "backend": "mixed"
+        return service_success(
+            file_path=str(xlsx),
+            source_path=str(path),
+            source_sha256=source_sha256,
+            structure_status="partial" if partial else "candidate",
+            requires_confirmation=True,
+            pages=page_evidence,
+            block_count=block_count,
+            backend="mixed"
             if len({page["backend"] for page in page_evidence}) > 1
             else page_evidence[0]["backend"],
-            "row_count": sum(len(table.grid) for table in tables),
-            "col_count": max((len(row) for table in tables for row in table.grid), default=0),
-            "meta_lines": [line for table in tables for line in table.meta_lines],
-            "message": f"OCR 已生成待核对表格候选 {xlsx.name}",
-        }
+            row_count=sum(len(table.grid) for table in tables),
+            col_count=max((len(row) for table in tables for row in table.grid), default=0),
+            meta_lines=[line for table in tables for line in table.meta_lines],
+            message=f"OCR 已生成待核对表格候选 {xlsx.name}",
+        )
     except OcrInputLimitError as exc:
-        return {
-            "success": False,
-            "message": "OCR 输入超过页面或像素预算；请拆分后重试",
-            "error_code": str(exc),
-            "structure_status": "blocked",
-        }
+        return service_failure(
+            message="OCR 输入超过页面或像素预算；请拆分后重试",
+            error_code=str(exc),
+            structure_status="blocked",
+        )
     except FileNotFoundError:
-        return {"success": False, "message": f"文件不存在: {path}", "error_code": "missing_file"}
+        return service_failure(message=f"文件不存在: {path}", error_code="missing_file")
     except elt_security.ShipmentEltPathError:
-        return {"success": False, "message": "非法输入路径", "error_code": "unsafe_path"}
+        return service_failure(message="非法输入路径", error_code="unsafe_path")
     except RECOVERABLE_ERRORS:
         logger.exception("ocr_source_to_workbook failed")
-        return {"success": False, "message": "OCR 失败", "error_code": "ocr_failed"}
+        return service_failure(message="OCR 失败", error_code="ocr_failed")
 
 
 def parse_ocr_document(
@@ -598,12 +594,7 @@ def parse_ocr_document(
     try:
         src = resolve_elt_path(file_path, workspace_root=workspace_root, must_exist=True)
     except ShipmentEltPathError:
-        return {
-            "success": False,
-            "message": "非法文件路径",
-            "error_code": "unsafe_path",
-            "notes": [],
-        }
+        return service_failure(message="非法文件路径", error_code="unsafe_path", notes=[])
 
     with temporary_ocr_workbook() as out_xlsx:
         ocr_result = ocr_source_to_workbook(src, output_path=out_xlsx)

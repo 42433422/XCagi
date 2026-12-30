@@ -67,6 +67,17 @@ class TestExplicitAllowlist:
         assert ts._explicit_allowlist(config, manifest) == expected
 
 
+def test_only_missing_non_chat_grants_may_consult_role_hints():
+    manifest = {"employee": {"capabilities": 42}}  # Malformed hints must not affect explicit policy.
+    for chat in (False, True):
+        for tools in ([], None, "excel_analysis"):
+            scope = ts._employee_scope(manifest, {"tools": tools}, chat=chat)
+            assert scope == {"allowed_tools": [], "read_only": chat, "exclude_tools": {"employee"}}
+    assert ts._employee_scope(manifest, {}, chat=True)["allowed_tools"] is None
+    with pytest.raises(TypeError):
+        ts._employee_scope(manifest, {})
+
+
 class TestCapabilityText:
     def test_from_employee_capabilities_dict_and_str(self):
         manifest = {

@@ -217,6 +217,16 @@ def test_invalid_leaf_dependencies_rejected(dependency):
     reject_revision("hierarchy_dependency_invalid", [node("a", depends_on=[dependency])])
 
 
+def test_expanded_edges_deduplicate_overlap_but_reject_duplicate_input_before_later_errors():
+    plan = revise([node("group", kind="composite"), node("report", depends_on=["group"])])
+    plan = revise([node("z"), node("a")], plan, parent="group")
+    plan["nodes"]["report"]["depends_on"].append("a")
+    assert hierarchy_snapshot(plan, {})["execution_dependencies"]["report"] == ["a", "z"]
+    reject_revision("hierarchy_dependency_invalid", [
+        node("a", depends_on=["b", "b"]), node("b", goal=GOAL),
+    ])
+
+
 def test_parent_tree_and_execution_graph_are_distinct_with_recursive_dependencies():
     plan = revise([node("a", kind="composite"), node("b", depends_on=["a"])])
     plan = revise([node("a1"), node("a2", depends_on=["a1"])], plan, parent="a")

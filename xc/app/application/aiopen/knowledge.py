@@ -10,6 +10,7 @@ import threading
 from collections import Counter
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.aiopen.principal_context import current_execution_context
 
 from .catalog_builder import find_operation, get_catalog, load_glossary
@@ -116,7 +117,7 @@ def _search_item(score: float, entry: dict[str, Any]) -> dict[str, Any]:
 def knowledge_search(app: Any, args: dict[str, Any]) -> dict[str, Any]:
     query = str((args or {}).get("query") or "").strip()
     if not query:
-        return {"success": False, "message": "query 不能为空", "code": "INVALID_ARGUMENT"}
+        return service_failure(message="query 不能为空", code="INVALID_ARGUMENT")
     try:
         limit = max(1, min(int((args or {}).get("limit") or 10), 50))
     except (TypeError, ValueError):
@@ -130,28 +131,25 @@ def knowledge_search(app: Any, args: dict[str, Any]) -> dict[str, Any]:
     if domain:
         entries = [entry for entry in entries if str(entry.get("domain")) == domain]
     if not entries:
-        return {"success": True, "query": query, "count": 0, "items": []}
+        return service_success(query=query, count=0, items=[])
     ranked = _rank(entries, query)[:limit]
-    return {
-        "success": True,
-        "query": query,
-        "count": len(ranked),
-        "items": [_search_item(score, entry) for score, entry in ranked],
-    }
+    return service_success(
+        query=query,
+        count=len(ranked),
+        items=[_search_item(score, entry) for score, entry in ranked],
+    )
 
 
 def operation_describe(app: Any, args: dict[str, Any]) -> dict[str, Any]:
     operation_id = str((args or {}).get("operation_id") or "").strip()
     if not operation_id:
-        return {"success": False, "message": "operation_id 不能为空", "code": "INVALID_ARGUMENT"}
+        return service_failure(message="operation_id 不能为空", code="INVALID_ARGUMENT")
     entry = find_operation(get_catalog(app, current_execution_context()), operation_id)
     if entry is None:
-        return {
-            "success": False,
-            "code": "OPERATION_NOT_FOUND",
-            "message": f"目录中不存在 operation：{operation_id}",
-        }
-    return {"success": True, "operation": entry}
+        return service_failure(
+            code="OPERATION_NOT_FOUND", message=f"目录中不存在 operation：{operation_id}"
+        )
+    return service_success(operation=entry)
 
 
 def catalog_coverage(app: Any) -> dict[str, Any]:
@@ -161,17 +159,16 @@ def catalog_coverage(app: Any) -> dict[str, Any]:
     toolsets = Counter(str(entry.get("toolset") or "root") for entry in entries)
     described = sum(1 for entry in entries if entry.get("described"))
     summarized = sum(1 for entry in entries if str(entry.get("summary") or "").strip())
-    return {
-        "success": True,
-        "operations": {
+    return service_success(
+        operations={
             "total": total,
             "by_risk": dict(sorted(risks.items())),
             "with_summary": summarized,
             "described": described,
         },
-        "ratios": {
+        ratios={
             "summarized": round(summarized / total, 4) if total else 0.0,
             "described": round(described / total, 4) if total else 0.0,
         },
-        "toolsets": dict(sorted(toolsets.items())),
-    }
+        toolsets=dict(sorted(toolsets.items())),
+    )

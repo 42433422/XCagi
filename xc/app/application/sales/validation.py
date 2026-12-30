@@ -5,6 +5,8 @@ from __future__ import annotations
 from decimal import Decimal, DecimalException, InvalidOperation
 from typing import Any
 
+from app.domain.shared_services import service_failure
+
 from .contracts import ClosedLoopExecutionError
 
 
@@ -20,26 +22,21 @@ def to_decimal(value: Any) -> Decimal:
 
 def validate_structure(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or not payload:
-        return {
-            "success": False,
-            "error_code": "INVALID_CLOSED_LOOP_PAYLOAD",
-            "message": "缺少闭合载荷 payload",
-        }
+        return service_failure(
+            error_code="INVALID_CLOSED_LOOP_PAYLOAD", message="缺少闭合载荷 payload"
+        )
     idempotency_key = payload.get("idempotency_key")
     if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-        return {
-            "success": False,
-            "error_code": "INVALID_CLOSED_LOOP_PAYLOAD",
-            "message": "闭合载荷缺少非空 idempotency_key",
-        }
+        return service_failure(
+            error_code="INVALID_CLOSED_LOOP_PAYLOAD", message="闭合载荷缺少非空 idempotency_key"
+        )
     for section in ("order", "fulfillment", "invoice", "payment_allocation"):
         sec = payload.get(section)
         if not isinstance(sec, dict) or not sec:
-            return {
-                "success": False,
-                "error_code": "INVALID_CLOSED_LOOP_PAYLOAD",
-                "message": f"闭合载荷缺少 dict 区块: {section}",
-            }
+            return service_failure(
+                error_code="INVALID_CLOSED_LOOP_PAYLOAD",
+                message=f"闭合载荷缺少 dict 区块: {section}",
+            )
     return None
 
 
@@ -55,12 +52,11 @@ def contains_tenant_id(value: Any) -> bool:
 
 def reject_tenant_id(payload: dict[str, Any]) -> dict[str, Any] | None:
     if contains_tenant_id(payload):
-        return {
-            "success": False,
-            "error_code": "TENANT_ID_REJECTED",
-            "message": "闭合载荷不允许调用方指定 tenant_id（零持久化）",
-            "failed_step": "validation",
-        }
+        return service_failure(
+            error_code="TENANT_ID_REJECTED",
+            message="闭合载荷不允许调用方指定 tenant_id（零持久化）",
+            failed_step="validation",
+        )
     return None
 
 
@@ -174,12 +170,9 @@ def _validate_arithmetic(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def invalid_payload(message: str) -> dict[str, Any]:
-    return {
-        "success": False,
-        "error_code": "INVALID_CLOSED_LOOP_PAYLOAD",
-        "message": message,
-        "failed_step": "validation",
-    }
+    return service_failure(
+        error_code="INVALID_CLOSED_LOOP_PAYLOAD", message=message, failed_step="validation"
+    )
 
 
 def finite_decimal(value: Any) -> Decimal | None:

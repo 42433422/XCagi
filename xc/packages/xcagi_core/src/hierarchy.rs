@@ -131,6 +131,43 @@ impl GoalTree {
             resolved,
         })
     }
+    #[cfg(feature = "python")]
+    fn visit_dependencies<'a>(
+        &'a self,
+        key: &str,
+        edges: &Bound<'_, PyAny>,
+        mut record: impl FnMut(&'a str, &'a str) -> PyResult<()>,
+    ) -> PyResult<Option<&'static str>> {
+        if edges.py().get_type::<PySet>().call1((edges,))?.len()? != edges.len()? {
+            return Ok(Some("执行依赖不能重复"));
+        }
+        let parents = self
+            .ancestors
+            .get(key)
+            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
+        let missing = Some("执行依赖不存在、引用自身或引用祖先");
+        for edge in edges.try_iter()? {
+            let edge = edge?;
+            let Ok(id) = edge.extract::<&str>() else {
+                return Ok(missing);
+            };
+            let Some(path) = self.ancestors.get(id) else {
+                return Ok(missing);
+            };
+            if id == key || parents.iter().any(|p| p == id) {
+                return Ok(missing);
+            }
+            if path.iter().any(|p| p == key) {
+                return Ok(Some("父目标不能依赖其内部尚未完成的目标"));
+            }
+            for leaf in &self.leaves[key] {
+                for other in &self.leaves[id] {
+                    record(leaf, self.resolved.get(other).unwrap_or(other))?;
+                }
+            }
+        }
+        Ok(None)
+    }
     /// Each leaf gets one bit in topological order. A dependency contributes
     /// its own bit and all its predecessors. MAX_NODES bounds the tree at 128
     /// non-root nodes; replacement sources still occupy their original slots.
@@ -389,36 +426,83 @@ impl GoalTree {
         edges: &Bound<'_, PyAny>,
         graph: &Row<'_>,
     ) -> PyResult<Option<&'static str>> {
-        if edges.py().get_type::<PySet>().call1((edges,))?.len()? != edges.len()? {
-            return Ok(Some("执行依赖不能重复"));
+        self.visit_dependencies(key, edges, |leaf, dep| {
+            graph
+                .as_any()
+                .get_item(leaf)?
+                .cast_into::<PySet>()?
+                .add(dep)
+        })
+    }
+
+    /// Resolve every stored ancestor before releasing a descendant, as in
+    /// Codex control/resume. Expand composites only once into the shared DAG.
+    #[cfg(feature = "python")]
+    fn execution_schedule<'py>(
+        &self,
+        nodes: &Row<'py>,
+        edges: &Bound<'py, PyAny>,
+        root: &str,
+    ) -> PyResult<(Row<'py>, GoalSchedule)> {
+        use indexmap::IndexMap;
+        use std::collections::BTreeSet;
+        let leaves = self
+            .leaves
+            .get(root)
+            .ok_or_else(|| PyKeyError::new_err(root.to_owned()))?;
+        let mut deps: IndexMap<&str, BTreeSet<&str>> = leaves
+            .iter()
+            .map(String::as_str)
+            .filter(|&id| id != root)
+            .map(|id| (id, BTreeSet::new()))
+            .collect();
+        // Consume lazily so the first invalid edge precedes later scope errors.
+        for item in edges.try_iter()? {
+            let (key, links): (String, Bound<'_, PyAny>) = item?.extract()?;
+            if let Some(issue) = self.visit_dependencies(&key, &links, |leaf, dep| {
+                deps.get_mut(leaf)
+                    .ok_or_else(|| PyKeyError::new_err(leaf.to_owned()))?
+                    .insert(dep);
+                Ok(())
+            })? {
+                return Err(PyValueError::new_err((
+                    "hierarchy_dependency_invalid",
+                    issue,
+                )));
+            }
         }
-        let parents = self
-            .ancestors
-            .get(key)
-            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
-        let missing = Some("执行依赖不存在、引用自身或引用祖先");
-        for edge in edges.try_iter()? {
-            let edge = edge?;
-            let Ok(id) = edge.extract::<&str>() else {
-                return Ok(missing);
-            };
-            let Some(path) = self.ancestors.get(id) else {
-                return Ok(missing);
-            };
-            if id == key || parents.iter().any(|p| p == id) {
-                return Ok(missing);
+        let cycle = || PyValueError::new_err(("hierarchy_dependency_cycle", "执行依赖形成循环"));
+        let mut graph = crate::plan::PlanGraph::new(deps.len());
+        for (i, links) in deps.values().enumerate() {
+            for &dep in links {
+                graph.depend(i, deps.get_index_of(dep).ok_or_else(cycle)?);
             }
-            if path.iter().any(|p| p == key) {
-                return Ok(Some("父目标不能依赖其内部尚未完成的目标"));
-            }
-            for leaf in &self.leaves[key] {
-                let deps = graph.as_any().get_item(leaf)?.cast_into::<PySet>()?;
-                for other in &self.leaves[id] {
-                    deps.add(self.resolved.get(other).unwrap_or(other))?;
+        }
+        let order: Vec<_> = graph
+            .order()
+            .map_err(|_| cycle())?
+            .into_iter()
+            .map(|i| {
+                deps.get_index(i)
+                    .map(|(id, _)| id.to_string())
+                    .ok_or_else(cycle)
+            })
+            .collect::<PyResult<_>>()?;
+        let schedule = self.schedule(
+            &order,
+            |key, add| {
+                for dep in &deps[key] {
+                    add(dep)?;
                 }
-            }
+                Ok(())
+            },
+            |k, parent, reserve| resources(nodes, k, parent, reserve),
+        )?;
+        let frozen = PyDict::new(nodes.py());
+        for (id, links) in deps {
+            frozen.set_item(id, PyList::new(nodes.py(), links)?)?;
         }
-        Ok(None)
+        Ok((frozen, schedule))
     }
     #[cfg(feature = "python")]
     #[pyo3(name = "schedule")]
@@ -436,16 +520,7 @@ impl GoalTree {
                 }
                 Ok(())
             },
-            |k, parent, reserve| {
-                let node = nodes.as_any().get_item(k)?;
-                let blocked = parent && node.get_item("blocked_on")?.is_truthy()?;
-                if let Some(reserve) = reserve {
-                    for resource in node.get_item("exclusive_resources")?.try_iter()? {
-                        reserve(resource?.extract()?)?;
-                    }
-                }
-                Ok(blocked)
-            },
+            |k, parent, reserve| resources(nodes, k, parent, reserve),
         )
     }
     #[cfg(feature = "python")]
@@ -453,6 +528,23 @@ impl GoalTree {
     fn py_project(&self, facts: Vec<(String, Facts)>) -> PyResult<States> {
         Ok(self.project(facts)?)
     }
+}
+
+#[cfg(feature = "python")]
+fn resources(
+    nodes: &Row<'_>,
+    k: &str,
+    parent: bool,
+    reserve: Option<&mut dyn FnMut(String) -> Result<(), Error>>,
+) -> PyResult<bool> {
+    let node = nodes.as_any().get_item(k)?;
+    let blocked = parent && node.get_item("blocked_on")?.is_truthy()?;
+    if let Some(reserve) = reserve {
+        for resource in node.get_item("exclusive_resources")?.try_iter()? {
+            reserve(resource?.extract()?)?;
+        }
+    }
+    Ok(blocked)
 }
 
 #[cfg(feature = "python")]

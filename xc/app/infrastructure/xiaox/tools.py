@@ -29,7 +29,7 @@ from xcagi_core import (
     tool_model_view,
     tool_projection,
     tool_search_candidates,
-    tool_search_keys,
+    tool_search_pages,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
@@ -496,43 +496,25 @@ class XiaoxToolBridge:
             if not candidates:
                 return
 
-        matched = {name for name, score in scores.items() if score > 0}
-        history = capability_history_rates(binding.context, matched) if words else {}
-
-        if candidate_limit is not None and candidate_limit <= 0:
-            return
-        batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None] = iter((candidates,))
-        if candidates is not None and candidate_limit is not None:
-            ordered = tool_search_keys(candidates, scores, history, preferred_actions)
-            batches = (
-                {key: candidates[key] for key in ordered[index:index + candidate_limit]}
-                for index in range(0, len(ordered), candidate_limit)
-            )
-
         def within_scope(spec, actor):
             return (not inline_only or inline_contract_supported(spec)) and cls._allowed(
                 spec, binding, resolved_actor=actor if resolved_actor is None else resolved_actor
             )
 
-        remaining = candidate_limit
+        def authorize(batch):
+            return authorized_tool_specs(
+                binding.context, include_aiopen=True, specs=batch,
+                raise_on_unavailable=True, within_scope=within_scope,
+            )
+
+        def history(matched):
+            return capability_history_rates(binding.context, matched)
+
         try:
-            for batch in batches:
-                specs = authorized_tool_specs(
-                    binding.context, include_aiopen=True, specs=batch,
-                    raise_on_unavailable=True, within_scope=within_scope,
-                )
-                # Live projection can only narrow a ranked batch. Count authorized entries only.
-                keys = batch if batch is not None and remaining is not None else tool_search_keys(
-                    specs, scores, history, preferred_actions,
-                )
-                for key in keys:
-                    if key not in specs:
-                        continue
-                    yield specs[key]
-                    if remaining is not None:
-                        remaining -= 1
-                        if not remaining:
-                            return
+            for page in tool_search_pages(
+                candidates, scores, preferred_actions, candidate_limit, history if words else None, authorize,
+            ):
+                yield from page
         except AgentModAuthorizationError as exc:
             raise XiaoxBindingError("permission_denied", "当前登录授权已失效") from exc
         except RECOVERABLE_ERRORS as exc:

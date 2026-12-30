@@ -8,6 +8,7 @@ from app.application.agent_orchestrator.tool_spec import validate_tool_call
 from app.db.models import AIConversation
 from app.db.session import get_host_db
 from app.domain.conversation.message_visibility import public_messages
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.conversation_service import (
     ConversationRevisionError,
     begin_conversation_write,
@@ -19,22 +20,17 @@ from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, 
 def read_conversation_history(action: str, params: dict, context: dict) -> dict:
     validation = validate_tool_call("conversation_history", action, params)
     if not validation.ok:
-        return {
-            "success": False,
-            "error_code": validation.error_code,
-            "message": validation.message,
-        }
+        return service_failure(error_code=validation.error_code, message=validation.message)
     before, after, message_id = (params.get(key) for key in ("before_id", "after_id", "message_id"))
     if (
         (before is not None and after is not None)
         or (message_id is not None and (before is not None or after is not None))
         or ("offset" in params and message_id is None)
     ):
-        return {
-            "success": False,
-            "error_code": "invalid_history_cursor",
-            "message": "消息编号、前后游标不能混用；offset只用于单条消息。",
-        }
+        return service_failure(
+            error_code="invalid_history_cursor",
+            message="消息编号、前后游标不能混用；offset只用于单条消息。",
+        )
     try:
         actor = _bound_actor(context)
         conversation_id = str(
@@ -102,10 +98,9 @@ def read_conversation_history(action: str, params: dict, context: dict) -> dict:
                 }
                 for row in rows
             ]
-            return {
-                "success": True,
-                "message": "已读取当前会话原文；非完整正文请按message_id和next_offset继续读取。",
-                "data": {
+            return service_success(
+                message="已读取当前会话原文；非完整正文请按message_id和next_offset继续读取。",
+                data={
                     "conversation_id": conversation_id,
                     "revision": session.revision,
                     "messages": messages,
@@ -113,16 +108,14 @@ def read_conversation_history(action: str, params: dict, context: dict) -> dict:
                     "next_before_id": rows[0].id if more and rows and not ascending else None,
                     "next_after_id": rows[-1].id if more and rows and ascending else None,
                 },
-            }
+            )
     except (AgentModAuthorizationError, PermissionError):
-        return {
-            "success": False,
-            "error_code": "conversation_history_not_authorized",
-            "message": "只能读取有效登录账号的当前会话。",
-        }
+        return service_failure(
+            error_code="conversation_history_not_authorized",
+            message="只能读取有效登录账号的当前会话。",
+        )
     except ConversationRevisionError:
-        return {
-            "success": False,
-            "error_code": "conversation_history_changed",
-            "message": "会话已删除或撤回，请重新读取当前会话。",
-        }
+        return service_failure(
+            error_code="conversation_history_changed",
+            message="会话已删除或撤回，请重新读取当前会话。",
+        )

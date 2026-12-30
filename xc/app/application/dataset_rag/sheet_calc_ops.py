@@ -50,6 +50,14 @@ def _fmt_dec(d: Decimal, places: int | None = None) -> str:
     return format(rounded.normalize(), "f")
 
 
+def _col_letter(index: int) -> str:
+    letters = ""
+    while index > 0:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
 def _col_to_idx(col: Any) -> int:
     if isinstance(col, int) and not isinstance(col, bool):
         return col

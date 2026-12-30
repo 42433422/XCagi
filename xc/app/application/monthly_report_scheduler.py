@@ -21,6 +21,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.extensions import celery_app
 from app.infrastructure.tenant_scope import current_tenant_id
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -78,15 +79,14 @@ def generate_monthly_finance_summary(
     }
     scope = current_tenant_id()
     if scope is None or (tenant_id is not None and tenant_id != scope):
-        return {
-            "success": False,
-            "error_code": "monthly_report_scope_required"
+        return service_failure(
+            error_code="monthly_report_scope_required"
             if scope is None
             else "monthly_report_scope_mismatch",
-            "error": "月报缺少已授权企业范围" if scope is None else "月报企业与当前授权范围不一致",
-            "summary": summary,
-            "period": {"year": year, "month": month, "tenant_id": tenant_id},
-        }
+            error="月报缺少已授权企业范围" if scope is None else "月报企业与当前授权范围不一致",
+            summary=summary,
+            period={"year": year, "month": month, "tenant_id": tenant_id},
+        )
 
     try:
         from sqlalchemy import func
@@ -97,12 +97,11 @@ def generate_monthly_finance_summary(
         from app.db.session import get_db
     except RECOVERABLE_ERRORS as exc:
         logger.exception("[MonthlyReport] 模型导入失败: %s", exc)
-        return {
-            "success": False,
-            "error": f"import failed: {exc}",
-            "summary": summary,
-            "period": {"year": year, "month": month, "tenant_id": tenant_id},
-        }
+        return service_failure(
+            error=f"import failed: {exc}",
+            summary=summary,
+            period={"year": year, "month": month, "tenant_id": tenant_id},
+        )
 
     try:
         with get_db() as db:
@@ -206,25 +205,23 @@ def generate_monthly_finance_summary(
 
     except RECOVERABLE_ERRORS as exc:
         logger.exception("[MonthlyReport] 查询失败: %s", exc)
-        return {
-            "success": False,
-            "error": str(exc),
-            "summary": summary,
-            "period": {"year": year, "month": month, "tenant_id": tenant_id},
-        }
+        return service_failure(
+            error=str(exc),
+            summary=summary,
+            period={"year": year, "month": month, "tenant_id": tenant_id},
+        )
 
-    return {
-        "success": True,
-        "summary": summary,
-        "period": {
+    return service_success(
+        summary=summary,
+        period={
             "year": year,
             "month": month,
             "tenant_id": tenant_id,
             "start_date": start.isoformat(),
             "end_date": (end - timedelta(days=1)).isoformat(),
         },
-        "generated_at": utc_now_naive().isoformat(),
-    }
+        generated_at=utc_now_naive().isoformat(),
+    )
 
 
 # ---------------------------------------------------------------------------

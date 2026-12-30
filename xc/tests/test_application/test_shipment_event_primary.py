@@ -135,6 +135,30 @@ class TestMarkAsPrinted:
 
 
 class TestDispatchCommand:
+    @pytest.fixture(autouse=True)
+    def issuing_company(self, monkeypatch):
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+
+        from app.db.db_base import Base
+        from app.db.models.shipment import ShipmentCreationReceipt
+        from app.db.models.tenant import Tenant
+        from app.domain.context.current_request import owned_tenant_scope
+
+        engine = create_engine("sqlite://")
+        try:
+            Base.metadata.create_all(engine)
+            sessions = sessionmaker(engine)
+            monkeypatch.setattr("app.db.session.get_db", sessions.begin)
+            with sessions.begin() as db:
+                db.add(Tenant(id=7, code="shipment7"))
+            with owned_tenant_scope(7):
+                yield
+                with sessions.begin() as db:
+                    assert db.scalars(select(ShipmentCreationReceipt.tenant_id)).all() == [7]
+        finally:
+            engine.dispose()
+
     @pytest.mark.asyncio
     async def test_dispatch_bus_not_publishing_returns_failure(self):
         facade, _ = _make_facade()

@@ -17,6 +17,7 @@ from app.application.tools.surface_authority import require_surface_authority
 from app.domain.browser_contract import UnsupportedDownloadCount, parse_browser_plan
 from app.domain.browser_policy import canonical_origin
 from app.domain.browser_receipt import download_display_name, mark_delivery_incomplete
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
@@ -239,7 +240,7 @@ def _persist_artifacts(
 
 def execute_browser(action: str, params: dict, context: dict) -> dict:
     if action not in {"observe", "execute"}:
-        return {"success": False, "error_code": "browser_action_unknown"}
+        return service_failure(error_code="browser_action_unknown")
     try:
         request = parse_browser_plan(action, params)
         actor, run = require_surface_authority(
@@ -258,29 +259,26 @@ def execute_browser(action: str, params: dict, context: dict) -> dict:
         except OSError as exc:
             raise _UploadArtifactUnavailable from exc
     except _UploadArtifactUnavailable:
-        return {
-            "success": False,
-            "error_code": "browser_upload_artifact_unavailable",
-            "execution_status": "not_started",
-            "retryable": False,
-            "message": "原上传附件或其存储暂时无法读取，本次浏览器操作未执行；请核对并补齐附件后重新发起。",
-        }
+        return service_failure(
+            error_code="browser_upload_artifact_unavailable",
+            execution_status="not_started",
+            retryable=False,
+            message="原上传附件或其存储暂时无法读取，本次浏览器操作未执行；请核对并补齐附件后重新发起。",
+        )
     except UnsupportedDownloadCount as exc:
-        return {
-            "success": False,
-            "error_code": "browser_multi_download_unsupported",
-            "execution_status": "not_started",
-            "retryable": False,
-            "message": str(exc),
-        }
+        return service_failure(
+            error_code="browser_multi_download_unsupported",
+            execution_status="not_started",
+            retryable=False,
+            message=str(exc),
+        )
     except (ValidationError, ValueError, PermissionError, ImportError):
-        return {
-            "success": False,
-            "error_code": "browser_not_authorized_or_configured",
-            "execution_status": "not_started",
-            "retryable": False,
-            "message": "浏览器任务的参数、身份、审批或站点配置未通过校验，未执行。",
-        }
+        return service_failure(
+            error_code="browser_not_authorized_or_configured",
+            execution_status="not_started",
+            retryable=False,
+            message="浏览器任务的参数、身份、审批或站点配置未通过校验，未执行。",
+        )
 
     def recheck_upload(index: int) -> None:
         step = request.steps[index].model_dump(exclude_none=True)
@@ -341,12 +339,11 @@ def execute_browser(action: str, params: dict, context: dict) -> dict:
             )
         return {**result, "run_id": run.run_id, "untrusted_page_content": True}
     except RECOVERABLE_ERRORS:
-        return {
-            "success": False,
-            "error_code": "browser_execution_or_receipt_failed",
-            "run_id": run.run_id,
-            "outcome": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-            "message": "浏览器执行或产物回执未确认，必须核对原任务后再继续。",
-        }
+        return service_failure(
+            error_code="browser_execution_or_receipt_failed",
+            run_id=run.run_id,
+            outcome="unknown",
+            retryable=False,
+            reconciliation_required=True,
+            message="浏览器执行或产物回执未确认，必须核对原任务后再继续。",
+        )
