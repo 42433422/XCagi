@@ -106,9 +106,11 @@ _WX_BRIDGE_MODULES: dict[str, tuple[int, Any]] = {}
 def _wechat_bridge_modules() -> list[Any]:
     """发现并加载声明了 actions.direct_python.wechat_bridge=true 且通过可信校验的员工包入口模块（不含校园包）。"""
     import json
-    from pathlib import Path
 
-    from app.application.employee_runtime.loader import _employee_roots, verify_direct_python_pack_trust
+    from app.application.employee_runtime.loader import (
+        _employee_roots,
+        verify_direct_python_pack_trust,
+    )
 
     mods: list[Any] = []
     seen: set[str] = set()
@@ -356,6 +358,51 @@ def sync_wechat_memory(
         )
 
 
+def _configured_boss_route_observation(context: dict[str, Any], uid: int, request: Any = None) -> dict[str, bool]:
+    """Safe booleans for ordinary app routing; no identities, content or secrets."""
+    from app.application.desktop_admin_gate import local_admin_request
+    from app.infrastructure.auth.agent_mod_scope import primary_admin, verified_market_admin
+
+    actor = context.get("_actor_authorization")
+    actor = actor if isinstance(actor, dict) else {}
+    market = actor.get("market_authorization") or {}
+    market = market if isinstance(market, dict) else {}
+    tenant, owner = actor.get("tenant_id"), market.get("session_owner_id")
+    # Market login can establish an admin session without rewriting local RBAC.
+    # This is only a chat preference. Recheck the original desktop session.
+    from app.application.desktop_admin_gate import verified_local_admin
+    from app.infrastructure.auth.client_shell_session import client_shell_from_request
+    from app.infrastructure.auth.dependencies import session_id_from_request
+
+    local_owner = bool(
+        request is not None and local_admin_request.get()
+        and client_shell_from_request(request) == "admin"
+        and verified_local_admin(session_id_from_request(request))
+    )
+    return {
+        "primaryFlag": bool(primary_admin(context)),
+        "hostAdmin": bool(local_admin_request.get() and context.get("_local_admin_request") is True),
+        "actorAdmin": bool(verified_market_admin(actor) and actor.get("tier") == "admin" and (actor.get("role") == "admin" or local_owner)),
+        "sameOwner": (
+            type(owner) is int and owner > 0 and market.get("account_owner_id") in (None, owner)
+            and str(uid) == str(context.get("user_id")) == actor.get("user_id")
+            and str(context.get("actor_id", actor.get("user_id"))) == actor.get("user_id")
+        ),
+        "sameTenant": bool(tenant and actor.get("execution_tenant_id") == tenant == str(market.get("session_tenant_id"))
+            and str(context.get("tenant_id")) == tenant),
+        "modBound": bool(actor.get("mod_id") or context.get("mod_id") or context.get("active_mod_id")
+            or "_credential_authorization" in context or "_mod_authorization" in context),
+    }
+
+
+def _configured_boss_admin_route(context: dict[str, Any], uid: int, observation: dict[str, bool] | None = None) -> bool:
+    """Select the admin's own contact preference, never authorize a WeChat sender."""
+    flags = observation if observation is not None else _configured_boss_route_observation(context, uid)
+    return flags["primaryFlag"] or (
+        flags["hostAdmin"] and flags["actorAdmin"] and flags["sameOwner"]
+        and flags["sameTenant"] and not flags["modBound"]
+    )
+
 async def _reply_configured_boss_chat_only(
     request: Any, context: dict[str, Any], body: dict[str, Any], contact: str, message: str, uid: int
 ) -> dict[str, Any]:
@@ -403,15 +450,19 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
         if cs_first is not None:
             return cs_first
     campus_role = campus_role_for_contact(uid, contact)
+    boss_observation = None
     if campus_role == "boss" and uid > 0 and not (body.get("is_group") or user_cs_im_bridge.looks_like_group(contact)):
-        from app.infrastructure.auth.agent_mod_scope import primary_admin
-
-        # Host-issued scoped admin session identifies the routing preference
-        # owner; it does not authenticate the external private-chat sender.
-        if primary_admin(context):
-            return await _reply_configured_boss_chat_only(request, context, body, contact, message, uid)
+        # The owner preference is scoped to the actual authenticated admin
+        # session, never to the external sender's displayed nickname.
+        boss_observation = _configured_boss_route_observation(context, uid, request)
+        if _configured_boss_admin_route(context, uid, boss_observation):
+            result = await _reply_configured_boss_chat_only(request, context, body, contact, message, uid)
+            return {**result, "boss_route_observation": boss_observation, "boss_route_target": "xiaox_text"}
     if campus_role:
-        return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
+        result = await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
+        if boss_observation is not None:
+            return {**result, "boss_route_observation": boss_observation, "boss_route_target": "campus"}
+        return result
 
     # 通用员工包微信桥：只接管显式绑定到桥接包联系人的私聊，位于校园包之后、微信客服兜底之前
     if not body.get("is_group"):

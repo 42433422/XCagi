@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
+import { receptionCookie, receptionOwner, sameReceptionOwner, ReceptionLease, type ReceptionShell } from './wechat-owner-auth'
 
 type Data = Record<string, unknown>
 type Item = { t: string; x: number; y: number; w: number; h: number; selfMsg?: boolean; orange?: boolean }
@@ -324,7 +325,7 @@ class AgentClient {
   }
 }
 
-function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs = 100_000, sessionId = ''): Promise<Data> {
+function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs: number, shell: ReceptionShell): Promise<Data> {
   return new Promise((resolve, reject) => {
     const payload = method === 'POST' ? Buffer.from(JSON.stringify(body)) : undefined
     const signature = createHmac('sha256', desktopWorkspaceToken)
@@ -335,7 +336,7 @@ function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: s
         ...(method === 'POST' && payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
         'X-XCAGI-Local-Admin': signature,
         ...(method === 'POST' ? { 'X-CSRF-Token': csrf } : {}),
-        ...(sessionId ? { 'X-Session-ID': sessionId } : {}),
+        'X-XCMAX-Client-Shell': shell,
         'Cookie': cookie,
         ...(activeModId ? { 'X-XCAGI-Active-Mod-Id': activeModId } : {}),
       },
@@ -356,23 +357,14 @@ function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: s
   })
 }
 
-function fetchBackendCsrf(): Promise<string> {
-  return new Promise(resolve => {
-    const req = httpRequest({ host: '127.0.0.1', port: DEFAULT_PORT, path: '/api/health', method: 'GET' }, res => {
-      const raw = res.headers['set-cookie'] || []
-      const line = raw.map(v => String(v)).find(v => v.startsWith('csrf_token='))
-      res.resume()
-      resolve(line ? decodeURIComponent(line.split(';')[0].split('=')[1] || '') : '')
-    })
-    req.setTimeout(5000, () => req.destroy())
-    req.on('error', () => resolve(''))
-    req.end()
-  })
-}
+const receptionLease = new ReceptionLease()
 
-export function wechatReception(admin: WebContents, live: () => boolean, recover: () => Promise<void>, session?: Session, owner?: WebContents) {
+export function wechatReception(admin: WebContents, live: () => boolean, recover: () => Promise<void>, shell: ReceptionShell, session?: Session, owner?: WebContents) {
   let running = false
   let busy = false
+  let starting = false
+  let cancelStart: (() => void) | undefined
+  let activation: symbol | undefined
   let loopTimer: NodeJS.Timeout | undefined
   let buildPromise: Promise<string> | undefined
   let lastStatus = '微信自动回复未开启'
@@ -417,66 +409,85 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (changed || log) emit()
   }
 
-  let cachedSid = ''
-  let cachedCsrf = ''
-  const wxAuthFile = () => join(app.getPath('userData'), 'wechat-reception-auth.json')
-  const sharedAuthFile = () => join(app.getPath('userData'), 'douyin-reception-auth.json')
+  // A reception run is bound to the verified owner that explicitly started it.
+  // Do not read historical or other-channel auth caches; their owner is not established.
+  let boundOwner: ReturnType<typeof receptionOwner> | undefined
+  let lastIdentityCheck = 0
+  let verifiedSid = ''
 
-  async function readAuthFile(filePath: string): Promise<{ sid: string; csrf: string }> {
-    try {
-      const j = JSON.parse(await fs.readFile(filePath, 'utf8')) as { sid?: string; csrf?: string }
-      return { sid: String(j.sid || ''), csrf: String(j.csrf || '') }
-    } catch { return { sid: '', csrf: '' } }
+  function assertActive() {
+    if (!running || !receptionLease.owns(activation)) throw new Error('微信接待已经停止')
   }
 
-  async function persistWxAuth(): Promise<void> {
-    if (!cachedSid) return
-    await fs.writeFile(wxAuthFile(), JSON.stringify({ sid: cachedSid, csrf: cachedCsrf }), { mode: 0o600 }).catch(() => {})
+  function releaseIfDrained() {
+    if (running || busy || starting) return
+    receptionLease.release(activation)
+    activation = undefined
+    boundOwner = undefined
+    verifiedSid = ''
+    lastIdentityCheck = 0
   }
 
-  // 后台接待自持会话（cookie+CSRF+HMAC 仍完整走原校验）：UI 登录态登出或清 cookie 不影响后台收发
-  async function sessionAuth(excludeSid = ''): Promise<{ cookie: string; csrf: string; sid: string }> {
-    if (excludeSid && cachedSid === excludeSid) { cachedSid = ''; cachedCsrf = '' }
+  async function verifiedSession() {
     const source = session ?? admin.session
+    const current = receptionCookie(shell, await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` }))
+    const cookie = `${current.name}=${current.sid}; csrf_token=${encodeURIComponent(current.csrf)}`
+    const result = await callBackend('GET', '/api/auth/me', {}, cookie, current.csrf, '', 10_000, shell)
+    return { cookie, csrf: current.csrf, sid: current.sid, identity: receptionOwner(shell, result) }
+  }
+
+  async function sessionAuth(allowDrainingAck = false) {
+    const token = activation
+    const expected = boundOwner
     try {
-      const cookies = await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` })
-      const uiSid = cookies.find(c => c.name === 'session_id' || c.name === 'admin_session_id')?.value || ''
-      const uiCsrf = decodeURIComponent(cookies.find(c => c.name === 'csrf_token')?.value || '')
-      if (uiSid && uiCsrf && uiSid !== excludeSid) {
-        cachedSid = uiSid
-        cachedCsrf = uiCsrf
-        void persistWxAuth()
+      if (!receptionLease.owns(token) || !expected || (!running && !allowDrainingAck)) {
+        throw new Error('微信接待已经停止')
       }
-    } catch { /* UI cookie 罐不可读时继续用持久缓存 */ }
-    if (!cachedSid || cachedSid === excludeSid) {
-      for (const f of [wxAuthFile(), sharedAuthFile()]) {
-        const saved = await readAuthFile(f)
-        if (saved.sid && saved.sid !== excludeSid) { cachedSid = saved.sid; if (saved.csrf) cachedCsrf = saved.csrf; break }
+      const auth = await verifiedSession()
+      if (activation !== token || !receptionLease.owns(token) ||
+          (!running && !allowDrainingAck) || !sameReceptionOwner(expected, auth.identity)) {
+        throw new Error('微信接待账号已变化，请在正确工作台重新开启接待')
       }
-      void persistWxAuth()
+      lastIdentityCheck = Date.now()
+      verifiedSid = auth.sid
+      return auth
+    } catch (err) {
+      if (activation === token && receptionLease.owns(token)) stop('接待所属账号已退出或无法核实，请重新开启')
+      throw err
     }
-    if (!cachedSid) throw new Error('本机登录会话不可用，请重新登录小X')
-    if (!cachedCsrf || cachedCsrf === excludeSid) cachedCsrf = await fetchBackendCsrf()
-    if (!cachedCsrf) throw new Error('本机登录会话缺少 CSRF token')
-    return { cookie: `session_id=${cachedSid}; csrf_token=${cachedCsrf}`, csrf: cachedCsrf, sid: cachedSid }
+  }
+
+  async function checkIdleIdentity() {
+    assertActive()
+    // Cookie absence/change is checked on every poll, but a stable session does
+    // not need a separate /me HTTP roundtrip for every 250ms idle iteration.
+    try {
+      const source = session ?? admin.session
+      const cookie = receptionCookie(shell, await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` }))
+      assertActive()
+      if (cookie.sid !== verifiedSid || Date.now() - lastIdentityCheck > 5000) await sessionAuth()
+    } catch (err) {
+      if (running) stop('接待所属账号已退出或无法核实，请重新开启')
+      throw err
+    }
   }
 
   async function callBackendAuthed(method: 'GET' | 'POST', path: string, body: Data, modId: string, timeoutMs = 100_000): Promise<Data> {
-    let failedSid = ''
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const auth = await sessionAuth(failedSid)
-      try {
-        return await callBackend(method, path, body, auth.cookie, auth.csrf, modId, timeoutMs, auth.sid)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : ''
-        if (!/\b401\b|CSRF|请先登录/.test(msg) || attempt === 1) throw err
-        failedSid = auth.sid
-      }
-    }
-    throw new Error('本机登录会话校验未通过')
+    const drainingAck = path === OUTBOX_ACK_PATH
+    const auth = await sessionAuth(drainingAck)
+    const result = await callBackend(method, path, body, auth.cookie, auth.csrf, modId, timeoutMs, shell)
+    if (!drainingAck) await sessionAuth()
+    return result
+  }
+
+  async function assertSendOwner() {
+    await sessionAuth()
+    assertActive()
   }
 
   async function activeModId(): Promise<string> {
+    // A management chat belongs to the host, never to the outer workspace's Mod.
+    if (shell === 'admin') return ''
     const source = owner && !owner.isDestroyed() ? owner : admin
     if (!source || source.isDestroyed()) return ''
     try {
@@ -545,8 +556,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   }
 
   const stop = (reason?: string) => {
+    cancelStart?.()
     running = false
-    busy = false
     clearTimeout(loopTimer)
     loopTimer = undefined
     cooldowns.clear()
@@ -556,6 +567,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     agent.close()
     if (reason) addLog(reason)
     lastStatus = reason ? `微信自动回复已停止（${reason}）` : '微信自动回复已停止'
+    releaseIfDrained()
     emit(true)
   }
   admin.once('destroyed', () => stop())
@@ -620,6 +632,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   }
 
   async function deliverTextAndFiles(targetTitle: string, reply: string, files: string[] = []): Promise<{ ok: boolean; error: string; detail: string }> {
+    await assertSendOwner()
     const cleanFiles = files.map(f => String(f || '').trim()).filter(Boolean).slice(0, 8)
     const text = String(reply || '').trim().slice(0, 1800)
     if (!text && !cleanFiles.length) return { ok: false, error: '无正文且无附件', detail: '' }
@@ -646,6 +659,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       const x = Math.round((pl + pr) / 2)
       const y = Math.round(scanInputTop(sc) + 22)
+      await assertSendOwner()
       const sent = await agent.request<Data>('send', [String(x), String(y), String(pl), String(pr), text], 30_000)
       if (!sent.ok) {
         errs.push('原生发送失败：' + String(sent.error || ''))
@@ -653,6 +667,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         await delay(700)
         let v = await verifyTextDelivery(text)
         if (!v.goneFromInput) {
+          await assertSendOwner()
           await agent.request('click', [String(Math.round(v.pr - 40)), String(Math.round(v.sc.height - 45))], 8000)
           await delay(1300)
           v = await verifyTextDelivery(text)
@@ -682,10 +697,12 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       const pr2 = chatPaneRight(sc2, pl2)
       const x = Math.round((pl2 + pr2) / 2)
       const y = Math.round(scanInputTop(sc2) + 22)
+      await assertSendOwner()
       const r = await agent.request<Data>('sendFile', [String(x), String(y), String(pl2), String(pr2), fp], 40_000)
       if (!r.ok) { errs.push(`${name}：${String(r.error || '文件发送调用失败')}`); continue }
       let okF = await verifyFileSent(fp, 2)
       if (!okF) {
+        await assertSendOwner()
         await agent.request('click', [String(Math.round(pr2 - 40)), String(Math.round(sc2.height - 45))], 8000)
         okF = await verifyFileSent(fp, 2)
       }
@@ -722,6 +739,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }, await activeModId(), 120_000)
     } catch (error) {
       const msg = error instanceof Error ? error.message : '模型接口异常'
+      if (!running) return null
       const tries = (attemptCounts.get(fp) || 0) + 1
       attemptCounts.set(fp, tries)
       failBackoffs.set(title, now + 60_000)
@@ -781,6 +799,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       setStatus(`正在发表朋友圈（${label}）…`, `朋友圈任务出队（文案${text ? '有' : '无'}、图片${files.length}张）`)
       let out = { ok: false, detail: '', error: '' }
       try {
+        await assertSendOwner()
         const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images: files, visibility })], 120_000)
         out = r.ok
           ? { ok: true, detail: String(r.detail || '已发表'), error: '' }
@@ -819,6 +838,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (!live()) { if (recover) await recover() }
     if (!live()) throw new Error('本机后端连接已断开')
 
+    await checkIdleIdentity()
     const quick = await agent.request<Watch>('watch', [], 8000)
     const nowMs = Date.now()
     if (!quick.ok) throw new Error('无法读取微信窗口：' + (quick.error || '请保持微信主窗口可见'))
@@ -908,13 +928,14 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     let wait = 250
     try {
       const status = await step()
-      setStatus(status)
+      if (running) setStatus(status)
     } catch (error) {
       const msg = error instanceof Error ? error.message.slice(0, 160) : '微信自动回复异常'
-      setStatus(`微信监听异常：${msg}`, `异常：${msg}`)
+      if (running) setStatus(`微信监听异常：${msg}`, `异常：${msg}`)
       wait = 1200
     } finally {
       busy = false
+      releaseIfDrained()
       if (running) {
         clearTimeout(loopTimer)
         loopTimer = setTimeout(() => { void loopOnce() }, wait)
@@ -952,6 +973,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           return out
         } finally {
           busy = false
+          releaseIfDrained()
           lastOpenCheckAt = Date.now()
         }
       }
@@ -961,18 +983,46 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         const text = String(data.text || '')
         const images = Array.isArray(data.images) ? data.images.map(String).filter(Boolean) : []
         if (!text.trim() && !images.length) return { ok: false, error: '朋友圈文案与图片不能同时为空' }
-        if (busy) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        if (busy || starting || (!running && activation)) return { ok: false, error: '微信接待正在处理其他动作，请稍后重试' }
+        // Preserve the original explicit manual action, but never let it run
+        // in parallel with another controller's automatic reception.
+        const temporary = !running
+        if (temporary) activation = receptionLease.claim()
+        const token = activation
+        let cancelled = false
+        if (temporary) cancelStart = () => { cancelled = true }
         busy = true
         try {
+          if (temporary) {
+            await verifiedSession()
+            if (cancelled || activation !== token || !receptionLease.owns(token)) {
+              throw new Error('微信操作已经停止')
+            }
+          } else {
+            await assertSendOwner()
+          }
           const r = await agent.request<Data>('postMoment', [JSON.stringify({ text, images, visibility: visRaw })], 120_000)
           addLog(r.ok ? `朋友圈发表成功（${visRaw === 'private' ? '私密' : '公开'}）` : `朋友圈发表失败：${String(r.error || '').slice(0, 60)}`)
           return r
         } finally {
           busy = false
+          if (temporary) cancelStart = undefined
+          releaseIfDrained()
           lastOpenCheckAt = Date.now()
         }
       }
       if (action === 'start') {
+        if (running) return { status: lastStatus, running, logs }
+        if (busy || starting || activation) return { error: '原接待正在停止或初始化，请稍后重试' }
+        activation = receptionLease.claim()
+        const startToken = activation
+        starting = true
+        // stop() marks a pending start as canceled without releasing until it drains.
+        let cancelled = false
+        const onCancel = () => { cancelled = true }
+        cancelStart = onCancel
+        try {
+        const auth = await verifiedSession()
         if (!(await readAllowlist()).length) return { error: '请先添加微信接待名单（好友昵称或群名）' }
         await binary()
         const st = await agent.request<Data>('status', [], 8000)
@@ -981,6 +1031,12 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         if (!st.axTrusted) return { error: '请在系统设置「隐私与安全性 → 辅助功能」中允许本机小X后重试' }
         if (!st.running || !st.window) return { error: '请先登录微信并保持主窗口可见（勿最小化）' }
         if (!running) {
+          const finalAuth = await verifiedSession()
+          if (cancelled || activation !== startToken || !receptionLease.owns(startToken)) throw new Error('微信接待启动已停止')
+          if (!sameReceptionOwner(auth.identity, finalAuth.identity)) throw new Error('微信接待账号已变化，请重试')
+          boundOwner = finalAuth.identity
+          verifiedSid = finalAuth.sid
+          lastIdentityCheck = Date.now()
           running = true
           lastScanSig = ''
           nextScanAt = 0
@@ -991,6 +1047,11 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           loopTimer = setTimeout(() => { void loopOnce() }, 0)
         }
         return { status: lastStatus, running, logs }
+        } finally {
+          starting = false
+          cancelStart = undefined
+          releaseIfDrained()
+        }
       }
       if (action === 'stop') {
         stop()

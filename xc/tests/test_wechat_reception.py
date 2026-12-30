@@ -138,3 +138,47 @@ def test_sync_wechat_memory_uses_shared_owner(monkeypatch):
     assert captured["activate_personal_capture"] is True
     assert "微信好友「张三」" in captured["value"]["statement"]
     assert "在吗" in captured["value"]["statement"]
+
+
+@pytest.mark.asyncio
+async def test_signed_admin_owner_with_local_user_role(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from starlette.requests import Request
+
+    from app.application import desktop_admin_gate as gate
+    from app.application import user_cs_im_bridge
+    from app.infrastructure.auth.agent_mod_scope import _actor_binding
+
+    monkeypatch.delenv("XCAGI_PRIMARY_ADMIN", raising=False)
+    monkeypatch.setenv("XCAGI_AGENT_ACTOR_BINDING_KEY", "isolated-test-only" * 4)
+    user = SimpleNamespace(id=3, tenant_id=2, role="user", tier="admin", market_user_id=None)
+    row = SimpleNamespace(id=99, user=user, market_user_id=1, tenant_id=2,
+                          market_is_admin=True, account_kind="admin", impersonating_market_user_id=None)
+    context = {"user_id": 3, "actor_id": 3, "tenant_id": "2", "_local_admin_request": True,
+               "_actor_authorization": _actor_binding(row)}
+    req = Request({"type":"http","headers":[(b"x-xcmax-client-shell",b"admin"),
+                                           (b"cookie",b"admin_session_id=fixture")]})
+    monkeypatch.setattr(gate,"verified_local_admin",lambda sid: sid == "fixture")
+    monkeypatch.setattr(user_cs_im_bridge,"is_explicit_wechat_contact",lambda c: False)
+    monkeypatch.setattr(wechat_reception,"campus_role_for_contact",lambda uid,c: "boss")
+    campus = AsyncMock(return_value={"action":"queued"})
+    monkeypatch.setattr(wechat_reception,"_generate_campus_reply",campus)
+    llm = AsyncMock(return_value="你好")
+    monkeypatch.setattr(wechat_reception,"_campus_llm_caller",lambda *args: llm)
+    body = {"contact":"合成老板","message":"你好","is_group":False}
+    token = gate.local_admin_request.set(True)
+    try:
+        result = await generate_reply(req,context,body)
+        assert result["action"] == "send" and result["boss_route_target"] == "xiaox_text"
+        campus.assert_not_called()
+        assert "你是小X" in llm.await_args.args[0]
+        for changes in ({"tenant_id":"9"},{"actor_id":99},{"mod_id":"coating-industry"},
+                        {"_local_admin_request":False},{"_actor_authorization":{}}):
+            flags = wechat_reception._configured_boss_route_observation({**context,**changes},3,req)
+            assert not wechat_reception._configured_boss_admin_route(context,3,flags)
+        await generate_reply(req,context,{**body,"is_group":True})
+        campus.assert_awaited_once()
+    finally:
+        gate.local_admin_request.reset(token)
