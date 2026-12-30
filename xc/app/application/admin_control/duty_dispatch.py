@@ -49,7 +49,7 @@ def original_automation_params(run: Any) -> dict[str, Any] | None:
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     context = run.metadata.get("runtime_context") or {}
-    if len(run.steps) != 1 or not platform_employee_actor(context):
+    if len(run.steps) != 1:
         return None
     step = run.steps[0]
     if not isinstance(step.params, dict):
@@ -57,6 +57,22 @@ def original_automation_params(run: Any) -> dict[str, Any] | None:
     if (step.tool_id, step.action) != ("employee", "execute") or not management_dispatch_target(
         step.params.get("employee_id")
     ):
+        return None
+    from app.domain.employee.events import EVENT_CAMPUS_REPORT_READY
+
+    binding = context.get("_employee_event_binding")
+    event = binding.get("event_type") if isinstance(binding, dict) else None
+    if context.get("source") == "employee_trigger" and event == EVENT_CAMPUS_REPORT_READY:
+        from app.application.employee_runtime.triggers import queued_campus_report_allowed
+
+        # Only this exact event has a tenant-owner admission; platform-only
+        # cron/other trigger paths below keep their current original guard.
+        from app.application.agent_orchestrator.task_context import task_id_of_run
+
+        if task_id_of_run(run) != context.get("task_id") or str(run.user_id) != str(context.get("user_id")):
+            return None
+        return step.params if queued_campus_report_allowed(context, step.params) else None
+    if not platform_employee_actor(context):
         return None
     if run.metadata.get("management_cron_dispatch") == canonical_digest(step.params):
         if cron_task_correlation(run, context, plan_from_dict(run.metadata.get("plan"))):

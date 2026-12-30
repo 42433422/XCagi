@@ -16,12 +16,14 @@ EVENT_TASK_FAILED = "employee.task.failed"
 EVENT_QUALITY_FAILED = "employee.quality.failed"
 EVENT_COVERAGE_MISSED = "employee.coverage.missed"
 EVENT_TASK_COMPLETED = "employee.task.completed"
+EVENT_CAMPUS_REPORT_READY = "employee.campus.report.ready"
 
 # manifest.triggers 的布尔键 → 应订阅的事件类型
 TRIGGER_KEY_EVENT_MAP: dict[str, str] = {
     "on_error": EVENT_TASK_FAILED,
     "on_quality_fail": EVENT_QUALITY_FAILED,
     "on_coverage_miss": EVENT_COVERAGE_MISSED,
+    "on_campus_report_ready": EVENT_CAMPUS_REPORT_READY,
 }
 
 ALL_EMPLOYEE_EVENT_TYPES = (
@@ -29,6 +31,7 @@ ALL_EMPLOYEE_EVENT_TYPES = (
     EVENT_QUALITY_FAILED,
     EVENT_COVERAGE_MISSED,
     EVENT_TASK_COMPLETED,
+    EVENT_CAMPUS_REPORT_READY,
 )
 
 
@@ -56,6 +59,7 @@ __all__ = [
     "EVENT_COVERAGE_MISSED",
     "EVENT_QUALITY_FAILED",
     "EVENT_TASK_COMPLETED",
+    "EVENT_CAMPUS_REPORT_READY",
     "EVENT_TASK_FAILED",
     "TRIGGER_KEY_EVENT_MAP",
     "event_types_for_triggers",

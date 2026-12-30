@@ -470,9 +470,16 @@ def _actions_fhd(
             if verified_scope.get("owner") != str(owner) or not verified_scope.get("tenant") or not verified_scope.get("parent_run") or not verified_scope.get("child_run"):
                 return {"handler": "direct_python", "ok": False, "error": "小X原任务报告归属不完整"}
             options["campus_parent_scope"] = verified_scope
-        return trust_error or _action_direct_python_module(
+        receipt = trust_error or _action_direct_python_module(
             pack_root, employee_id, actions_cfg, reasoning, task, workspace_root, **options
         )
+        if "campus_parent_scope" in options and isinstance(receipt.get("output"), dict):
+            report = receipt["output"].get("xiaox_report")
+            if isinstance(report, dict) and report.get("ok") and report.get("status") == "awaiting_xiaox":
+                from app.application.employee_runtime.triggers import publish_campus_report_ready
+
+                report["handoff"] = publish_campus_report_ready(report.get("id"), "intake-dispatcher", runtime_context)
+        return receipt
 
     return employee_local_actions(
         task, handlers, reasoning,

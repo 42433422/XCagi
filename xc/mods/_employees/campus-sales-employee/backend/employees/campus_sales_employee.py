@@ -21,6 +21,14 @@ def route_role(user_id: int, contact: str) -> str | None:
     return store.role_for_contact(int(user_id or 0), contact)
 
 
+def has_pending_xiaox_report(user_id: int, tenant: str, report_id: str) -> bool:
+    return bool(tenant and report_id and user_id > 0) and any(
+        item.get("id") == report_id and item.get("status") == "awaiting_xiaox"
+        and item.get("xiaox_report_scope") == {"tenant": tenant, "owner": str(user_id)}
+        for item in store.load(user_id).get("outbox") or []
+    )
+
+
 def status_snapshot(user_id: int) -> dict[str, Any]:
     return store.status_snapshot(int(user_id or 0))
 
