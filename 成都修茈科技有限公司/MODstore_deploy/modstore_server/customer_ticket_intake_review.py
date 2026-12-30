@@ -33,6 +33,7 @@ class IntakeReview(BaseModel):
 
     disposition: Literal["actionable", "invalid", "out_of_scope", "needs_review"]
     intent: Literal[
+        "custom_employee",
         "general",
         "product_issue",
         "account_support",
@@ -63,6 +64,10 @@ needs_review: a missing symptom, conflicting evidence, unclear ownership,
 or uncertain assessment. A request to create a ticket is insufficient by itself.
 
 For an actionable report also supply its intent, following the schema.
+Use actionable/custom_employee only for an explicit request to commission a
+new private AI employee with concrete behavior unavailable via standard features.
+Exclude inquiries, existing employee issues, configuration, and uncertain gaps.
+Copy the requested observable outcome verbatim as evidence_excerpt.
 For actionable, invalid, or out_of_scope, copy a contiguous excerpt of the
 original report that supports the disposition, including any qualifying words.
 Explain the basis in one brief Chinese sentence. Never confirm that a fault

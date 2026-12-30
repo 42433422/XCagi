@@ -668,3 +668,39 @@ def test_source_ticket_without_company_policy_is_governed(client, customization,
             == 409
         )
     start.assert_not_awaited()
+
+
+def test_one_chat_turn_creates_employee_order(client, customization, monkeypatch):
+    from modstore_server.services import llm
+
+    owner, start = customization
+    _grant_permanent_purchase(owner.id, STANDARD_PLAN_ID)
+    outcome = "按窑号汇总每班釉料损耗并列出批次差异"
+    message = "请给我们开发一名专属窑炉核算员工，现有员工都无法" + outcome
+
+    async def classify(*args, **kwargs):
+        assert args[2][-1]["content"] == message
+        return {
+            "ok": True,
+            "content": json.dumps(
+                dict(
+                    intent="custom_employee",
+                    disposition="actionable",
+                    reason="专属核算",
+                    evidence_excerpt=outcome,
+                )
+            ),
+        }
+
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "1")
+    monkeypatch.setattr(llm, "resolve_platform_bench_llm", lambda: ("fixture", "fixture"))
+    monkeypatch.setattr(llm, "chat_dispatch_via_platform_only", classify)
+    with _as_user(owner):
+        response = client.post("/api/customer-service/chat", json={"message": message})
+        assert response.status_code == 200, response.text
+        (order,) = client.get(ENDPOINT).json()["items"]
+    assert order["ticket_no"] in response.json()["message"]["content"]
+    assert order["custom_delivery"]["kind"] == "employee"
+    assert order["custom_delivery"]["acceptance_criteria"] == outcome
+    assert order["custom_delivery"]["requirements"] == message
+    start.assert_not_awaited()
