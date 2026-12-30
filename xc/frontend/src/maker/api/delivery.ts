@@ -30,7 +30,10 @@ export type CustomerDeliveryTicket = {
     artifacts?: CustomerDeliveryArtifact[]
     install_receipts?: Array<{ kind?: string; id?: string; version?: string; installed_at?: string }>
     crm?: {
-      quote?: { status?: string; quote_no?: string; amount?: number; currency?: string }
+      quote?: { status?: string; quote_no?: string; amount?: number; currency?: string
+        revision?: number; terms_sha256?: string; valid_until?: string; note?: string
+        customer_decision?: string; counter_amount?: number
+      }
       payment?: {
         status?: string
         reference?: string

@@ -319,3 +319,44 @@ it('links custom progress only to the original solution', async () => {
   expect(plans[1].text()).not.toContain('制作中')
   wrapper.unmount()
 })
+
+it('opens optional recording material only under the original ticket card', async () => {
+  const {wrapper}=await setup()
+  expect(apiFetch).toHaveBeenCalledTimes(1)
+  expect(wrapper.get('.private-mod-request .recordings-toggle').text()).toContain('可选')
+  vi.mocked(apiFetch).mockImplementationOnce(async()=>new Response(JSON.stringify({ticket_id:7,recordings:[],total:0})))
+  await wrapper.get('.private-mod-request .recordings-toggle').trigger('click')
+  await flushPromises()
+  expect(apiFetch).toHaveBeenCalledWith('/api/mod-store/private-delivery/requests/7/recordings',expect.anything())
+  expect(wrapper.text()).toContain('尚未上传工作录像，可继续通过客服说明需求')
+  wrapper.unmount()
+})
+
+it('shows the same original ticket quotation and optional recording without automatic payment or upload', async () => {
+  const digest = 'a'.repeat(64)
+  const proposed = { ...ticket, custom_delivery: { ...ticket.custom_delivery, crm: {
+    quote: { revision: 2, terms_sha256: digest, status: 'sent', quote_no: 'Q-7', amount: 999, currency: 'CNY' },
+  } } }
+  const accepted = { ...proposed, custom_delivery: { ...proposed.custom_delivery, crm: {
+    quote: { ...proposed.custom_delivery.crm.quote, status: 'accepted', customer_decision: 'accept' },
+  } } }
+  vi.mocked(apiFetch).mockResolvedValueOnce(response([proposed] as any))
+  const { wrapper, account } = await setup()
+  expect(wrapper.get('.private-mod-request .private-delivery-quote').text()).toContain('Q-7')
+  expect(wrapper.get('.private-mod-request .recordings-toggle').text()).toContain('可选')
+  expect(apiFetch).toHaveBeenCalledTimes(1)
+  vi.mocked(apiFetch).mockResolvedValueOnce(Response.json({ success: true }))
+  vi.mocked(apiFetch).mockResolvedValueOnce(response([accepted] as any))
+  const accept = wrapper.get('.private-delivery-quote__actions').findAll('button').find(button => button.text() === '本人确认这份报价')!
+  await accept.trigger('click'); await flushPromises()
+  expect(apiFetch).toHaveBeenNthCalledWith(2, '/api/mod-store/private-delivery/requests/7/quote-decision', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ revision: 2, terms_sha256: digest, action: 'accept' }),
+  }))
+  expect(wrapper.text()).toContain('前往市场「我的交付」完成付款')
+  expect(vi.mocked(apiFetch).mock.calls.every(([url]) => !String(url).includes('payment-checkout') && !String(url).includes('/recordings'))).toBe(true)
+  vi.mocked(apiFetch).mockResolvedValueOnce(response([]))
+  account.marketUserId = 2; await flushPromises()
+  expect(wrapper.find('.private-delivery-quote').exists()).toBe(false)
+  expect(wrapper.find('.recordings-toggle').exists()).toBe(false)
+  wrapper.unmount()
+})

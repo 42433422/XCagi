@@ -19,6 +19,8 @@ web = [
     "uvicorn[standard]>=0.27",
     "websockets>=15,<17",
     "python-multipart>=0.0.33",
+    # Customer-authorized private recording segments share the reviewed desktop decoder.
+    "av>=17.1,<18",
     "httpx[socks]>=0.27",
     "async-lru==2.0.5",
     "lxml==6.2.1",

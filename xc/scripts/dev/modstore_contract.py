@@ -35,7 +35,10 @@ PINNED_STORE_TREES = {
     # Persistent server-owned classification; exact customer/version/payment reuse.
     # Admin resource read: exact single-file store bridge independently reviewed;
     # original store gate 21 tests and independent live host owner/revocation 2/2.
-    "modstore_server": "048f3ed495d89fde286ccc579cbd1580030eb7f0",
+    # Owner-private recording material: dual independent exact-tree review;
+    # authenticated same-ticket upload/read, integrity, no-store and quote state retained.
+    # Formatted candidate: synthetic market HTTP+SQL 1/1, desktop relay fixture 2/2.
+    "modstore_server": "d65cc871e062173421ff91d6732193c8ce800e56",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
