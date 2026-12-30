@@ -27,6 +27,10 @@ def retry(event, repo, get, write, *, sleep=time.sleep, clock=time.monotonic):
         or heal.is_autonomy_branch(decision.head_branch)
     ):
         return "skipped"
+    if decision.workflow_path == freshness.RELEASE_BUILD_PATH:
+        # Re-running a candidate can trigger the existing automatic publisher.
+        # Diagnose the immutable failed original; never cause a release here.
+        return "failure"
     if decision.run_attempt != 1:
         return "failure"
 

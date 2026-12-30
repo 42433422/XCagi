@@ -5,7 +5,7 @@ on:
     # 每小时一次；主路径由 workflow_run 事件触发，定时仅作兜底
     - cron: '17 * * * *'
   workflow_run:
-    workflows: ["XCagi engineering checks", "Agent Cross-module Contracts", "Browser MCP live acceptance", "Changelog gate", "ci-mobile-flutter", "Windows installer candidate"]
+    workflows: ["XCagi engineering checks", "Agent Cross-module Contracts", "Browser MCP live acceptance", "Changelog gate", "ci-mobile-flutter", "Windows installer candidate", "Build All Packages"]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -148,6 +148,17 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           args=(--reconcile)
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python scripts/ci/ai_self_heal.py "${args[@]}"
+      - name: Detect a missed current main release-build failure
+        if: always() && steps.dependencies.outcome == 'success'
+        working-directory: xc
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          args=(--scan-release-build)
           if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python scripts/ci/ai_self_heal.py "${args[@]}"
       - name: Retain incident reconciliation evidence
