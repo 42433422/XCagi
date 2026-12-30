@@ -105,6 +105,7 @@ CAPABILITY_TOOL_OPERATIONS = {
     "discover_capabilities": "capabilities",
     "read_enterprise_state": "enterprise_state",
     "execute_capability": "execute_capability",
+    "read_model_resources": "model_resources",
 }
 
 
@@ -136,6 +137,20 @@ async def capability_tools_for_user(user: User) -> list[dict[str, Any]]:
             },
         }
     ]
+    tools.append(
+        {
+            "type": "function",
+            "function": {
+                "name": "read_model_resources",
+                "description": (
+                    "读取管理端 AI资源与额度圆环的当前真实窗口、重置时间、观察时间及本地用量。"
+                    "安排后续任务前先读实际额度；unknown/usage_only 不代表余额充足，"
+                    "不把令牌用量当供应商余额，不扩大预算；不接受账号、模型或探测参数。"
+                ),
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            },
+        }
+    )
     for name, read_only in (
         ("read_enterprise_state", True),
         ("execute_capability", False),
@@ -214,6 +229,10 @@ async def execute_capability_tool(
 ) -> dict[str, Any]:
     """Forward business fields only; identity and stable request ID belong to the server."""
     operation = CAPABILITY_TOOL_OPERATIONS[name]
+    if operation == "model_resources":
+        if args:
+            raise HTTPException(422, "模型资源查询不接受任何账号或操作参数")
+        return await _request(user, operation)
     if operation == "capabilities":
         return await _request(
             user,

@@ -395,3 +395,137 @@ def test_xiaoc_chat_recall_excludes_docking_only_records(setup_bridge, source):
     response = _call(client, "recall", query="交付验收")
     assert response.status_code == 200
     assert set(response.json()["statements"]) == {"交付验收 chat", "交付验收 legacy"}
+
+
+def test_admin_model_resource_tool_reads_same_projection_and_rechecks_owner(
+    capability_bridge, monkeypatch,
+):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.application import market_account
+    from app.fastapi_routes import xcmax_admin
+    from app.fastapi_routes.admin_control.usage_summary import UsageSummary
+
+    client, actor = capability_bridge
+    with actor.factory.begin() as db:
+        db.get(User, actor.user_id).tier = "admin"
+        db.get(UserSession, actor.session_row_id).market_access_token = "synthetic-only"
+    identity = SimpleNamespace(
+        resolve_token=AsyncMock(return_value="synthetic-token"),
+        auth_header=lambda _: "Bearer synthetic-token",
+        current_owner=lambda _: actor.user_id,
+        owned_session=lambda *_: actor.session_id,
+    )
+    monkeypatch.setattr(market_account, "_request_identity", lambda: identity)
+    now = datetime.now(UTC)
+    future = int((now + timedelta(hours=1)).timestamp() * 1000)
+    snapshot = {
+        "ok": True, "scope": "platform_ai_employees", "actor": "admin:42",
+        "live_probe": False, "checked_at": now.isoformat(),
+        "providers": [{
+            "provider": "xiaomi", "configured": True, "visibility": "exact",
+            "source": "xiaomi_token_plan_api", "remaining_percent": 75,
+            "resources": [{"resource": "general", "total_credits": 100,
+                           "used_credits": 25, "interval_reset_at_ms": future}],
+            "credential": "do-not-publish",
+        }],
+    }
+    proxy = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(market_account, "_proxy_json", proxy)
+    local = Mock(return_value={
+        "available": True, "records": 2, "total_tokens": 25,
+        "prompt_tokens": 15, "completion_tokens": 10,
+        "by_model": {"kimi/model": {"total": 20}, "mimo/model": {"total": 5}},
+        "customer": "do-not-publish",
+    })
+    forbidden = Mock(side_effect=AssertionError("external or priced collection must not run"))
+    summary = UsageSummary(
+        errors=SimpleNamespace(recoverable=lambda: (RuntimeError,)),
+        to_int=int, collect_codex_usage=forbidden, collect_cursor_usage=forbidden,
+        collect_local_ledger=local, collect_mimo_usage=forbidden, collect_trae_usage=forbidden,
+        estimate_cost=forbidden, build_token_usage_summary=forbidden,
+        collect_platform_quota=market_account.owned_platform_quota_snapshot,
+    )
+    monkeypatch.setattr(xcmax_admin, "_usage_summary", summary)
+    # Both the tool and panel call the same shared UsageSummary projection.
+    response = _call(client, "model_resources")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["scope"] == "platform_admin"
+    assert result["providers"][0]["quota_status"] == "unknown"
+    assert result["providers"][0]["sample_tokens"] == 20
+    assert result["providers"][1]["quota_status"] == "verified"
+    assert result["providers"][1]["quota_windows"][0]["remaining"] == 75
+    assert result["task_budget"]["remaining_cost_units"] is None
+    assert "do-not-publish" not in response.text and "synthetic-token" not in response.text
+    proxy.assert_awaited_once_with(
+        "GET", "/api/llm/admin/runtime-route/quota?live_probe=0",
+        authorization="Bearer synthetic-token", return_error_payload=True,
+    )
+    identity.resolve_token.assert_awaited_once_with(actor.session_id)
+    panel = FastAPI()
+    panel.add_api_route("/admin/model-resources", summary.admin_model_resources, methods=["GET"])
+    monkeypatch.setattr("app.fastapi_routes.xcmax_admin_auth.require_platform_model_admin_session", lambda _: None)
+    with TestClient(panel) as panel_client:
+        actual = panel_client.get("/admin/model-resources").json()
+    assert {k: v for k, v in actual.items() if k != "sampled_at"} == {
+        k: v for k, v in result.items() if k != "sampled_at"
+    }
+    assert _call(client, "model_resources", token="wrong").status_code == 403
+    assert _call(client, "model_resources", market=43).status_code == 403
+    assert _call(client, "model_resources", params={"market_owner_id": 43}).status_code == 422
+    proxy.return_value = {**snapshot, "actor": "admin:43"}
+    wrong_provider = _call(client, "model_resources").json()
+    assert wrong_provider["providers"][1]["quota_status"] == "unknown"
+    assert not wrong_provider["providers"][1]["quota_windows"]
+
+    async def revoke_during_read(*args, **kwargs):
+        with actor.factory.begin() as db:
+            db.get(UserSession, actor.session_row_id).market_is_admin = False
+        return snapshot
+
+    proxy.side_effect = revoke_during_read
+    assert _call(client, "model_resources").status_code == 403
+    proxy.side_effect = None
+    with actor.factory.begin() as db:
+        row = db.get(UserSession, actor.session_row_id)
+        row.market_is_admin = True
+        row.impersonating_market_user_id = 43
+    count = proxy.await_count
+    assert _call(client, "model_resources").status_code == 403
+    assert proxy.await_count == count
+
+    # A stale historical marketplace admin marker is not a current admin grant.
+    # The panel's actual gate and the model tool must both reject before collection.
+    with actor.factory.begin() as db:
+        row = db.get(UserSession, actor.session_row_id)
+        row.impersonating_market_user_id = None
+        row.market_access_token = None
+        db.get(User, actor.user_id).tier = "enterprise"
+    from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
+
+    denied = require_live_market_admin_session(actor.request)
+    assert denied is not None and denied.status_code == 403
+    local.reset_mock()
+    assert _call(client, "model_resources").status_code == 403
+    local.assert_not_called()
+    assert proxy.await_count == count
+
+    # Restoring an actual valid marketplace session restores access, while
+    # revocation during collection discards the result instead of leaking it.
+    with actor.factory.begin() as db:
+        db.get(UserSession, actor.session_row_id).market_access_token = "synthetic-only"
+    assert require_live_market_admin_session(actor.request) is None
+    proxy.return_value = snapshot
+    assert _call(client, "model_resources").status_code == 200
+
+    async def revoke_token_during_read(*args, **kwargs):
+        with actor.factory.begin() as db:
+            db.get(UserSession, actor.session_row_id).market_access_token = None
+        return snapshot
+
+    proxy.side_effect = revoke_token_during_read
+    rejected = _call(client, "model_resources")
+    assert rejected.status_code == 403 and "ledger" not in rejected.json()

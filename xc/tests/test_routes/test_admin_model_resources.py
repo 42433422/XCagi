@@ -69,7 +69,7 @@ def test_admin_refresh_is_read_only_and_minimized(resource_api, monkeypatch):
     body = first.json()
     assert body["scope"] == "platform_admin"
     assert body["ledger"]["total_tokens"] == 25
-    assert [row["sample_tokens"] for row in body["providers"]] == [20, 5]
+    assert [row["sample_tokens"] for row in body["providers"]] == [20, 5, None]
     for provider in body["providers"]:
         assert provider["quota_status"] == "unknown"
         assert provider["quota_windows"] == []

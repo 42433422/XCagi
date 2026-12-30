@@ -33,7 +33,9 @@ PINNED_STORE_TREES = {
     # Governed customization quotes: independently reviewed exact 9-file migration;
     # 48 focused backend checks, independent 3+9 checks and 9 website checks passed.
     # Persistent server-owned classification; exact customer/version/payment reuse.
-    "modstore_server": "025c05c11ba6f5b3224b03765ed78c9161ef5785",
+    # Admin resource read: exact single-file store bridge independently reviewed;
+    # original store gate 21 tests and independent live host owner/revocation 2/2.
+    "modstore_server": "048f3ed495d89fde286ccc579cbd1580030eb7f0",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

@@ -581,19 +581,29 @@ async def owned_byok_resource_status(
 
 async def owned_platform_quota_snapshot(request: Request) -> dict[str, Any]:
     """Read the existing admin quota API, explicitly without live model probes."""
-    from app.application.session_account_meta import load_session_account_meta
-
     identity = _request_identity()
     owner = identity.current_owner(request)
     sid = identity.owned_session(request, owner)
-    if not sid:
+    return await _owned_platform_quota_snapshot_for_session(sid, owner_id=owner)
+
+
+async def _owned_platform_quota_snapshot_for_session(
+    sid: str | None, *, owner_id: int | None, expected_market_owner_id: int | None = None,
+) -> dict[str, Any]:
+    """Shared read for an already authenticated host session, never a model-supplied identity."""
+    from app.application.session_account_meta import load_session_account_meta
+
+    if not sid or type(owner_id) is not int or owner_id <= 0:
         return {}
+    identity = _request_identity()
     meta = load_session_account_meta(sid, require_current_admin=True) or {}
     market_owner = meta.get("market_user_id")
     if (
         meta.get("account_kind") != "admin" or meta.get("market_is_admin") is not True
+        or meta.get("local_user_id") != owner_id
         or meta.get("impersonating_market_user_id") is not None
         or type(market_owner) is not int or market_owner <= 0
+        or expected_market_owner_id is not None and market_owner != expected_market_owner_id
     ):
         return {}
     auth = await identity.resolve_token(sid)
@@ -606,6 +616,7 @@ async def owned_platform_quota_snapshot(request: Request) -> dict[str, Any]:
     if (
         not isinstance(result, dict) or result.get("scope") != "platform_ai_employees"
         or result.get("actor") != f"admin:{market_owner}" or result.get("live_probe") is not False
+        or load_session_account_meta(sid, require_current_admin=True) != meta
     ):
         return {}
     return result
