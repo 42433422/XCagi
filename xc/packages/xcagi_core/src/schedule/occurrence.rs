@@ -401,6 +401,135 @@ mod host {
         Ok(true)
     }
 
+    #[pyfunction]
+    fn employee_cron_registration<'p>(
+        record: &Row<'p>,
+        enabled: bool,
+        window: Option<&str>,
+    ) -> PyResult<Row<'p>> {
+        let py = record.py();
+        let status = match window {
+            Some(active) if enabled => active,
+            _ if dict_field!(record, "enabled").is_true() => "confirmation_required",
+            _ => "disabled",
+        };
+        Ok(object!(py; registration_enabled:enabled,
+            notify_on_execution_failure:enabled && dict_field!(record,"failure_notice_grant").is_truthy()?,
+            notify_on_result_ready:enabled && dict_field!(record,"result_notice_grant").is_truthy()?,
+            effective_start:record.get_item("effective_start")?, effective_end:record.get_item("effective_end")?,
+            registration_status:status))
+    }
+
+    type Evidence<'p> = (Option<Row<'p>>, Row<'p>, Row<'p>, Obj<'p>, Obj<'p>);
+
+    // Codex thread_enrichment overlays the live status on the returned snapshot.
+    // Here only scoped SQL evidence can replace local counters. A legacy display
+    // must never change the registration used to authorize admission history.
+    #[pyfunction(signature=(job,enabled,evidence=None))]
+    fn employee_cron_view<'p>(
+        job: &Obj<'p>,
+        enabled: bool,
+        evidence: Option<Evidence<'p>>,
+    ) -> PyResult<Row<'p>> {
+        use crate::runtime_receipts::attr;
+        let py = job.py();
+        let iso = |value: Obj<'p>| {
+            if value.is_truthy()? {
+                value.call_method0(intern!(py, "isoformat"))
+            } else {
+                Ok(value.null())
+            }
+        };
+        let mut next = attr!(job, "next_run_at");
+        let mut last = attr!(job, "last_run_at");
+        let retry = attr!(job, "next_retry_at");
+        let mut status = attr!(job, "last_status");
+        let pending = attr!(job, "pending_execution")
+            .cast_into::<PyDict>()?
+            .copy()?;
+        let mut counts = None;
+        let mut overlay = None;
+        if let Some((original, registration, stats, parse, waiting)) = evidence {
+            let details = registration.copy()?;
+            let result = original.map(|r| r.copy()).transpose()?;
+            let prior = if let Some(receipt) = &result {
+                let required = receipt
+                    .call_method1("pop", ("requires_explicit_registration", false))?
+                    .is_truthy()?;
+                let at = stats.as_any().get_item("last_run_at")?;
+                if at.is_truthy()? {
+                    last = parse.call1((at,))?;
+                }
+                counts = Some(stats);
+                status = if receipt.as_any().get_item("success")?.is_truthy()? {
+                    intern!(py, "success").clone().into_any()
+                } else {
+                    receipt.as_any().get_item("execution_state")?
+                };
+                pending.clear();
+                if waiting.call1((receipt,))?.is_truthy()? {
+                    for field in ["execution_state", "run_id", "agent_run_id", "task_id"] {
+                        pending.set_item(field, receipt.as_any().get_item(field)?.str()?)?;
+                    }
+                    next = next.null();
+                }
+                Some(required)
+            } else {
+                None
+            };
+            let (displayed, required, confirm) = crate::schedule::employee_cron_enrollment(
+                attr!(job, "enabled").is_truthy()?,
+                attr!(job, "monthdays").is_truthy()?,
+                prior,
+                dict_field!(&details, "registration_enabled").extract()?,
+            );
+            if confirm {
+                details.set_item("registration_status", "confirmation_required")?;
+            }
+            details.set_item("registration_required", required)?;
+            details.set_item("registration_enabled", displayed)?;
+            if let Some(receipt) = result {
+                details.set_item("result", receipt)?;
+            }
+            overlay = Some(details);
+        }
+        let count = |key: &str| match &counts {
+            Some(stats) => stats.as_any().get_item(key),
+            None => job.getattr(key),
+        };
+        let running = attr!(job, "running");
+        let state = crate::employee::employee_cron_state(
+            enabled,
+            running.is_truthy()?,
+            !pending.is_empty(),
+            status.extract()?,
+            !retry.is_none(),
+            next.is_truthy()?,
+        );
+        let (next, retry) = (iso(next)?, iso(retry)?);
+        let id = attr!(job, "job_id");
+        let row = object!(py; job_id:&id, id:&id, employee_id:attr!(job,"employee_id"), task:attr!(job,"task"),
+            schedule:attr!(job,"schedule"),hour:attr!(job,"hour"),minute:attr!(job,"minute"),timezone:attr!(job,"timezone"));
+        row.update(
+            job.call_method0("calendar_fields")?
+                .cast::<PyDict>()?
+                .as_mapping(),
+        )?;
+        let list = py.get_type::<pyo3::types::PyList>();
+        let progress = object!(py; enabled:enabled,running:running,state:state,next_run_at:&next,next_run_time:&next,
+            last_run_at:iso(last)?,last_status:&status,last_error:attr!(job,"last_error"),last_duration_ms:attr!(job,"last_duration_ms"),
+            runs_total:count("runs_total")?,success_count:count("success_count")?,failure_count:count("failure_count")?,
+            max_retries:attr!(job,"max_retries"),execution_retry_policy:"canonical_agent_run_only",admission_recheck_policy:"bounded_backoff",
+            retry_count:attr!(job,"retry_count"),next_retry_at:&retry,admission_retry_at:&retry,pending_execution:pending,
+            source:attr!(job,"source"),depends_on:list.call1((attr!(job,"depends_on"),))?,
+            schedule_depends_on:list.call1((attr!(job,"schedule_depends_on"),))?);
+        row.update(progress.as_mapping())?;
+        if let Some(details) = overlay {
+            row.update(details.as_mapping())?;
+        }
+        Ok(row)
+    }
+
     // Only the already scoped SQL groups are counted. Unsettled executions
     // contribute to totals, never to the success or failure projection.
     #[pyfunction]
@@ -485,6 +614,7 @@ mod host {
         native_functions!(m;
             super::employee_notice_outcome, employee_notice_grant, employee_notice_event,
             employee_cron_correlation, employee_cron_matches, employee_cron_stats,
+            employee_cron_registration, employee_cron_view,
             employee_cron_request, employee_cron_receipt, employee_cron_advance, employee_cron_decision,
         )
     }

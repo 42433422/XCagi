@@ -16,6 +16,7 @@ from xcagi_core import (
     employee_cron_decision,
     employee_cron_matches,
     employee_cron_receipt,
+    employee_cron_registration,
     employee_cron_request,
     employee_cron_settled,
     employee_cron_stats,
@@ -636,20 +637,8 @@ def registration_details(job, context, repository):
 
 def _registration_details(job, record):
     enabled = enrollment_matches(record, job)
-    return {
-        "registration_enabled": enabled,
-        "notify_on_execution_failure": enabled and bool(record.get("failure_notice_grant")),
-        "notify_on_result_ready": enabled and bool(record.get("result_notice_grant")),
-        "effective_start": record.get("effective_start"),
-        "effective_end": record.get("effective_end"),
-        "registration_status": (
-            window_state(record, datetime.now(UTC))
-            if enabled
-            else "confirmation_required"
-            if record.get("enabled") is True
-            else "disabled"
-        ),
-    }
+    status = window_state(record, datetime.now(UTC)) if enabled else None
+    return employee_cron_registration(record, enabled, status)
 
 
 def registration_enabled(job, context, repository):

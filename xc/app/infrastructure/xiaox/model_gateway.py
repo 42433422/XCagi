@@ -34,11 +34,11 @@ from xcagi_core import (
     admit_sampling,
     gateway_rejection,
     gateway_settlement,
-    gateway_terminal,
     model_requests_unsettled,
     model_wait_seconds,
     original_request,
     prepare_provider_request,
+    provider_failure,
     provider_identity,
     provider_rejection,
     reconcile_provider_receipt,
@@ -97,21 +97,18 @@ logger = logging.getLogger(__name__)
 MODEL_PATH = "/api/agent-runtime/xiaox/responses"
 
 _REJECTION_CODES = (
-    retry_policy.MODEL_PLAN_UNAVAILABLE,
-    retry_policy.MODEL_QUOTA_EXHAUSTED,
-    retry_policy.MODEL_CONTEXT_LIMIT,
-    retry_policy.MODEL_SCHEMA_REJECTED,
+    retry_policy.MODEL_PLAN_UNAVAILABLE, retry_policy.MODEL_QUOTA_EXHAUSTED,
+    retry_policy.MODEL_CONTEXT_LIMIT, retry_policy.MODEL_SCHEMA_REJECTED,
 )
 _REFUSALS = {
     None: ("model_request_released", "原模型请求已失败，市场确认无需计费。"),
-    retry_policy.MODEL_CONTEXT_LIMIT: (
-        "model_input_over_budget",
-        "模型拒绝了超出上下文上限的输入。",
-    ),
+    retry_policy.MODEL_CONTEXT_LIMIT: ("model_input_over_budget", "模型拒绝了超出上下文上限的输入。"),
     retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
     retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
 }
 _RECONCILIATION_MESSAGES = (_REFUSALS, _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED])
+_REFUSAL_KINDS = {code: value[0] for code, value in _REFUSALS.items() if code}
+_REFUSAL_KINDS[retry_policy.MODEL_PLAN_UNAVAILABLE] = "model_plan_unavailable"
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
@@ -574,10 +571,7 @@ class _ModelSettlementStorageError(RuntimeError):
 
     def __init__(self, stage: str, error: BaseException) -> None:
         super().__init__("Model settlement could not be persisted")
-        self.diagnostic: dict[str, str | int] = {
-            "storage_stage": stage,
-            "error_type": type(error).__name__,
-        }
+        self.diagnostic: dict[str, str | int] = {"storage_stage": stage, "error_type": type(error).__name__}
         original = error.orig if isinstance(error, DBAPIError) else error
         if isinstance(original, sqlite3.Error):
             code = getattr(original, "sqlite_errorcode", None)
@@ -585,11 +579,8 @@ class _ModelSettlementStorageError(RuntimeError):
             if type(code) is int and 0 < code <= 0x7FFFFFFF:
                 self.diagnostic["sqlite_error_code"] = code
             if (
-                isinstance(name, str)
-                and len(name) <= 64
-                and name.startswith("SQLITE_")
-                and name.isascii()
-                and name.isidentifier()
+                isinstance(name, str) and len(name) <= 64 and name.startswith("SQLITE_")
+                and name.isascii() and name.isidentifier()
             ):
                 self.diagnostic["sqlite_error_name"] = name
 
@@ -896,22 +887,11 @@ async def forward_responses(request: Request):
         inference_deadline = deadline = model_request_deadline(binding)
 
         async def record_failure(
-            error: BaseException,
-            *,
-            output_started: bool = False,
-            upstream_error: str = "",
-            rejection_code: str | None = None,
-            stream_phase: str | None = None,
-            stream_frame: int | None = None,
+            error: BaseException, *, upstream_error: str = "", rejection_code: str | None = None, **stream: Any
         ) -> None:
             details = retry_policy.model_failure_details(
-                error,
-                stage="xiaox.responses",
-                attempt=attempt,
-                elapsed_ms=(time.monotonic() - attempt_started) * 1000,
-                output_started=output_started,
-                stream_phase=stream_phase,
-                stream_frame=stream_frame,
+                error, stage="xiaox.responses", attempt=attempt,
+                elapsed_ms=(time.monotonic() - attempt_started) * 1000, **stream,
             )
             transport_error = error.__cause__ if isinstance(error, ModelStreamInterrupted) else error
             phases = (
@@ -924,54 +904,26 @@ async def forward_responses(request: Request):
             # 保留截断后的上游原因，供只读核对；响应体不是权限依据。
             if upstream_error:
                 details["upstream_error"] = upstream_error[:500]
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
-                details.update(outcome="not_started", retryable=True)
-            if rejection_code:
-                details.update(
-                    failure_kind=(
-                        "model_plan_unavailable"
-                        if rejection_code == retry_policy.MODEL_PLAN_UNAVAILABLE
-                        else _REFUSALS[rejection_code][0]
-                    ),
-                    outcome="not_started",
-                    retryable=False,
-                )
+            rate_limited = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429
+            refusal = _REFUSAL_KINDS[rejection_code] if rejection_code else None
             if isinstance(error, (ModelGatewayContractError, ModelStreamInterrupted)):
                 details.update(failure_kind=error.code, failure_reason=str(error), retryable=False)
             if isinstance(error, ModelStreamInterrupted):
                 details.update(
-                    stream_end_reason=error.reason,
-                    error_type=type(error.__cause__ or error).__name__,
-                    outcome="unknown",
+                    stream_end_reason=error.reason, error_type=type(transport_error or error).__name__, outcome="unknown",
                 )
             if isinstance(error, _ModelSettlementStorageError):
                 details.update(error.diagnostic, failure_kind=error.code, failure_reason=str(error))
                 logger.warning(
                     "Xiaox settlement storage phase=%s driver_result=%s run=%s",
-                    error.diagnostic["storage_stage"],
-                    error.diagnostic.get("sqlite_error_name", "unavailable"),
-                    binding.run_id,
+                    error.diagnostic["storage_stage"], error.diagnostic.get("sqlite_error_name", "unavailable"), binding.run_id,
                 )
             if isinstance(error, _ModelOutputItemError):
                 details["response_item"] = error.diagnostic
 
-            from app.domain.task_lifecycle.failure_protocol import recovery_decision
-
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
-                if call is not None:
-                    if gateway_terminal(call) and call.get("usage") is not None:
-                        details.update(outcome="settled", retryable=False)
-                    if call.get("termination_reason"):
-                        details["termination_reason"] = call["termination_reason"]
-                # Settlement may have changed since the transport observation;
-                # choose recovery from the facts read in this same SQL mutation.
-                details["recovery_action"] = recovery_decision({"success": False, **details})[
-                    "recovery_action"
-                ]
-                if call is not None:
-                    call["diagnostic"] = details
-                    call["duration_ms"] = details["elapsed_ms"]
+                provider_failure(call, details, rate_limited, refusal)
                 run.metadata["runtime_failure_kind"] = details["failure_kind"]
                 run.metadata["runtime_failure_reason"] = details["failure_reason"]
                 run.metadata["runtime_failure_stage"] = "model"

@@ -34,7 +34,9 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.recovery_adoption import inject_sql_snapshot, pending_adoption
+from tests.test_application.test_recovery_strategy_evaluation import (
+    _adoption_runtime,
+)
 from tests.test_application.test_recovery_strategy_evaluation import (
     recovery_facts as recovery_facts,
 )
@@ -837,59 +839,19 @@ def _adopted_outcome(facts, source, outcome, monkeypatch):
 
     repo = facts.repository
     previous = facts.make(parent="adopted-after-restart", outcome="baseline")
-    run = pending_adoption(facts, source, previous)
-    assert len([e for e in run.events if e.event_type == "recovery.strategy_adopted"]) == 1
-    run.status = "running"
-    inject_sql_snapshot(facts, run)
-    runtime = facts.runtimes[run.run_id]
-    runner = runtime.runner
-    runner.repository = repo
-    runner.dependencies = facts.runtimes[source.run_id].runner.dependencies
-    inspect, write = run.steps[-2:]
-    pending = outcome in {"known_pending", "unbound_marker"}
 
     class LostExecution(BaseException):
         pass
 
-    def execute(step, *, runtime_context):
-        if step.action == "inspect":
-            return {"success": True, "count": len(_business_rows(facts, run))}
-        if outcome == "queue_unknown":
-            raise LostExecution
-        if pending:
-            return {"success": True, "status": "accepted", "operation_id": "original-pending-write"}
-        if outcome == "failed":
-            return copy.deepcopy(previous.tool_calls[0].output)
-        runtime.dispatch_write(step, runtime_context=runtime_context)
-        return {
-            "success": False,
-            "outcome": "unknown",
-            "execution": {"outcome": "unknown", "effect": "unknown"},
-        }
-
-    def readback(**kwargs):
-        if not pending or kwargs["step"].action == "inspect":
-            return runtime.readback(**kwargs)
-        count = len(_business_rows(facts, run))
-        assert count == 0
-        return {
-            "status": "inconclusive",
-            "code": "operation_pending",
-            "checks": [
-                {
-                    "check_id": "row",
-                    "status": "unavailable",
-                    "source": "separate_database_connection",
-                    "evidence": {"count": count},
-                }
-            ],
-        }
-
-    runner.executor = SimpleNamespace(execute=execute)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
-        readback,
+    run, runtime = _adoption_runtime(
+        facts, source, previous, outcome, monkeypatch,
+        count=lambda current: len(_business_rows(facts, current)),
+        pending_id="original-pending-write", lost=LostExecution,
     )
+    runner = runtime.runner
+    runner.dependencies = facts.runtimes[source.run_id].runner.dependencies
+    inspect, write = run.steps[-2:]
+    pending = outcome in {"known_pending", "unbound_marker"}
     queue, claim = None, None
     if pending or outcome == "queue_unknown":
         queue = SQLAlchemyTaskExecutionRepository(session_factory=facts.factory)

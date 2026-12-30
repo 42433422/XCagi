@@ -450,7 +450,139 @@ fn read_failure_summary<'py>(
     })
 }
 
+/// Bind public results to the original request in order, like the call and
+/// payload in Codex AnyToolResult::into_response. Private keys never become
+/// display labels. A malformed final row invalidates the entire projection.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn product_records<'py>(params: &Value<'py>, call: &Value<'py>) -> PyResult<Dict<'py>> {
+    use crate::context::{Meter, View};
+    use pyo3::types::PyFloat;
+    let py = params.py();
+    let reject = || Ok(PyDict::new(py));
+    if !call.text("tool_id", "products")?
+        || !call.text("action", "query")?
+        || !call.text("status", "completed")?
+    {
+        return reject();
+    }
+    let public = call.field("params")?;
+    let result = call.field("output")?;
+    let data = result.field("data")?;
+    if !params.is_object()
+        || params.len()? != 1
+        || !public.is_object()
+        || public.len()? != 1
+        || !result.yes("success")?
+        || !data.is_list()
+    {
+        return reject();
+    }
+    // A batch has at most 100 keys. One-based missing positions are sorted
+    // and unique, so no search or set allocation is needed per displayed row.
+    let mut missing = 0_u128;
+    let keys = if let Some(keys) = params.get("model_numbers")? {
+        let shown = public.field("model_numbers")?;
+        let absent = result.field("missing_model_numbers")?;
+        let positions = result.field("missing_positions")?;
+        let (Some(keys), Some(labels), Some(positions), Some(absent)) =
+            (keys.list(), shown.list(), positions.list(), absent.list())
+        else {
+            return reject();
+        };
+        if !(1..=100).contains(&keys.len())
+            || labels.len() != keys.len()
+            || positions.len() != absent.len()
+            || data.len()? + positions.len() != keys.len()
+        {
+            return reject();
+        }
+        let mut last = 0;
+        for (pos, label) in positions.zip(absent) {
+            let Some(i) = pos.bounded(keys.len()) else {
+                return reject();
+            };
+            if i <= last || shown.get_item(i - 1)?.ne(label)? {
+                return reject();
+            }
+            last = i;
+            missing |= 1 << (i - 1);
+        }
+        keys.zip(labels).collect()
+    } else {
+        let key = if params.contains("model_number")? {
+            "model_number"
+        } else {
+            "product_code"
+        };
+        let (Some(original), Some(label)) = (params.get(key)?, public.get(key)?) else {
+            return reject();
+        };
+        let raw = result.field("raw")?;
+        let total = raw.field("total")?;
+        let size = data.len()?;
+        if size > 1
+            || !raw.yes("success")?
+            || raw.field("data")?.ne(&data)?
+            || total.bounded(1) != Some(size)
+        {
+            return reject();
+        }
+        missing = u128::from(size == 0);
+        vec![(original, label)]
+    };
+    let records = PyDict::new(py);
+    let mut found = data.try_iter()?;
+    for (i, (key, label)) in keys.into_iter().enumerate() {
+        if !key.is_string() || (label.ne(&key)? && label.ne("***")?) || records.contains(&key)? {
+            return reject();
+        }
+        if missing & (1 << i) != 0 {
+            records.set_item(key, (label, "未找到", "", "", "", false))?;
+            continue;
+        }
+        let Some(item) = found.next().transpose()? else {
+            return reject();
+        };
+        let Ok(item) = item.cast::<PyDict>() else {
+            return reject();
+        };
+        let (Some(model), Some(name), Some(spec), Some(unit), Some(price)) = (
+            item.get_item(intern!(py, "model_number"))?,
+            item.get_item(intern!(py, "name"))?,
+            item.get_item(intern!(py, "specification"))?,
+            item.get_item(intern!(py, "unit"))?,
+            item.get_item(intern!(py, "price"))?,
+        ) else {
+            return reject();
+        };
+        let strip = intern!(py, "strip");
+        let lower = intern!(py, "lower");
+        if !model.is_string()
+            || model
+                .call_method0(strip)?
+                .call_method0(lower)?
+                .ne(label.call_method0(lower)?)?
+            || !name.is_exact_instance_of::<PyString>()
+            || !name.nonblank()?
+        {
+            return reject();
+        }
+        for v in [&spec, &unit, &price] {
+            if !(v.is_none()
+                || v.is_exact_instance_of::<PyString>()
+                || v.integer()
+                || v.is_exact_instance_of::<PyFloat>() && v.extract::<f64>()?.is_finite())
+            {
+                return reject();
+            }
+        }
+        records.set_item(key, (label, name, spec, unit, price, true))?;
+    }
+    Ok(records)
+}
+
 #[cfg(feature = "python")]
 native_functions!(pub(super) register;
-    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch, read_failure_summary,
+    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch, read_failure_summary, product_records,
 );

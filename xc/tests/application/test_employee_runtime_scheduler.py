@@ -224,13 +224,14 @@ def test_manifest_jobs_are_discovered(monkeypatch, tmp_path, scheduled, enabled)
         assert jobs[1]["task"] == rule["task"]
 
 
-def test_cron_failure_does_not_add_an_independent_retry_loop(monkeypatch):
-    monkeypatch.setenv("MODSTORE_EMPLOYEE_CRON_MAX_RETRIES", "2")
+@pytest.mark.parametrize("retries", [0, 2])
+def test_cron_failure_does_not_add_an_independent_retry_loop(monkeypatch, retries):
+    monkeypatch.setenv("MODSTORE_EMPLOYEE_CRON_MAX_RETRIES", str(retries))
     scheduler.refresh_employee_scheduler_jobs()
     job = _project_outcome(_not_executed_failure("boom"))
     assert job["last_status"] == "failed"
     assert job["retry_count"] == 0 and job["next_retry_at"] is None
-    assert job["max_retries"] == 2 and job["failure_count"] == 1
+    assert job["max_retries"] == retries and job["failure_count"] == 1
 
 
 def test_canonical_pending_projection_clears_legacy_retry_deadline(monkeypatch):
@@ -256,63 +257,42 @@ def test_success_projection_has_no_cron_retry():
     assert job["success_count"] == 1
 
 
-def test_no_retry_when_max_retries_zero(monkeypatch):
-    monkeypatch.setenv("MODSTORE_EMPLOYEE_CRON_MAX_RETRIES", "0")
-    scheduler.refresh_employee_scheduler_jobs()
-    job = _project_outcome(_not_executed_failure("boom"))
-    assert job["last_status"] == "failed"
-    assert job["retry_count"] == 0 and job["next_retry_at"] is None
-
-
-# ---------------------------------------------------------------------------
-# 告警钩子
-# ---------------------------------------------------------------------------
-
-
-def test_alert_hook_invoked_on_final_failure():
-    scheduler._jobs["daily-orchestrator"].next_run_at = datetime.now(UTC) - timedelta(days=1)
+@pytest.mark.parametrize("outcome", ["failed", "completed", "broken_hook"])
+def test_alert_hook_reports_only_final_failure(outcome):
     calls = []
-    scheduler.set_alert_hook(lambda *args: calls.append(args))
+
+    def alert(*args):
+        calls.append(args)
+        if outcome == "broken_hook":
+            raise RuntimeError("hook broken")
+
+    if outcome == "failed":
+        scheduler._jobs["daily-orchestrator"].next_run_at = datetime.now(UTC) - timedelta(days=1)
+    completed = outcome == "completed"
+    scheduler.set_alert_hook(alert)
     try:
-        job = _project_outcome(_not_executed_failure("boom"))
+        job = _project_outcome(
+            {"success": True, "execution_state": "completed"} if completed else _not_executed_failure("boom")
+        )
     finally:
         scheduler.set_alert_hook(None)
-    assert calls == [("daily-orchestrator", "boom", job)]
-
-
-def test_alert_hook_not_invoked_for_completed_receipt():
-    calls = []
-    scheduler.set_alert_hook(lambda *args: calls.append(args))
-    try:
-        _project_outcome({"success": True, "execution_state": "completed"})
-    finally:
-        scheduler.set_alert_hook(None)
-    assert calls == []
-
-
-def test_alert_hook_exception_does_not_break_scheduler():
-    def bad_hook(*args):
-        raise RuntimeError("hook broken")
-
-    scheduler.set_alert_hook(bad_hook)
-    try:
-        job = _project_outcome(_not_executed_failure("boom"))
-    finally:
-        scheduler.set_alert_hook(None)
-    assert job["last_status"] == "failed"
-
-
-# ---------------------------------------------------------------------------
-# to_dict 新字段
-# ---------------------------------------------------------------------------
+    assert calls == ([] if completed else [("daily-orchestrator", "boom", job)])
+    assert job["last_status"] == ("success" if completed else "failed")
 
 
 def test_job_to_dict_includes_new_fields() -> None:
     """to_dict 应包含重试与来源相关新字段。"""
-    jobs = scheduler.get_employee_cron_jobs()
-    job = jobs[0]
+    job = scheduler.get_employee_cron_jobs()[0]
     for key in ("max_retries", "retry_count", "next_retry_at", "source", "depends_on"):
         assert key in job, f"missing field: {key}"
+    source = scheduler._jobs["daily-orchestrator"]
+    source.pending_execution = {"run_id": "original"}
+    source.depends_on = ["upstream"]
+    source.schedule_depends_on = ["daily"]
+    view = source.to_dict()
+    assert "_utc_slot" not in view
+    for key in ("pending_execution", "depends_on", "schedule_depends_on"):
+        assert view[key] == getattr(source, key) and view[key] is not getattr(source, key)
 
 
 @pytest.mark.parametrize(
@@ -345,34 +325,34 @@ def test_untrusted_receipt_claims_do_not_replace_original_sql_state(
         execute.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "error", [TimeoutError("receipt timed out"), ConnectionError("connection lost")]
-)
-def test_executor_exception_after_effect_is_not_retried(
-    canonical_cron, monkeypatch, local_tools, error
-):
+@pytest.mark.parametrize("error", [
+    TimeoutError("receipt timed out"), ConnectionError("connection lost"), TimeoutError("receipt lost after effect"),
+])
+def test_executor_exception_after_effect_is_not_retried(canonical_cron, monkeypatch, local_tools, error):
+    from app.application.agent_orchestrator.run_audit_scope import child_result_state
+
     case = canonical_cron
     effects = []
 
     def execute(*args, **kwargs):
-        effects.append("effect happened")
+        effects.append(kwargs["runtime_context"]["run_id"])
         raise error
 
-    monkeypatch.setattr(
-        "app.application.employee_runtime.executor.execute_employee_task_local", execute
-    )
+    monkeypatch.setattr("app.application.employee_runtime.executor.execute_employee_task_local", execute)
     first = case.invoke()["result"]
-    _approve_occurrence(case, first["run_id"])
-    assert effects == ["effect happened"]
+    resumed = _approve_occurrence(case, first["run_id"])
+    assert effects == [first["run_id"]], resumed.to_dict()
+    assert child_result_state(resumed) == "unknown", resumed.to_dict()
     monkeypatch.setattr(scheduler, "_jobs", {})
     _reopen_repository(case)
-    for source in ("manual", "cron"):
-        replay = case.invoke(source=source)
+    for source in (None, "manual", "cron"):
+        replay = case.invoke(source=source) if source else case.invoke()
         assert replay["error_code"] == "employee_cron_pending_execution"
         assert replay["result"]["run_id"] == first["run_id"]
         assert replay["result"]["execution_state"] == "unknown"
         assert replay["result"]["retryable"] is False
-    assert effects == ["effect happened"]
+    assert effects == [first["run_id"]]
+    _assert_run_count(case, 1)
 
 
 def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
@@ -421,46 +401,24 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
     # A tenant actor invokes an ordinary employee; host management packs keep their platform gate.
     scheduler._jobs["daily-orchestrator"].employee_id = "receipt-clerk"
     case.actor.context["workspace_root"] = str(tmp_path)
-    first = case.invoke(input_data={"file_path": str(source_file)}, workspace_root=str(tmp_path))
+    request = {"input_data": {"file_path": str(source_file)}, "workspace_root": str(tmp_path)}
+    first = case.invoke(**request)
     original_id = first["result"]["run_id"]
     resumed = _approve_occurrence(case, original_id)
-    first = case.invoke(input_data={"file_path": str(source_file)}, workspace_root=str(tmp_path))
+    first = case.invoke(**request)
     assert effect.exists(), (resumed.status, resumed.error, [step.output for step in resumed.steps])
     assert effect.read_text() == "effect\n"  # The real EmployeeAgent reached and caught the action.
     assert first["result"]["execution_state"] == "unknown"
     assert first["job"]["next_retry_at"] is None
-    assert (
-        case.invoke(input_data={"file_path": str(source_file)}, workspace_root=str(tmp_path))[
-            "error_code"
-        ]
-        == "employee_cron_pending_execution"
-    )
+    assert case.invoke(**request)["error_code"] == "employee_cron_pending_execution"
     assert effect.read_text() == "effect\n"
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [
-        "none",
-        "source",
-        "plan",
-        "occurrence",
-        "employee",
-        "session",
-        "history",
-        "saved_history",
-        "incoming_history",
-        "native_history",
-        "step_dependencies",
-        "tenant_id",
-        "user_id",
-        "turn_id",
-        "idempotency_key",
-        "occurrence_extra",
-        "fingerprint",
-        "revision",
-    ],
-)
+@pytest.mark.parametrize("changed", [
+    "none", "source", "plan", "occurrence", "employee", "session", "history", "saved_history",
+    "incoming_history", "native_history", "step_dependencies", "tenant_id", "user_id", "turn_id",
+    "idempotency_key", "occurrence_extra", "fingerprint", "revision",
+])
 def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cron, changed):
     from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 
@@ -677,53 +635,10 @@ def test_canonical_cron_owner_tenant_and_input_cannot_replace_original(canonical
     _assert_run_count(case, 2)
 
 
-def test_canonical_cron_original_unknown_effect_survives_restart(
-    canonical_cron, monkeypatch, local_tools
-):
-    case = canonical_cron
-    effects = []
-
-    def execute(*args, **kwargs):
-        effects.append(kwargs["runtime_context"]["run_id"])
-        raise TimeoutError("receipt lost after effect")
-
-    monkeypatch.setattr(
-        "app.application.employee_runtime.executor.execute_employee_task_local", execute
-    )
-    first = case.invoke()["result"]
-    service = AgentOrchestrator(repository=case.repository)
-    case.queue.resolve_approval(first["run_id"], "approve", str(case.actor.user_id))
-    resumed = service.continue_run(
-        first["run_id"], approved_by=str(case.actor.user_id), runtime_context=case.actor.context
-    )
-    assert effects == [first["run_id"]], resumed.to_dict()
-    from app.application.agent_orchestrator.run_audit_scope import child_result_state
-
-    assert child_result_state(resumed) == "unknown", resumed.to_dict()
-    monkeypatch.setattr(scheduler, "_jobs", {})
-    _reopen_repository(case)
-    replay = case.invoke()["result"]
-    assert replay["run_id"] == first["run_id"]
-    assert replay["execution_state"] == "unknown"
-    assert replay["retryable"] is False
-    assert effects == [first["run_id"]]
-    _assert_run_count(case, 1)
-
-
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "missing_queue",
-        "foreign_tenant",
-        "foreign_owner",
-        "foreign_task",
-        "live_lease",
-        "orphan_lease",
-        "unfinished_queue",
-        "unknown_step",
-        "open_effect",
-    ],
-)
+@pytest.mark.parametrize("damage", [
+    "missing_queue", "foreign_tenant", "foreign_owner", "foreign_task", "live_lease",
+    "orphan_lease", "unfinished_queue", "unknown_step", "open_effect",
+])
 def test_cron_terminal_label_cannot_hide_unresolved_original_evidence(canonical_cron, damage):
     case = canonical_cron
     first = case.invoke()["result"]
@@ -942,22 +857,10 @@ def test_dependency_receipt_from_last_night_unblocks_early_morning_job(monkeypat
     )
 
 
-@pytest.mark.parametrize(
-    "condition",
-    [
-        "settled",
-        "missing",
-        "failed",
-        "unknown",
-        "leased",
-        "effect",
-        "unverified",
-        "foreign",
-        "stopped",
-        "registration_revoked",
-        "session_revoked",
-    ],
-)
+@pytest.mark.parametrize("condition", [
+    "settled", "missing", "failed", "unknown", "leased", "effect", "unverified", "foreign",
+    "stopped", "registration_revoked", "session_revoked",
+])
 def test_delayed_dependency_uses_only_original_settled_slot(
     canonical_cron, monkeypatch, local_tools, tmp_path, condition
 ):
@@ -1177,9 +1080,15 @@ def test_cron_scope_counts_are_durable(canonical_cron):
     other = copy.deepcopy(scheduler._jobs["daily-orchestrator"])
     other.job_id = "other"
     scheduler._jobs[other.job_id] = other
-    with patch.object(case.repository, "transaction", wraps=case.repository.transaction) as tx:
+    with (
+        patch.object(case.repository, "transaction", wraps=case.repository.transaction) as tx,
+        patch("app.application.employee_runtime.scheduler_scoped_admission.scoped_status") as history,
+    ):
         listed, empty = scheduler.get_employee_cron_jobs(runtime_context=case.actor.context)
     tx.assert_called_once_with(read_only=True)
+    # This owner has an unrestricted legacy run, not an explicit history grant.
+    assert listed["registration_enabled"] and "requires_explicit_registration" not in listed["result"]
+    history.assert_not_called()
     assert "result" not in empty and empty["registration_required"]
     assert listed["runs_total"] == 1
     assert listed["success_count"] == listed["failure_count"] == 0

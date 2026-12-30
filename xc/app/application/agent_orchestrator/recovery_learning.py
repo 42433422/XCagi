@@ -16,10 +16,11 @@ from typing import Any, TypeGuard
 from xcagi_core import (
     recovery_baseline,
     recovery_decision,
+    recovery_evaluation,
     recovery_evidence,
     recovery_lineage,
+    recovery_method,
     recovery_rank,
-    recovery_signatures,
 )
 
 from app.application.agent_orchestrator.redecomposition import (
@@ -42,7 +43,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
 )
-from app.neuro_bus.routing.recovery_evaluation import evaluate_recovery_strategy
+from app.neuro_bus.routing.recovery_evaluation import _time as parse_recovery_time
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -113,49 +114,7 @@ def _method(
     proposal: dict[str, Any], original_nodes: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     """Keep capability selectors and graph semantics, omit concrete business data."""
-    nodes = proposal.get("nodes")
-    if not isinstance(nodes, list) or not nodes or any(not isinstance(n, dict) for n in nodes):
-        return None
-    indexed = {str(node.get("node_id") or ""): node for node in nodes}
-    if "" in indexed or len(indexed) != len(nodes):
-        return None
-    recipe = recovery_signatures(indexed, _shape, canonical_hash)
-    if recipe is None:
-        return None
-    signatures, descriptions = recipe
-    for identity, node in indexed.items():
-        description = descriptions[identity]
-        description["next"] = (
-            signatures.get(str(node["next"]), "external") if node.get("next") else ""
-        )
-        description["branches"] = [
-            {
-                "target": signatures.get(str(branch.get("target")), "external"),
-                "condition_sha256": canonical_hash(_shape(branch.get("condition") or {}, signatures, literal=True)),
-            }
-            for branch in node.get("branches") or []
-        ]
-    outputs = proposal.get("output_sources") or {}
-    replacements = proposal.get("replacements") or {}
-    # Preserve roles in the original graph, independent of concrete node ids.
-    original_slots = [
-        str(node.get("node_id") or "") for node in original_nodes if node.get("node_id") in replacements
-    ]
-    if len(original_slots) != len(replacements) or not set(original_slots) == set(replacements) == set(outputs):
-        return None
-    return {
-        "nodes": sorted(descriptions.values(), key=canonical_hash),
-        "replacements": [
-            {
-                "slot": index,
-                "nodes": sorted(
-                    signatures.get(str(value), "external") for value in replacements[identity]
-                ),
-                "output_source": signatures.get(str(outputs[identity]), "external"),
-            }
-            for index, identity in enumerate(original_slots)
-        ],
-    }
+    return recovery_method(proposal, original_nodes, _shape, canonical_hash)
 
 
 def _method_at(run: AgentRun, history: dict[str, Any]) -> dict[str, Any] | None:
@@ -428,25 +387,7 @@ def _may_have_observations(repository, current):
 
 
 def _score(sample: dict[str, Any], samples: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    matching = [
-        row for row in samples.values() if row["scope"] == sample["scope"]
-        and row["basis_digest"] == sample["basis_digest"]
-        and row["strategy_digest"] == sample["strategy_digest"]
-    ]
-    score = evaluate_recovery_strategy(
-        matching,
-        training_family=sample["root_family"],
-        training_finished_at=sample["finished_at"],
-    )
-    score["evaluation_digest"] = canonical_hash(
-        {
-            "candidate_id": sample["candidate"]["candidate_id"],
-            "training_proof": sample["proof_digest"],
-            "score": score,
-            "proofs": sorted((row["run_id"], row["proof_digest"]) for row in matching),
-        }
-    )
-    return score
+    return recovery_evaluation(sample, samples, parse_recovery_time, canonical_hash)
 
 
 def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:

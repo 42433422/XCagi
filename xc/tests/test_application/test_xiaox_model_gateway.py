@@ -284,25 +284,21 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
 def test_local_model_admission_retry_never_reserves_or_dispatches_while_waiting(
     gateway, monkeypatch, kind, mode, expected, expected_admissions, expected_waits
 ):
-    from app.domain.model_admission_errors import (
-        ModelCircuitOpenError,
-        ModelConcurrencyLimitError,
-        ModelRateLimitError,
-    )
+    from app.domain import model_admission_errors as errors
     from app.infrastructure.llm import model_admission
 
     client, store, calls, _, _ = gateway
     attempts, waits = [], []
     active = 0
     error_type = {
-        "concurrency": ModelConcurrencyLimitError,
-        "circuit": ModelCircuitOpenError,
-        "rate": ModelRateLimitError,
+        "concurrency": errors.ModelConcurrencyLimitError,
+        "circuit": errors.ModelCircuitOpenError,
+        "rate": errors.ModelRateLimitError,
     }[kind]
     original_deadline = store.binding.metadata["deadline_at"]
     retry_after = 120 if mode == "deadline" else 1
 
-    def check():
+    def check(*args, **kwargs):
         attempts.append(kind)
         if mode != "recover" or len(attempts) == 1:
             raise error_type(retry_after)
@@ -318,10 +314,6 @@ def test_local_model_admission_retry_never_reserves_or_dispatches_while_waiting(
         finally:
             active -= 1
 
-    def admit(*args, **kwargs):
-        if kind == "rate":
-            check()
-
     async def wait(request, delay):
         waits.append(delay)
         assert active == 0
@@ -331,7 +323,8 @@ def test_local_model_admission_retry_never_reserves_or_dispatches_while_waiting(
         return mode != "disconnect"
 
     monkeypatch.setattr(model_admission, "model_call_slot", slot)
-    monkeypatch.setattr(model_admission, "admit_model_call", admit)
+    if kind == "rate":
+        monkeypatch.setattr(model_admission, "admit_model_call", check)
     monkeypatch.setattr(model_gateway, "_wait_for_model_retry", wait)
     result = post(client)
     assert result.status_code == expected
@@ -508,12 +501,7 @@ def test_gateway_error_is_reported_to_existing_circuit_breaker(gateway, monkeypa
 
 def _reserve_model_call(usage_key):
     reserve_model_usage(
-        usage_key=usage_key,
-        run_id="run",
-        user_id="71",
-        provider_id="local",
-        model="model",
-        token_ceiling=32000,
+        usage_key=usage_key, run_id="run", user_id="71", provider_id="local", model="model", token_ceiling=32000,
     )
     return {"prompt_tokens": 1500, "completion_tokens": 500, "total_tokens": 2000}
 
@@ -522,10 +510,7 @@ def test_market_unused_reservation_retries_same_refund_then_settles_once(gateway
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "market")
     monkeypatch.setattr(
         "app.infrastructure.billing.model_usage_ledger._apply_market_wallet_debit",
-        lambda **kwargs: (
-            "debited",
-            {"status": "debited", "hold_no": "H", "amount_yuan": "0.32"},
-        ),
+        lambda **kwargs: ("debited", {"status": "debited", "hold_no": "H", "amount_yuan": "0.32"}),
     )
     requests = []
 
@@ -614,24 +599,15 @@ def test_pinned_cli_trace_metadata_is_not_forwarded_as_a_provider_option(gateway
 def test_mimo_structured_output_uses_supported_object_format(gateway, tmp_path):
     client, store, calls, response, app = gateway
     route = provider.set_route(
-        app,
-        store,
-        model="mimo-v2.6-pro",
-        response_model="mimo-v2.6-pro",
-        upstream_vendor="xiaomi",
+        app, store, model="mimo-v2.6-pro", response_model="mimo-v2.6-pro", upstream_vendor="xiaomi",
     )
     response["model"] = route.response_model
     schema = {
-        "type": "object",
-        "properties": {"action": {"type": "string"}},
-        "required": ["action"],
-        "additionalProperties": False,
+        "type": "object", "properties": {"action": {"type": "string"}},
+        "required": ["action"], "additionalProperties": False,
     }
     output = {
-        "type": "message",
-        "id": "schema-message",
-        "role": "assistant",
-        "status": "completed",
+        "type": "message", "id": "schema-message", "role": "assistant", "status": "completed",
         "content": [{"type": "output_text", "text": '{"action":"read"}', "annotations": []}],
     }
     response["output"] = [output]
@@ -660,16 +636,12 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
         body = json.loads(request.content)
         assert body["num_retries"] == 0 and body["disable_fallbacks"] is True
         assert "allow_failover" not in body and "extra_body" not in body
-        headers = (
-            []
-            if proof == "missing"
-            else [
-                ("x-litellm-attempted-retries", "0"),
-                ("x-litellm-attempted-fallbacks", "1" if proof == "nonzero" else "0"),
-            ]
-        )
+        headers = [] if proof == "missing" else [
+            ("x-litellm-attempted-retries", "0"),
+            ("x-litellm-attempted-fallbacks", "1" if proof == "nonzero" else "0"),
+        ]
         if proof == "duplicate":
-            headers.append(("x-litellm-attempted-fallbacks", "0"))
+            headers.append(headers[-1])
         return provider.reply(stream, response, headers)
 
     provider.mock(app, calls, handler)
@@ -876,9 +848,7 @@ def test_real_responses_namespace_and_flat_mcp_call_formats_are_allowed(gateway,
 def _deny_below_context_budget(client, calls, app, **options):
     from app.infrastructure.billing.tenant_budget import configure_budget
 
-    ceiling = ledger.estimate_llm_cost_units(
-        total_tokens=app.state.xiaox_model_route.context_window
-    )
+    ceiling = ledger.estimate_llm_cost_units(total_tokens=app.state.xiaox_model_route.context_window)
     configure_budget("1", "owner", ceiling - 1, 0)
     assert post(client, **options).status_code == 429
     assert not calls

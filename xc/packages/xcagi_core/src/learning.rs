@@ -379,6 +379,159 @@ mod python {
         Ok(Some((signatures, descriptions)))
     }
 
+    // A recipe retains graph roles, not business values or generated task IDs.
+    // Resolve edges only after the dependency layers have been signed.
+    #[pyfunction]
+    fn recovery_method<'p>(
+        proposal: &Value<'p>,
+        original: &Value<'p>,
+        shape: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Option<Dict<'p>>> {
+        let py = proposal.py();
+        let nodes = proposal.call_method1(intern!(py, "get"), (intern!(py, "nodes"),))?;
+        let Some(items) = nodes.list() else {
+            return Ok(None);
+        };
+        let indexed = PyDict::new(py);
+        for node in items {
+            let id = node.field("node_id")?;
+            if !id.is_truthy()? {
+                return Ok(None);
+            }
+            indexed.set_item(id.str()?, node)?;
+        }
+        if indexed.is_empty() || indexed.len() != nodes.len()? || indexed.contains("")? {
+            return Ok(None);
+        }
+        let Some((signatures, descriptions)) = recovery_signatures(&indexed, shape, digest)? else {
+            return Ok(None);
+        };
+        let target = |id: Value<'p>| -> PyResult<Value<'p>> {
+            Ok(signatures
+                .get_item(id.str()?)?
+                .unwrap_or_else(|| intern!(py, "external").clone().into_any()))
+        };
+        let blank = PyDict::new(py).into_any();
+        let fields = |row: &Value<'p>, key| -> PyResult<Value<'p>> {
+            let v = row.call_method1(intern!(py, "get"), (key,))?;
+            Ok(if v.is_truthy()? { v } else { blank.clone() })
+        };
+        let literal = object!(py; literal: true);
+        for (id, node) in indexed.iter() {
+            let description = descriptions.as_any().get_item(id)?;
+            let next = node.field("next")?;
+            description.set_item(
+                "next",
+                if next.is_truthy()? {
+                    target(next)?
+                } else {
+                    intern!(py, "").clone().into_any()
+                },
+            )?;
+            let branches = PyList::empty(py);
+            for branch in fields(&node, "branches")?.try_iter()? {
+                let branch = branch?;
+                let to = branch.call_method1(intern!(py, "get"), ("target",))?;
+                let condition =
+                    shape.call((fields(&branch, "condition")?, &signatures), Some(&literal))?;
+                branches.append(
+                    object!(py; target:target(to)?, condition_sha256:digest.call1((condition,))?),
+                )?;
+            }
+            description.set_item("branches", branches)?;
+        }
+        let groups = fields(proposal, "replacements")?;
+        let outputs = fields(proposal, "output_sources")?;
+        let slots = PyList::empty(py);
+        for node in original.try_iter()? {
+            let id = node?.call_method1(intern!(py, "get"), ("node_id",))?;
+            if groups.contains(&id)? {
+                slots.append(if id.is_truthy()? {
+                    id.str()?
+                } else {
+                    intern!(py, "").clone()
+                })?;
+            }
+        }
+        let set = py.get_type::<PySet>();
+        let keys = set.call1((&slots,))?;
+        if slots.len() != groups.len()?
+            || !keys.eq(set.call1((&groups,))?)?
+            || !keys.eq(set.call1((&outputs,))?)?
+        {
+            return Ok(None);
+        }
+        let replacements = PyList::empty(py);
+        for (slot, id) in slots.iter().enumerate() {
+            let nodes = PyList::empty(py);
+            for value in groups.get_item(&id)?.try_iter()? {
+                nodes.append(target(value?)?)?
+            }
+            nodes.sort()?;
+            replacements.append(
+                object!(py; slot:slot, nodes:nodes, output_source:target(outputs.get_item(id)?)?),
+            )?;
+        }
+        let ordered = descriptions.values();
+        ordered.call_method("sort", (), Some(&object!(py; key:digest)))?;
+        Ok(Some(object!(py; nodes:ordered, replacements:replacements)))
+    }
+
+    // Like Codex Guardian feedback, retain proofs only inside the selected
+    // scope. A matching method alone cannot cross tenants or failure contexts.
+    #[pyfunction]
+    fn recovery_evaluation<'p>(
+        sample: &Dict<'p>,
+        samples: &Dict<'p>,
+        parse: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let py = sample.py();
+        let rows = PyList::empty(py);
+        let proofs = PyList::empty(py);
+        let scope = sample.as_any().get_item(intern!(py, "scope"))?;
+        let basis = sample.as_any().get_item(intern!(py, "basis_digest"))?;
+        let strategy = sample.as_any().get_item(intern!(py, "strategy_digest"))?;
+        for (_, row) in samples.iter() {
+            if row.get_item(intern!(py, "scope"))?.eq(&scope)?
+                && row.get_item(intern!(py, "basis_digest"))?.eq(&basis)?
+                && row
+                    .get_item(intern!(py, "strategy_digest"))?
+                    .eq(&strategy)?
+            {
+                proofs.append((row.get_item("run_id")?, row.get_item("proof_digest")?))?;
+                rows.append(row)?;
+            }
+        }
+        let score = recovery_metrics(
+            rows.as_any(),
+            &sample.as_any().get_item("root_family")?,
+            &sample.as_any().get_item("finished_at")?,
+            parse,
+        )?;
+        proofs.sort()?;
+        let proof = object!(py; candidate_id: sample.as_any().get_item("candidate")?.get_item("candidate_id")?,
+            training_proof: sample.as_any().get_item("proof_digest")?, score:&score, proofs: proofs);
+        score.set_item("evaluation_digest", digest.call1((proof,))?)?;
+        Ok(score)
+    }
+
+    #[pyfunction]
+    fn recovery_metrics<'p>(
+        rows: &Value<'p>,
+        training: &Value<'p>,
+        finished: &Value<'p>,
+        parse: &Value<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let (qualified, rate, accepted) =
+            recovery_score(rows, training, &parse.call1((finished,))?, parse)?;
+        Ok(
+            object!(rows.py(); qualified:qualified, independent_sample_count:accepted.len(), recovery_success_rate:rate,
+            baseline_success_rate:0.0, improvement:rate, holdout_families:accepted),
+        )
+    }
+
     #[pyfunction]
     fn recovery_score<'py>(
         rows: &Value<'py>,
@@ -596,6 +749,7 @@ mod python {
             intent_processor, valid_features, valid_learning_reward, logged_propensity,
             supported_propensities, memory_source_review, recovery_evidence, recovery_decision,
             recovery_score, recovery_rank, recovery_lineage, recovery_baseline, recovery_signatures,
+            recovery_method, recovery_metrics, recovery_evaluation,
         )
     }
 }

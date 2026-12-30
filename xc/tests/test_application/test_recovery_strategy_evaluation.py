@@ -33,7 +33,11 @@ from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, pla
 from app.db.models.agent import AgentRunRecord
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.recovery_adoption import inject_sql_snapshot, pending_adoption
+from tests.fixtures.recovery_adoption import (
+    inject_sql_snapshot,
+    pending_adoption,
+    revision_snapshot,
+)
 from tests.fixtures.result_verification import _runtime
 from tests.test_application.test_tool_execution_deadline import (
     isolated_circuit_state as isolated_circuit_state,
@@ -48,13 +52,19 @@ def _effect_count(database, action="inspect"):
         return db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
 
 
-def _unknown_effect():
+def _unknown_effect(*, legacy=False, late=False):
+    result = {"success": False, "outcome": "unknown", "execution": {"outcome": "unknown", "effect": "unknown"}}
+    if late:
+        result.update(error_code="late_outcome_unknown")
+    elif not legacy:
+        result.update(error_code="tool_outcome_unknown", reconciliation_required=True)
+    return result
+
+
+def _row_check(key, status, count):
     return {
-        "success": False,
-        "error_code": "tool_outcome_unknown",
-        "outcome": "unknown",
-        "reconciliation_required": True,
-        "execution": {"outcome": "unknown", "effect": "unknown"},
+        "check_id": key, "status": status, "source": "separate_database_connection",
+        "evidence": {"count": count},
     }
 
 
@@ -143,17 +153,8 @@ def recovery_facts(tmp_path, monkeypatch):
             matches = kwargs["output"].get("count") == count
             return {
                 "status": "verified" if matches else "failed",
-                "code": "inspection_readback_matches"
-                if matches
-                else "inspection_readback_mismatch",
-                "checks": [
-                    {
-                        "check_id": "count",
-                        "status": "passed" if matches else "failed",
-                        "source": "separate_database_connection",
-                        "evidence": {"count": count},
-                    }
-                ],
+                "code": "inspection_readback_matches" if matches else "inspection_readback_mismatch",
+                "checks": [_row_check("count", "passed" if matches else "failed", count)],
             }
 
         monkeypatch.setattr(
@@ -208,24 +209,10 @@ def recovery_facts(tmp_path, monkeypatch):
             "output_sources": {original.node_id: "write"},
             "nodes": plan_to_dict(replacement)["nodes"],
         }
-        failure_context = {
-            "failures": [classify_local_failure(run, original).model_dump(mode="json")],
-            "preserved_results": [],
-        }
-        run.metadata["plan_revision"] = {
-            "version": 1,
-            "superseded_step_ids": [original.step_id],
-            "history": [
-                {
-                    "version": 1,
-                    "base_version": 0,
-                    "base_fingerprint": plan_fingerprint(initial),
-                    "fingerprint": plan_fingerprint(replacement),
-                    "proposal": proposal,
-                    "local_failure": failure_context,
-                }
-            ],
-        }
+        run.metadata["plan_revision"] = revision_snapshot(
+            run, original, proposal,
+            base_fingerprint=plan_fingerprint(initial), fingerprint=plan_fingerprint(replacement),
+        )
         run.metadata["plan"] = plan_to_dict(replacement)
         run.steps.extend([inspect, write])
         run.status = "running"
@@ -454,12 +441,7 @@ def test_late_original_outcome_withdraws_advice_once_and_survives_restart(recove
     healthy_source = copy.deepcopy(recovery_facts.repository.get(source_id))
     original = copy.deepcopy(healthy_source.tool_calls[0].to_dict())
     late = copy.deepcopy(recovery_facts.original_snapshots[source_id])
-    late.tool_calls[0].output = {
-        "success": False,
-        "outcome": "unknown",
-        "error_code": "late_outcome_unknown",
-        "execution": {"outcome": "unknown", "effect": "unknown"},
-    }
+    late.tool_calls[0].output = _unknown_effect(late=True)
     late.steps[0].output = copy.deepcopy(late.tool_calls[0].output)
     recovery_facts.repository.save(late)
     current = recovery_facts.repository.get(source_id)
@@ -620,46 +602,73 @@ def test_host_adoption_generalizes_business_values_and_random_node_ids(recovery_
 
 
 def test_recovery_method_preserves_distinct_original_output_roles():
-    original = [{"node_id": "old-left"}, {"node_id": "old-right"}]
-    nodes = [
-        {
-            "node_id": identity,
-            "tool_id": "customers",
-            "action": "create",
-            "params": {"unit_name": name},
+    def recipe(slots, ids, names):
+        original = [{"node_id": slot} for slot in slots]
+        nodes = [
+            {"node_id": key, "tool_id": "customers", "action": "create", "params": {"unit_name": name}}
+            for key, name in zip(ids, names, strict=True)
+        ]
+        proposal = {
+            "nodes": nodes,
+            "replacements": {slot: list(ids) for slot in slots},
+            "output_sources": dict(zip(slots, ids, strict=True)),
         }
-        for identity, name in (("new-left", "Customer A"), ("new-right", "Customer B"))
-    ]
-    proposal = {
-        "nodes": nodes,
-        "replacements": {slot["node_id"]: ["new-left", "new-right"] for slot in original},
-        "output_sources": {"old-left": "new-left", "old-right": "new-right"},
-    }
+        return proposal, original
+
+    slots, ids = ("old-left", "old-right"), ("new-left", "new-right")
+    proposal, original = recipe(slots, ids, ("Customer A", "Customer B"))
     expected = _method(proposal, original)
     assert expected is not None
-    renamed = copy.deepcopy(proposal)
-    aliases = {
-        "old-left": "role-736",
-        "old-right": "role-291",
-        "new-left": "node-413",
-        "new-right": "node-852",
-    }
-    for index, node in enumerate(renamed["nodes"]):
-        node["node_id"] = aliases[node["node_id"]]
-        node["params"]["unit_name"] = f"Another customer {index}"
-    renamed["replacements"] = {
-        aliases[slot]: [aliases[identity] for identity in group]
-        for slot, group in proposal["replacements"].items()
-    }
-    renamed["output_sources"] = {
-        aliases[slot]: aliases[identity] for slot, identity in proposal["output_sources"].items()
-    }
-    assert (
-        _method(renamed, [{"node_id": aliases[node["node_id"]]} for node in original]) == expected
+    renamed = recipe(("role-736", "role-291"), ("node-413", "node-852"), ("Another customer 0", "Another customer 1"))
+    assert _method(*renamed) == expected
+    proposal["output_sources"] = dict(zip(slots, reversed(ids), strict=True))
+    assert _method(proposal, original) != expected
+    del proposal["output_sources"]["old-right"]
+    assert _method(proposal, original) is None
+    assert _method(proposal, original[:1] * 2) is None
+
+
+def _adoption_runtime(facts, source, previous, outcome, monkeypatch, *, count, pending_id, lost=None):
+    """Seed a host-bound adoption in SQL and read back its independent business database."""
+    run = pending_adoption(facts, source, previous)
+    assert sum(e.event_type == "recovery.strategy_adopted" for e in run.events) == 1
+    run.status = "running"
+    inject_sql_snapshot(facts, run)
+    runtime = facts.runtimes[run.run_id]
+    runtime.runner.repository = facts.repository
+    pending = outcome in {"known_pending", "unbound_marker"}
+
+    def execute(step, *, runtime_context):
+        if step.action == "inspect":
+            return {"success": True, "count": count(run)}
+        if outcome == "queue_unknown":
+            raise lost
+        if pending:
+            return {"success": True, "status": "accepted", "operation_id": pending_id}
+        if outcome == "failed":
+            return copy.deepcopy(previous.tool_calls[0].output)
+        output = runtime.dispatch_write(step, runtime_context=runtime_context)
+        if outcome != "unknown":
+            return output
+        # A committed write with a lost acknowledgment. Restart also exercises
+        # legacy evidence without an explicit reconciliation marker.
+        return _unknown_effect(legacy=lost is not None)
+
+    def readback(**kwargs):
+        if not pending or kwargs["step"].action == "inspect":
+            return runtime.readback(**kwargs)
+        current = count(run)
+        assert current == 0
+        return {
+            "status": "inconclusive", "code": "operation_pending",
+            "checks": [_row_check("row", "unavailable", current)],
+        }
+
+    runtime.runner.executor = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result", readback
     )
-    exchanged = copy.deepcopy(proposal)
-    exchanged["output_sources"] = {"old-left": "new-right", "old-right": "new-left"}
-    assert _method(exchanged, original) != expected
+    return run, runtime
 
 
 @pytest.mark.parametrize(
@@ -675,57 +684,15 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
     _, probe, advice = _qualify(recovery_facts)
     previous = recovery_facts.make(parent="adopted-qc-window", outcome="baseline")
     source = recovery_facts.repository.get(advice["source_run_id"])
-    candidate = pending_adoption(recovery_facts, source, previous)
-    candidate.status = "running"
-    # This evaluation fixture seeds the exact host-bound graph on original SQL.
-    # Atomic revision admission is covered by the separate native chain.
-    inject_sql_snapshot(recovery_facts, candidate)
-    runtime = recovery_facts.runtimes[candidate.run_id]
+    candidate, runtime = _adoption_runtime(
+        recovery_facts, source, previous, observation, monkeypatch,
+        count=lambda run: _effect_count(recovery_facts.databases[run.run_id]),
+        pending_id="original-queued-write",
+    )
     runner = runtime.runner
-    runner.repository = recovery_facts.repository
-    specs = {"inspect": runtime.read_spec, "create": runtime.write_spec}
-    runner.dependencies = _dependencies(specs)
+    runner.dependencies = _dependencies({"inspect": runtime.read_spec, "create": runtime.write_spec})
     inspect, write = candidate.steps[-2:]
     initial_call = copy.deepcopy(candidate.tool_calls[0].to_dict())
-
-    def execute(step, *, runtime_context):
-        if step.action == "inspect":
-            count = _effect_count(recovery_facts.databases[candidate.run_id])
-            return {"success": True, "count": count}
-        if observation == "failed":
-            return copy.deepcopy(previous.tool_calls[0].output)
-        if observation == "known_pending":
-            return {"success": True, "status": "accepted", "operation_id": "original-queued-write"}
-        output = runtime.dispatch_write(step, runtime_context=runtime_context)
-        if observation == "unknown":
-            # The real row was committed; the original execution cannot confirm
-            # its acknowledgment. Never substitute a no-effect receipt.
-            return _unknown_effect()
-        return output
-
-    def readback(**kwargs):
-        if observation != "known_pending" or kwargs["step"].action == "inspect":
-            return runtime.readback(**kwargs)
-        count = _effect_count(recovery_facts.databases[candidate.run_id])
-        assert count == 0
-        return {
-            "status": "inconclusive",
-            "code": "operation_pending",
-            "checks": [
-                {
-                    "check_id": "row",
-                    "status": "unavailable",
-                    "source": "separate_database_connection",
-                    "evidence": {"count": count},
-                }
-            ],
-        }
-
-    runner.executor = SimpleNamespace(execute=execute)
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
-        readback,
-    )
     outputs = {}
     runner.execute_step(candidate, inspect, runtime_context=runtime.context, node_outputs=outputs)
     original_verify = execution_module.verify_step_result

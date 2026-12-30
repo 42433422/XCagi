@@ -958,6 +958,52 @@ mod python {
         })
     }
 
+    /// In the run CAS, settled usage outranks both 429 and provider refusal.
+    /// Like Codex RetryOn, classify the transport separately from retry admission.
+    #[pyfunction]
+    fn provider_failure(
+        call: Option<&Row<'_>>,
+        details: &Row<'_>,
+        rate_limited: bool,
+        refusal_kind: Option<&str>,
+    ) -> PyResult<()> {
+        if (rate_limited || refusal_kind.is_some())
+            && !dict_field!(details, "outcome").eq("settled")?
+        {
+            details.set_item("outcome", "not_started")?;
+            details.set_item("retryable", refusal_kind.is_none())?;
+            if let Some(kind) = refusal_kind {
+                details.set_item("failure_kind", kind)?;
+            }
+        }
+        if let Some(call) = call {
+            if crate::request::gateway_terminal(call)? && !dict_field!(call, "usage").is_none() {
+                details.set_item("outcome", "settled")?;
+                details.set_item("retryable", false)?;
+            }
+            let reason = dict_field!(call, "termination_reason");
+            if reason.is_truthy()? {
+                details.set_item("termination_reason", reason)?;
+            }
+        }
+        // The host emits a single flat failure. Provider text is never an
+        // execution envelope and cannot supply a successful recovery receipt.
+        let row = details.as_any();
+        let (_, action, _) = crate::failure::recover(
+            row,
+            [row.clone()],
+            || Ok([Ok(row.clone())]),
+            |v, keys, default| crate::outcomes::message(v.cast()?, keys, default),
+            || Ok(false),
+        )?;
+        details.set_item("recovery_action", action)?;
+        if let Some(call) = call {
+            call.set_item("diagnostic", details)?;
+            call.set_item("duration_ms", details.as_any().get_item("elapsed_ms")?)?;
+        }
+        Ok(())
+    }
+
     /// Bind a late terminal snapshot inside the same transaction as the usage
     /// receipt. Replaying the same snapshot may fill missing identity evidence.
     #[pyfunction]
@@ -1028,7 +1074,7 @@ mod python {
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
-        native_functions!(m; single_gateway_attempt, provider_rejection)?;
+        native_functions!(m; single_gateway_attempt, provider_rejection, provider_failure)?;
         m.add_class::<PyGatewayAttempts>()?;
         native_functions!(m; provider_identity, response_terminal_status, reconcile_provider_receipt)?;
         m.add_class::<EventSequence>()
