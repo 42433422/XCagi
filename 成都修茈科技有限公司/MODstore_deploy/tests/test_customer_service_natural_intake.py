@@ -211,3 +211,96 @@ def test_server_offer_natural_consent_uses_original_pending_review(client, monke
         )
         assert db.query(CustomerServiceTicket).filter_by(user_id=other.id).count() == 0
     assert scheduled == []
+
+
+def test_expired_offer_reasks_original_only_without_creating_ticket(client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from modstore_server.models_cs import CustomerServiceMessage
+
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    scheduled = []
+    monkeypatch.setattr(
+        customer_service_api, "_schedule_customer_ticket_incident", scheduled.append
+    )
+    review_calls = []
+    report = "库存页面点击保存后报错 TEST-E07，重启仍可复现，请帮我处理。"
+
+    async def reviewed(text):
+        review_calls.append(text)
+        return IntakeReview(
+            disposition="actionable" if text == report else "needs_review",
+            intent="product_issue",
+            reason="合成审查",
+            evidence_excerpt=text,
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", reviewed)
+    owner, other = _make_user("expiry_owner"), _make_user("expiry_other")
+
+    def send(text, session_id=None):
+        body = {"message": text, "context": {}}
+        if session_id:
+            body["session_id"] = session_id
+        response = client.post(f"{BASE}/chat", json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def expire(sid):
+        with get_session_factory()() as db:
+            message = (
+                db.query(CustomerServiceMessage)
+                .filter_by(user_id=owner.id, session_id=sid, role="assistant")
+                .order_by(CustomerServiceMessage.id.desc())
+                .first()
+            )
+            message.created_at = datetime.now(timezone.utc) - timedelta(minutes=16)
+            db.commit()
+
+    def count(owner_id):
+        with get_session_factory()() as db:
+            return db.query(CustomerServiceTicket).filter_by(user_id=owner_id).count()
+
+    with _as_user(owner):
+        first = send(report)
+        sid = first["session"]["id"]
+        assert first["ticket"] is None and "是否同意" in first["message"]["content"]
+        expire(sid)
+    with _as_user(other):
+        assert send("可以，请处理", sid)["ticket"] is None
+    with _as_user(owner):
+        expired = send("可以，请处理", sid)
+        assert expired["ticket"] is None and count(owner.id) == 0
+        assert "超过15分钟" in expired["message"]["content"]
+        assert "是否同意" in expired["message"]["content"]
+        assert "尚未建单" in expired["message"]["content"]
+        # The renewed offer itself may time out: it still points to the report,
+        # never to the intervening acknowledgement.
+        expire(sid)
+        expired_again = send("好的", sid)
+        assert expired_again["ticket"] is None and "是否同意" in expired_again["message"]["content"]
+        assert count(owner.id) == 0
+        confirmed = send("可以，请处理", sid)
+        ticket = confirmed["ticket"]
+        assert ticket["summary"] == report and ticket["user_id"] == owner.id
+        assert ticket["dispatch_status"] == "pending_review"
+        assert ticket["ticket_no"] in confirmed["message"]["content"]
+        repeat = send("可以，请处理", sid)
+        assert repeat["ticket"] is None and ticket["ticket_no"] in repeat["message"]["content"]
+        assert count(owner.id) == 1
+        for intervening in ("不要登记", "现在多少钱"):
+            first = send(report)
+            fresh_sid = first["session"]["id"]
+            expire(fresh_sid)
+            fresh = send("可以，请处理", fresh_sid)
+            assert fresh["ticket"] is None
+            send(intervening, fresh_sid)
+            assert send("可以", fresh_sid)["ticket"] is None
+        assert count(owner.id) == 1
+    with get_session_factory()() as db:
+        actual = db.query(CustomerServiceTicket).filter_by(user_id=owner.id).one()
+        assert actual.summary == report
+        assert (
+            json_loads(actual.evidence_json, {})["intake_review"]["disposition"] == "needs_review"
+        )
+    assert count(other.id) == 0 and scheduled == []

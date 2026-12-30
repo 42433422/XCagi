@@ -49,6 +49,7 @@ from modstore_server.customer_service_transcript import (
     read_message_screenshot,
 )
 from modstore_server.customer_service_tools import json_dumps
+from modstore_server.customer_service_chat_reply import SupportOfferRenewal
 from modstore_server.customer_service_orchestrator_merged import (
     InactiveTicketConversation,
     intake_report_for_message,
@@ -172,9 +173,9 @@ async def customer_service_chat(
 
     from modstore_server.customer_service_chat_reply import support_offer_followup
 
-    accepted_report = receipt_number = None
+    accepted_report = receipt_number = renewal = None
     if not image and not body.intake_confirmation and target_ticket_id is None:
-        accepted_report, receipt_number = support_offer_followup(
+        accepted_report, receipt_number, renewal = support_offer_followup(
             db, session_id=body.session_id, owner_id=user.id, message=message
         )
 
@@ -189,6 +190,7 @@ async def customer_service_chat(
             status_number or receipt_number,
             accepted_report,
             receipt_number,
+            renewal,
         )
 
     return await serve_website_turn(
@@ -210,11 +212,12 @@ async def _process_customer_turn(
     status_number: str | None,
     accepted_report: str | None = None,
     receipt_number: str | None = None,
+    renewal: SupportOfferRenewal | None = None,
 ):
     report = review = None
     if accepted_report:
         report, review = accepted_report, pending_intake_review()
-    elif body.intake_confirmation is None and status_number is None:
+    elif renewal is None and body.intake_confirmation is None and status_number is None:
         report, review = intake_report_for_message(
             db,
             user=user,
@@ -238,6 +241,7 @@ async def _process_customer_turn(
             status_number=status_number,
             accepted_support_offer=bool(accepted_report),
             support_receipt_number=receipt_number,
+            support_offer_renewal=renewal,
         )
     except InactiveTicketConversation as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -40,7 +40,9 @@ PINNED_STORE_TREES = {
     # Formatted candidate: synthetic market HTTP+SQL 1/1, desktop relay fixture 2/2.
     # Customer support: exact reviewed public guide, same-owner natural consent and
     # idempotent receipt readback; 34 targeted tests, independent formatted tree review.
-    "modstore_server": "8e666fe5114ce96211e44142f0911b57cca6bebd",
+    # Expired support offer: exact-tree independent review; same original report
+    # is reconfirmed within the original consent boundary, 35 targeted tests.
+    "modstore_server": "1f8de6412c2ef727fd71fbe5c98bbaf89dea77ca",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

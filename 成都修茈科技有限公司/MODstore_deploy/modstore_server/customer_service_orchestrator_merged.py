@@ -37,7 +37,11 @@ from modstore_server.customer_ticket_disposition import (
 )
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 from modstore_server.customer_service_transcript import read_session_context, user_message_payload
-from modstore_server.customer_service_chat_reply import read_chat_assessment, record_chat_only_reply
+from modstore_server.customer_service_chat_reply import (
+    SupportOfferRenewal,
+    read_chat_assessment,
+    record_chat_only_reply,
+)
 from modstore_server.customer_service_ticket_view import serialize_ticket
 from modstore_server.customer_service_tools import json_loads
 from modstore_server.customer_service_triage import (
@@ -621,6 +625,7 @@ def handle_customer_message(
     status_number: str | None = None,
     accepted_support_offer: bool = False,
     support_receipt_number: str | None = None,
+    support_offer_renewal: SupportOfferRenewal | None = None,
 ) -> _facade().Dict[str, _facade().Any]:
     context = _facade()._enrich_cs_context(user, context, db=db)
     text = (message or "").strip()
@@ -756,6 +761,25 @@ def handle_customer_message(
             intake_review=None,
             may_offer_confirmation=False,
             support_receipt_number=support_receipt_number,
+        )
+    if support_offer_renewal is not None:
+        return record_chat_only_reply(
+            db,
+            original=user_msg,
+            user=user,
+            session=_facade().session_payload(session),
+            default_reply="我是小C。当前会话已有工单，请核对原工单编号。",
+            intent="product_issue",
+            classified={
+                "intent": "product_issue",
+                "need_ticket": False,
+                "source": "expired_support_offer",
+            },
+            extracted={},
+            reviewed_report=None,
+            intake_review=None,
+            may_offer_confirmation=False,
+            support_offer_renewal=support_offer_renewal if open_ticket is None else None,
         )
     anchored = target_ticket_id is not None and open_ticket is not None
     same_source_report = bool(
