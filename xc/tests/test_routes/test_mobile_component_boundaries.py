@@ -101,13 +101,88 @@ async def test_anonymous_employee_stream_never_starts_executor(monkeypatch):
 
 
 @pytest.fixture
-def super_stream(monkeypatch, trusted_actor):
-    actor = trusted_actor(user_id=71, role="admin")
+def super_stream(monkeypatch, trusted_actor, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from app.enterprise.mod_entitlements import request_entitlement_scope, set_session_entitlements
+    from app.infrastructure.mods import mod_manager
+    from app.infrastructure.mods.package import ModPackage
+    from app.infrastructure.mods.registry import ModRegistry
+    from app.mod_sdk.super_employee_market import visible_super_employee_ids
+
+    # These tests replace only the stream-producing service. Install the actual
+    # optional Mod with an ephemeral test trust root and real owner entitlement,
+    # exercising the same signature/receipt/manifest checks as a normal client.
+    mid = "xcagi-super-codex"
+    actor = trusted_actor(user_id=71, role="admin", tier="admin", mod_id=mid)
     with actor.factory.begin() as db:
-        db.get(HostSession, actor.session_row_id).account_kind = "admin"
-    service = SimpleNamespace(invoke_stream=MagicMock(), request=actor.request)
+        session = db.get(HostSession, actor.session_row_id)
+        session.account_kind = "admin"
+        session.market_user_id = 73
+        session.market_is_admin = True
+        session.tenant_id = actor.tenant_id
+    root = tmp_path / "mods"
+    root.mkdir()
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", raising=False)
+    # The host requires a signed package even though generic tests opt out.
+    monkeypatch.setenv("XCAGI_REQUIRE_SIGNED_MODS", "1")
+    manager = mod_manager.ModManager(str(root))
+    monkeypatch.setattr(mod_manager, "get_mod_manager", lambda: manager)
+    monkeypatch.setattr(ModRegistry, "_instance", ModRegistry())
+    signing_key = Ed25519PrivateKey.generate()
+    key_file = tmp_path / "stream-test-key.pem"
+    key_file.write_bytes(signing_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    monkeypatch.setattr(
+        "app.infrastructure.mods.trusted_keys.load_trusted_public_keys",
+        lambda: [signing_key.public_key()],
+    )
+    assert visible_super_employee_ids(actor.request) == set()
+    source = Path(__file__).resolve().parents[2] / "mods" / "tools" / mid
+    with request_entitlement_scope():
+        set_session_entitlements(
+            market_user_id=73, market_username="fixture", entitled_client_mod_ids={mid}
+        )
+        package = ModPackage(str(source)).create_package(
+            str(tmp_path / "packages"), include_signature=True, private_key=str(key_file)
+        )
+        ok, detail, _ = manager.install_mod_package(
+            package, owner_scope=f"tenant:{actor.tenant_id}"
+        )
+        assert ok, detail
+        host = FastAPI()
+        assert mod_manager._register_single_mod_http_routes(host, manager, mid)
+    assert visible_super_employee_ids(actor.request) == {"codex-super-employee"}
+    service = SimpleNamespace(
+        invoke_stream=MagicMock(), request=actor.request, actor=actor, manager=manager
+    )
     monkeypatch.setattr(routes, "CodexSuperEmployeeService", lambda: service)
     return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["uninstalled", "revoked"])
+async def test_super_employee_stream_denies_unavailable_signed_install(super_stream, denial):
+    from fastapi import HTTPException
+
+    if denial == "uninstalled":
+        removed, detail = super_stream.manager.uninstall_mod("xcagi-super-codex")
+        assert removed, detail
+    else:
+        actor = super_stream.actor
+        with actor.factory.begin() as db:
+            db.get(HostSession, actor.session_row_id).entitled_mod_ids_json = "[]"
+    with pytest.raises(HTTPException) as exc:
+        await routes._stream_super_employee_invoke(
+            super_stream.request, "codex", {"message": "fake"}, Principal()
+        )
+    assert exc.value.status_code == (409 if denial == "uninstalled" else 403)
+    super_stream.invoke_stream.assert_not_called()
 
 
 @pytest.mark.asyncio
