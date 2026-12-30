@@ -67,7 +67,9 @@ For an actionable report also supply its intent, following the schema.
 Use actionable/custom_employee only for an explicit request to commission a
 new private AI employee with concrete behavior unavailable via standard features.
 Exclude inquiries, existing employee issues, configuration, and uncertain gaps.
-Copy the requested observable outcome verbatim as evidence_excerpt.
+For custom_employee, evidence_excerpt becomes the acceptance criterion. Copy only
+the positive action and outcome verbatim, starting with the action verb. Exclude
+negative framing, e.g. for “现在不能核对库存差异” copy “核对库存差异”.
 For actionable, invalid, or out_of_scope, copy a contiguous excerpt of the
 original report that supports the disposition, including any qualifying words.
 Explain the basis in one brief Chinese sentence. Never confirm that a fault
