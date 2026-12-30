@@ -167,13 +167,28 @@ async def test_signed_admin_owner_with_local_user_role(monkeypatch):
     monkeypatch.setattr(wechat_reception,"_generate_campus_reply",campus)
     llm = AsyncMock(return_value="你好")
     monkeypatch.setattr(wechat_reception,"_campus_llm_caller",lambda *args: llm)
-    body = {"contact":"合成老板","message":"你好","is_group":False}
+    from unittest.mock import Mock
+
+    service = Mock()
+    service.list_memories.return_value = [
+        {"value": {"statement": "简短回复"}},
+        {"value": {"statement": "不可外传的管理资料"}},
+    ]
+    monkeypatch.setattr("app.application.agent_task_context.authorized_personal_memory_id", lambda ctx: "owner3")
+    monkeypatch.setattr("app.domain.shared_services.user_memory_service.get_user_memory_service", lambda: service)
+    body = {"contact":"合成老板","message":"在不","is_group":False,"history":["对方：上一轮对话"]}
     token = gate.local_admin_request.set(True)
     try:
         result = await generate_reply(req,context,body)
         assert result["action"] == "send" and result["boss_route_target"] == "xiaox_text"
         campus.assert_not_called()
-        assert "你是小X" in llm.await_args.args[0]
+        system, prompt = llm.await_args.args
+        assert "你是小X" in system and "称呼用‘老板’" in system and "一句话" in system
+        assert "上一轮对话" in prompt and "在不" in prompt
+        assert "不可外传" not in system + prompt
+        service.list_memories.assert_called_once_with("owner3", status="active", memory_type="preference")
+        capture = service.propose_memory_candidate.call_args
+        assert capture.args[0] == "owner3" and capture.kwargs["activate_personal_capture"] is False
         for changes in ({"tenant_id":"9"},{"actor_id":99},{"mod_id":"coating-industry"},
                         {"_local_admin_request":False},{"_actor_authorization":{}}):
             flags = wechat_reception._configured_boss_route_observation({**context,**changes},3,req)
