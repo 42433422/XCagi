@@ -144,7 +144,7 @@ export const YUANGON_PKG_ROLE_LABELS: Record<string, string> = {
   'security-secrets-guard': '安全密钥守卫',
   'site-content-editor': '静态站内容编辑员',
   'test-qa-runner': '测试质量运行员',
-  'top-architect': '顶级架构师员工',
+  'top-architect': '顶级架构全栈',
   'user-customer-service-officer': '用户客服员工',
 }
 
@@ -162,7 +162,7 @@ export const YUANGON_PKG_DESCRIPTIONS: Record<string, string> = {
   'security-secrets-guard': '保护 xiu-ci.com 所有密钥、证书与敏感配置；进行依赖 CVE 扫描、CSP/Headers 审计；发现问题时告警，不自动修改生产配置。',
   'site-content-editor': '维护 xiu-ci.com 营销静态页面的内容、文案、图片引用与数据 JSON；不涉及服务器配置或后端逻辑。',
   'test-qa-runner': '负责全站测试套件的维护与执行：pytest 单元/集成测试、vitest 前端单测、Playwright E2E 测试、pre-commit hooks、覆盖率门禁、CI 工作流测试步骤、TypeScript 类型检查；输出测试结果并推动覆盖率达标；不修改被测源码。',
-  'top-architect': '掌握 XCMAX/xc/MODstore/移动端/员工体系的全局架构地图，负责架构答疑、学习辅导、升级路线、ADR、跨端影响评审与风险拆解；默认只读分析，变更需派发给对应岗位执行。',
+  'top-architect': '负责全栈软件研发与架构评审，按小X确认的任务、原工程授权及独立工作区准备限定范围补丁，真实执行、测试与提交沿用原工程工具；独立QA和发布岗位不变。',
   'user-customer-service-officer': '在企业软件专属客服会话中提供产品答疑、工单受理和进度查询，并承接本机微信、抖音私信与指定客户群的接待值守和需求采集。',
 }
 

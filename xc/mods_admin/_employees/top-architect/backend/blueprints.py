@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 EMPLOYEE_ID = "top-architect"
 EMPLOYEE_STEM = "top_architect"
-EMPLOYEE_LABEL = "顶级架构师员工"
+EMPLOYEE_LABEL = "顶级架构全栈"
 
 
 def register_fastapi_routes(app: Any, mod_id: str) -> None:

@@ -186,7 +186,7 @@
     },
     {
       "employee_id": "top-architect",
-      "mission": "审查系统边界、依赖方向和战略技术债优先级",
+      "mission": "审查系统边界、依赖与技术债；按原研发授权准备限定范围修复候选，并巡检真实 Issue/PR/检查阻塞，提交待审工作项",
       "mode": "observe_and_propose",
       "risk_level": "medium",
       "trigger": {
@@ -194,7 +194,8 @@
       },
       "acceptance": [
         "结论引用真实模块与运行证据",
-        "形成可执行架构决策"
+        "形成可执行架构决策",
+        "研发候选须保留原授权、补丁与真实测试/提交回执；不自动推送或合入"
       ],
       "skills": {
         "fhd-core-maintainer": {

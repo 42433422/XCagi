@@ -41,7 +41,7 @@ def test_top_architect_routes_and_discovery():
         assert api.get(EMPLOYEES).json()["data"] == [
             {
                 "id": "top-architect",
-                "label": "顶级架构师员工",
+                "label": "顶级架构全栈",
                 "summary": "确定性、只读的架构依赖边界审查",
             }
         ]
@@ -89,7 +89,8 @@ def historical_review(monkeypatch, tmp_path):
     return publish
 
 
-def test_new_architecture_review_queues_and_replays_the_authorized_original(runtime_entry, monkeypatch):
+@pytest.mark.parametrize("inputs", [REVIEW, {"action": "prepare_development_task", "architecture": {"workspace_id": "xcmax", "task": "处理合成算术任务"}}])
+def test_new_architecture_review_queues_and_replays_the_authorized_original(runtime_entry, monkeypatch, inputs):
     from app.db.models.user import Session as UserSession
 
     state = runtime_entry
@@ -97,24 +98,24 @@ def test_new_architecture_review_queues_and_replays_the_authorized_original(runt
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "personal")
     headers = {**state.actor.headers, "Idempotency-Key": "architecture-review"}
     with client() as api:
-        first = api.post(EMPLOYEE + "/run", headers=headers, json=REVIEW)
+        first = api.post(EMPLOYEE + "/run", headers=headers, json=inputs)
     assert first.status_code == 202, first.text
     receipt = first.json()
     assert receipt["success"] is False and receipt["execution_state"] == "queued", receipt
     parent = state.repository.get(receipt["run_id"])
     assert parent.intent == "xiaox.runtime" and parent.metadata["management_dispatch_sha256"]
     assert parent.metadata["_xiaox_input_data"]["employee_call"] == {
-        "employee_id": "top-architect", "task": "top-architect", "input": REVIEW,
+        "employee_id": "top-architect", "task": inputs.get("action", "top-architect"), "input": inputs,
     }
     assert state.queue.get(parent.run_id).state == "queued"
     with client() as api:
-        replay = api.post(EMPLOYEE + "/run", headers=headers, json=REVIEW).json()
+        replay = api.post(EMPLOYEE + "/run", headers=headers, json=inputs).json()
         assert replay["deduplicated"] and replay["run_id"] == parent.run_id
         assert replay["success"] is False and replay["execution_state"] == "queued"
         assert api.post(EMPLOYEE + "/run", headers=headers, json={}).status_code == 409
         with state.actor.factory.begin() as db:
             db.delete(db.get(UserSession, state.actor.session_row_id))
-        assert api.post(EMPLOYEE + "/run", headers=headers, json=REVIEW).status_code == 401
+        assert api.post(EMPLOYEE + "/run", headers=headers, json=inputs).status_code == 401
 
 
 @pytest.mark.parametrize(

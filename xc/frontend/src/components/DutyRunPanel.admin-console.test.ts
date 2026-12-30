@@ -22,7 +22,7 @@ describe('management task assignment', () => {
         runBusy: false, runError: '', latestRun: null, startGraphRun,
         employees: [
           { id: 'test-qa-runner', name: '测试质量运行员' },
-          { id: 'top-architect', name: '顶级架构师员工' },
+          { id: 'top-architect', name: '顶级架构全栈' },
           { id: 'tenant-custom', name: '自定义员工' },
         ],
       },
