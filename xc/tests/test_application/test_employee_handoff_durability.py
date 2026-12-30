@@ -897,7 +897,7 @@ def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
 def test_known_failed_child_remains_failed_without_another_dispatch(handoff_env, monkeypatch):
     from app.application.agent_orchestrator.tool_permission import _LIVE_OWNERS
 
-    live_before = set(_LIVE_OWNERS)
+    live_before = dict(_LIVE_OWNERS)
     calls = []
 
     def fail(self, step, *, runtime_context):

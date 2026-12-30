@@ -280,7 +280,7 @@ def test_print_approved_device_action_preserves_unknown_receipt_without_replay(
     claim = original_claim()
     assert claim is not None and claim[2] == 0
     assert json.loads(claim[3]) == run.tool_calls[0].output
-    tool_permission._IDEMPOTENCY.clear()
+    tool_permission.drop_process_idempotency_memory()
     repeated = client.post(path, json=body, headers=headers)
     assert _assert_print_unverified(client, repeated, "test").run_id == run.run_id
     assert mock_printer_service.test_printer.call_count == 1

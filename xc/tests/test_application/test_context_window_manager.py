@@ -43,90 +43,45 @@ def _isolated_cwm_ledger(tmp_path, monkeypatch):
     reset_context_window_manager()
 
 
-def _make_provider(
-    *,
-    summary_text: str = "这是对话摘要",
-    provider_id: str = "openai_compatible",
-    model: str = "xcauto-summarizer",
-) -> MagicMock:
-    """构造 mock LLM provider，``chat_completion`` 返回摘要结果。"""
+def _make_provider() -> MagicMock:
     mock = MagicMock()
-    mock.provider_id = provider_id
-    mock._adapter = SimpleNamespace(provider_name="xcauto", model_name=model)
-    mock.model_name = model
-    mock.chat_completion = AsyncMock(
-        return_value={
-            "choices": [{"message": {"content": summary_text}}],
-            "model": model,
-            "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
-        }
-    )
+    mock.provider_id = "openai_compatible"
+    mock.model_name = "xcauto-summarizer"
+    mock._adapter = SimpleNamespace(provider_name="xcauto", model_name=mock.model_name)
+    mock.chat_completion = AsyncMock(return_value={
+        "choices": [{"message": {"content": "这是对话摘要"}}],
+        "model": mock.model_name,
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+    })
     return mock
 
 
-def _make_messages(count: int, *, system: bool = False) -> list[dict[str, str]]:
-    """构造 N 条消息（每条足够长，确保摘要后 token 减少）。"""
-    msgs: list[dict[str, str]] = []
-    if system:
-        msgs.append({"role": "system", "content": "你是助手"})
-    for i in range(count):
-        # 每条 ~20 中文字 ≈ 30 token，确保 6 条总 token 远超摘要
-        msgs.append(
-            {
-                "role": "user",
-                "content": f"这是第 {i} 条测试消息，包含足够长的内容用于触发上下文压缩和摘要功能验证。"
-                * 3,
-            }
-        )
-    return msgs
+def _make_messages(count: int) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "user",
+            "content": f"这是第 {i} 条测试消息，包含足够长的内容用于触发上下文压缩和摘要功能验证。" * 3,
+        }
+        for i in range(count)
+    ]
 
 
+@pytest.mark.asyncio
 class TestCompressNoop:
-    """``compress`` noop 策略测试。"""
+    @pytest.mark.parametrize("count", [None, 0, 3, 5, 12])
+    async def test_unmodified_window(self, count):
+        messages = None if count is None else _make_messages(count)
+        manager = (
+            ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
+            if count else ContextWindowManager()
+        )
+        result = await manager.compress(messages, user_id="u1")
+        assert result.strategy == "noop"
+        assert result.messages == (messages or [])
+        assert result.pre_message_count == result.post_message_count == (count or 0)
+        assert result.tokens_saved == 0
+        assert result.summary_llm_call is None
 
-    @pytest.mark.asyncio
-    async def test_compress_none_messages_returns_empty(self) -> None:
-        """None 输入返回 noop 空结果。"""
-        m = ContextWindowManager()
-        r = await m.compress(None, user_id="u1")
-        assert r.strategy == "noop"
-        assert r.messages == []
-        assert r.pre_message_count == 0
-        assert r.post_message_count == 0
-        assert r.tokens_saved == 0
-        assert r.summary_llm_call is None
-
-    @pytest.mark.asyncio
-    async def test_compress_empty_messages_returns_empty(self) -> None:
-        """空列表返回 noop 空结果。"""
-        m = ContextWindowManager()
-        r = await m.compress([], user_id="u1")
-        assert r.strategy == "noop"
-        assert r.messages == []
-
-    @pytest.mark.asyncio
-    async def test_compress_under_threshold_returns_unchanged(self) -> None:
-        """消息数 ≤ 阈值且 token ≤ 预算 → noop 原样返回。"""
-        m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
-        msgs = _make_messages(5)
-        r = await m.compress(msgs, user_id="u1")
-        assert r.strategy == "noop"
-        assert r.pre_message_count == 5
-        assert r.post_message_count == 5
-        assert r.tokens_saved == 0
-        assert r.summary_llm_call is None
-        assert r.messages == msgs
-
-    @pytest.mark.asyncio
-    async def test_compress_at_threshold_boundary_no_compression(self) -> None:
-        """恰好等于阈值 → 不压缩（边界值不触发）。"""
-        m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
-        msgs = _make_messages(12)
-        r = await m.compress(msgs, user_id="u1")
-        assert r.strategy == "noop"
-        assert r.pre_message_count == 12
-
-    @pytest.mark.asyncio
     async def test_disabled_compression_cannot_disable_budget(self) -> None:
         """Disabling compression must not bypass the hard context budget."""
         m = ContextWindowManager(
@@ -170,23 +125,23 @@ class TestCompressSummarize:
         assert r.tokens_saved > 0
 
     @pytest.mark.asyncio
-    async def test_compress_preserves_system_prompt(self) -> None:
+    @pytest.mark.parametrize("role", ["system", "developer"])
+    async def test_compress_preserves_system_prompt(self, role) -> None:
         """system 消息永不裁剪。"""
         m = _summary_manager()
         provider = _make_provider()
         msgs = [
             {"role": "system", "content": "你是助手"},
-            {"role": "system", "content": "额外系统指令"},
+            {"role": role, "content": "额外系统指令"},
             *_make_messages(6),
         ]
         r = await _compress_with_provider(m, msgs, provider)
         # 2 system + 1 summary + 2 recent = 5
         assert r.post_message_count == 5
-        system_msgs = [m for m in r.messages if m["role"] == "system"]
-        assert len(system_msgs) == 2  # A summary is conversation data, never new system authority.
-        contents = [m["content"] for m in system_msgs]
-        assert "你是助手" in contents
-        assert "额外系统指令" in contents
+        assert r.messages[:2] == msgs[:2]
+        assert [m["role"] for m in r.messages[2:]] == ["user"] * 3
+        assert "这是对话摘要" in r.messages[2]["content"]
+        assert r.messages[3:] == msgs[-2:]
 
     @pytest.mark.asyncio
     async def test_compress_preserves_recent_messages(self) -> None:
@@ -202,12 +157,11 @@ class TestCompressSummarize:
         assert any("第 7 条" in c for c in result_contents)
 
     @pytest.mark.asyncio
-    async def test_compress_records_summary_as_separate_llm_call(self) -> None:
-        """摘要调用被记为独立 LLMCall。"""
-        m = _summary_manager()
-        provider = _make_provider(model="xcauto-summarizer")
-        msgs = _make_messages(6)
-        r = await _compress_with_provider(m, msgs, provider)
+    @pytest.mark.parametrize("trace_id", [None, "trace-abc", "trace-xyz-123"])
+    async def test_compress_records_summary_as_separate_llm_call(self, trace_id) -> None:
+        provider = _make_provider()
+        options = {"trace_id": trace_id} if trace_id else {}
+        r = await _compress_with_provider(_summary_manager(), _make_messages(6), provider, **options)
         assert r.summary_llm_call is not None
         call = r.summary_llm_call
         assert call.status == "completed"
@@ -218,40 +172,12 @@ class TestCompressSummarize:
         assert call.completion_tokens == 20
         assert call.total_tokens == 70
         assert call.latency_ms > 0
-
-    @pytest.mark.asyncio
-    async def test_compress_noop_produces_no_llm_call(self) -> None:
-        """未触发压缩时不产生 LLMCall。"""
-        m = ContextWindowManager(token_budget=8000, recent_keep=6, summarize_threshold=12)
-        msgs = _make_messages(3)
-        r = await m.compress(msgs, user_id="u1")
-        assert r.strategy == "noop"
-        assert r.summary_llm_call is None
-
-    @pytest.mark.asyncio
-    async def test_compress_summary_llm_call_has_correct_metadata(self) -> None:
-        """summary_llm_call.metadata.source 正确。"""
-        m = _summary_manager()
-        provider = _make_provider()
-        msgs = _make_messages(6)
-        r = await _compress_with_provider(m, msgs, provider, trace_id="trace-abc")
-        assert r.summary_llm_call is not None
-        assert r.summary_llm_call.metadata["source"] == "context_window_manager.summarize"
-        assert r.summary_llm_call.metadata["trace_id"] == "trace-abc"
-        assert r.summary_llm_call.metadata["user_id"] == "u1"
-        assert r.summary_covered_count == 4  # All 6 - 2 recent messages were processed.
+        assert call.metadata["source"] == "context_window_manager.summarize"
+        assert call.metadata["trace_id"] == (trace_id or "")
+        assert call.metadata["user_id"] == "u1"
+        assert r.summary_covered_count == 4
         sent = provider.chat_completion.call_args.kwargs["messages"][0]["content"]
-        assert r.summary_llm_call.metadata["input_message_count"] == sent.count("<message type=")
-
-    @pytest.mark.asyncio
-    async def test_compress_propagates_trace_id(self) -> None:
-        """trace_id 正确传递到 LLMCall.metadata。"""
-        m = _summary_manager()
-        provider = _make_provider()
-        msgs = _make_messages(6)
-        r = await _compress_with_provider(m, msgs, provider, trace_id="trace-xyz-123")
-        assert r.summary_llm_call is not None
-        assert r.summary_llm_call.metadata["trace_id"] == "trace-xyz-123"
+        assert call.metadata["input_message_count"] == sent.count("<message type=")
 
     @pytest.mark.asyncio
     async def test_compress_records_usage_to_ledger(self) -> None:
@@ -261,10 +187,7 @@ class TestCompressSummarize:
             model_usage_database_path,
         )
 
-        m = _summary_manager()
-        provider = _make_provider()
-        msgs = _make_messages(6)
-        await _compress_with_provider(m, msgs, provider)
+        await _compress_with_provider(_summary_manager(), _make_messages(6), _make_provider())
 
         assert model_usage_database_path().exists()
         entries = list_model_usage_entries()
@@ -300,16 +223,11 @@ class TestCompressionFailure:
     )
     async def test_summary_failure_rejects_without_mutating_history(self, answer):
         manager = _summary_manager()
-        provider = MagicMock()
-        provider.provider_id = "openai_compatible"
-        provider._adapter = SimpleNamespace(provider_name="xcauto", model_name="xcauto")
-        provider.chat_completion = AsyncMock(
-            **(
-                {"side_effect": answer}
-                if isinstance(answer, Exception)
-                else {"return_value": answer}
-            )
-        )
+        provider = _make_provider()
+        if isinstance(answer, Exception):
+            provider.chat_completion.side_effect = answer
+        else:
+            provider.chat_completion.return_value = answer
         messages = _make_messages(8)
         original = [dict(row) for row in messages]
         context = SimpleNamespace(

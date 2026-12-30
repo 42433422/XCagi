@@ -14,6 +14,7 @@ from xcagi_core import (
     OBSERVATION_PROTOCOL,
     TRACE_CHECKS,
     commit_history,
+    decomposition_snapshot,
     dependency_order,
     replay_observations,
     trace_grade,
@@ -151,15 +152,9 @@ def record_sdk_event(
     recorded = run.add_event(kind, data=data, event_id=event_id)
     # Preserve public plans only in tenant SQL. Omit reasoning and explanations.
     # Claimed step statuses remain observations, never business receipts.
-    fields = (
-        "plan_version", "plan_digest", "payload_digest", "goal_digest", "constraints_digest",
-        "thread_id", "turn_id", "generation", "host_attempt",
+    run.metadata.setdefault("decomposition_sdk_plan_history", []).append(
+        decomposition_snapshot(data, event_id, (event.get("payload") or {}).get("plan") or [])
     )
-    run.metadata.setdefault("decomposition_sdk_plan_history", []).append({
-        "event_id": event_id,
-        **{field: data[field] for field in fields},
-        "plan": copy.deepcopy((event.get("payload") or {}).get("plan") or []),
-    })
     return dict(recorded.data)
 
 

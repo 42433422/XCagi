@@ -905,6 +905,90 @@ mod python {
             pyo3::exceptions::PyValueError::new_err,
         )
     }
+    // Codex update_thread_goal binds edits to an observed generation. XCAGI also
+    // freezes decomposition, policy, model usage and delivery before stale writes.
+    #[pyfunction]
+    fn restore_phase_evidence<'py>(
+        prior: &Row<'py>,
+        target: &Row<'py>,
+        cas: bool,
+        require_inventory: &Value<'py>,
+    ) -> PyResult<()> {
+        use crate::schema::clone_contract;
+        use pyo3::exceptions::PyValueError;
+        for key in [
+            "trace_quality_contract",
+            "decomposition_quality_contract",
+            "runtime_decomposition_policy",
+            "runtime_decomposition_policy_digest",
+            "_xiaox_developer_instructions",
+            "runtime_developer_instruction_digest",
+            "runtime_replanning_strategy_digest",
+            "runtime_planning_source_sha",
+        ] {
+            if let Some(saved) = prior.get_item(key)? {
+                if let Some(new) = target.get_item(key)? {
+                    if new.ne(&saved)? {
+                        return Err(PyValueError::new_err(
+                            "frozen quality contract cannot change",
+                        ));
+                    }
+                }
+                target.set_item(key, clone_contract(&saved)?)?;
+            }
+        }
+        let restore = |key: &str, exact: bool| -> PyResult<()> {
+            if let Some(saved) = prior.get_item(key)? {
+                target.set_item(key, clone_contract(&saved)?)?;
+            } else if exact && target.contains(key)? {
+                target.del_item(key)?;
+            }
+            Ok(())
+        };
+        let original = dict_field!(prior, "runtime_goal_contract");
+        if !original.is_none() {
+            if cas {
+                if let Some(new) = target.get_item("runtime_goal_contract")? {
+                    if new.ne(&original)? {
+                        if !original.call_method1("get", ("obligations",))?.is_none()
+                            || new.call_method1("get", ("obligations",))?.is_none()
+                        {
+                            return Err(PyValueError::new_err(
+                                "original goal contract cannot change",
+                            ));
+                        }
+                        require_inventory.call0()?;
+                    }
+                }
+            } else {
+                for key in [
+                    "runtime_goal_contract",
+                    "runtime_goal_digest",
+                    super::INVENTORY,
+                ] {
+                    restore(key, true)?;
+                }
+            }
+        }
+        for (key, history) in phase_history(prior, target, cas)? {
+            target.set_item(key, clone_contract(&history)?)?;
+        }
+        if !cas {
+            for key in [
+                "xiaox_runtime",
+                "runtime_requests",
+                "runtime_current_request_key",
+                "runtime_goal_verification_task",
+                "runtime_goal_verification",
+                "delivery_receipts",
+                "delivery_acceptances",
+            ] {
+                restore(key, key == "runtime_current_request_key")?;
+            }
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     fn checkpoint_claim<'py>(
         meta: &Row<'py>,
@@ -989,7 +1073,7 @@ mod python {
             segment_proof_error, replay_review_call, unique_unknown_request,
         )?;
         m.add_class::<InventoryLedger>()?;
-        native_functions!(m; inventory_request_allowed, inventory_freeze_error, inventory_review_valid)
+        native_functions!(m; inventory_request_allowed, inventory_freeze_error, inventory_review_valid, restore_phase_evidence)
     }
 }
 #[test]

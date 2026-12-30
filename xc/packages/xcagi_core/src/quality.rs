@@ -171,8 +171,12 @@ pub fn decomposition_schedule(
     Some((end - start, path, peak as usize))
 }
 #[cfg(feature = "python")]
+mod projection;
+#[cfg(feature = "python")]
 native_functions!(pub(crate) register;
     decomposition_grade, decomposition_failures, decomposition_schedule,
+    projection::decomposition_snapshot, projection::decomposition_observations,
+    projection::decomposition_verdict, projection::decomposition_adjustment,
 );
 
 #[test]

@@ -249,8 +249,8 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
             patch.dict(os.environ, isolated_env, clear=False),
             patch.object(trace_store, "_store", None),
             _isolated_memory_store(tmp_path),
-            patch.object(tool_permission, "_IDEMPOTENCY", {}),
-            patch.object(tool_permission, "_LIVE_OWNERS", set()),
+            patch.object(tool_permission, "_MEMORY_LEDGER", tool_permission.ToolLedger.memory()),
+            patch.object(tool_permission, "_LIVE_OWNERS", {}),
             patch.object(pickup, "_CACHED_BASE", None),
             _isolated_task_execution_queue(tmp_path),
             patch(

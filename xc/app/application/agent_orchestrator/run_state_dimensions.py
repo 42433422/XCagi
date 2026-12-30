@@ -12,8 +12,10 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
-    phase_history,
+    clone_contract,
+    matches_control,
     raw_execution,
+    restore_phase_evidence,
     run_approval_status,
     run_execution,
     run_input_reason,
@@ -133,11 +135,8 @@ def control_command_matches(run: AgentRun, previous: AgentRun, command: Any) -> 
     if command is None:
         # Retained paused rows can predate durable commands.
         return run is previous and run.status == "paused" and not control.get("command_id")
-    return (
-        command.command_id == control.get("command_id")
-        and command.action == ("cancel" if run.status == "cancelled" else "pause")
-        and command.status in {"requested", "applied"}
-    )
+    action = "cancel" if run.status == "cancelled" else "pause"
+    return command.command_id == control.get("command_id") and bool(matches_control(command, action))
 
 
 def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
@@ -184,65 +183,28 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     Execution and approval retain their original receipt-specific write paths.
     """
     prior, target = previous.metadata, run.metadata
-    for key in (
-        "trace_quality_contract",
-        "decomposition_quality_contract",
-        "runtime_decomposition_policy",
-        "runtime_decomposition_policy_digest",
-        "_xiaox_developer_instructions",
-        "runtime_developer_instruction_digest",
-        "runtime_replanning_strategy_digest",
-        "runtime_planning_source_sha",
-    ):
-        if key in prior:
-            if key in target and target[key] != prior[key]:
-                raise ValueError("frozen quality contract cannot change")
-            target[key] = copy.deepcopy(prior[key])
-    original = prior.get("runtime_goal_contract")
-    if original is not None:
-        current = target.get("runtime_goal_contract", original)
-        if cas and current != original:
-            if original.get("obligations") is not None or current.get("obligations") is None:
-                raise ValueError("original goal contract cannot change")
-            from app.application.agent_runtime.goal_admission import require_goal_inventory
 
-            require_goal_inventory(run)
-        elif not cas:
-            for key in ("runtime_goal_contract", "runtime_goal_digest", "runtime_goal_inventory_task"):
-                if key in prior:
-                    target[key] = copy.deepcopy(prior[key])
-                else:
-                    target.pop(key, None)
-    for key, history in phase_history(prior, target, cas):
-        target[key] = copy.deepcopy(history)
+    def require_inventory():
+        from app.application.agent_runtime.goal_admission import require_goal_inventory
+
+        require_goal_inventory(run)
+
+    restore_phase_evidence(prior, target, cas, require_inventory)
     if not cas:
-        for key in (
-            "xiaox_runtime",
-            "runtime_requests",
-            "runtime_current_request_key",
-            "runtime_goal_verification_task",
-            "runtime_goal_verification",
-            "delivery_receipts",
-            "delivery_acceptances",
-        ):
-            if key in prior:
-                target[key] = copy.deepcopy(prior[key])
-            elif key == "runtime_current_request_key":
-                target.pop(key, None)
         if "xiaox_result" in previous.final_output:
-            run.final_output["xiaox_result"] = copy.deepcopy(previous.final_output["xiaox_result"])
+            run.final_output["xiaox_result"] = clone_contract(previous.final_output["xiaox_result"])
         for key in ("approval_receipt", "approval_decision", "approval_timeout"):
             if key in prior and key not in target:
-                target[key] = copy.deepcopy(prior[key])
+                target[key] = clone_contract(prior[key])
         if "delivery_receipts" in prior:
             return  # Already restored the committed copy. Only CAS can replace it.
-    receipts = copy.deepcopy(_mapping(prior.get("delivery_receipts")))
+    receipts = clone_contract(_mapping(prior.get("delivery_receipts")))
     identity = ("result_digest", "run_id", "turn_id", "scope")
     for key, receipt in _mapping(target.get("delivery_receipts")).items():
         old, new = _mapping(receipts.get(key)), _mapping(receipt)
         if delivered_receipt(old) and all(old.get(k) == new.get(k) for k in identity):
             continue
-        receipts[key] = copy.deepcopy(receipt)
+        receipts[key] = clone_contract(receipt)
     if receipts:
         target["delivery_receipts"] = receipts
 

@@ -58,10 +58,10 @@ from app.application.agent_orchestrator.runtime_context import (
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, get_tool_action_spec
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-_IDEMPOTENCY: dict[str, dict[str, Any]] = {}
-_IDEMPOTENCY_BINDINGS: dict[str, str] = {}
 _IDEMPOTENCY_LOCK = threading.Lock()
-_LIVE_OWNERS: set[str] = set()
+_MEMORY_LEDGER = ToolLedger.memory()
+# Only active executions need a process-local capability. Results stay in the ledger.
+_LIVE_OWNERS: dict[tuple[Path | None, str], str] = {}
 # 目录列举只为模型挑选工具，不是一次执行尝试；逐工具写拒绝审计会把
 # tools/list 拖到数百次审计写入，在并发下直接撞上客户端 30 秒超时。
 _CATALOG_LISTING: ContextVar[bool] = ContextVar("tool_catalog_listing", default=False)
@@ -400,10 +400,8 @@ def _idempotency_scope_keys(
     return server_scope or f"{tenant}:{task or run_id}:{tool_id}:{action}:", server_scope
 
 
-def _memory_scope(key: str, server_key: str) -> str:
-    if not server_key:
-        return key
-    return _IDEMPOTENCY_BINDINGS.get(server_key, server_key if server_key in _IDEMPOTENCY else key)
+def _ledger(path: Path | None) -> ToolLedger:
+    return _MEMORY_LEDGER if path is None else ToolLedger(path)
 
 
 def idempotency_scope_key(
@@ -414,11 +412,9 @@ def idempotency_scope_key(
     if not server_key:
         return key
     path = _idempotency_path(create_parent=False)
-    if path is None:
-        return _memory_scope(key, server_key)
-    if not path.exists():
+    if path is not None and not path.exists():
         return key
-    return ToolLedger(path).scope(key, server_key)
+    return _ledger(path).scope(key, server_key)
 
 
 def _idempotency_path(*, create_parent: bool = True) -> Path | None:
@@ -447,35 +443,16 @@ def _stored_claim(row: tuple[Any, ...]) -> dict[str, Any]:
     return {"fingerprint": row[0], "owner": row[1], "inflight": bool(row[2]), "output": output}
 
 
-def _try_claim(
-    key: str, record: dict[str, Any], *, server_key: str = ""
-) -> tuple[str, dict[str, Any] | None]:
-    """Bind the server intent and claim its original receipt in one transaction."""
-    path = _idempotency_path()
-    if path is None:
-        key = _memory_scope(key, server_key)
-        if server_key:
-            _IDEMPOTENCY_BINDINGS.setdefault(server_key, key)
-        return key, _IDEMPOTENCY.get(key)
-    key, stored = ToolLedger(path).claim(
-        key, server_key, (record["fingerprint"], record["owner"], record["effect_kind"]),
-    )
-    return key, _stored_claim(stored) if stored is not None else None
-
-
 def _update_claim(
-    key: str, owner: str, output: dict[str, Any] | None = None, *,
+    ledger: ToolLedger, key: str, owner: str, output: dict[str, Any] | None = None, *,
     recovering: bool = False, replacement: tuple[str, str, str] | None = None,
 ) -> bool:
     """Release, settle or transfer only the exact in-flight owner."""
-    path = _idempotency_path()
-    if path is None:
-        return False
     from app.application.agent_orchestrator.tool_process import dump_tool_output
 
     receipt = dump_tool_output(output) if output is not None else None
     try:
-        changed = ToolLedger(path).update(key, owner, receipt, replacement)
+        changed = ledger.update(key, owner, receipt, replacement)
     except sqlite3.Error:
         if recovering or replacement is not None:
             return False
@@ -512,24 +489,12 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
     empty = {"effect": "none", "committed": False, "records": 0, "in_flight": 0, "unknown": 0}
     if not key:
         return empty
-    suffix = f":{key}"
-    prefix = f"{tenant}:"
-    path = _idempotency_path(create_parent=False)
-    if path is None:
-        bound = {
-            scope for server, scope in list(_IDEMPOTENCY_BINDINGS.items())
-            if server.startswith(prefix) and server.endswith(suffix) and scope.startswith(prefix)
-        }
-        matched = [
-            dict(record) for scope, record in list(_IDEMPOTENCY.items())
-            if scope in bound or (scope.startswith(prefix) and scope.endswith(suffix))
-        ]
-    else:
-        # A missing ledger must raise. Only read this tenant's original effects.
-        matched = [
-            {**_stored_claim(row), "effect_kind": kind}
-            for row, kind in ToolLedger(path).effects(prefix, suffix)
-        ]
+    # Opening a missing file read-only must raise. A missing receipt is not proof of no write.
+    ledger = _ledger(_idempotency_path(create_parent=False))
+    matched = [
+        {**_stored_claim(row), "effect_kind": kind}
+        for row, kind in ledger.effects(f"{tenant}:", f":{key}")
+    ]
     if not matched:
         return empty
     effect, committed, in_flight, unknown, failed = tool_effect_summary(matched, _retained_result)
@@ -542,8 +507,7 @@ def reconcile_turn_effect(*, tenant_id: str, idempotency_key: str) -> dict[str, 
 def drop_process_idempotency_memory() -> None:
     """Simulate a process restart: memory claims die, the sqlite record remains."""
     with _IDEMPOTENCY_LOCK:
-        _IDEMPOTENCY.clear()
-        _IDEMPOTENCY_BINDINGS.clear()
+        _MEMORY_LEDGER.clear_for_tests()
         _LIVE_OWNERS.clear()
 
 
@@ -630,10 +594,10 @@ def _customer_create_effect(
 
 def _reread_claim(key: str, *, durable_read_only: bool = False) -> dict[str, Any] | None:
     path = _idempotency_path(create_parent=not durable_read_only)
-    if path is None:
-        return None if durable_read_only else _IDEMPOTENCY.get(key)
+    if path is None and durable_read_only:
+        return None
     try:
-        row = ToolLedger(path).read(key, durable_read_only)
+        row = _ledger(path).read(key, durable_read_only)
     except (OSError, sqlite3.Error):
         if not durable_read_only:
             raise
@@ -651,12 +615,7 @@ def recover_idempotent_claims() -> dict[str, int]:
         report["replayable" if replay else "retained_unknown"] += 1
 
     with _IDEMPOTENCY_LOCK:
-        path = _idempotency_path()
-        if path is None:
-            for record in _IDEMPOTENCY.values():
-                count(record)
-        else:
-            ToolLedger(path).scan(lambda row: count(_stored_claim(row)))
+        _ledger(_idempotency_path()).scan(lambda row: count(_stored_claim(row)))
     return report
 
 
@@ -747,24 +706,21 @@ def _begin_idempotent_replay(
         else ""
     )
     owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
-    record = {
-        "fingerprint": fingerprint, "inflight": True, "output": None, "owner": owner,
-        "effect_kind": effect_kind,
-    }
-    key, current = _try_claim(key, record, server_key=server_key)
+    path = _idempotency_path()
+    ledger = _ledger(path)
+    key, stored = ledger.claim(key, server_key, (fingerprint, owner, effect_kind))
 
     def acquired(new_owner: str) -> tuple[str, None]:
-        record["owner"] = new_owner
-        _IDEMPOTENCY[key] = record
-        _LIVE_OWNERS.add(new_owner)
+        _LIVE_OWNERS[path, key] = new_owner
         return key, None
 
-    if current is None:
+    if stored is None:
         return acquired(owner)
+    current = _stored_claim(stored)
     if mismatch := replay_scope_denial(current, fingerprint):
         return refuse(*mismatch, uncertain=mismatch[0] == "idempotency_scope_unverified")
-    saved = _saved_result(current)
     if not current.get("inflight"):
+        saved = _saved_result(current)
         if saved is not None:
             return key, saved
         return refuse("idempotency_outcome_unknown", unresolved, uncertain=True)
@@ -774,7 +730,7 @@ def _begin_idempotent_replay(
         previous, receipt_marker, lease_claim[2], _owner_liveness
     ):
         # The worker still holds the queue generation lock across this CAS.
-        if _update_claim(key, str(current["owner"]), replacement=(fingerprint, owner, effect_kind)):
+        if _update_claim(ledger, key, str(current["owner"]), replacement=(fingerprint, owner, effect_kind)):
             return acquired(owner)
     if customer_create and _owner_liveness(previous) == "dead":
         effect, receipt = _customer_create_effect(
@@ -785,16 +741,15 @@ def _begin_idempotent_replay(
             receipted=":customer-receipt-v1:" in previous,
         )
         if effect == "matched" and receipt is not None:
-            if _update_claim(key, previous, receipt, recovering=True):
-                current.update(inflight=False, output=receipt)
-                _IDEMPOTENCY[key] = current
+            if _update_claim(ledger, key, previous, receipt, recovering=True):
+                _LIVE_OWNERS.pop((path, key), None)
                 return key, receipt
             restored = _saved_result(_reread_claim(key))
             if restored is not None and restored.get("success") is True:
                 return key, restored
         elif effect == "absent":
             new_owner = f"{os.getpid()}:{receipt_marker}{uuid.uuid4().hex}"
-            if _update_claim(key, previous, replacement=(fingerprint, new_owner, effect_kind)):
+            if _update_claim(ledger, key, previous, replacement=(fingerprint, new_owner, effect_kind)):
                 return acquired(new_owner)
             latest = _reread_claim(key)
             if latest is not None and str(latest.get("owner") or "") != previous:
@@ -808,12 +763,11 @@ def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
     if not key:
         return
     with _IDEMPOTENCY_LOCK:
-        current = _IDEMPOTENCY.get(key)
-        if current is None:
+        path = _idempotency_path(create_parent=False)
+        owner = _LIVE_OWNERS.get((path, key))
+        if not owner or not owner.startswith(f"{os.getpid()}:"):
             return
-        owner = str(current.get("owner") or "")
-        if owner not in _LIVE_OWNERS or not owner.startswith(f"{os.getpid()}:"):
-            return
+        ledger = _ledger(path)
         saved = _retained_result(output)
         claim_kind = next((kind for kind in ("read", "elt") if f":{kind}-lease-v1:" in owner), "")
         if claim_kind:
@@ -825,15 +779,10 @@ def finish_idempotent_replay(key: str, output: dict[str, Any]) -> None:
                     f"{os.getpid()}:{_lease_claim_marker(claim, claim_kind)}"
                 ):
                     raise WorkerLeaseLost("tool receipt belongs to another queue generation")
-                _update_claim(key, owner, saved)
+                _update_claim(ledger, key, owner, saved)
         else:
-            _update_claim(key, owner, saved)
-        _LIVE_OWNERS.discard(owner)
-        if saved is not None:
-            current["output"] = saved
-            current["inflight"] = False
-            return
-        _IDEMPOTENCY.pop(key, None)
+            _update_claim(ledger, key, owner, saved)
+        del _LIVE_OWNERS[path, key]
 
 
 def clear_idempotent_replay_for_tests() -> None:

@@ -5,15 +5,11 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Protocol, cast
 
-from xcagi_core import recent_run_refs, task_run_scopes
-
-from app.application.agent_orchestrator.run_events import (
-    notify_control,
-    sequence_run_events,
-)
+from app.application.agent_orchestrator import run_terminal_metrics
+from app.application.agent_orchestrator.run_events import notify_control
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
@@ -21,12 +17,13 @@ from app.application.agent_orchestrator.run_models import (
 )
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
+    _archive_revision,
     _checked_projection,
     _matches_task,
+    _prepare_run_write,
     _RunOperations,
-    preserve_run_evidence,
+    _scoped_runs,
     run_identity,
-    validate_preserved_result,
 )
 from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import (
@@ -36,7 +33,6 @@ from app.application.agent_orchestrator.task_models import (
     acknowledge_task_projection,
     assert_backfill_run_authority,
     control_stops_execution,
-    mod_id_of_run,
     task_from_run,
     tenant_id_of_run,
 )
@@ -85,15 +81,7 @@ class AgentRunRepository(_RunOperations, Protocol):
 
     def list_task_runs_for_user(self, *, user_id: str) -> list[AgentRun]: ...
 
-    def list_run_scopes(
-        self, *, user_id: str, task_ids: set[str] | None = None
-    ) -> dict[str, list[tuple[str, str, str]]]: ...
-
     def storage_identity(self) -> object: ...
-
-    def recent_task_refs(
-        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
-    ) -> list[tuple[str, str, str]]: ...
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]: ...
 
@@ -237,31 +225,16 @@ class InMemoryAgentRunRepository(_RunOperations):
     ) -> AgentRun:
         with self._lock:
             previous = self._runs.get(run.run_id)
-            requested_status = run.status
-            merged = preserve_run_evidence(
-                run,
-                previous,
+            _prepare_run_write(
+                run, previous, run.status, require_requested_status,
                 allow_safe_retry=allow_safe_retry,
                 allow_planning_replacement=allow_planning_replacement,
                 allow_plan_revision=allow_plan_revision,
             )
-            validate_preserved_result(run, previous, requested_status, require_requested_status)
-            from app.application.agent_orchestrator.run_terminal_metrics import (
-                record_state_transition,
-                record_terminal_transition,
-            )
-
-            record_state_transition(run, previous, requested_status=requested_status, merged=merged)
-            sequence_run_events(run)
-            run.touch()
             self._runs[run.run_id] = copy.deepcopy(run)
-            key = self._task_key(
-                tenant_id_of_run(run),
-                run.user_id,
-                task_id_of_run(run),
-            )
+            key = self._task_key(tenant_id_of_run(run), run.user_id, task_id_of_run(run))
             self._tasks[key] = copy.deepcopy(task_from_run(run, existing=self._tasks.get(key)))
-            record_terminal_transition(run, previous)
+            run_terminal_metrics.record_terminal_transition(run, previous)
             return copy.deepcopy(run)
 
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
@@ -303,10 +276,8 @@ class InMemoryAgentRunRepository(_RunOperations):
                 or current.to_dict() != previous.to_dict()
             ):
                 return False
-            if require_uncontrolled:
-                command = self.latest_task_control(run.run_id)
-                if control_stops_execution(command):
-                    return False
+            if require_uncontrolled and control_stops_execution(self.latest_task_control(run.run_id)):
+                return False
             if run is previous and run.status == "paused":
                 if queue is not None:
                     with queue.staged_execution(run, initial=False):
@@ -314,11 +285,7 @@ class InMemoryAgentRunRepository(_RunOperations):
                 return True
             if resume_command is not None:
                 current_command = self.latest_task_control(run.run_id)
-                if (
-                    current_command
-                    and current_command.status == "requested"
-                    and current_command.action in {"pause", "cancel"}
-                ):
+                if current_command and current_command.status == "requested" and control_stops_execution(current_command):
                     raise LegacyTransitionError("原任务有待生效的暂停或取消指令")
             try:
                 if queue is None:
@@ -364,9 +331,7 @@ class InMemoryAgentRunRepository(_RunOperations):
                     return False
             identities = {original.run_id for _, original in pairs}
             if any(
-                command.run_id in identities
-                and command.status == "requested"
-                and command.action in {"pause", "cancel"}
+                command.run_id in identities and command.status == "requested" and control_stops_execution(command)
                 for command in self._commands.values()
             ):
                 return False
@@ -413,15 +378,8 @@ class InMemoryAgentRunRepository(_RunOperations):
             runs = [run for run in runs if run.user_id == user_id]
         if status is not None:
             runs = [run for run in runs if run.status == status]
-        if tenant_id is not None:
-            runs = [run for run in runs if tenant_id_of_run(run) == tenant_id]
-        if mod_id is not None:
-            runs = [run for run in runs if mod_id_of_run(run) == mod_id]
-        if runtime_scope is not None:
-            runs = [run for run in runs if runtime_scope.matches(run)]
-        if matches is not None:
-            runs = [run for run in runs if matches(run)]
-        runs.sort(key=lambda run: run.updated_at, reverse=True)
+        scoped = _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches)
+        runs = sorted(scoped, key=lambda run: run.updated_at, reverse=True)
         return [copy.deepcopy(run) for run in runs[: max(0, int(limit))]]
 
     def list_task_runs(self, *, user_id: str, task_id: str) -> list[AgentRun]:
@@ -442,31 +400,19 @@ class InMemoryAgentRunRepository(_RunOperations):
         with self._lock:
             return [copy.deepcopy(run) for run in self._runs.values() if run.user_id == wanted_user]
 
-    def list_run_scopes(
-        self, *, user_id: str, task_ids: set[str] | None = None
-    ) -> dict[str, list[tuple[str, str, str]]]:
-        """One pass over the principal's runs, retaining only requested task scopes."""
-        if task_ids is not None and not task_ids:
-            return {}
-        wanted_user = str(user_id or "")
+    @contextmanager
+    def _identity_rows(self, user, **filters):
+        recent = "limit" in filters
         with self._lock:
-            rows = (run_identity(run) for run in self._runs.values() if run.user_id == wanted_user)
-            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
+            runs = (run for run in self._runs.values() if user is None or run.user_id == user)
+            if not recent:
+                yield (run_identity(run) for run in runs)
+                return
+            ordered = sorted(runs, key=lambda run: run.updated_at, reverse=True)
+        yield (run_identity(run, recent=True) for run in ordered)
 
     def storage_identity(self) -> object:
         return self
-
-    def recent_task_refs(
-        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
-    ) -> list[tuple[str, str, str]]:
-        """(run_id, task_id, tenant_id) of recent runs without hydrating payloads."""
-        with self._lock:
-            runs = list(self._runs.values())
-        if user_id is not None:
-            runs = [run for run in runs if run.user_id == user_id]
-        runs.sort(key=lambda run: run.updated_at, reverse=True)
-        rows = (run_identity(run, recent=True) for run in runs)
-        return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, max(0, int(limit))))
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
         with self._lock:
@@ -544,17 +490,7 @@ class InMemoryAgentRunRepository(_RunOperations):
             task = self.get_task(user_id=user_id, task_id=task_id, tenant_id=tenant_id)
             if task is None or (archived_at and task.status not in AGENT_TERMINAL_STATES):
                 return None
-            if expected_task is not None and (
-                task.active_run_id,
-                task.attempt,
-                task.status,
-                task.updated_at,
-            ) != (
-                expected_task.active_run_id,
-                expected_task.attempt,
-                expected_task.status,
-                expected_task.updated_at,
-            ):
+            if expected_task is not None and _archive_revision(task) != _archive_revision(expected_task):
                 return None
             task.archived_at = archived_at
             task.touch()

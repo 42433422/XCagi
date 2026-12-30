@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +32,8 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.task_admission import admission_sessions as admission_sessions
+from tests.fixtures.task_admission import isolated_postgres
 from tests.test_application.test_native_task_recovery import (
     _assert_unverified_not_replayable,
     _ExitingCheckpointExecutor,
@@ -187,10 +188,14 @@ def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
         ]
 
 
-@pytest.mark.parametrize("business_status", [None, "failed"])
-def test_concurrent_retry_preserves_original_write_receipt_and_atomically_requeues_same_run(
-    trusted_actor, monkeypatch, business_status
-):
+def _retry(repository, actor, run, **options):
+    return AgentOrchestrator(repository=repository).retry_run(
+        run.run_id, requested_by=str(actor.user_id), auto_execute=False,
+        authenticated_binding=actor.principal.mod_authorization, **options,
+    )
+
+
+def _failed_write(trusted_actor, business_status=None):
     actor = trusted_actor(role="admin")
     repository, queue = _repositories(actor)
     run = _run(actor, status="failed", completed_write=True)
@@ -199,16 +204,18 @@ def test_concurrent_retry_preserves_original_write_receipt_and_atomically_requeu
     original = repository.save(run)
     queue.enqueue(original)
     queue.transition(original.run_id, "failed", error_code="tool_failed")
+    return actor, repository, queue, original
+
+
+@pytest.mark.parametrize("business_status", [None, "failed"])
+def test_concurrent_retry_preserves_original_write_receipt_and_atomically_requeues_same_run(
+    trusted_actor, monkeypatch, business_status
+):
+    actor, repository, queue, original = _failed_write(trusted_actor, business_status)
     before = copy.deepcopy(original.steps[0].to_dict())
 
     def retry(_):
-        return AgentOrchestrator(repository=repository).retry_run(
-            original.run_id,
-            requested_by=str(actor.user_id),
-            auto_execute=False,
-            runtime_context=actor.context,
-            authenticated_binding=actor.principal.mod_authorization,
-        )
+        return _retry(repository, actor, original, runtime_context=actor.context)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         retried = list(pool.map(retry, range(2)))
@@ -305,12 +312,7 @@ def test_retry_rejects_unverified_original_state_without_queue_changes(trusted_a
     before = repository.get(run.run_id).to_dict()
     execution = queue.get(run.run_id).to_dict()
     with pytest.raises(ValueError):
-        AgentOrchestrator(repository=repository).retry_run(
-            run.run_id,
-            requested_by=str(actor.user_id),
-            auto_execute=False,
-            authenticated_binding=actor.principal.mod_authorization,
-        )
+        _retry(repository, actor, run)
     assert repository.get(run.run_id).to_dict() == before
     assert queue.get(run.run_id).to_dict() == execution
 
@@ -369,11 +371,7 @@ def test_native_checkpoint_identity_includes_tenant_user_run_and_plan(trusted_ac
 
 
 def test_retry_queue_failure_rolls_back_receipt_and_terminal_transition(trusted_actor, monkeypatch):
-    actor = trusted_actor(role="admin")
-    repository, queue = _repositories(actor)
-    original = repository.save(_run(actor, status="failed", completed_write=True))
-    queue.enqueue(original)
-    queue.transition(original.run_id, "failed", error_code="tool_failed")
+    actor, repository, queue, original = _failed_write(trusted_actor)
     before = repository.get(original.run_id).to_dict()
     execution = queue.get(original.run_id).to_dict()
     enqueue = SQLAlchemyTaskExecutionRepository.enqueue_in_session
@@ -384,12 +382,7 @@ def test_retry_queue_failure_rolls_back_receipt_and_terminal_transition(trusted_
 
     monkeypatch.setattr(SQLAlchemyTaskExecutionRepository, "enqueue_in_session", fail)
     with pytest.raises(RuntimeError, match="queue commit rejected"):
-        AgentOrchestrator(repository=repository).retry_run(
-            original.run_id,
-            requested_by=str(actor.user_id),
-            auto_execute=False,
-            authenticated_binding=actor.principal.mod_authorization,
-        )
+        _retry(repository, actor, original)
     assert repository.get(original.run_id).to_dict() == before
     assert queue.get(original.run_id).to_dict() == execution
 
@@ -428,38 +421,11 @@ def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor, ch
     assert calls == []
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def receipt_fence_repositories(request, tmp_path):
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-
-    admin = None
-    schema = "receipt_fence_" + uuid.uuid4().hex
-    if request.param == "postgres":
-        url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-        if not url:
-            pytest.skip("requires CI PostgreSQL service")
-        admin = create_engine(url)
-        with admin.begin() as db:
-            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
-    else:
-        engine = create_engine(f"sqlite:///{tmp_path / 'receipt-fence.db'}")
-    factory = sessionmaker(bind=engine)
-    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+@pytest.fixture
+def receipt_fence_repositories(admission_sessions):
+    repository = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
     repository._ensure_schema()
-    try:
-        yield repository, SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
-    finally:
-        try:
-            engine.dispose()
-        finally:
-            if admin is not None:
-                try:
-                    with admin.begin() as db:
-                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-                finally:
-                    admin.dispose()
+    return repository, SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
 
 
 @pytest.mark.parametrize("terminal", ["completed", "blocked"])
@@ -537,47 +503,20 @@ def test_existing_run_identity_cannot_change_with_context(receipt_fence_reposito
     assert repository.get(run.run_id).to_dict() == original
 
 
-@pytest.mark.skipif(
-    not os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL"), reason="requires CI PostgreSQL service"
-)
 @pytest.mark.parametrize("entrypoint", ["continue", "active"])
 @pytest.mark.parametrize("present", [False, True])
 def test_postgres_batch_scope_filters_history_and_keeps_legacy_payloads(
     monkeypatch, entrypoint, present
 ):
-    import uuid
-
-    from sqlalchemy import create_engine
-
     from tests.test_application.test_elt_batch_continuation import _assert_batch_scope_lookup
 
-    url = os.environ["XCAGI_TEST_AGENT_POSTGRES_URL"]
-    admin = create_engine(url)
-    schema = "batch_scope_" + uuid.uuid4().hex
-    with admin.begin() as db:
-        db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-    engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
-    try:
+    with isolated_postgres("batch_scope") as (engine, _):
         _assert_batch_scope_lookup(monkeypatch, engine, entrypoint, present)
-    finally:
-        try:
-            engine.dispose()
-        finally:
-            try:
-                with admin.begin() as db:
-                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            finally:
-                admin.dispose()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL"), reason="requires CI PostgreSQL service"
-)
 def test_postgres_native_saver_concurrent_setup_and_reopen_preserves_host_schema():
-    import uuid
-
     from langgraph.graph import END, START, StateGraph
-    from sqlalchemy import create_engine, text
+    from sqlalchemy import text
     from sqlalchemy.orm import sessionmaker
     from typing_extensions import TypedDict
 
@@ -592,19 +531,10 @@ def test_postgres_native_saver_concurrent_setup_and_reopen_preserves_host_schema
     builder.add_edge(START, "first")
     builder.add_edge("first", "second")
     builder.add_edge("second", END)
-    url = os.environ["XCAGI_TEST_AGENT_POSTGRES_URL"]
-    admin = create_engine(url)
-    schema = "native_recovery_" + uuid.uuid4().hex
-    with admin.begin() as db:
-        db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-    engine = create_engine(
-        url,
-        connect_args={
-            "options": f"-csearch_path={schema} -clock_timeout=10000 -cstatement_timeout=15000"
-        },
-    )
-    repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
-    try:
+    with isolated_postgres(
+        "native_recovery", options=" -clock_timeout=10000 -cstatement_timeout=15000"
+    ) as (engine, schema):
+        repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
 
         def interrupted(index):
             config = {"configurable": {"thread_id": f"{schema}:{index}"}}
@@ -634,15 +564,6 @@ def test_postgres_native_saver_concurrent_setup_and_reopen_preserves_host_schema
                 ).scalars()
             )
             assert {"checkpoints", "checkpoint_writes", "checkpoint_blobs"} <= tables
-    finally:
-        try:
-            engine.dispose()
-        finally:
-            try:
-                with admin.begin() as db:
-                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            finally:
-                admin.dispose()
 
 
 @pytest.mark.parametrize("competing_action", ["cancel", "claim"])
@@ -652,11 +573,7 @@ def test_explicit_retry_loses_to_cancellation_or_new_worker_claim(
     from app.application.agent_orchestrator.approval_grant import ApprovalGrantError
     from app.domain.task_lifecycle import adapters
 
-    actor = trusted_actor(role="admin")
-    repository, queue = _repositories(actor)
-    original = repository.save(_run(actor, status="failed", completed_write=True))
-    queue.enqueue(original)
-    queue.transition(original.run_id, "failed", error_code="tool_failed")
+    actor, repository, queue, original = _failed_write(trusted_actor)
     before = repository.get(original.run_id).to_dict()
     allowed = adapters.execution_requeue_allowed
     changed = False
@@ -676,13 +593,7 @@ def test_explicit_retry_loses_to_cancellation_or_new_worker_claim(
 
     monkeypatch.setattr(adapters, "execution_requeue_allowed", compete)
     with pytest.raises(ApprovalGrantError, match="执行权已变化"):
-        AgentOrchestrator(repository=repository).retry_run(
-            original.run_id,
-            requested_by=str(actor.user_id),
-            auto_execute=False,
-            runtime_context=actor.context,
-            authenticated_binding=actor.principal.mod_authorization,
-        )
+        _retry(repository, actor, original, runtime_context=actor.context)
     assert repository.get(original.run_id).to_dict() == before
     execution = queue.get(original.run_id)
     assert execution.state == ("cancelled" if competing_action == "cancel" else "running")

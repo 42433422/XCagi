@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Hashable
+from contextlib import contextmanager
 from dataclasses import asdict
+from operator import attrgetter
 from typing import Any, Protocol, cast
 
 from sqlalchemy import JSON, String, Table, and_, case, func, literal, or_, select, text
@@ -53,7 +55,10 @@ from app.application.agent_orchestrator.run_record_mapping import (
 from app.application.agent_orchestrator.run_state_dimensions import (
     _run_evidence_snapshot as _run_evidence_snapshot,
 )
-from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
+from app.application.agent_orchestrator.run_state_dimensions import (
+    assert_no_active_success,
+    control_command_matches,
+)
 from app.application.agent_orchestrator.run_state_dimensions import (
     valid_control_update as valid_control_update,
 )
@@ -498,6 +503,29 @@ def preserve_run_evidence(
     return True
 
 
+def _prepare_run_write(
+    run, previous, requested_status, require_requested_status, *,
+    session=None, incoming_limit=None, catalog_fenced=False, **admission,
+):
+    """Reconcile and sequence under the store's lock. SQL owns a private decoded snapshot."""
+    merged = preserve_run_evidence(run, previous, private_snapshot=session is not None, **admission)
+    if incoming_limit is not None and "xiaox_runtime" in run.metadata:
+        # Keep the incoming active-time reduction even if phase restoration replaced the runtime.
+        run.metadata["xiaox_runtime"].setdefault("runtime_config", {})["max_active_seconds"] = incoming_limit
+    if catalog_fenced:
+        run.status = "cancelled"  # The signed fence supersedes status, not the original receipt.
+    original_output = clone_contract(run.final_output) if session is not None else None
+    validate_preserved_result(run, previous, requested_status, require_requested_status)
+    run_terminal_metrics.record_state_transition(
+        run, previous, requested_status=requested_status, session=session,
+        original_output=original_output, merged=merged,
+    )
+    if session is not None:
+        run_terminal_metrics.record_terminal_transition(run, previous, session)
+    sequence_run_events(run)
+    run.touch()
+
+
 def _run_schema_tables() -> tuple[Table, ...]:
     from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord, AgentTaskRecord
 
@@ -534,14 +562,48 @@ def _matches_task(run: AgentRun, wanted: str) -> bool:
     return isinstance(context, dict) and str(context.get("task_id") or "") == wanted
 
 
+_archive_revision = attrgetter("active_run_id", "attempt", "status", "updated_at")
+
+
+def _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches):
+    """Check payload authority before paging, including rows predating scope columns."""
+    return (
+        run for run in runs
+        if run is not None
+        and (tenant_id is None or tenant_id_of_run(run) == tenant_id)
+        and (mod_id is None or mod_id_of_run(run) == mod_id)
+        and (runtime_scope is None or runtime_scope.matches(run))
+        and (matches is None or matches(run))
+    )
+
+
 class _RunOperations(Protocol):
-    """Shared stream validation and cursors. Each store owns snapshot reads and CAS."""
+    """Stores bind native scope scans and stream CAS to their own read/write fences."""
 
     def get(self, run_id: str) -> AgentRun | None: ...
 
     def save_if_unchanged(
         self, run: AgentRun, previous: AgentRun, *, require_uncontrolled: bool = False
     ) -> bool: ...
+
+    def _identity_rows(self, user, **filters) -> Any: ...
+
+    def list_run_scopes(
+        self, *, user_id: str, task_ids: set[str] | None = None
+    ) -> dict[str, list[tuple[str, str, str]]]:
+        if task_ids is not None and not task_ids:
+            return {}
+        with self._identity_rows(str(user_id or ""), task_ids=task_ids) as rows:
+            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
+
+    def recent_task_refs(
+        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
+    ) -> list[tuple[str, str, str]]:
+        limit = max(0, int(limit))
+        if not limit:
+            return []
+        with self._identity_rows(user_id, tenant=tenant_id, limit=limit) as rows:
+            return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, limit))
 
     def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return valid_stream_interruption_update(run, previous) and self.save_if_unchanged(
@@ -803,7 +865,6 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             return False
         from sqlalchemy import inspect
 
-        from app.application.agent_orchestrator.run_state_dimensions import control_command_matches
         from app.application.agent_orchestrator.task_dispatcher import (
             current_worker_execution_repository,
         )
@@ -1013,39 +1074,14 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         incoming_limit = (
             (run.metadata.get("xiaox_runtime") or {}).get("runtime_config") or {}
         ).get("max_active_seconds")
-        # Both lock paths materialize a fresh run from this transaction's JSON.
-        merged = preserve_run_evidence(
-            run,
-            previous,
-            private_snapshot=True,
-            allow_safe_retry=allow_safe_retry,
-            allow_planning_replacement=allow_planning_replacement,
+        _prepare_run_write(
+            run, previous, requested_status, require_requested_status,
+            session=db, incoming_limit=incoming_limit, catalog_fenced=catalog_fenced,
+            allow_safe_retry=allow_safe_retry, allow_planning_replacement=allow_planning_replacement,
             allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
             allow_checkpoint_recovery=checkpoint_recovery_at is not None,
             allow_plan_revision=allow_plan_revision,
         )
-        if incoming_limit is not None and "xiaox_runtime" in run.metadata:
-            # 显式收窄的原任务活动时长必须保留，宿主在准入时按原事实判定耗尽。
-            run.metadata["xiaox_runtime"].setdefault("runtime_config", {})["max_active_seconds"] = (
-                incoming_limit
-            )
-        if catalog_fenced:
-            # A signed permanent dispatch fence supersedes a previous failure;
-            # the generic terminal-state guard still retains its original receipt.
-            run.status = "cancelled"
-        original_output = copy.deepcopy(run.final_output)
-        validate_preserved_result(run, previous, requested_status, require_requested_status)
-        run_terminal_metrics.record_state_transition(
-            run,
-            previous,
-            requested_status=requested_status,
-            session=db,
-            original_output=original_output,
-            merged=merged,
-        )
-        run_terminal_metrics.record_terminal_transition(run, previous, db)
-        sequence_run_events(run)
-        run.touch()
         from app.domain.task_lifecycle.results import STATE_DIMENSION_FIELDS
 
         snapshot = run.to_dict()
@@ -1127,24 +1163,15 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                 return [
                     run for record in records if (run := self._record_to_run(record)) is not None
                 ]
-            result: list[AgentRun] = []
             if limit <= 0:
-                return result
+                return []
             _use_total_cost_cursor_plan(db)
-            # Older rows store tenant only in their JSON payload. Filter before
-            # applying the public limit, without loading all rows at once.
-            for record in query.yield_per(100):
-                run = self._record_to_run(record)
-                if (
-                    run is not None
-                    and (tenant_id is None or tenant_id_of_run(run) == tenant_id)
-                    and (mod_id is None or mod_id_of_run(run) == mod_id)
-                    and (runtime_scope is None or runtime_scope.matches(run))
-                    and (matches is None or matches(run))
-                ):
-                    result.append(run)
-                    if len(result) >= limit:
-                        break
+            runs = (self._record_to_run(record) for record in query.yield_per(100))
+            result: list[AgentRun] = []
+            for run in _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches):
+                result.append(run)
+                if len(result) >= limit:
+                    break
             return result
 
     def list_task_runs(self, *, user_id: str, task_id: str) -> list[AgentRun]:
@@ -1182,31 +1209,14 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         with self._session_scope(read_only=True) as db:
             return db.get_bind()
 
-    def _identities(self, db, user, **filters):
+    @contextmanager
+    def _identity_rows(self, user, **filters):
         def legacy(row):
             run = self._record_to_run(row)
             return run_identity(run, recent="limit" in filters) if run is not None else None
 
-        return identity_rows(db, user, legacy, **filters)
-
-    def list_run_scopes(
-        self, *, user_id: str, task_ids: set[str] | None = None
-    ) -> dict[str, list[tuple[str, str, str]]]:
-        if task_ids is not None and not task_ids:
-            return {}
         with super().transaction(read_only=True) as db:
-            rows = self._identities(db, str(user_id or ""), task_ids=task_ids)
-            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
-
-    def recent_task_refs(
-        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
-    ) -> list[tuple[str, str, str]]:
-        limit = max(0, int(limit))
-        if not limit:
-            return []
-        with super().transaction(read_only=True) as db:
-            rows = self._identities(db, user_id, tenant=tenant_id, limit=limit)
-            return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, limit))
+            yield identity_rows(db, user, legacy, **filters)
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
         """Existing (tenant_id, task_id) pairs so callers need no per-run lookup."""
@@ -1333,12 +1343,10 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             if archived_at:
                 target = target.filter(AgentTaskRecord.status.in_(AGENT_TERMINAL_STATES))
             if expected_task is not None:
-                target = target.filter(
-                    func.coalesce(AgentTaskRecord.active_run_id, "") == expected_task.active_run_id,
-                    AgentTaskRecord.attempt == expected_task.attempt,
-                    AgentTaskRecord.status == expected_task.status,
-                    AgentTaskRecord.updated_at == expected_task.updated_at,
-                )
+                active, *fields = _archive_revision(AgentTaskRecord)
+                columns = (func.coalesce(active, ""), *fields)
+                expected = _archive_revision(expected_task)
+                target = target.filter(*(col == value for col, value in zip(columns, expected, strict=True)))
             # Compare and write together so a retry cannot replace the run between checks.
             updated = target.update(
                 {
@@ -1449,14 +1457,12 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             record.status = str(status or "requested")
             record.applied_at = str(applied_at or "") or None
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentTaskCommandRecord
-
             updated = db.get(AgentTaskCommandRecord, str(command_id or ""))
             return self._command_record_to_model(updated) if updated is not None else None
 
     def clear(self) -> None:
         with super().transaction() as db:
-            from sqlalchemy import or_, tuple_
+            from sqlalchemy import tuple_
 
             from app.application.agent_orchestrator.catalog_authority_retention import (
                 catalog_retention,

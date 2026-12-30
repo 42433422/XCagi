@@ -12,29 +12,23 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 from unittest.mock import patch
 
 import pytest
 
+from app.utils.logging import audit_logger
+from app.utils.logging.audit_events import append_audit_event
+from app.utils.logging.audit_logger import audit_log
+
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch):
-    import logging
-
     monkeypatch.delenv("AUDIT_LOG_PATH", raising=False)
-    audit_logger = logging.getLogger("audit")
-    disabled = audit_logger.disabled
-    audit_logger.disabled = False
-    yield
-    audit_logger.disabled = disabled
+    monkeypatch.setattr(logging.getLogger("audit"), "disabled", False)
 
 
 def test_audit_log_emits_json(monkeypatch: pytest.MonkeyPatch, caplog):
-    import logging
-
-    from app.utils.logging import audit_logger
-    from app.utils.logging.audit_logger import audit_log
 
     # 阻断对 append_audit_event 的真实调用（避免 os env 副作用）
     with patch.object(audit_logger, "append_audit_event") as m:
@@ -54,10 +48,6 @@ def test_audit_log_emits_json(monkeypatch: pytest.MonkeyPatch, caplog):
 
 def test_audit_log_failure_path(monkeypatch: pytest.MonkeyPatch, caplog):
     """append_audit_event 抛错时，audit_log 必须静默（不能向上抛）。"""
-    import logging
-
-    from app.utils.logging import audit_logger
-    from app.utils.logging.audit_logger import audit_log
 
     def boom(_):
         raise OSError("disk full")
@@ -70,77 +60,33 @@ def test_audit_log_failure_path(monkeypatch: pytest.MonkeyPatch, caplog):
     assert body["persistence_status"] == "unconfirmed" and "user_id" not in body
 
 
-def test_audit_log_user_id_none_serialized():
-    """当 user_id 为 None 时，actor 应为 None 而非 'None'。"""
-    from app.utils.logging import audit_logger
-    from app.utils.logging.audit_logger import audit_log
-
-    with patch.object(audit_logger, "append_audit_event") as m:
-        audit_log("x", None, "ip", {})
-    rec = m.call_args[0][0]
-    assert rec["actor"] is None
-
-
-def test_audit_log_ip_none_serialized():
-    from app.utils.logging import audit_logger
-    from app.utils.logging.audit_logger import audit_log
-
-    with patch.object(audit_logger, "append_audit_event") as m:
-        audit_log("x", "u", None, {})
-    rec = m.call_args[0][0]
-    assert rec["client_host"] is None
+@pytest.mark.parametrize("actor,host", [(None, "ip"), ("u", None)])
+def test_audit_identity_keeps_missing_fields_null(actor, host):
+    with patch.object(audit_logger, "append_audit_event") as append:
+        audit_log("x", actor, host, {})
+    rec = append.call_args[0][0]
+    assert rec["actor"] == actor and rec["client_host"] == host
 
 
 def test_append_audit_event_skips_when_no_path():
-    from app.utils.logging.audit_events import append_audit_event
-
-    with patch.dict(os.environ, {}, clear=True):
-        os.environ.pop("AUDIT_LOG_PATH", None)
-        # 不配置路径 → 直接返回
-        append_audit_event({"action": "x"})  # 不抛错
+    assert append_audit_event({"action": "x"}) is False
 
 
-def test_append_audit_event_writes_line(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    from app.utils.logging import audit_events
-    from app.utils.logging.audit_events import append_audit_event
-
-    p = tmp_path / "audit.jsonl"
-    monkeypatch.setattr(audit_events, "audit_log_path", lambda: str(p))
-    append_audit_event({"action": "login", "actor": "u-1"})
-    line = p.read_text(encoding="utf-8").strip()
-    rec = json.loads(line)
-    assert rec["action"] == "login"
-    assert rec["actor"] == "u-1"
-    assert "ts" in rec
-
-
-def test_append_audit_event_keeps_existing_ts(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    from app.utils.logging import audit_events
-    from app.utils.logging.audit_events import append_audit_event
-
-    p = tmp_path / "audit.jsonl"
-    monkeypatch.setattr(audit_events, "audit_log_path", lambda: str(p))
-    append_audit_event({"action": "x", "ts": "2026-01-01T00:00:00Z"})
-    rec = json.loads(p.read_text(encoding="utf-8").strip())
-    assert rec["ts"] == "2026-01-01T00:00:00Z"
+@pytest.mark.parametrize("path,record", [
+    ("audit.jsonl", {"action": "login", "actor": "u-1"}),
+    ("audit.jsonl", {"action": "x", "ts": "2026-01-01T00:00:00Z"}),
+    ("nested/dir/a.jsonl", {"action": "x"}),
+])
+def test_append_confirms_written_fields_and_timestamp(tmp_path, monkeypatch, path, record):
+    target = tmp_path / path
+    monkeypatch.setenv("AUDIT_LOG_PATH", str(target))
+    assert append_audit_event(record) is True and target.is_file()
+    saved = json.loads(target.read_text(encoding="utf-8"))
+    assert "ts" in saved and record.items() <= saved.items()
 
 
-def test_append_audit_event_creates_parent_dir(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    from app.utils.logging import audit_events
-    from app.utils.logging.audit_events import append_audit_event
-
-    p = tmp_path / "nested" / "dir" / "a.jsonl"
-    monkeypatch.setattr(audit_events, "audit_log_path", lambda: str(p))
-    append_audit_event({"action": "x"})
-    assert p.is_file()
-
-
-def test_append_audit_event_open_failure_silent(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    from app.utils.logging import audit_events
-    from app.utils.logging.audit_events import append_audit_event
-
-    monkeypatch.setattr(audit_events, "audit_log_path", lambda: "/dev/null/forbidden/path")
-    # open 必定失败；append_audit_event 必须吞掉
+def test_append_audit_event_open_failure_silent(monkeypatch):
+    monkeypatch.setenv("AUDIT_LOG_PATH", "/dev/null/forbidden/path")
     assert append_audit_event({"action": "x"}) is False
 
 
@@ -148,7 +94,6 @@ def test_append_audit_event_open_failure_silent(tmp_path, monkeypatch: pytest.Mo
 def test_audit_sinks_remove_credentials_and_keep_event_identity(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog, argument
 ):
-    from app.utils.logging.audit_logger import audit_log
 
     path = tmp_path / "audit.jsonl"
     monkeypatch.setenv("AUDIT_LOG_PATH", str(path))
@@ -199,7 +144,6 @@ def test_audit_sinks_remove_credentials_and_keep_event_identity(
 def test_direct_audit_append_sanitizes_nested_credentials_without_object_repr(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
-    from app.utils.logging.audit_events import append_audit_event
 
     class Opaque:
         def __str__(self):
@@ -223,7 +167,6 @@ def test_direct_audit_append_sanitizes_nested_credentials_without_object_repr(
 
 
 def test_audit_receipt_requires_confirmed_append(tmp_path, monkeypatch):
-    from app.utils.logging.audit_logger import audit_log
 
     assert audit_log("not-configured") is None
     monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path))
@@ -236,7 +179,6 @@ def test_audit_receipt_requires_confirmed_append(tmp_path, monkeypatch):
 
 
 def test_fsync_failure_never_grants_receipt(tmp_path, monkeypatch):
-    from app.utils.logging.audit_logger import audit_log
 
     monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
     with patch("app.utils.logging.audit_events.os.fsync", side_effect=OSError("fixture")):
@@ -244,7 +186,6 @@ def test_fsync_failure_never_grants_receipt(tmp_path, monkeypatch):
 
 
 def test_torn_audit_tail_cannot_absorb_next_receipt(tmp_path, monkeypatch):
-    from app.utils.logging.audit_logger import audit_log
 
     path = tmp_path / "audit.jsonl"
     path.write_bytes(b'{"incomplete":')
@@ -255,11 +196,11 @@ def test_torn_audit_tail_cannot_absorb_next_receipt(tmp_path, monkeypatch):
 
 
 def test_security_audit_uses_same_persistence_contract(tmp_path):
-    from app.security.audit_trail import append_audit_event
+    from app.security.audit_trail import append_audit_event as append_security
 
     path = tmp_path / "security.jsonl"
-    append_audit_event(path, {"action": "security-check", "password": "test-only"})
+    append_security(path, {"action": "security-check", "password": "test-only"})
     assert json.loads(path.read_text())["action"] == "security-check"
     assert "password" not in json.loads(path.read_text())
     with pytest.raises(OSError):
-        append_audit_event(tmp_path, {"action": "security-check"})
+        append_security(tmp_path, {"action": "security-check"})

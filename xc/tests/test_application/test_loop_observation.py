@@ -374,7 +374,11 @@ def test_progress_requires_new_verified_original_receipt():
     assert not run.events[-1].data["changed_receipt_ids"]
 
 
-def _verified_reply(setup_runtime, events):
+def _verified_reply(setup_runtime, reply, step, *, replay=False):
+    events = completed(reply)
+    plan = event("turn/plan/updated", {"plan": [{"step": step, "status": "completed"}]})
+    item = event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}})
+    events[1:1] = [copy.deepcopy(events[0]), item, plan, copy.deepcopy(plan)] if replay else [item, plan]
     invoke, _ = setup_runtime
     store = Store(goal_kind="reply")
     result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
@@ -387,12 +391,7 @@ def _verified_reply(setup_runtime, events):
 
 
 def test_actual_runtime_automatically_records_round_and_independent_exit(setup_runtime):
-    events = completed("private final reply")
-    events.insert(1, event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}))
-    events.insert(
-        2, event("turn/plan/updated", {"plan": [{"step": "PRIVATE_PLAN", "status": "completed"}]})
-    )
-    store, result = _verified_reply(setup_runtime, events)
+    store, result = _verified_reply(setup_runtime, "private final reply", "PRIVATE_PLAN")
     assert result["observation_integrity"]["round_count"] == 1
     assert store.run.metadata["trace_quality_contract"]["rules"]
     terminal = store.run.events[-1]
@@ -410,15 +409,7 @@ def test_actual_runtime_automatically_records_round_and_independent_exit(setup_r
 
 
 def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajectory(setup_runtime):
-    events = completed("private reply")
-    plan = event("turn/plan/updated", {"plan": [{"step": "private", "status": "completed"}]})
-    events[1:1] = [
-        copy.deepcopy(events[0]),
-        event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}),
-        plan,
-        copy.deepcopy(plan),
-    ]
-    store, result = _verified_reply(setup_runtime, events)
+    store, result = _verified_reply(setup_runtime, "private reply", "private", replay=True)
     assert len([row for row in result["trajectory"] if row["event"] == "turn/started"]) == 1
     assert len([row for row in result["trajectory"] if row["event"] == "turn/plan/updated"]) == 1
     assert len([row for row in store.run.events if row.event_type.endswith("plan.updated")]) == 1
@@ -469,3 +460,27 @@ def test_late_sdk_finish_preserves_canonical_terminal_winner(setup_runtime, term
     assert store.rows == original_receipts
     assert len(transport.inputs) == len(transport.started) == 1
     assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
+
+
+def test_public_plan_grading_binds_snapshots_to_unique_ordered_events():
+    from app.application.agent_orchestrator.decomposition_quality import grade_decomposition
+
+    run = _run()
+    _observe(run, "turn/started")
+    for state in ("pending", "completed"):
+        plan = [{"step": "PRIVATE_STEP", "status": state}]
+        _observe(run, "turn/plan/updated", {"plan": plan})
+        plan[0]["step"] = "changed after observation"
+    history = run.metadata["decomposition_sdk_plan_history"]
+
+    def facts():
+        return grade_decomposition(run)["sdk_plan_observations"]
+
+    assert facts()["status"] == "PASS"
+    history.reverse()
+    assert facts()["status"] == "FAIL"
+    history.reverse()
+    history.pop()
+    assert facts()["status"] == "BLOCKED" and facts()["missing_snapshots"] == 1
+    history.append(history[0])
+    assert facts()["status"] == "FAIL"

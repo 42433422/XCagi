@@ -4,7 +4,7 @@
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Result, Row, TransactionBehavior,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 
 pub type Claim = (Option<String>, Option<String>, bool, Option<String>);
 pub type Owner<'a> = (&'a str, &'a str, &'a str);
@@ -49,15 +49,43 @@ fn resolve(db: &Connection, key: &str, server: &str) -> Result<String> {
 }
 
 #[cfg_attr(feature = "python", pyo3::pyclass(frozen))]
-pub struct ToolLedger(pub PathBuf);
+pub struct ToolLedger(Backend);
+
+enum Backend {
+    File(PathBuf),
+    Memory(Mutex<Connection>),
+}
 
 impl ToolLedger {
-    fn open(&self, write: bool) -> Result<Connection> {
+    pub fn file(path: PathBuf) -> Self {
+        Self(Backend::File(path))
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Ok(Self(Backend::Memory(Mutex::new(Self::open(
+            std::path::Path::new(":memory:"),
+            true,
+        )?))))
+    }
+
+    // A private in-memory connection shares exactly the same schema, intent
+    // binding and conditional writes as durable tools. Never call Python under its lock.
+    fn with_db<T>(&self, write: bool, run: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        match &self.0 {
+            Backend::File(path) => run(&mut Self::open(path, write)?),
+            Backend::Memory(db) => {
+                let mut guard = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+                run(&mut guard)
+            }
+        }
+    }
+
+    fn open(path: &std::path::Path, write: bool) -> Result<Connection> {
         let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
         if write {
             flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let mut db = Connection::open_with_flags(&self.0, flags)?;
+        let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
         if write {
             db.execute_batch("CREATE TABLE IF NOT EXISTS tool_idempotency(
@@ -79,9 +107,10 @@ impl ToolLedger {
     }
 
     pub fn address(&self, key: &str, server: &str) -> Result<String> {
-        let mut db = self.open(false)?;
-        let tx = db.transaction()?;
-        resolve(&tx, key, server)
+        self.with_db(false, |db| {
+            let tx = db.transaction()?;
+            resolve(&tx, key, server)
+        })
     }
 
     pub fn acquire(
@@ -90,28 +119,43 @@ impl ToolLedger {
         server: &str,
         (digest, owner, kind): Owner<'_>,
     ) -> Result<(String, Option<Claim>)> {
-        let mut db = self.open(true)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scope = resolve(&tx, key, server)?;
-        if !server.is_empty() {
-            tx.execute(
-                "INSERT INTO tool_idempotency_bindings(server_scope_key,scope_key)
-                VALUES(?,?) ON CONFLICT(server_scope_key) DO NOTHING",
-                params![server, scope],
-            )?;
-        }
-        let changed = tx.execute(
-            "INSERT INTO tool_idempotency(scope_key,fingerprint,owner,inflight,output_json,effect_kind)
-            VALUES(?,?,?,1,'',?) ON CONFLICT(scope_key) DO NOTHING",
-            params![scope, digest, owner, kind],
-        )?;
-        let existing = if changed == 1 {
-            None
-        } else {
-            Some(tx.query_row(READ, [&scope], claim)?)
-        };
-        tx.commit()?;
-        Ok((scope, existing))
+        self.with_db(true, |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Check the bound receipt under the same write fence before attempting
+            // either insert. A released binding without a claim must still reacquire.
+            if !server.is_empty() {
+                let bound = tx.query_row(
+                    "SELECT fingerprint,owner,inflight,output_json,b.scope_key
+                     FROM tool_idempotency_bindings b JOIN tool_idempotency t USING(scope_key)
+                     WHERE b.server_scope_key=?",
+                    [server],
+                    |row| Ok((row.get(4)?, Some(claim(row)?))),
+                ).optional()?;
+                if let Some(existing) = bound {
+                    tx.commit()?;
+                    return Ok(existing);
+                }
+            }
+            let scope = resolve(&tx, key, server)?;
+            if !server.is_empty() {
+                tx.execute(
+                    "INSERT INTO tool_idempotency_bindings(server_scope_key,scope_key)
+                    VALUES(?,?) ON CONFLICT(server_scope_key) DO NOTHING",
+                    params![server, scope],
+                )?;
+            }
+            let changed = tx.prepare(
+                "INSERT INTO tool_idempotency(scope_key,fingerprint,owner,inflight,output_json,effect_kind)
+                VALUES(?,?,?,1,'',?) ON CONFLICT(scope_key) DO NOTHING",
+            )?.execute(params![scope, digest, owner, kind])?;
+            let existing = if changed == 1 {
+                None
+            } else {
+                Some(tx.query_row(READ, [&scope], claim)?)
+            };
+            tx.commit()?;
+            Ok((scope, existing))
+        })
     }
 
     pub fn finish(
@@ -121,58 +165,58 @@ impl ToolLedger {
         output: Option<&str>,
         replacement: Option<Owner<'_>>,
     ) -> Result<bool> {
-        let db = self.open(true)?;
-        // The single conditional statement is the entire ownership transfer.
-        // A historical or inconsistent effect classification stays unknown.
-        let n = match (replacement, output) {
-            (Some((digest, next, kind)), _) => db.execute(
-                "UPDATE tool_idempotency SET fingerprint=?,owner=?,output_json='',
+        self.with_db(true, |db| {
+            // The single conditional statement is the entire ownership transfer.
+            // A historical or inconsistent effect classification stays unknown.
+            let n = match (replacement, output) {
+                (Some((digest, next, kind)), _) => db.execute(
+                    "UPDATE tool_idempotency SET fingerprint=?,owner=?,output_json='',
                 effect_kind=CASE WHEN effect_kind=? THEN effect_kind ELSE 'unknown' END
                 WHERE scope_key=? AND owner=? AND inflight=1",
-                params![digest, next, kind, key, owner],
-            )?,
-            (_, Some(receipt)) => db.execute(
-                "UPDATE tool_idempotency SET inflight=0,output_json=?
+                    params![digest, next, kind, key, owner],
+                )?,
+                (_, Some(receipt)) => db.execute(
+                    "UPDATE tool_idempotency SET inflight=0,output_json=?
                 WHERE scope_key=? AND owner=? AND inflight=1",
-                params![receipt, key, owner],
-            )?,
-            _ => db.execute(
-                "DELETE FROM tool_idempotency WHERE scope_key=? AND owner=? AND inflight=1",
-                [key, owner],
-            )?,
-        };
-        Ok(n == 1)
+                    params![receipt, key, owner],
+                )?,
+                _ => db.execute(
+                    "DELETE FROM tool_idempotency WHERE scope_key=? AND owner=? AND inflight=1",
+                    [key, owner],
+                )?,
+            };
+            Ok(n == 1)
+        })
     }
 
     pub fn lookup(&self, key: &str, readonly: bool) -> Result<Option<Claim>> {
-        self.open(!readonly)?
-            .query_row(READ, [key], claim)
-            .optional()
+        self.with_db(!readonly, |db| db.query_row(READ, [key], claim).optional())
     }
 
     pub fn matched(&self, prefix: &str, suffix: &str) -> Result<Vec<(Claim, Option<String>)>> {
-        let mut db = self.open(false)?;
-        let tx = db.transaction()?;
-        let kind = if classified(&tx)? {
-            "effect_kind"
-        } else {
-            "NULL"
-        };
-        // Binary comparisons keep LIKE wildcards, case and embedded NULs literal.
-        // Only matching tenant rows cross the database boundary.
-        let linked = if indexed(&tx)? {
-            "OR scope_key IN (SELECT scope_key FROM tool_idempotency_bindings
-            WHERE instr(CAST(server_scope_key AS BLOB),?1)=1 AND substr(CAST(server_scope_key AS BLOB),-length(?2))=?2)"
-        } else {
-            ""
-        };
-        let sql=format!("SELECT fingerprint,owner,inflight,output_json,{kind} FROM tool_idempotency
-            WHERE instr(CAST(scope_key AS BLOB),?1)=1 AND (substr(CAST(scope_key AS BLOB),-length(?2))=?2 {linked})");
-        let mut stmt = tx.prepare(&sql)?;
-        let rows = stmt.query_map([prefix.as_bytes(), suffix.as_bytes()], |r| {
-            Ok((claim(r)?, r.get(4)?))
-        })?;
-        rows.collect()
+        self.with_db(false, |db| {
+            let tx = db.transaction()?;
+            let kind = if classified(&tx)? {
+                "effect_kind"
+            } else {
+                "NULL"
+            };
+            // Binary comparisons keep LIKE wildcards, case and embedded NULs literal.
+            // Only matching tenant rows cross the database boundary.
+            let linked = if indexed(&tx)? {
+                "OR scope_key IN (SELECT scope_key FROM tool_idempotency_bindings
+                WHERE instr(CAST(server_scope_key AS BLOB),?1)=1 AND substr(CAST(server_scope_key AS BLOB),-length(?2))=?2)"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT fingerprint,owner,inflight,output_json,{kind} FROM tool_idempotency
+                WHERE instr(CAST(scope_key AS BLOB),?1)=1 AND (substr(CAST(scope_key AS BLOB),-length(?2))=?2 {linked})");
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map([prefix.as_bytes(), suffix.as_bytes()], |r| {
+                Ok((claim(r)?, r.get(4)?))
+            })?;
+            rows.collect()
+        })
     }
 }
 
@@ -190,7 +234,11 @@ mod python {
     impl ToolLedger {
         #[new]
         fn new(path: PathBuf) -> Self {
-            Self(path)
+            Self::file(path)
+        }
+        #[staticmethod]
+        fn memory() -> PyResult<Self> {
+            Self::in_memory().map_err(error)
         }
         fn scope(&self, py: Python<'_>, key: &str, server: &str) -> PyResult<String> {
             py.detach(|| self.address(key, server)).map_err(error)
@@ -228,23 +276,39 @@ mod python {
             py.detach(|| self.matched(prefix, suffix)).map_err(error)
         }
         fn scan(&self, py: Python<'_>, visit: &Bound<'_, PyAny>) -> PyResult<()> {
-            let db = py.detach(|| self.open(true)).map_err(error)?;
-            let mut query = db
-                .prepare("SELECT fingerprint,owner,inflight,output_json FROM tool_idempotency")
-                .map_err(error)?;
-            for row in query.query_map([], claim).map_err(error)? {
-                visit.call1((row.map_err(error)?,))?;
+            const SCAN: &str =
+                "SELECT fingerprint,owner,inflight,output_json FROM tool_idempotency";
+            if let Backend::File(path) = &self.0 {
+                let db = py.detach(|| Self::open(path, true)).map_err(error)?;
+                let mut query = db.prepare(SCAN).map_err(error)?;
+                for row in query.query_map([], claim).map_err(error)? {
+                    visit.call1((row.map_err(error)?,))?;
+                }
+            } else {
+                let rows = py
+                    .detach(|| {
+                        self.with_db(false, |db| {
+                            let mut query = db.prepare(SCAN)?;
+                            let rows = query.query_map([], claim)?;
+                            rows.collect::<Result<Vec<_>>>()
+                        })
+                    })
+                    .map_err(error)?;
+                for row in rows {
+                    visit.call1((row,))?;
+                }
             }
             Ok(())
         }
         fn clear_for_tests(&self, py: Python<'_>) -> PyResult<()> {
             py.detach(|| {
-                self.open(true)?.execute_batch(
-                    "BEGIN IMMEDIATE;
-                 DELETE FROM tool_idempotency_bindings;
-                 DELETE FROM tool_idempotency;
-                 COMMIT",
-                )
+                self.with_db(true, |db| {
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute_batch(
+                        "DELETE FROM tool_idempotency_bindings; DELETE FROM tool_idempotency;",
+                    )?;
+                    tx.commit()
+                })
             })
             .map_err(error)
         }

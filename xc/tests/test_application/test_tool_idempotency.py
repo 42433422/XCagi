@@ -494,6 +494,14 @@ def test_known_failure_releases_claim_and_success_stays_replayable(claims, monke
     permissions.finish_idempotent_replay(key, result)
     assert _begin(context)[1] == result
     assert permissions.recover_idempotent_claims()["replayable"] == 1
+    assert not permissions._LIVE_OWNERS
+    durable = permissions._reread_claim(key, durable_read_only=True)
+    if backend == "memory":
+        assert durable is None
+        permissions.drop_process_idempotency_memory()
+        assert permissions._reread_claim(key) is None
+    else:
+        assert durable["output"] == result
 
 
 @pytest.mark.parametrize("output", [{"success": True}, {"success": False}, {"outcome": "unknown"}])

@@ -14,7 +14,9 @@ from app.application.agent_orchestrator.redecomposition import (
     reserve_redecomposition_attempt,
     validate_redecomposition_candidate,
 )
+from app.application.agent_orchestrator.run_knowledge import RunKnowledge
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
 
@@ -51,6 +53,11 @@ def original():
     return run, plan
 
 
+@pytest.fixture(name="run")
+def _original_run():
+    return original()[0]
+
+
 def reserve(run, identity, version=0, **proposal):
     return reserve_redecomposition_attempt(
         run, attempt_id=identity, expected_version=version, proposal=proposal
@@ -63,8 +70,7 @@ def assert_blocked(code, action):
     assert caught.value.code == code
 
 
-def test_attempt_replay_retains_the_original_identity_and_reservation():
-    run, _ = original()
+def test_attempt_replay_retains_the_original_identity_and_reservation(run):
     record = reserve(run, "proposal-1", replacement="alternate")
     snapshot = copy.deepcopy(run.metadata)
     assert reserve(run, "proposal-1", replacement="alternate") == record
@@ -77,8 +83,7 @@ def test_attempt_replay_retains_the_original_identity_and_reservation():
     assert run.metadata == snapshot
 
 
-def test_cumulative_attempts_do_not_reset_when_plan_version_changes():
-    run, _ = original()
+def test_cumulative_attempts_do_not_reset_when_plan_version_changes(run):
     reserve(run, "first", replacement="alternate")
     run.metadata["plan_revision"]["version"] = 1
     reserve(run, "second", version=1, replacement="different")
@@ -89,8 +94,7 @@ def test_cumulative_attempts_do_not_reset_when_plan_version_changes():
     assert len(run.metadata["plan_revision"]["attempts"]) == 2
 
 
-def test_cosmetic_output_and_progress_messages_do_not_refill_attempts():
-    run, _ = original()
+def test_cosmetic_output_and_progress_messages_do_not_refill_attempts(run):
     reserve(run, "first")
     run.steps[0].output["summary"] = "The agent says this is progress"
     run.final_output = {"success": True, "verified": True}
@@ -98,8 +102,7 @@ def test_cosmetic_output_and_progress_messages_do_not_refill_attempts():
     assert_blocked("revision_no_progress", lambda: reserve(run, "third"))
 
 
-def test_hard_lifetime_ceiling_survives_new_verified_progress(monkeypatch):
-    run, _ = original()
+def test_hard_lifetime_ceiling_survives_new_verified_progress(run, monkeypatch):
     observed = []
     monkeypatch.setattr(
         "app.application.agent_orchestrator.plan_revision.frozen_verified_results",
@@ -113,8 +116,7 @@ def test_hard_lifetime_ceiling_survives_new_verified_progress(monkeypatch):
     assert len(run.metadata["plan_revision"]["attempts"]) == 4
 
 
-def test_reverification_of_the_same_effect_does_not_reset_no_progress(monkeypatch):
-    run, _ = original()
+def test_reverification_of_the_same_effect_does_not_reset_no_progress(run, monkeypatch):
     observed = [{"node_id": "unchanged", "call_id": "same", "output_digest": "a" * 64}]
     monkeypatch.setattr(
         "app.application.agent_orchestrator.plan_revision.frozen_verified_results",
@@ -129,14 +131,12 @@ def test_reverification_of_the_same_effect_does_not_reset_no_progress(monkeypatc
 
 
 @pytest.mark.parametrize("limit", [True, 5, -1, "4", 4.0])
-def test_malformed_or_increased_host_limit_is_rejected(limit):
-    run, _ = original()
+def test_malformed_or_increased_host_limit_is_rejected(run, limit):
     run.metadata["plan_revision"] = {"limits": {"max_attempts": limit}}
     assert_blocked("revision_state_invalid", lambda: reserve(run, "first"))
 
 
-def test_stale_plan_version_does_not_consume_or_override_current_progress():
-    run, _ = original()
+def test_stale_plan_version_does_not_consume_or_override_current_progress(run):
     run.metadata["plan_revision"] = {"version": 2, "history": [{"version": 2}]}
     before = copy.deepcopy(run.to_dict())
     assert_blocked("revision_conflict", lambda: reserve(run, "first", version=1))
@@ -144,8 +144,7 @@ def test_stale_plan_version_does_not_consume_or_override_current_progress():
 
 
 @pytest.mark.parametrize("status", ["completed", "cancelled", "paused", "rejected"])
-def test_ended_or_paused_run_cannot_reserve_a_new_revision(status):
-    run, _ = original()
+def test_ended_or_paused_run_cannot_reserve_a_new_revision(run, status):
     run.status = status
     assert_blocked("revision_run_inactive", lambda: reserve(run, "first"))
     assert "plan_revision" not in run.metadata
@@ -219,8 +218,7 @@ def test_invalid_estimate_never_weakens_the_budget(estimate):
     )
 
 
-def test_failure_context_contains_causal_scope_and_no_authority_grant():
-    run, _ = original()
+def test_failure_context_contains_causal_scope_and_no_authority_grant(run):
     context = build_redecomposition_context(run)
     assert context["run_id"] == run.run_id
     assert context["parent_run_id"] == "native-parent"
@@ -236,16 +234,14 @@ def test_failure_context_contains_causal_scope_and_no_authority_grant():
     assert "metadata" not in context["active_plan"]
 
 
-def test_unknown_side_effect_context_requires_reconciliation():
-    run, _ = original()
+def test_unknown_side_effect_context_requires_reconciliation(run):
     run.steps[0].output = {"outcome": "unknown", "reconciliation_required": True}
     context = build_redecomposition_context(run)
     assert context["failures"][0]["strategy"] == "reconcile"
     assert context["failures"][0]["outcome"] == "unknown"
 
 
-def test_learning_projection_preserves_lineage_without_policy_promotion():
-    run, _ = original()
+def test_learning_projection_preserves_lineage_without_policy_promotion(run):
     assert recovery_learning_metadata(run) == {}
     reserve(run, "first")
     projected = recovery_learning_metadata(run)
@@ -264,9 +260,29 @@ def test_native_instructions_keep_redecision_with_original_host_tools():
     assert "不创建新任务绕过上限" in prompt
 
 
+def _capture_memory(monkeypatch, calls):
+    monkeypatch.setattr(
+        "app.application.agent_runtime.pipeline.record_run_outcome",
+        lambda **kw: calls.append(kw) or {"remembered": False, "memory_status": "pending"},
+    )
+
+
+def _published(monkeypatch):
+    published = []
+    monkeypatch.setattr(
+        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
+        lambda *args: published.append(args) or True,
+    )
+    return published
+
+
+def _saved(run):
+    repository = InMemoryAgentRunRepository()
+    repository.save(run)
+    return repository
+
+
 def test_only_committed_recovery_lineage_can_enter_existing_memory(monkeypatch):
-    from app.application.agent_orchestrator.run_knowledge import RunKnowledge
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from tests.test_application.test_verified_result_feedback import verified_run
 
     run = verified_run(monkeypatch)
@@ -274,12 +290,8 @@ def test_only_committed_recovery_lineage_can_enter_existing_memory(monkeypatch):
     monkeypatch.setattr(
         "app.application.agent_runtime.pipeline.agent_runtime_hooks_enabled", lambda: True
     )
-    monkeypatch.setattr(
-        "app.application.agent_runtime.pipeline.record_run_outcome",
-        lambda **kw: calls.append(kw) or {"remembered": False, "memory_status": "pending"},
-    )
-    repository = InMemoryAgentRunRepository()
-    repository.save(run)
+    _capture_memory(monkeypatch, calls)
+    repository = _saved(run)
     # Even unchanged final output and verified receipts cannot authorize a new
     # uncommitted strategy history to contaminate later recovery decisions.
     run.metadata["plan_revision"] = {
@@ -289,8 +301,7 @@ def test_only_committed_recovery_lineage_can_enter_existing_memory(monkeypatch):
     RunKnowledge(repository).remember_run_outcome_for(run)
     assert calls == []
     assert run.events[-1].data["reason"] == "terminal_receipt_not_committed"
-    repository = InMemoryAgentRunRepository()
-    repository.save(run)
+    repository = _saved(run)
     RunKnowledge(repository).remember_run_outcome_for(run)
     assert len(calls) == 1
     metadata = calls[0]["metadata"]
@@ -320,17 +331,9 @@ def recovered_run(monkeypatch):
 
 
 def test_real_local_recovery_only_creates_a_candidate_not_a_release(monkeypatch):
-    from app.application.agent_orchestrator.run_knowledge import RunKnowledge
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     run = recovered_run(monkeypatch)
-    repository = InMemoryAgentRunRepository()
-    repository.save(run)
-    published = []
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: published.append(args) or True,
-    )
+    repository = _saved(run)
+    published = _published(monkeypatch)
     knowledge = RunKnowledge(repository)
     knowledge._propose_recovery_learning(run)
     knowledge._propose_recovery_learning(run)
@@ -349,29 +352,15 @@ def test_real_local_recovery_only_creates_a_candidate_not_a_release(monkeypatch)
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("hooks", [None, "0"], ids=["default-on", "explicitly-off"])
 def test_recovery_observation_is_independent_of_memory_hooks(monkeypatch, committed, hooks):
-    from app.application.agent_orchestrator.run_knowledge import RunKnowledge
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     if hooks is None:
         monkeypatch.delenv("XCAGI_AGENT_RUNTIME_HOOKS", raising=False)
     else:
         monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", hooks)
     monkeypatch.setenv("XCAGI_MEMORY_CAPTURE", "1")
     run = recovered_run(monkeypatch)
-    repository = InMemoryAgentRunRepository()
-    if committed:
-        repository.save(run)
-    published, memories = [], []
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: published.append(args) or True,
-    )
-    monkeypatch.setattr(
-        "app.application.agent_runtime.pipeline.record_run_outcome",
-        lambda **kwargs: (
-            memories.append(kwargs) or {"remembered": False, "memory_status": "pending"}
-        ),
-    )
+    repository = _saved(run) if committed else InMemoryAgentRunRepository()
+    published, memories = _published(monkeypatch), []
+    _capture_memory(monkeypatch, memories)
     knowledge = RunKnowledge(repository)
     knowledge.remember_run_outcome_for(run)
     assert len(memories) == int(committed and hooks is None)
@@ -411,32 +400,20 @@ def test_tampered_independent_evidence_cannot_become_a_learning_sample(monkeypat
 
 
 def test_publisher_reads_original_ledger_instead_of_caller_success(monkeypatch):
-    from app.application.agent_orchestrator.run_knowledge import RunKnowledge
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     source = recovered_run(monkeypatch)
     source.status = "running"
-    repository = InMemoryAgentRunRepository()
-    repository.save(source)
+    repository = _saved(source)
     forged = copy.deepcopy(source)
     forged.status = "completed"
-    published = []
-    monkeypatch.setattr(
-        "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime",
-        lambda *args: published.append(args) or True,
-    )
+    published = _published(monkeypatch)
     RunKnowledge(repository)._propose_recovery_learning(forged)
     assert published == []
     assert forged.metadata["recovery_learning"]["blocked_reason"] == "recovery_outcome_pending"
 
 
 def test_unavailable_neurobus_leaves_a_candidate_pending_without_activation(monkeypatch):
-    from app.application.agent_orchestrator.run_knowledge import RunKnowledge
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-
     run = recovered_run(monkeypatch)
-    repository = InMemoryAgentRunRepository()
-    repository.save(run)
+    repository = _saved(run)
     monkeypatch.setattr(
         "app.mod_sdk.neuro_bus_runtime.publish_neuro_event_runtime", lambda *args: False
     )

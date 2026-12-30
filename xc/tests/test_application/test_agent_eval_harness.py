@@ -141,6 +141,10 @@ def test_shipment_eval_binds_only_its_issued_command(monkeypatch, fault):
         assert "shipment.command" in {c["name"] for c in result["failed_checks"]}
 
 
+def _clerk_task():
+    return next(row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval")
+
+
 def test_employee_eval_admits_original_sql_plan_without_business_completion(monkeypatch):
     import os
     from pathlib import Path
@@ -155,9 +159,7 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
     from app.db.models.sales import SalesOrder
     from app.infrastructure.workspace import workspace_root
 
-    task = next(
-        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
-    )
+    task = _clerk_task()
     assert task["employee_pack"] == "approval_clerk"
     expected_manifest = {
         "artifact": "employee_pack",
@@ -232,58 +234,29 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
     assert observed["pack_read"]
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "top_level_credential",
-        "private_extension",
-        "nested_credential",
-        "credential_in_label",
-        "path_selector",
-        "integer_selector",
-        "list_selector",
-        "boolean_selector",
-        "unknown_selector",
-        "null_selector",
-        "empty_manifest",
-    ],
-)
-def test_employee_eval_rejects_nonpublic_manifest_before_writing(monkeypatch, fault):
-    import copy
+_SENTINEL = "eval-payload-must-not-be-persisted"
+
+
+@pytest.mark.parametrize("pack", [
+    pytest.param({"id": "clerk", "api_key": _SENTINEL}, id="top_level_credential"),
+    pytest.param({"id": "clerk", "private": False}, id="private_extension"),
+    pytest.param({"employee_config_v2": {"cognition": {"agent": {"model": {"api_key": _SENTINEL}}}}},
+                 id="nested_credential"),
+    pytest.param({"name": _SENTINEL}, id="credential_in_label"),
+    pytest.param("../" + _SENTINEL, id="path_selector"),
+    pytest.param(1, id="integer_selector"),
+    pytest.param(["approval_clerk"], id="list_selector"),
+    pytest.param(True, id="boolean_selector"),
+    pytest.param(_SENTINEL, id="unknown_selector"),
+    pytest.param(None, id="null_selector"),
+    pytest.param({}, id="empty_manifest"),
+    pytest.param({"id": "clerk", "private": "not-a-fixture"}, id="private_string"),
+])
+def test_employee_eval_rejects_nonpublic_manifest_before_writing(monkeypatch, pack):
     from pathlib import Path
 
-    task = copy.deepcopy(
-        next(
-            row
-            for row in eval_module.load_tasks()
-            if row["id"] == "employee_execute_requires_approval"
-        )
-    )
-    sentinel = "eval-payload-must-not-be-persisted"
-    if fault == "top_level_credential":
-        task["employee_pack"] = {"id": "clerk", "api_key": sentinel}
-    elif fault == "private_extension":
-        task["employee_pack"] = {"id": "clerk", "private": False}
-    elif fault == "nested_credential":
-        task["employee_pack"] = {
-            "employee_config_v2": {"cognition": {"agent": {"model": {"api_key": sentinel}}}}
-        }
-    elif fault == "credential_in_label":
-        task["employee_pack"] = {"name": sentinel}
-    elif fault == "path_selector":
-        task["employee_pack"] = "../" + sentinel
-    elif fault == "integer_selector":
-        task["employee_pack"] = 1
-    elif fault == "list_selector":
-        task["employee_pack"] = ["approval_clerk"]
-    elif fault == "boolean_selector":
-        task["employee_pack"] = True
-    elif fault == "unknown_selector":
-        task["employee_pack"] = sentinel
-    elif fault == "null_selector":
-        task["employee_pack"] = None
-    else:
-        task["employee_pack"] = {}
+    task = _clerk_task()
+    task["employee_pack"] = pack
     written = []
     write_text = Path.write_text
 
@@ -298,19 +271,8 @@ def test_employee_eval_rejects_nonpublic_manifest_before_writing(monkeypatch, fa
     with pytest.raises(ValueError) as raised:
         run_eval()
     assert str(raised.value) == "unknown employee pack fixture"
-    assert sentinel not in str(raised.value)
+    assert _SENTINEL not in str(raised.value)
     assert written == []
-
-
-@pytest.mark.parametrize("pack", [{}, {"id": "clerk", "private": "not-a-fixture"}])
-def test_employee_eval_rejects_arbitrary_pack_data(monkeypatch, pack):
-    task = next(
-        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
-    )
-    task["employee_pack"] = pack
-    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
-    with pytest.raises(ValueError, match="unknown employee pack fixture"):
-        run_eval()
 
 
 def test_employee_eval_rejects_unbound_or_uncertain_sql_admission(monkeypatch):
@@ -323,9 +285,7 @@ def test_employee_eval_rejects_unbound_or_uncertain_sql_admission(monkeypatch):
     from app.application.employee_runtime.task_continuity import _project_run
     from app.db.models.agent import AgentRunRecord
 
-    task = next(
-        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
-    )
+    task = _clerk_task()
     review = eval_module._review_fixture_run
     checked = []
 
@@ -463,18 +423,18 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
-    original_claims = tool_permission._IDEMPOTENCY
+    original_claims = tool_permission._MEMORY_LEDGER
     original_owners = tool_permission._LIVE_OWNERS
     original_path = tool_permission._idempotency_path()
     original_queue = queues._task_execution_repository
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def run_task(_task):
-        assert tool_permission._IDEMPOTENCY is not original_claims
+        assert tool_permission._MEMORY_LEDGER is not original_claims
         assert tool_permission._LIVE_OWNERS is not original_owners
         assert tool_permission._idempotency_path() != original_path
-        tool_permission._IDEMPOTENCY["evaluation-only"] = {}
-        tool_permission._LIVE_OWNERS.add("evaluation-owner")
+        tool_permission._MEMORY_LEDGER.claim("evaluation-only", "", ("digest", "owner", "write"))
+        tool_permission._LIVE_OWNERS[None, "evaluation-only"] = "evaluation-owner"
         repository = queues.get_task_execution_repository()
         assert isinstance(repository, queues.SQLAlchemyTaskExecutionRepository)
         assert repository is not original_queue
@@ -506,10 +466,10 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     else:
         assert run_eval()["passed"] == 1
     assert queues._task_execution_repository is original_queue
-    assert tool_permission._IDEMPOTENCY is original_claims
+    assert tool_permission._MEMORY_LEDGER is original_claims
     assert tool_permission._LIVE_OWNERS is original_owners
-    assert "evaluation-only" not in original_claims
-    assert "evaluation-owner" not in original_owners
+    assert original_claims.read("evaluation-only", True) is None
+    assert "evaluation-owner" not in original_owners.values()
 
 
 @pytest.mark.parametrize("fail_first_task", [False, True])
@@ -822,12 +782,15 @@ def test_eval_route_receipts_do_not_leak_into_later_requests(monkeypatch) -> Non
     kinds = {"excel_vector_route_agent", "materials_route_agent", "products_route_agent"}
     tasks = [task for task in eval_module.load_tasks() if task["kind"] in kinds]
     monkeypatch.setattr(eval_module, "load_tasks", lambda _path: tasks)
-    claims = dict(tool_permission._IDEMPOTENCY)
-    owners = set(tool_permission._LIVE_OWNERS)
+    claims = []
+    tool_permission._MEMORY_LEDGER.scan(claims.append)
+    owners = dict(tool_permission._LIVE_OWNERS)
     result = run_eval()
     assert result["failed"] == 0, result["results"]
     assert result["passed"] == len(tasks) > 0
-    assert claims == tool_permission._IDEMPOTENCY
+    after = []
+    tool_permission._MEMORY_LEDGER.scan(after.append)
+    assert claims == after
     assert owners == tool_permission._LIVE_OWNERS
 
 
