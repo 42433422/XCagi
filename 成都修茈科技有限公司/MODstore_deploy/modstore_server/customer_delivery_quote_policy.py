@@ -135,16 +135,10 @@ def governed_quote(
 
     policy = load_company_quote_policy()
     employee = evidence.get("kind") == "employee"
-    if (
-        employee
-        and policy.get("autonomous_employee")
-        and (
-            policy["target_margin_bps"] != 1500
-            or policy["minimum_margin_bps"] != 800
-            or policy["maximum_discount_bps"] != 600
-            or policy["valid_hours"] != 72
-        )
-    ):
+    flexible = employee and policy.get("autonomous_employee") == "uncapped_v1"
+    if employee and policy["minimum_margin_bps"] < 1000:
+        raise ValueError("员工定制最低毛利率为 10%")
+    if flexible and (policy["maximum_discount_bps"] != 600 or policy["valid_hours"] != 72):
         raise ValueError("员工报价策略与公司批准范围不一致")
     if actor_market_user_id is None:
         if (
@@ -204,11 +198,8 @@ def governed_quote(
     if (
         amount <= 0
         or amount != amount.quantize(_CENT)
-        or not floor <= amount <= target
-        or (
-            not (employee and policy.get("autonomous_employee"))
-            and amount > _money(policy["max_quote_cny"])
-        )
+        or amount < floor
+        or (not flexible and (amount > target or amount > _money(policy["max_quote_cny"])))
     ):
         raise ValueError("本次报价超出公司授权范围，需要负责人决定")
     quote = {

@@ -675,9 +675,10 @@ def test_source_ticket_without_company_policy_is_governed(client, customization,
     "daily,initial,counter,final",
     [
         ("100", 999, "1", 999),
-        ("500", 1195.30, "1", 1123.59),
+        ("500", 1195.30, "1", 1128.89),
         ("500", 1195.30, "1150", 1150),
-        ("2500", 5901.18, "1", 5547.11),
+        ("2500", 5901.18, "1", 5573.34),
+        ("501", 2036, "1", 1913.84),
         ("disabled", None, None, None),
     ],
 )
@@ -699,8 +700,8 @@ def test_one_chat_turn_creates_employee_order(
                 **({"autonomous_employee": "uncapped_v1"} if daily != "disabled" else {}),
                 "labor_per_day_cny": daily if daily != "disabled" else "100",
                 "valid_hours": 72,
-                "target_margin_bps": 1500,
-                "minimum_margin_bps": 800,
+                "target_margin_bps": 5000 if daily == "501" else 1500,
+                "minimum_margin_bps": 1000,
                 "maximum_discount_bps": 600,
             }
         ),
@@ -745,6 +746,24 @@ def test_one_chat_turn_creates_employee_order(
         datetime.fromisoformat(quote["valid_until"]) - datetime.fromisoformat(quote["updated_at"])
     ).total_seconds() == 72 * 3600
     assert f"{initial:.2f}" in response.json()["message"]["content"]
+    if daily == "501":
+        from modstore_server.customer_delivery_quote_policy import governed_quote
+
+        with get_session_factory()() as db:
+            ticket = db.get(CustomerServiceTicket, order["id"])
+            higher = governed_quote(
+                db,
+                ticket,
+                json.loads(ticket.evidence_json),
+                actor_market_user_id=admin.id,
+                revision=2,
+                days=2,
+                input_k=8,
+                output_k=4,
+                requested_amount="6000",
+                now=datetime.now(UTC),
+            )
+            assert higher["amount"] == 6000
     route = f"{ENDPOINT}/{order['id']}/quote-decision"
     decision = {"revision": 1, "terms_sha256": quote["terms_sha256"], "action": "counter"}
     with _as_user(owner):
