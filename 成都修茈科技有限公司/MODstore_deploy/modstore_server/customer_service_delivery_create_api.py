@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from modstore_server.account_license_plans import (
@@ -18,6 +20,10 @@ from modstore_server.account_license_plans import (
 )
 from modstore_server.api.deps import get_current_user, get_db
 from modstore_server.customer_delivery_failure import start_failure_message
+from modstore_server.customer_delivery_quote_policy import (
+    GOVERNED_QUOTE_SCHEMA,
+    company_quote_policy_configured,
+)
 from modstore_server.customer_service_api_helpers import (
     _schedule_customer_ticket_incident,
 )
@@ -91,7 +97,9 @@ def _active_permanent_purchase(db: Session, user_id: int) -> dict[str, Any] | No
             "user_plan_id": int(plan_row.id),
             "entitlement_id": int(entitlement.id) if entitlement is not None else None,
             "source_order_id": (
-                str(entitlement.source_order_id or "") if entitlement is not None else ""
+                str(entitlement.source_order_id or "")
+                if entitlement is not None
+                else ""
             ),
             "plan_id": plan_id,
             "plan_title": str(plan.get("title") or plan_id),
@@ -117,9 +125,65 @@ async def create_custom_delivery(
     purchase = _active_permanent_purchase(db, int(user.id))
     if purchase is None:
         raise HTTPException(403, "请先开通软件永久授权，再提交独立定制需求")
+    source_message = None
+    source_link: dict[str, Any] | None = None
+    source_ticket_no = ""
+    if body.source_message_id is not None:
+        # Source must be an actual customer-authored message in their own chat,
+        # never an assistant-generated statement or a different customer's data.
+        source_message = (
+            db.query(CustomerServiceMessage)
+            .join(
+                CustomerServiceSession,
+                CustomerServiceSession.id == CustomerServiceMessage.session_id,
+            )
+            .filter(
+                CustomerServiceMessage.id == body.source_message_id,
+                CustomerServiceMessage.user_id == int(user.id),
+                CustomerServiceSession.user_id == int(user.id),
+                CustomerServiceMessage.role == "user",
+            )
+            .one_or_none()
+        )
+        if source_message is None:
+            raise HTTPException(404, "未找到当前客户的原始需求消息")
+        source_link = {
+            "message_id": int(source_message.id),
+            "session_id": int(source_message.session_id),
+            "message_sha256": hashlib.sha256(
+                source_message.content.encode()
+            ).hexdigest(),
+            "request_sha256": hashlib.sha256(
+                json.dumps(
+                    body.model_dump(mode="json"), ensure_ascii=False, sort_keys=True
+                ).encode()
+            ).hexdigest(),
+        }
+        key = f"{user.id}:{source_message.id}"
+        source_ticket_no = (
+            "CDSOURCE" + hashlib.sha256(key.encode()).hexdigest()[:32].upper()
+        )
+        existing = (
+            db.query(CustomerServiceTicket)
+            .filter_by(
+                ticket_no=source_ticket_no,
+                user_id=int(user.id),
+                intent="custom_delivery",
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            if (
+                _custom_delivery_evidence(existing).get("source_customer_message")
+                != source_link
+            ):
+                raise HTTPException(409, "原需求已生成定制工单，请续办原单")
+            return await _custom_delivery_payload(existing)
     # Only the retired account bundles include the original first delivery.
     # The software-only SKU must use the existing quoted-payment workflow.
     includes_initial = is_legacy_account_license_plan_id(purchase["plan_id"])
+    if source_link and includes_initial:
+        raise HTTPException(409, "历史含首次交付权益请从原定制入口继续")
     prospect_binding = None
     if body.landing_contact_id:
         from modstore_server.production_line_business import (
@@ -128,7 +192,9 @@ async def create_custom_delivery(
         )
 
         try:
-            prospect_binding = bind_prospect_to_customer(db, user, body.landing_contact_id)
+            prospect_binding = bind_prospect_to_customer(
+                db, user, body.landing_contact_id
+            )
         except MissingEvidence as exc:
             raise HTTPException(409, str(exc)) from exc
     if body.source_mode == "versioned_main":
@@ -205,7 +271,9 @@ async def create_custom_delivery(
             "included_in_purchase": True,
         }
         changes = [
-            row for row in active_evidence.get("pre_delivery_changes", []) if isinstance(row, dict)
+            row
+            for row in active_evidence.get("pre_delivery_changes", [])
+            if isinstance(row, dict)
         ]
         changes.append(change)
         active_evidence["pre_delivery_changes"] = changes[-50:]
@@ -242,7 +310,9 @@ async def create_custom_delivery(
             active_evidence["runs"] = [*runs, run]
             active_evidence.pop("start_error", None)
         except RECOVERABLE_ERRORS as exc:
-            active_evidence["start_error"] = start_failure_message("revision", type(exc).__name__)
+            active_evidence["start_error"] = start_failure_message(
+                "revision", type(exc).__name__
+            )
         active_initial.evidence_json = json_dumps(active_evidence)
         active_initial.status = "processing"
         active_initial.decision_status = "pending"
@@ -258,7 +328,9 @@ async def create_custom_delivery(
                     f"【交付前免费追加需求】{change['title']}\n"
                     f"{change['requirements']}\n验收标准：{change['acceptance_criteria']}"
                 ),
-                payload_json=json_dumps({"delivery_change": change, "included_in_purchase": True}),
+                payload_json=json_dumps(
+                    {"delivery_change": change, "included_in_purchase": True}
+                ),
             )
         )
         audit(
@@ -326,6 +398,7 @@ async def create_custom_delivery(
         }
     evidence: dict[str, Any] = {
         **({"prospect_binding": prospect_binding} if prospect_binding else {}),
+        **({"source_customer_message": source_link} if source_link else {}),
         "schema_version": 3,
         "delivery_managed_by": "custom_delivery",
         "kind": body.kind,
@@ -342,6 +415,14 @@ async def create_custom_delivery(
             "pricing_mode": pricing_mode,
             "initial_development_free": pricing_mode == "initial_included",
             "requires_new_quote_and_payment": pricing_mode == "post_delivery_addon",
+            **(
+                {"quote_governance": GOVERNED_QUOTE_SCHEMA}
+                if (
+                    pricing_mode == "post_delivery_addon"
+                    and (source_link or company_quote_policy_configured())
+                )
+                else {}
+            ),
             "classified_at": now_iso,
             **purchase,
         },
@@ -352,7 +433,9 @@ async def create_custom_delivery(
         status="open",
         title=body.title.strip(),
         intent="custom_delivery",
-        context_json=json_dumps({"source": "desktop_private_delivery", "kind": body.kind}),
+        context_json=json_dumps(
+            {"source": "desktop_private_delivery", "kind": body.kind}
+        ),
         last_message=body.requirements.strip()[:2000],
     )
     db.add(session)
@@ -360,7 +443,8 @@ async def create_custom_delivery(
     ticket = CustomerServiceTicket(
         session_id=int(session.id),
         user_id=int(user.id),
-        ticket_no=(
+        ticket_no=source_ticket_no
+        or (
             f"CD{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}"
             f"{int(user.id):04d}{uuid.uuid4().hex[:6].upper()}"
         ),
@@ -379,7 +463,29 @@ async def create_custom_delivery(
         automation_level="assisted",
     )
     db.add(ticket)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if not source_ticket_no:
+            raise
+        existing = (
+            db.query(CustomerServiceTicket)
+            .filter_by(
+                ticket_no=source_ticket_no,
+                user_id=int(user.id),
+                intent="custom_delivery",
+            )
+            .one_or_none()
+        )
+        if (
+            existing is None
+            or _custom_delivery_evidence(existing).get("source_customer_message")
+            != source_link
+        ):
+            raise HTTPException(409, "原需求建单待核对，请刷新原工单")
+        return await _custom_delivery_payload(existing)
+
     db.add(
         CustomerServiceMessage(
             session_id=int(session.id),
@@ -387,7 +493,9 @@ async def create_custom_delivery(
             user_id=int(user.id),
             role="user",
             content=body.requirements.strip(),
-            payload_json=json_dumps({"acceptance_criteria": body.acceptance_criteria.strip()}),
+            payload_json=json_dumps(
+                {"acceptance_criteria": body.acceptance_criteria.strip()}
+            ),
         )
     )
     audit(
@@ -397,7 +505,11 @@ async def create_custom_delivery(
         ticket_id=int(ticket.id),
         actor=user,
         actor_type="user",
-        detail={"kind": body.kind, "source": "desktop_private_delivery"},
+        detail={
+            "kind": body.kind,
+            "source": "desktop_private_delivery",
+            **({"source_customer_message": source_link} if source_link else {}),
+        },
     )
     enqueue_customer_service_event(
         db,
@@ -420,7 +532,9 @@ async def create_custom_delivery(
             )
             evidence["runs"] = [run]
         except RECOVERABLE_ERRORS as exc:
-            evidence["start_error"] = start_failure_message("initial", type(exc).__name__)
+            evidence["start_error"] = start_failure_message(
+                "initial", type(exc).__name__
+            )
     ticket.evidence_json = json_dumps(evidence)
     ticket.updated_at = datetime.now(UTC)
     db.commit()

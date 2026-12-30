@@ -25,7 +25,9 @@ async def _butler_tools_with_capabilities(
     ):
         from modstore_server.xiaoc_admin_context import capability_tools_for_user
 
-        return tools + await capability_tools_for_user(user)
+        from modstore_server.custom_delivery_quote_tools import quote_tools_for_user
+
+        return tools + await capability_tools_for_user(user) + quote_tools_for_user(user)
     if tools and user is not None and getattr(user, "deleted_at", None) is None:
         from modstore_server.xiaoc_employee_delegate import employee_delegate_tools_for_user
 
@@ -54,12 +56,33 @@ async def _partition_with_capabilities(
         format_employee_receipt_brief,
     )
 
+    from modstore_server.custom_delivery_quote_tools import (
+        QUOTE_TOOLS,
+        quote_tool_receipt,
+    )
+
     is_admin = getattr(user, "is_admin", False) is True
     if is_admin and tool_calls:
         from modstore_server.xiaoc_life_store import read_state
 
         state = read_state()
         if state["level"] < 2 or state["level"] == 2 and len(tool_calls) > 1:
+            if any(str((tc or {}).get("name") or "") in QUOTE_TOOLS for tc in tool_calls):
+                for tc in tool_calls:
+                    name = str((tc or {}).get("name") or "")
+                    if name in QUOTE_TOOLS and receipts is not None:
+                        receipts.append(
+                            {
+                                "tool_call_id": tc.get("id", ""),
+                                "name": name,
+                                "result": {
+                                    "success": False,
+                                    "execution_state": "rejected",
+                                    "message": "当前级别不允许报价操作",
+                                },
+                            }
+                        )
+                return [], "当前级别不允许报价操作，本轮未提交。"
             fallback: tuple[list[dict[str, Any]], str] = _facade()._partition_butler_tool_calls(
                 tool_calls, user=user, db=db
             )
@@ -99,6 +122,18 @@ async def _partition_with_capabilities(
             if result.get("success") is not True:
                 if page_calls or index + 1 < len(tool_calls):
                     briefs.append("本轮剩余操作未执行，请先核对原任务状态。")
+                page_calls.clear()
+                break
+        elif name in QUOTE_TOOLS:
+            result = await quote_tool_receipt(
+                user, db, name, tc.get("args"), request_id=request_id, index=index
+            )
+            briefs.append(_facade().json.dumps(result, ensure_ascii=False))
+            if receipts is not None:
+                receipts.append({"tool_call_id": tc.get("id", ""), "name": name, "result": result})
+            if result.get("success") is not True:
+                if page_calls or index + 1 < len(tool_calls):
+                    briefs.append("本轮剩余操作未执行，请先核对原报价版本。")
                 page_calls.clear()
                 break
         elif name in CAPABILITY_TOOL_OPERATIONS:

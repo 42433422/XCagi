@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from modstore_server.customer_service_tools import json_dumps, json_loads
 from modstore_server.models_cs import CustomerServiceTicket
@@ -13,8 +13,11 @@ from modstore_server.models_cs import CustomerServiceTicket
 
 class CustomDeliveryCreateBody(BaseModel):
     landing_contact_id: int | None = Field(default=None, gt=0)
+    source_message_id: int | None = Field(default=None, gt=0)
     kind: str = Field(..., pattern="^(module|employee|bundle)$")
-    source_mode: str = Field(default="generated", pattern="^(generated|versioned_main)$")
+    source_mode: str = Field(
+        default="generated", pattern="^(generated|versioned_main)$"
+    )
     title: str = Field(..., min_length=2, max_length=128)
     requirements: str = Field(..., min_length=8, max_length=12000)
     acceptance_criteria: str = Field(..., min_length=4, max_length=6000)
@@ -46,6 +49,25 @@ class CustomDeliveryPaymentCheckoutBody(BaseModel):
     pay_channel: str = Field(default="alipay", pattern="^(alipay|wechat)$")
 
 
+class CustomDeliveryQuoteProposalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=0, strict=True)
+    days: int = Field(gt=0, strict=True)
+    input_k: int = Field(gt=0, strict=True)
+    output_k: int = Field(gt=0, strict=True)
+    requested_amount: str | None = Field(default=None, max_length=32)
+
+
+class CustomDeliveryQuoteDecisionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(gt=0, strict=True)
+    terms_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: Literal["accept", "counter", "reject"]
+    counter_amount: str | None = Field(default=None, max_length=32)
+
+
 class CustomDeliveryCrmUpdateBody(BaseModel):
     section: Literal["assignment", "quote", "contract", "payment"]
     status: str = Field(default="", max_length=32)
@@ -73,7 +95,9 @@ def custom_delivery_crm(evidence: dict[str, Any]) -> dict[str, Any]:
     return {
         "assignment": {
             "status": (
-                "assigned" if str(assignment.get("owner_name") or "").strip() else "unassigned"
+                "assigned"
+                if str(assignment.get("owner_name") or "").strip()
+                else "unassigned"
             ),
             **assignment,
         },
@@ -108,7 +132,9 @@ def custom_delivery_commerce_blockers(evidence: dict[str, Any]) -> list[str]:
     if crm["assignment"].get("status") != "assigned":
         blockers.append("未指派交付负责人")
     accepted_quote_statuses = (
-        {"accepted"} if pricing_mode == "post_delivery_addon" else {"accepted", "waived"}
+        {"accepted"}
+        if pricing_mode == "post_delivery_addon"
+        else {"accepted", "waived"}
     )
     if crm["quote"].get("status") not in accepted_quote_statuses:
         blockers.append("报价尚未确认")
@@ -122,6 +148,15 @@ def custom_delivery_commerce_blockers(evidence: dict[str, Any]) -> list[str]:
     )
     if crm["payment"].get("status") not in accepted_payment_statuses:
         blockers.append("款项尚未结清")
+    from modstore_server.customer_delivery_quote_policy import (
+        governed_quote_required,
+        governed_payment_matches,
+    )
+
+    if governed_quote_required(evidence, crm["quote"]) and not governed_payment_matches(
+        evidence, crm["quote"], crm["payment"]
+    ):
+        blockers.append("受治理报价尚未取得对应客户确认与真实支付回执")
     return blockers
 
 
@@ -133,7 +168,9 @@ def custom_delivery_evidence(ticket: CustomerServiceTicket) -> dict[str, Any]:
 def current_delivery_run(evidence: dict[str, Any]) -> dict[str, Any]:
     """An explicit generation wins; initial production may only have a runs entry."""
     runs = [
-        row for row in evidence.get("runs") or [] if isinstance(row, dict) and row.get("session_id")
+        row
+        for row in evidence.get("runs") or []
+        if isinstance(row, dict) and row.get("session_id")
     ]
     generation = str(evidence.get("delivery_generation") or "")
     if generation:
@@ -151,7 +188,9 @@ def delivery_snapshot_matches(
         not snapshot
         or snapshot.get("id") != generation
         or snapshot.get("user_id") != ticket.user_id
-        or (snapshot.get("ticket_id") is not None and snapshot["ticket_id"] != ticket.id)
+        or (
+            snapshot.get("ticket_id") is not None and snapshot["ticket_id"] != ticket.id
+        )
     ):
         return False
     scope = snapshot.get("source_scope")
@@ -182,5 +221,7 @@ def custom_delivery_brief(evidence: dict[str, Any], rework_note: str = "") -> st
     if rework_note:
         parts.append(f"本轮返工意见：{rework_note.strip()}")
     if evidence.get("runtime_failure"):
-        parts.append(f"客户宿主真实验证失败证据：{json_dumps(evidence['runtime_failure'])[:6000]}")
+        parts.append(
+            f"客户宿主真实验证失败证据：{json_dumps(evidence['runtime_failure'])[:6000]}"
+        )
     return "\n\n".join(parts)
