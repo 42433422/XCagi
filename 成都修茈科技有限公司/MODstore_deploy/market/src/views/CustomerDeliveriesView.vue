@@ -90,10 +90,16 @@
             {{ ticket.custom_delivery.crm.quote.quote_no || '待发送报价单' }}</span
           >
           <span v-else>{{ (ticket.custom_delivery?.commerce_blockers || []).join('、') || '待报价付款' }}</span>
+          <PrivateDeliveryQuoteCard
+            v-if="ticket.custom_delivery?.crm?.quote?.revision"
+            :quote="ticket.custom_delivery.crm.quote"
+            :busy="busyQuote === ticket.id"
+            @decide="(decision) => decideQuote(ticket, decision)"
+          />
           <small>真实支付订单确认后，生产员工才会自动开始。</small>
           <div v-if="canPay(ticket)" class="payment-actions">
             <a v-if="paymentStatusPath(ticket)" :href="paymentStatusPath(ticket)">查看当前支付单</a>
-            <button type="button" class="primary" :disabled="busyPayment === ticket.id" @click="startPayment(ticket)">
+            <button v-if="!ticket.custom_delivery?.crm?.quote?.revision || !paymentStatusPath(ticket)" type="button" class="primary" :disabled="busyPayment === ticket.id" @click="startPayment(ticket)">
               {{ busyPayment === ticket.id ? '正在创建支付单…' : ticket.custom_delivery?.crm?.payment?.reference ? '重新发起支付' : '支付已确认报价' }}
             </button>
           </div>
@@ -163,6 +169,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
 import EnterpriseSolutionOffers from '../components/EnterpriseSolutionOffers.vue'
 import SolutionIntakeFollowup from '../components/SolutionIntakeFollowup.vue'
+import PrivateDeliveryQuoteCard from '@host/components/privateMod/PrivateDeliveryQuoteCard.vue'
 import type { CustomerDeliveryArtifact, CustomerDeliveryTicket } from '../api/delivery'
 
 const tickets = ref<CustomerDeliveryTicket[]>([])
@@ -172,6 +179,7 @@ const formOpen = ref(false)
 const busyId = ref<number | null>(null)
 const busyArtifact = ref('')
 const busyPayment = ref<number | null>(null)
+const busyQuote = ref<number | null>(null)
 const message = ref('')
 const error = ref('')
 const decisionNotes = reactive<Record<number, string>>({})
@@ -251,6 +259,25 @@ function paymentStatusPath(ticket: CustomerDeliveryTicket): string {
   const payment = ticket.custom_delivery?.crm?.payment
   if (!payment?.reference) return ''
   return payment.checkout_path || `/market/checkout/${encodeURIComponent(payment.reference)}`
+}
+
+async function decideQuote(ticket: CustomerDeliveryTicket, decision: {
+  revision: number; terms_sha256: string; action: 'accept' | 'counter' | 'reject'; counter_amount?: string
+}) {
+  if (busyQuote.value !== null) return
+  busyQuote.value = ticket.id
+  error.value = ''
+  message.value = ''
+  try {
+    await api.customerDeliveryQuoteDecision(ticket.id, decision)
+    await load()
+  } catch (value) {
+    const failure = describeError(value)
+    await load()
+    error.value = failure
+  } finally {
+    busyQuote.value = null
+  }
 }
 
 async function startPayment(ticket: CustomerDeliveryTicket) {

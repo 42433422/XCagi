@@ -39,6 +39,13 @@ describe('delivery api', () => {
     expect(result.receiptToken).toBe('delivery-receipt-token-123')
   })
 
+  it('提交明确报价版本的客户决定，不把验收与报价确认混用', async () => {
+    vi.mocked(post).mockResolvedValue({})
+    const body = { revision: 2, terms_sha256: '2'.repeat(64), action: 'accept' as const }
+    await delivery.customerDeliveryQuoteDecision(17, body)
+    expect(post).toHaveBeenCalledWith('/api/customer-service/custom-deliveries/17/quote-decision', body)
+  })
+
   it('从定制交付工单发起真实支付单', async () => {
     vi.mocked(post).mockResolvedValue({ ok: true, order_id: 'CDP-001' })
     await delivery.customerDeliveryCheckout(17, 'alipay')

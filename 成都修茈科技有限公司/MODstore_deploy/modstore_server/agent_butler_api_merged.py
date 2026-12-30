@@ -1770,7 +1770,13 @@ async def _butler_reply(request, body: ButlerChatDTO, db, user, *, analysis_only
         )
         tool_calls = page_tool_calls
         if any(
-            receipt["name"] in {"execute_capability", "delegate_employee"}
+            receipt["name"]
+            in {
+                "execute_capability",
+                "delegate_employee",
+                "propose_custom_delivery_quote",
+                "read_custom_delivery_quote",
+            }
             and receipt["result"].get("success") is not True
             for receipt in capability_receipts
         ):

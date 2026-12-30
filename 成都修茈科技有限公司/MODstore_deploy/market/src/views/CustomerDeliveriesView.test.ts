@@ -7,6 +7,7 @@ const customerDeliveryDecision = vi.fn()
 const customerDeliveryDownload = vi.fn()
 const customerDeliveryInstalled = vi.fn()
 const customerDeliveryCheckout = vi.fn()
+const customerDeliveryQuoteDecision = vi.fn()
 
 vi.mock('../api', () => ({
   api: {
@@ -16,8 +17,12 @@ vi.mock('../api', () => ({
     customerDeliveryDownload: (...args: unknown[]) => customerDeliveryDownload(...args),
     customerDeliveryInstalled: (...args: unknown[]) => customerDeliveryInstalled(...args),
     customerDeliveryCheckout: (...args: unknown[]) => customerDeliveryCheckout(...args),
+    customerDeliveryQuoteDecision: (...args: unknown[]) => customerDeliveryQuoteDecision(...args),
   },
 }))
+
+vi.mock('../components/EnterpriseSolutionOffers.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('../components/SolutionIntakeFollowup.vue', () => ({ default: { template: '<div />' } }))
 
 import CustomerDeliveriesView from './CustomerDeliveriesView.vue'
 
@@ -104,6 +109,39 @@ describe('CustomerDeliveriesView', () => {
         receipt_token: 'receipt-token-1234567890',
       }),
     )
+  })
+
+  it('必须由客户点击确认当前报价版本，允许还价但不提前付款', async () => {
+    const offer = (revision: number, status = 'sent') => ticket({
+      stage: 'commerce', pricing_mode: 'post_delivery_addon', commerce_ready: false,
+      crm: { quote: { status, revision, terms_sha256: String(revision).repeat(64),
+          amount: revision === 1 ? 412.5 : 380, currency: 'CNY', quote_no: 'QUOTE-' + revision },
+        payment: { status: 'unpaid' } },
+    })
+    customerDeliveryList.mockResolvedValue({ items: [offer(1)] })
+    const wrapper = mount(CustomerDeliveriesView)
+    await flushPromises()
+    expect(customerDeliveryQuoteDecision).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('支付已确认报价')
+    const counter = wrapper.find('input[placeholder="输入金额"]')
+    await counter.setValue('380')
+    customerDeliveryQuoteDecision.mockResolvedValueOnce(offer(2))
+    customerDeliveryList.mockResolvedValue({ items: [offer(2)] })
+    await wrapper.findAll('button').find((b) => b.text() === '提出还价')!.trigger('click')
+    await flushPromises()
+    expect(customerDeliveryQuoteDecision).toHaveBeenCalledWith(21, {
+      revision: 1, terms_sha256: '1'.repeat(64), action: 'counter', counter_amount: '380',
+    })
+    expect(wrapper.text()).not.toContain('支付已确认报价')
+    customerDeliveryQuoteDecision.mockResolvedValueOnce(offer(2, 'accepted'))
+    customerDeliveryList.mockResolvedValue({ items: [offer(2, 'accepted')] })
+    await wrapper.findAll('button').find((b) => b.text() === '本人确认这份报价')!.trigger('click')
+    await flushPromises()
+    expect(customerDeliveryQuoteDecision).toHaveBeenLastCalledWith(21, {
+      revision: 2, terms_sha256: '2'.repeat(64), action: 'accept',
+    })
+    expect(wrapper.text()).toContain('支付已确认报价')
+    expect(customerDeliveryCheckout).not.toHaveBeenCalled()
   })
 
   it('交付后新增开发只在确认报价后显示支付入口', async () => {

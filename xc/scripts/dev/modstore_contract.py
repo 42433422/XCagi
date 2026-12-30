@@ -30,7 +30,10 @@ PINNED_STORE_TREES = {
     # 88 targeted tests passed after formatter-only source normalization.
     # 公共员工试用额度及咨询期限独立只读审核：原认证、租户和支付边界不变。
     # Exact tree review; 20 targeted backend and 124 related frontend tests.
-    "modstore_server": "06610aae0dfa020fc19ac45b70649fd2d8907201",
+    # Governed customization quotes: independently reviewed exact 9-file migration;
+    # 48 focused backend checks, independent 3+9 checks and 9 website checks passed.
+    # Persistent server-owned classification; exact customer/version/payment reuse.
+    "modstore_server": "025c05c11ba6f5b3224b03765ed78c9161ef5785",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

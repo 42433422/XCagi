@@ -9,7 +9,9 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from modstore_server.customer_delivery_failure import start_failure_message
-from modstore_server.customer_service_delivery_completion import complete_delivery_if_ready
+from modstore_server.customer_service_delivery_completion import (
+    complete_delivery_if_ready,
+)
 from modstore_server.customer_service_delivery_models import (
     custom_delivery_brief as _custom_delivery_brief,
 )
@@ -65,7 +67,9 @@ async def _start_custom_delivery_run(
     started = await start_workbench_session_for_user(
         int(user_id),
         payload,
-        delivery_context={"ticket_id": ticket_id, "evidence": evidence} if ticket_id else None,
+        delivery_context={"ticket_id": ticket_id, "evidence": evidence}
+        if ticket_id
+        else None,
         **session_options,
     )
     return {
@@ -117,7 +121,9 @@ def _save_delivery_evidence(
     return changed == 1
 
 
-def _paid_delivery_generation(ticket: CustomerServiceTicket, evidence: dict[str, Any]) -> str:
+def _paid_delivery_generation(
+    ticket: CustomerServiceTicket, evidence: dict[str, Any]
+) -> str:
     crm = custom_delivery_crm(evidence)
     identity = {
         "ticket_id": ticket.id,
@@ -140,24 +146,35 @@ def _paid_delivery_generation(ticket: CustomerServiceTicket, evidence: dict[str,
             )
         },
     }
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[
+        :24
+    ]
 
 
 def _payment_covers_quote(evidence: dict[str, Any]) -> bool:
     crm = custom_delivery_crm(evidence)
     try:
-        paid, quote = float(crm["payment"].get("amount_paid") or 0), float(
-            crm["quote"].get("amount") or 0
+        paid, quote = (
+            float(crm["payment"].get("amount_paid") or 0),
+            float(crm["quote"].get("amount") or 0),
         )
     except (TypeError, ValueError):
         return False
     return math.isfinite(paid) and math.isfinite(quote) and 0 < quote <= paid
 
 
-async def recover_paid_delivery_start(db: Session, ticket: CustomerServiceTicket) -> bool:
+async def recover_paid_delivery_start(
+    db: Session, ticket: CustomerServiceTicket
+) -> bool:
     """An uncertain dispatch may only recover its original owner-bound receipt."""
     evidence = custom_delivery_evidence(ticket)
     generation = str(evidence.get("delivery_generation") or "")
+    from modstore_server.customer_delivery_quote_policy import governed_quote_required
+
+    if governed_quote_required(evidence, custom_delivery_crm(evidence)["quote"]) and (
+        custom_delivery_commerce_blockers(evidence)
+    ):
+        return False
     if (
         not generation
         or custom_delivery_pricing_mode(evidence) != "post_delivery_addon"
@@ -209,7 +226,8 @@ async def persist_delivery_update(
     before = custom_delivery_evidence(ticket)
     pending = str(before.get("delivery_generation") or "")
     if pending and not any(
-        isinstance(row, dict) and row.get("session_id") == pending for row in before.get("runs", [])
+        isinstance(row, dict) and row.get("session_id") == pending
+        for row in before.get("runs", [])
     ):
         # Preserve the only identity that can recover an uncertain native start.
         # Assignment/contract updates do not change this frozen purchase scope.
