@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 FROM python:3.11-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS production
 
 LABEL maintainer="XCAGI Team"
-LABEL version="1.0.2.6"
+LABEL version="1.0.2.7"
 LABEL description="XCAGI AI Employee - 基于 AI 的单据智能处理员工"
 
 WORKDIR /app
