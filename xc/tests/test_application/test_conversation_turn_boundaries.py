@@ -38,8 +38,17 @@ def runtime(dynamic_chat_runtime, monkeypatch, tmp_path):
     from app.application.ai_chat.compat import helpers as facade
     from app.application.ai_chat_app_service import AIChatApplicationService
     from app.domain.shared_services.conversation_service import ConversationService
+    from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
 
     actor = dynamic_chat_runtime.actor
+    # The foreground router now precedes the durable mainline on both JSON and
+    # SSE. Keep the same test's declared upstream decision at the model I/O
+    # boundary, not at direct_reply()/dispatch: the real authenticated route,
+    # queue, stream, and settlement must all run. Never contact the platform.
+    direct_model = AsyncMock(return_value={
+        "choices": [{"message": {"content": '{"action":"enterprise"}'}}],
+    })
+    monkeypatch.setattr(PersonaLlmClient, "chat_completion", direct_model)
     monkeypatch.setenv("XCAGI_DIALOGUE_MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.setattr(
         "app.application.attachment_artifacts.store._default_root", lambda: tmp_path / "artifacts"
@@ -86,7 +95,8 @@ def runtime(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setattr(compat, "assert_p2_elevated_claim_or_raise", lambda request: None)
     monkeypatch.setattr(compat, "resolve_ai_tier", lambda request: "standard")
     yield SimpleNamespace(
-        actor=actor, service=service, conversation=conversation, compiled=dynamic_chat_runtime
+        actor=actor, service=service, conversation=conversation, compiled=dynamic_chat_runtime,
+        direct_model=direct_model,
     )
     for lease in tuple(memory._INFLIGHT.values()):
         lease.release()
@@ -174,6 +184,31 @@ def test_personal_plan_basic_chat_uses_authenticated_actor(runtime, monkeypatch)
     assert response.json()["response"] == "你好，有什么可以帮你？"
     assert answer.await_count == 1
     assert answer.call_args.args[1]["local_user_id"] == runtime.actor.user_id
+    runtime.direct_model.assert_awaited_once()
+
+
+async def test_foreground_reply_uses_current_actor_without_enqueuing(runtime, monkeypatch):
+    from app.application.agent_orchestrator import chat_trace
+
+    runtime.direct_model.return_value = {
+        "choices": [{"message": {"content": '{"action":"reply","reply":"你好！"}'}}],
+    }
+    trace = Mock(side_effect=lambda payload, **_: {**payload, "run_id": "boundary-run"})
+    monkeypatch.setattr(chat_trace, "attach_chat_trace_run", trace)
+    payload = await compat.execute_compat_chat(runtime.actor.request, _body(message="你好"))
+    assert payload["response"] == "你好！"
+    runtime.direct_model.assert_awaited_once()
+    assert trace.call_args.kwargs["runtime_context"]["local_user_id"] == runtime.actor.user_id
+    assert runtime.compiled.calls == runtime.compiled.transports == []
+
+
+async def test_foreground_model_timeout_does_not_enqueue_business_work(runtime):
+    runtime.direct_model.side_effect = TimeoutError("synthetic provider timeout")
+    payload = await compat.execute_compat_chat(runtime.actor.request, _body(message="你好"))
+    assert payload["success"] is False
+    assert payload["execution_state"] == "failed"
+    assert runtime.direct_model.await_count == 2
+    assert runtime.compiled.calls == runtime.compiled.transports == []
 
 
 def test_ingress_replaces_client_epoch_but_prepare_never_advances_it(runtime, trusted_actor):
