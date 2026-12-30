@@ -33,6 +33,7 @@ from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord
 from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
+from tests.test_application.test_subtask_contract_admission import _step_context
 
 
 class Lifecycle(RunLifecycleMixin):
@@ -200,9 +201,7 @@ def test_same_employee_children_and_nested_runs_cancel_in_original_sql_after_reo
 
 @pytest.mark.parametrize("drift", ["owner", "tenant", "mod", "parent", "contract"])
 def test_cancel_cannot_cross_a_changed_scope_or_unbound_child(ledger, monkeypatch, drift):
-    parent = _run("parent")
-    child = _run("child", parent=parent)
-    _publish(ledger, parent, [child])
+    parent, child = _waiting_child(ledger, "parent", "child")
     original_get = ledger.runs.get
     before = original_get(child.run_id).to_dict()
     if drift == "owner":
@@ -255,9 +254,7 @@ def test_active_child_receives_control_and_unknown_effect_is_never_relabelled(le
 
 
 def test_changed_parent_goal_does_not_prevent_cancelling_its_original_children(ledger):
-    parent = _run("parent")
-    child = _run("child", parent=parent)
-    _publish(ledger, parent, [child])
+    parent, child = _waiting_child(ledger, "parent", "child")
     parent.message = "The original goal has been superseded"
     ledger.runs.save(parent)
     Lifecycle(ledger.runs).cancel_run(parent.run_id, requested_by="7")
@@ -329,10 +326,7 @@ def test_cancel_propagation_recovers_original_command_after_crash(ledger, monkey
     assert reopened.get(unknown.run_id).to_dict() == original_unknown
     assert reopened.latest_task_control(unknown.run_id) is None
     assert reopened.latest_task_control(parent.run_id).command_id == command.command_id
-    assert (
-        reopened.latest_task_control(parent.run_id).metadata["cancel_propagation"]["state"]
-        == "complete"
-    )
+    assert reopened.latest_task_control(parent.run_id).metadata[_CANCEL_PROPAGATION_KEY]["state"] == "complete"
     with ledger.factory() as db:
         assert db.query(AgentTaskCommandRecord).count() == 3
 
@@ -369,9 +363,9 @@ def test_cancel_traversal_resumes_bounded_batches_without_restarting_the_tree(le
         assert db.query(AgentTaskCommandRecord).count() == len(all_runs)
 
 
-def _waiting_child(ledger):
-    parent = _run("cancel-root")
-    child = _run("waiting-child", parent=parent)
+def _waiting_child(ledger, root="cancel-root", task="waiting-child"):
+    parent = _run(root)
+    child = _run(task, parent=parent)
     _publish(ledger, parent, [child])
     return parent, child
 
@@ -428,21 +422,12 @@ def test_late_pause_cannot_publish_after_cancelled_run(ledger):
 def test_cancel_sweep_ignores_later_invalid_pause_only_after_root_cancelled(ledger):
     parent, child, service, cancel = _cancel_root(ledger)
     assert service._save_cancel_progress(cancel, [{"run_id": parent.run_id, "after": ""}])
-    with ledger.factory() as db:
-        db.add(
-            AgentTaskCommandRecord(
-                command_id="zz-late-invalid-pause",
-                task_id=cancel.task_id,
-                run_id=parent.run_id,
-                action="pause",
-                status="rejected",
-                requested_by="7",
-                metadata_json="{}",
-                created_at=cancel.created_at,
-                applied_at=cancel.created_at,
-            )
-        )
-        db.commit()
+    with ledger.factory.begin() as db:
+        db.add(AgentTaskCommandRecord(
+            command_id="zz-late-invalid-pause", task_id=cancel.task_id, run_id=parent.run_id,
+            action="pause", status="rejected", requested_by="7", metadata_json="{}",
+            created_at=cancel.created_at, applied_at=cancel.created_at,
+        ))
 
     reopened = SQLAlchemyAgentRunRepository(session_factory=ledger.factory)
     assert reconcile_cancelled_subtasks(repository=reopened, limit=1) == 1
@@ -479,12 +464,9 @@ def test_superseded_cancel_cannot_apply_or_continue_against_new_control(ledger):
     Lifecycle._mark_controlled(candidate, "cancel", requested_by="7", command_id=cancel.command_id)
     pause = ledger.runs.request_task_control(parent.run_id, "pause", requested_by="7")
     assert not ledger.runs.save_control_if_unchanged(candidate, previous)
-    Lifecycle(ledger.runs)._cancel_run_only(
-        parent.run_id, requested_by="7", command_id=cancel.command_id
-    )
-    Lifecycle(ledger.runs)._cancel_bound_children(
-        parent.run_id, requested_by="7", command_id=cancel.command_id
-    )
+    service = Lifecycle(ledger.runs)
+    for apply in (service._cancel_run_only, service._cancel_bound_children):
+        apply(parent.run_id, requested_by="7", command_id=cancel.command_id)
     assert reconcile_cancelled_subtasks(repository=ledger.runs) == 0
     assert ledger.runs.latest_task_control(parent.run_id).command_id == pause.command_id
     assert ledger.runs.get(parent.run_id).to_dict() == previous.to_dict()
@@ -551,7 +533,6 @@ def verified_finance_child(trusted_actor):
         verify_step_result,
     )
     from app.application.agent_orchestrator.subtask_contracts import prepare_subtask_contract
-    from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.finance_app_service import FinanceAppService
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
@@ -562,33 +543,26 @@ def verified_finance_child(trusted_actor):
     child = _run("child", parent=parent, context=actor.context, prepare=False)
     params = {"transaction_type": "revenue", "amount": 1200.07, "counterparty_name": "Original"}
     step = AgentStep("write", "finance", "create_transaction", params=copy.deepcopy(params))
-    call = ToolCall(
-        step.step_id, step.node_id, step.tool_id, step.action, params=copy.deepcopy(params)
-    )
+    target = step.node_id, step.tool_id, step.action
+    call = ToolCall(step.step_id, *target, params=copy.deepcopy(params))
     child.steps, child.tool_calls = [step], [call]
     plan = PlanGraph(
         plan_id="finance-child",
         intent="Create one original transaction",
-        nodes=[WorkflowNode(step.node_id, step.tool_id, step.action, params=copy.deepcopy(params))],
+        nodes=[WorkflowNode(*target, params=copy.deepcopy(params))],
     )
     child.plan_id = plan.plan_id
     child.metadata["plan"] = plan_to_dict(plan)
     prepare_subtask_contract(child, lambda _: parent)
-    context = {
-        **child.metadata["runtime_context"],
-        **task_execution_context(child, step),
-        "run_id": child.run_id,
-        "step_id": step.step_id,
-        "node_id": step.node_id,
-    }
+    context = _step_context(child, step)
     freeze_verification_contract(
         child, step, call, get_tool_action_spec(step.tool_id, step.action), context
     )
     with owned_tenant_scope(actor.tenant_id):
         output = FinanceAppService().create_transaction(params)
     assert output["success"] is True
-    call.status, call.output = "completed", copy.deepcopy(output)
-    step.status, step.output = "completed", copy.deepcopy(output)
+    for record in (call, step):
+        record.status, record.output = "completed", copy.deepcopy(output)
     bind_execution_receipt(call)
     report = verify_step_result(run=child, step=step, call=call, context=context)
     assert report["accepted"] is True, report
@@ -612,9 +586,8 @@ def test_fresh_finance_sql_readback_rejects_later_source_drift(verified_finance_
     assert accepted[child.run_id]["task_id"] == "child"
     assert child.to_dict() == original
     with owned_tenant_scope(actor.tenant_id), actor.factory.begin() as db:
-        db.get(
-            FinancialTransaction, child.steps[0].output["data"]["id"]
-        ).counterparty_name = "Changed"
+        transaction = db.get(FinancialTransaction, child.steps[0].output["data"]["id"])
+        transaction.counterparty_name = "Changed"
     result = project_child_results(parent, lambda _: copy.deepcopy(child))[child.run_id]
     assert result["success"] is False
     assert result["requires_reconciliation"] is True

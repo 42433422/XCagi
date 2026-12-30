@@ -757,6 +757,149 @@ mod python {
     }
 
     #[pyfunction]
+    fn subtask_delivery_kind(run: &Value<'_>, schema: &Value<'_>) -> PyResult<&'static str> {
+        if !schema.is_truthy()? {
+            return Ok("envelope");
+        }
+        let kind = run.getattr("metadata")?.field("runtime_type")?;
+        Ok(if kind.eq("xiaox")? {
+            "json_text"
+        } else {
+            "node_outputs"
+        })
+    }
+
+    #[pyfunction]
+    fn subtask_next_attempt(
+        task: &Value<'_>,
+        prior: &Value<'_>,
+        parent: &Value<'_>,
+        current: bool,
+    ) -> PyResult<bool> {
+        let next = prior.get_item("attempt")?.add(1)?;
+        if task.get_item("attempt")?.ne(next)? {
+            return Ok(false);
+        }
+        if !current {
+            return Ok(true);
+        }
+        let status = parent.getattr("status")?;
+        Ok(matches!(
+            status.string(),
+            Some("completed" | "failed" | "blocked")
+        ))
+    }
+
+    type Readers<'p> = (Value<'p>, Value<'p>, Value<'p>, Value<'p>);
+    type Checks<'p> = (Value<'p>, Value<'p>, Value<'p>);
+
+    // Codex resume::load_suspended_child rechecks stored parent edges. Validate the
+    // frozen SQL assignment before any child can use the parent's authority.
+    #[pyfunction]
+    fn subtask_binding<'p>(
+        run: &Value<'p>,
+        parent: &Value<'p>,
+        contract: &Value<'p>,
+        current: bool,
+        readers: Readers<'p>,
+        checks: Checks<'p>,
+    ) -> PyResult<Option<super::Refusal>> {
+        use pyo3::{intern, types::PySet};
+        let py = run.py();
+        let (identity, scope, workspace, goal) = readers;
+        let (inputs, assignment, validate) = checks;
+        let fallback =
+            |v: Value<'p>, default| -> PyResult<_> { Ok(if v.is_truthy()? { v } else { default }) };
+        let empty = PyDict::new(py).into_any();
+        let runtime = run.getattr("metadata")?.field("runtime_context")?;
+        let context = fallback(runtime, empty.clone())?;
+        let task = identity.call1((run,))?;
+        let prior = identity.call1((parent,))?;
+        let actor = scope.call1((run,))?;
+        let parent_id = parent.getattr("run_id")?;
+        let attr = |key: &str| contract.getattr(key);
+        let get = |key| context.call_method1(intern!(py, "get"), (key,));
+        let invalid = Some(super::INVALID);
+        if attr("run_id")?.ne(run.getattr("run_id")?)?
+            || attr("task_id")?.ne(task.get_item("task_id")?)?
+            || attr("parent_run_id")?.ne(&parent_id)?
+            || attr("parent_task_id")?.ne(prior.get_item("task_id")?)?
+            || actor.ne((attr("owner_id")?, attr("tenant_id")?, attr("mod_id")?))?
+            || actor.ne(scope.call1((parent,))?)?
+            || attr("root_run_id")?.ne(fallback(prior.field("root_run_id")?, parent_id)?.str()?)?
+        {
+            return Ok(invalid);
+        }
+        for key in ["parent_run_id", "parent_task_id", "task_id", "root_run_id"] {
+            if get(key)?.ne(attr(key)?)? {
+                return Ok(invalid);
+            }
+        }
+        let employee = fallback(get("employee_id")?, intern!(py, "").clone().into_any())?;
+        if task.field("root_run_id")?.ne(attr("root_run_id")?)?
+            || employee.str()?.as_any().ne(attr("employee_id")?)?
+            || attr("workspace")?
+                .call_method0("model_dump")?
+                .ne(workspace.call1((run,))?)?
+            || (current && attr("parent_goal_digest")?.ne(goal.call1((parent,))?)?)
+        {
+            return Ok(invalid);
+        }
+        let deny = |code, reason| Ok(Some((code, reason)));
+        if !inputs.call1((run, contract))?.is_truthy()?
+            || attr("objective")?.ne(run.getattr("message")?)?
+        {
+            return deny("subtask_input_changed", "子任务冻结目标或输入已改变");
+        }
+        if attr("relation")?.eq("continuation")?
+            && !subtask_next_attempt(&task, &prior, parent, current)?
+        {
+            return deny(
+                "subtask_continuation_invalid",
+                "原任务续办身份或前次执行状态已变化",
+            );
+        }
+        let row = assignment.call1((parent, context))?;
+        let field = |key| row.call_method1(intern!(py, "get"), (key,));
+        let schema = fallback(field("output_schema")?, empty)?;
+        let kind = subtask_delivery_kind(run, &schema)?;
+        if attr("delivery_schema")?.ne(schema)? || attr("delivery_kind")?.ne(kind)? {
+            return deny("subtask_delivery_changed", "子任务交付协议与原父派工不一致");
+        }
+        let changed = || {
+            deny(
+                "subtask_assignment_changed",
+                "子任务与原父派工的身份或依赖不一致",
+            )
+        };
+        let required = field("required_capabilities")?;
+        let deps = fallback(field("dependency_task_ids")?, PyList::empty(py).into_any())?;
+        if attr("dependency_task_ids")?.ne(deps)? {
+            return changed();
+        }
+        if row.is_truthy()? {
+            for key in ["task_id", "employee_id", "objective"] {
+                if field(key)?.ne(attr(key)?)? {
+                    return changed();
+                }
+            }
+            if required.is_truthy()? {
+                let unique = py.get_type::<PySet>().call1((required,))?;
+                let sorted = py.get_type::<PyList>().call1((unique,))?;
+                sorted.call_method0("sort")?;
+                if sorted.ne(attr("required_capabilities")?)? {
+                    return changed();
+                }
+            }
+        }
+        validate.call1((contract,))?;
+        if attr("cancel_policy")?.ne("propagate")? {
+            return deny("subtask_detach_unsupported", "子任务必须服从原父任务控制");
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
     fn subtask_contract_link<'p>(
         prior: &Value<'p>,
         next: &Value<'p>,
@@ -1141,6 +1284,7 @@ mod python {
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
         subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
         employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence, child_commitments,
+        subtask_binding, subtask_delivery_kind, subtask_next_attempt,
     );
 }
 #[test]

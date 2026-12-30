@@ -7,12 +7,12 @@ import random
 import sys
 from typing import Any
 
-from pydantic_core import from_json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from xcagi_core import RETRYABLE_CODES as RETRYABLE_CODES
+from xcagi_core import queue_checked_receipt, queue_settle, unique_json_object
+from xcagi_core import queue_empty_body as empty_body
 from xcagi_core import queue_remember as remember
-from xcagi_core import queue_settle, strict_receipt_json_safe, unique_json_object
 
 from app.domain.task_lifecycle.machine import (
     DEFAULT_MAX_ATTEMPTS,
@@ -44,16 +44,6 @@ def settle_target(
         int(attempts) < DEFAULT_MAX_ATTEMPTS,
         open_effects,
     )
-
-
-def empty_body() -> dict[str, Any]:
-    return {
-        "effects": [],
-        "approver": "",
-        "approval_requested_at": "",
-        "history": [],
-        "available_at": "",
-    }
 
 
 def record_queue_event(
@@ -108,6 +98,15 @@ def _unique_receipt_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return unique_json_object(pairs, "duplicate lifecycle receipt field")
 
 
+def _legacy_receipt(payload: str) -> Any:
+    try:
+        loaded = json.loads(payload, object_pairs_hook=_unique_receipt_fields)
+        json.dumps(loaded, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return loaded
+    except (ValueError, RecursionError) as exc:
+        raise TaskLifecycleError("审批原始回执无效，需核对原始记录") from exc
+
+
 class SessionBook:
     """Lifecycle log stored in the same database as the task row."""
 
@@ -130,37 +129,11 @@ class SessionBook:
     def decode_body(payload: str | None, *, strict: bool = False) -> dict[str, Any]:
         if payload is None:
             return empty_body()
-        try:
-            if strict:
-                # Keep one strict receipt contract. Only a proven, bounded,
-                # original JSON document can use the existing native decoder.
-                # The historical path remains authoritative for unsupported
-                # numbers, deep/legacy JSON, invalid Unicode and diagnostics.
-                loaded = None
-                if sys.getrecursionlimit() >= 1000 and strict_receipt_json_safe(payload):
-                    try:
-                        loaded = from_json(payload, allow_inf_nan=False, cache_strings=False)
-                    except (ValueError, RecursionError):
-                        pass
-                if loaded is None:
-                    loaded = json.loads(payload, object_pairs_hook=_unique_receipt_fields)
-                    json.dumps(loaded, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            else:
-                loaded = json.loads(payload)
-        except (ValueError, RecursionError) as exc:
-            if strict:
-                raise TaskLifecycleError("审批原始回执无效，需核对原始记录") from exc
-            raise
-        if strict and (
-            not isinstance(loaded, dict) or not isinstance(loaded.get("history", []), list)
-        ):
-            raise TaskLifecycleError("审批原始回执无效，需核对原始记录")
         if strict:
-            effects = loaded.get("effects", [])
-            if not isinstance(effects, list) or any(
-                not isinstance(effect, str) or not effect.strip() for effect in effects
-            ):
-                raise TaskLifecycleError("原执行回执格式异常，需核对原始记录")
+            return queue_checked_receipt(
+                payload, sys.getrecursionlimit() >= 1000, _legacy_receipt, TaskLifecycleError
+            )
+        loaded = json.loads(payload)
         return loaded if isinstance(loaded, dict) else empty_body()
 
     def put(self, module: str, tenant: str, task_id: str, body: dict[str, Any]) -> None:

@@ -144,10 +144,9 @@ def cancellation_preserves_unknown(row: Any) -> bool:
 def approval_window(
     body: dict[str, Any], updated_at: str | None, current: str, timeout: float, scan: bool
 ) -> tuple[str, bool] | None:
-    """Skip future deadlines only on sweeps. Direct decisions must verify the parent."""
-    started = approval_request_time(body, updated_at)
-    due = approval_deadline_elapsed(started, current, timeout, expiry_scan=scan)
-    return (started, due) if due or not scan else None
+    return xcagi_core.queue_approval_window(
+        body, updated_at, current, timeout, scan, _parse_timestamp, TaskLifecycleError
+    )
 
 
 def approval_expiry(
@@ -190,29 +189,6 @@ def approval_timeout_run(run: AgentRun, execution: Any, current: str, started: s
 def _parse_timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
-def approval_request_time(body: dict[str, Any], updated_at: str | None = None) -> str:
-    """Only a missing legacy value can use the original queue row's timestamp."""
-    stored = body.get("approval_requested_at")
-    if stored is None or stored == "":
-        return updated_at or ""
-    # Values of the wrong JSON type must never become a usable timestamp.
-    return stored if isinstance(stored, str) else ""
-
-
-def approval_deadline_elapsed(
-    requested_at: str, current: str, timeout_seconds: float, *, expiry_scan: bool = False
-) -> bool:
-    """A sweep may leave an unreadable request pending; a decision needs its original time."""
-    observed = _parse_timestamp(current)
-    try:
-        started = _parse_timestamp(requested_at)
-    except ValueError as exc:
-        if expiry_scan:
-            return False
-        raise TaskLifecycleError("审批申请时间无效，需核对原始记录") from exc
-    return (observed - started).total_seconds() >= timeout_seconds
 
 
 def _deadline(now: str, seconds: float) -> str:

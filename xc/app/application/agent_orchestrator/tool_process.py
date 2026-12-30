@@ -445,7 +445,7 @@ def _worker(
         return worker_client
 
     try:
-        data = json.loads(payload)
+        data = payload if browser else json.loads(payload)
         step = agent_step_from_dict(data["step"])
         context = data["context"]
         context.pop("durable_elt_batch", None)

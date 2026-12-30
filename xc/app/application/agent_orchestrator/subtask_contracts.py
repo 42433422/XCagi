@@ -332,18 +332,6 @@ def _assignment(parent, context):
     return (plan.get("assignment_contracts") or {}).get(str(context.get("node_id") or "")) or {}
 
 
-def _delivery_kind(run, schema):
-    if not schema:
-        return "envelope"
-    return "json_text" if run.metadata.get("runtime_type") == "xiaox" else "node_outputs"
-
-
-def _next_attempt(task, prior, parent, current):
-    return task["attempt"] == prior["attempt"] + 1 and (
-        not current or parent.status in {"completed", "failed", "blocked"}
-    )
-
-
 def prepare_subtask_contract(
     run: Any, read_run: Callable[[str], Any], *, initial_admission: bool = False
 ) -> dict[str, Any] | None:
@@ -378,7 +366,7 @@ def prepare_subtask_contract(
     if not handoff and task_id == parent_id:
         if not assignment and task["attempt"] > parent_task["attempt"]:
             relation = "continuation"
-            if not _next_attempt(task, parent_task, parent, True):
+            if not xcagi_core.subtask_next_attempt(task, parent_task, parent, True):
                 raise SubtaskContractError("subtask_continuation_invalid", "续办必须接续原任务已停止的准确下一次尝试")
         else:
             task_id = "task_" + goals.canonical_digest([parent.run_id, run.run_id])[:40]
@@ -452,7 +440,7 @@ def prepare_subtask_contract(
             ],
             "output_schema": output_schema,
             "delivery_schema": copy.deepcopy(assignment.get("output_schema") or {}),
-            "delivery_kind": _delivery_kind(run, assignment.get("output_schema")),
+            "delivery_kind": xcagi_core.subtask_delivery_kind(run, assignment.get("output_schema")),
             "dependency_task_ids": assignment.get("dependency_task_ids") or [],
             "required_capabilities": required,
             "allowed_actions": actions,
@@ -480,48 +468,13 @@ def validate_subtask_binding(
     run: Any, parent: Any, *, current_goal: bool = True
 ) -> SubtaskContract:
     contract = validate_contract(run.metadata.get(CONTRACT_KEY))
-    context = run.metadata.get("runtime_context") or {}
-    task, parent_task = map(task_context.task_context_of, (run, parent))
-    scope = _scope(run)
-    if (
-        (contract.run_id, contract.task_id, contract.parent_run_id, contract.parent_task_id)
-        != (run.run_id, task["task_id"], parent.run_id, parent_task["task_id"])
-        or (contract.owner_id, contract.tenant_id, contract.mod_id) != scope
-        or scope != _scope(parent)
-        or contract.root_run_id != str(parent_task.get("root_run_id") or parent.run_id)
-        or context.get("parent_run_id") != parent.run_id
-        or context.get("parent_task_id") != contract.parent_task_id
-        or context.get("task_id") != contract.task_id
-        or context.get("root_run_id") != contract.root_run_id
-        or task.get("root_run_id") != contract.root_run_id
-        or str(context.get("employee_id") or "") != contract.employee_id
-        or contract.workspace.model_dump() != _workspace(run)
-        or (current_goal and contract.parent_goal_digest != parent_goal_digest(parent))
-    ):
-        raise SubtaskContractError("subtask_binding_changed", "子任务合同的身份、执行者或父目标已改变")
-    if not _input_matches(run, contract) or contract.objective != run.message:
-        raise SubtaskContractError("subtask_input_changed", "子任务冻结目标或输入已改变")
-    if contract.relation == "continuation" and not _next_attempt(
-        task, parent_task, parent, current_goal
-    ):
-        raise SubtaskContractError("subtask_continuation_invalid", "原任务续办身份或前次执行状态已变化")
-    assignment = _assignment(parent, context)
-    delivery_schema = assignment.get("output_schema") or {}
-    delivery_kind = _delivery_kind(run, delivery_schema)
-    if contract.delivery_schema != delivery_schema or contract.delivery_kind != delivery_kind:
-        raise SubtaskContractError("subtask_delivery_changed", "子任务交付协议与原父派工不一致")
-    required = assignment.get("required_capabilities")
-    assigned = ("task_id", "employee_id", "objective")
-    if contract.dependency_task_ids != (assignment.get("dependency_task_ids") or []) or (
-        assignment and (
-            any(assignment.get(key) != getattr(contract, key) for key in assigned)
-            or (required and sorted(set(required)) != contract.required_capabilities)
-        )
-    ):
-        raise SubtaskContractError("subtask_assignment_changed", "子任务与原父派工的身份或依赖不一致")
-    validate_contract_input(contract)
-    if contract.cancel_policy != "propagate":
-        raise SubtaskContractError("subtask_detach_unsupported", "子任务必须服从原父任务控制")
+    refusal = xcagi_core.subtask_binding(
+        run, parent, contract, current_goal,
+        (task_context.task_context_of, _scope, _workspace, parent_goal_digest),
+        (_input_matches, _assignment, validate_contract_input),
+    )
+    if refusal:
+        raise SubtaskContractError(*refusal)
     return contract
 
 

@@ -67,6 +67,13 @@ fn projected<V: RunData>(run: &V, command: &V) -> Result<bool, V::Error> {
             .same(&required!(command, "command_id"))?)
 }
 
+pub(super) fn terminal<V: Receipt>(status: &V) -> Result<bool, V::Error> {
+    status.hash_check()?;
+    Ok(status
+        .string()
+        .is_some_and(|s| s == "completed" || crate::task::TERMINAL.contains(&s)))
+}
+
 /// Only the worker holding uncommitted facts can flush them. Replays of an
 /// already applied command must never save an old worker snapshot.
 pub fn command_phase<V: RunData>(run: &V, command: &V) -> Result<&'static str, V::Error> {
@@ -80,18 +87,11 @@ pub fn command_phase<V: RunData>(run: &V, command: &V) -> Result<&'static str, V
             "rebase"
         });
     }
-    let status = run.attr("status")?;
-    status.hash_check()?;
-    Ok(
-        if status
-            .string()
-            .is_some_and(|s| s == "completed" || crate::task::TERMINAL.contains(&s))
-        {
-            "rebase"
-        } else {
-            "flush"
-        },
-    )
+    Ok(if terminal(&run.attr("status")?)? {
+        "rebase"
+    } else {
+        "flush"
+    })
 }
 
 /// Pause is acknowledged atomically with its projection. Cancel also has

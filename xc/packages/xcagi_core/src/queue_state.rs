@@ -318,6 +318,53 @@ mod python {
         Ok(Some(!metadata.field("runtime_type")?.equals("xiaox")?))
     }
 
+    // Keep the host ISO codec for naive legacy UTC and offset timestamps.
+    // Only a missing time can inherit the original row time. A sweep may skip
+    // unreadable evidence, but a direct approval must fail closed.
+    #[pyfunction]
+    fn queue_approval_window<'py>(
+        body: &Row<'py>,
+        updated: &Value<'py>,
+        current: &Value<'py>,
+        timeout: f64,
+        scan: bool,
+        parse: &Value<'py>,
+        error: &Value<'py>,
+    ) -> PyResult<Option<(Value<'py>, bool)>> {
+        let py = body.py();
+        let empty = intern!(py, "").clone().into_any();
+        let raw = dict_field!(body, "approval_requested_at");
+        let at = if raw.is_none() || raw.eq(&empty)? {
+            if updated.is_truthy()? {
+                updated.clone()
+            } else {
+                empty
+            }
+        } else if raw.is_instance_of::<PyString>() {
+            raw
+        } else {
+            empty
+        };
+        let observed = parse.call1((current,))?;
+        let started = match parse.call1((&at,)) {
+            Err(cause) if cause.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
+                if scan {
+                    return Ok(None);
+                }
+                let err = PyErr::from_value(error.call1(("审批申请时间无效，需核对原始记录",))?);
+                err.set_cause(py, Some(cause));
+                return Err(err);
+            }
+            result => result?,
+        };
+        let due = observed
+            .sub(started)?
+            .call_method0(intern!(py, "total_seconds"))?
+            .extract::<f64>()?
+            >= timeout;
+        Ok((due || !scan).then_some((at, due)))
+    }
+
     /// As with Codex stage-1 claims, classify the original record before writing.
     /// A stored run which failed decoding is never a standalone queue.
     #[pyfunction]
@@ -513,7 +560,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change, queue_takeover, queue_approval_expiry, queue_same_run,
+            queue_change, queue_takeover, queue_approval_expiry, queue_same_run, queue_approval_window,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

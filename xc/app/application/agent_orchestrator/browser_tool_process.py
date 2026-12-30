@@ -48,12 +48,9 @@ def _worker_loop(executor_type, folder, commands, control, start, stream, scope,
     first = True
     try:
         while True:
-            raw = commands.recv_bytes(_PAYLOAD_LIMIT)
-            request = json.loads(raw)
-            payload = json.loads(request["payload"])
-            # The first boundary invocation restores the caller's SQL namespace.
-            # Its executor checks the durable parent before touching the session;
-            # consulting SQL here before initialization would use a different DB.
+            request = json.loads(commands.recv_bytes(_PAYLOAD_LIMIT))
+            payload = json.loads(request.pop("payload"))
+            # First dispatch verifies the durable parent in the authorized executor.
             if payload["step"]["tool_id"] != tool_id or (
                 not first and mcp_session_scope(payload["context"]) != scope
             ):
@@ -61,17 +58,14 @@ def _worker_loop(executor_type, folder, commands, control, start, stream, scope,
             start.clear()
             boundary._worker(
                 _BrowserReadbackExecutor if request.get("readback") is True else executor_type,
-                request["payload"],
-                folder,
-                control,
-                start,
-                request["deadline"],
-                request["llm_scope"],
+                payload, folder, control, start,
+                request["deadline"], request["llm_scope"],
                 stream_connection=stream,
                 initialize=first,
                 retain=True,
                 browser=True,
             )
+            del payload, request  # Drop credentials and large arguments before parking.
             first = False
     except BOUNDARY_ERRORS:
         with suppress(OSError):
@@ -248,6 +242,7 @@ class _BrowserWorker:
             raise OSError("browser worker request transport failed")
 
     def call(self, step, context, deadline, business_url, *, readback=False) -> dict[str, Any]:
+        from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
         from app.application.tools.mcp.registry import mcp_session_scope
         from app.infrastructure.chat_stream_lifetime import StreamLifetime, current_lifetime
         from app.infrastructure.llm.client import (
@@ -267,12 +262,12 @@ class _BrowserWorker:
             if not self._owned.wait_ready(deadline, check=self._check_memory):
                 raise TimeoutError("browser worker startup deadline or lifetime ended")
             llm_scope = capture_worker_llm_scope(context)
-            payload = boundary._payload(step, context, business_url)
+            # The native MCP port uses HostSessionLocal. Bind customer SQL only for
+            # custom executors, keeping both DB identities in the session fingerprint.
+            native = readback or type(self.executor) is AgentToolExecutor
             frame = {
-                "payload": payload,
-                "deadline": deadline,
-                "llm_scope": llm_scope,
-                "readback": readback,
+                "payload": boundary._payload(step, context, "" if native else business_url),
+                "deadline": deadline, "llm_scope": llm_scope, "readback": readback,
             }
             request = json.dumps(frame, allow_nan=False).encode("utf-8")
             if len(request) > _PAYLOAD_LIMIT:

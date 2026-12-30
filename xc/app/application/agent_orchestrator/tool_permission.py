@@ -320,17 +320,15 @@ def actor_tool_denial(
 
 def _approval_expired(repository: object, run_id: str) -> bool:
     from app.application.agent_orchestrator.run_models import utc_now_iso
-    from app.application.agent_orchestrator.task_execution_models import (
-        approval_deadline_elapsed,
-        approval_request_time,
-    )
+    from app.application.agent_orchestrator.task_execution_models import approval_window
 
     lifecycle = getattr(repository, "lifecycle", None)
     body = lifecycle(run_id) if callable(lifecycle) else None
     if not isinstance(body, dict) or body.get("approval_requested_at") in (None, ""):
         return False
     timeout = float(getattr(repository, "_approval_timeout_seconds", 86400.0) or 0)
-    return approval_deadline_elapsed(approval_request_time(body), utc_now_iso(), timeout)
+    window = approval_window(body, None, utc_now_iso(), timeout, scan=False)
+    return window is not None and window[1]
 
 
 def approval_execution_denial(

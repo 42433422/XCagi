@@ -109,3 +109,23 @@ def unknown_postgres_insert_count(monkeypatch):
         return result
 
     monkeypatch.setattr(Session, "execute", execute_with_unknown_rowcount)
+
+
+def approve_as_owner(runs, queue, run_id, token):
+    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+
+    return approve_and_enqueue(
+        runs, queue, run_id=run_id, token=token, principal_id="owner", runtime_context={}
+    )
+
+
+def pending_customer_approval(sessions, message, **options):
+    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+
+    runs = SQLAlchemyAgentRunRepository(session_factory=sessions)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessions, **options)
+    step = AgentStep("write", "customers", "create", status="waiting_user", risk="high")
+    run = AgentRun("owner", message, status="waiting_user", steps=[step])
+    run.add_event("task.approval_required", data={"step_id": step.step_id})
+    run = runs.save(run)
+    return runs, queue, run, queue.enqueue_waiting_approval(run, approver="owner")

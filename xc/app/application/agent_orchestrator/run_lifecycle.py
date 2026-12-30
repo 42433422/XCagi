@@ -13,18 +13,20 @@ from xcagi_core import (
     continuation_requires_history,
     continuation_steps,
     control_phase,
-    control_request,
+    control_rebase,
     control_result,
+    project_continuation,
     project_run_control,
+    project_run_resume,
+    request_run_control,
     restart_allowed,
     restore_cancellation,
-    rewind_continuation,
     safe_retry_error,
 )
 from xcagi_core import matches_control as _matches_control
 from xcagi_core import resumed_run_status as resumed_run_status
 
-from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, legacy_transition_allowed
+from app.domain.task_lifecycle.adapters import legacy_transition_allowed
 from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.domain.task_lifecycle.results import execution_result_envelopes
 
@@ -251,14 +253,6 @@ def safe_continuation_error(
     return reason
 
 
-def _queue_resume(run: AgentRun, actor: str, step_id: str = "", now: str = "") -> None:
-    dispatch = dict(run.metadata.get("dispatch") or {}) if step_id else {}
-    dispatch.update(
-        state="queued", approved_step_id=step_id, requested_by=actor, queued_at=now or utc_now_iso()
-    )
-    run.metadata["dispatch"] = dispatch
-
-
 def prepare_safe_continuation(
     run: AgentRun, *, requested_by: str, reason: str,
     approved_unsubmitted_step_id: str = "",
@@ -270,14 +264,8 @@ def prepare_safe_continuation(
         elt_checkpoint_step_id=elt_checkpoint_step_id,
     ):
         raise ValueError(error)
-    completed = rewind_continuation(run, utc_now_iso)
-    run.status, run.error = "queued", ""
-    _queue_resume(run, requested_by, elt_checkpoint_step_id or approved_unsubmitted_step_id)
-    run.metadata["recovery"] = {"state": "safe_checkpoint_resume", "reason": reason}
-    run.add_event(
-        "run.continuation_queued",
-        "保留已完成步骤，等待继续执行剩余安全步骤",
-        {"requested_by": requested_by, "reason": reason, "completed_step_ids": completed},
+    project_continuation(
+        run, requested_by, reason, elt_checkpoint_step_id or approved_unsubmitted_step_id, utc_now_iso
     )
 
 
@@ -291,12 +279,7 @@ def project_resume(
     run: AgentRun, command: Any, context: dict[str, Any], *, queued: bool, now: str = ""
 ) -> None:
     """Keep the original command identity and dispatch only a runnable resume."""
-    actor = {"requested_by": command.requested_by, "command_id": command.command_id}
-    run.metadata["runtime_context"] = context
-    run.metadata["control"] = {"state": "queued" if queued else "running", **actor}
-    if queued and run.status == "queued":
-        _queue_resume(run, command.requested_by, now=now)
-    run.add_event("run.resumed", "Agent run 已恢复", actor)
+    project_run_resume(run, command, context, queued, now, utc_now_iso)
 
 
 class RunLifecycleMixin(DurableExecutionLeaseMixin):
@@ -324,12 +307,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             if not same_run_generation(previous, expected):
                 return cast("AgentRun", previous)
             command = self._repo.latest_task_control(expected.run_id)
-            target = "paused" if control == "pause" else "cancelled"
-            if (
-                not _matches_control(command, control, command_id)
-                or previous.status in AGENT_TERMINAL_STATES
-                or not legacy_transition_allowed("agent", previous.status, target)
-            ):
+            if not control_rebase(previous, command, control, command_id, legacy_transition_allowed):
                 return cast("AgentRun", previous)
             run = copy.deepcopy(previous)
             self._mark_controlled(run, control, requested_by=requested_by, command_id=command_id)
@@ -450,9 +428,11 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         run: AgentRun | None = self._repo.get(run_id)
         if run is None:
             return None
-        phase, command = control_request(
-            run.status, action == "cancel", command_id,
-            lambda: self._repo.latest_task_control(run_id), legacy_transition_allowed,
+        phase, command = request_run_control(
+            run, action, requested_by, command_id,
+            lambda: self._repo.latest_task_control(run_id),
+            lambda: self._repo.request_task_control(run_id, action, requested_by=requested_by),
+            legacy_transition_allowed,
         )
         if phase == "ignore":
             return run
@@ -465,16 +445,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             if command is not None and control_result(run, command)[0] == "applied":
                 self._mark_control(command.command_id, "applied")
             return run
-        if command is None:
-            command = self._repo.request_task_control(run_id, action, requested_by=requested_by)
         command_id = command.command_id
-        execution = run.metadata.get("execution")
-        if isinstance(execution, dict) and execution.get("state") == "active":
-            run.metadata["control_request"] = {
-                "action": action, "status": "requested",
-                "requested_by": requested_by, "command_id": command_id,
-            }
-            return run
         stored = self._persist_control(run, action, requested_by=requested_by, command_id=command_id)
         if action == "pause":
             if stored is None or (stored.metadata.get("control") or {}).get("command_id") != command_id:
