@@ -527,3 +527,83 @@ async def test_batch_continues_after_confirmed_result_but_stops_at_approval(monk
         "approval-task",
     ]
     assert receipts[-1]["result"]["request_id"] == forwarded[-1]
+
+
+@pytest.mark.asyncio
+async def test_main_admin_quota_tool_uses_bound_host_projection_and_no_arguments(
+    monkeypatch, state
+):
+    from modstore_server.agent_butler_api_merged import (
+        _butler_tools_with_capabilities,
+        _partition_with_capabilities,
+    )
+
+    state["level"] = 2
+    result = {
+        "success": True,
+        "scope": "platform_admin",
+        "sampled_at": "2026-12-29T00:00:00+00:00",
+        "providers": [{"provider": "Kimi", "quota_status": "unknown", "quota_windows": []}],
+        "task_budget": {"status": "unknown", "remaining_cost_units": None},
+    }
+    captured = []
+
+    def host(request):
+        body = bridge.json.loads(request.read())
+        captured.append(body)
+        assert request.headers["x-internal-api-key"] == "synthetic-context-token"
+        if body["operation"] == "capabilities":
+            return httpx.Response(200, json={"success": True, "capabilities": []})
+        assert body == {"market_user_id": 17, "operation": "model_resources"}
+        return httpx.Response(200, json=result)
+
+    monkeypatch.setenv("XIAOC_ADMIN_CONTEXT_FHD_URL", "http://fixture.invalid")
+    monkeypatch.setenv("XIAOC_ADMIN_CONTEXT_TOKEN", "synthetic-context-token")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(host)) as client:
+        monkeypatch.setattr(bridge, "get_internal_client", lambda: client)
+        user = SimpleNamespace(id=17, is_admin=True, deleted_at=None)
+        messages = [SimpleNamespace(role="user", content="查询实际额度")]
+        tools = await _butler_tools_with_capabilities(user, messages)
+        resource_tool = next(
+            t["function"] for t in tools if t["function"]["name"] == "read_model_resources"
+        )
+        assert resource_tool["parameters"] == {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+        receipts = []
+        page, brief = await _partition_with_capabilities(
+            [{"name": "read_model_resources", "args": {}, "id": "original"}],
+            user=user,
+            db=None,
+            request_id="turn-1",
+            receipts=receipts,
+        )
+        assert page == [] and "unknown" in brief
+        assert receipts[0]["result"] == result
+        assert captured[-1] == {"market_user_id": 17, "operation": "model_resources"}
+        before = len(captured)
+        reject = await bridge.admin_capability_receipt(
+            user,
+            "read_model_resources",
+            {"market_user_id": 999},
+            request_id="turn-2",
+            index=0,
+        )
+        assert reject["success"] is False and reject["status_code"] == 422
+        assert len(captured) == before
+        unauthorized = SimpleNamespace(id=18, is_admin=False, deleted_at=None)
+        assert not any(
+            t["function"]["name"] == "read_model_resources"
+            for t in await _butler_tools_with_capabilities(unauthorized, messages)
+        )
+        reject = await bridge.admin_capability_receipt(
+            unauthorized,
+            "read_model_resources",
+            {},
+            request_id="turn-3",
+            index=0,
+        )
+        assert reject["success"] is False
+        assert len(captured) == before

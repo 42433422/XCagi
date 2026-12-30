@@ -116,19 +116,29 @@ class UsageSummary:
 
         if (denied := require_platform_model_admin_session(request)) is not None:
             return denied
+        collector = self._collect_platform_quota
+        return JSONResponse(
+            await self.model_resources_projection(
+                (lambda: collector(request)) if collector is not None else None,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def model_resources_projection(
+        self, collect_snapshot: Callable[[], Awaitable[JsonObject]] | None,
+    ) -> JsonObject:
+        """Same sanitized ledger/window projection for already-authorized management surfaces."""
         try:
             local = await asyncio.to_thread(self._collect_local_ledger)
         except self._errors.recoverable():
             local = {}
         snapshot = {}
-        if self._collect_platform_quota is not None:
+        if collect_snapshot is not None:
             try:
-                snapshot = await self._collect_platform_quota(request)
+                snapshot = await collect_snapshot()
             except self._errors.recoverable():
                 pass
-        return JSONResponse(
-            project_model_resources(local, snapshot), headers={"Cache-Control": "no-store"},
-        )
+        return project_model_resources(local, snapshot)
 
 
 def project_model_resources(local: JsonObject, snapshot: JsonObject | None = None) -> JsonObject:
@@ -149,7 +159,7 @@ def project_model_resources(local: JsonObject, snapshot: JsonObject | None = Non
 
     snapshot = snapshot or {}
     providers = []
-    for provider, aliases in (("Kimi", {"kimi", "moonshot"}), ("MiMo", {"mimo", "xiaomi", "xiaomi-mimo"})):
+    for provider, aliases in (("Kimi", {"kimi", "moonshot"}), ("MiMo", {"mimo", "xiaomi", "xiaomi-mimo"}), ("Codex", set())):
         counts = [
             count(item.get("total")) for name, item in by_model.items()
             if isinstance(name, str) and name.partition("/")[0].lower() in aliases and isinstance(item, dict)

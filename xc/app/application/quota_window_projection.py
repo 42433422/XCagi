@@ -59,3 +59,60 @@ def xiaomi_credit_windows(
             "refresh_window": "供应商计费周期",
         }]
     return "unknown", []
+
+
+def codex_subscription_windows(
+    response: dict[str, Any] | None, *, expected_account_id: str | None,
+    checked_at: Any, now: datetime | None = None,
+) -> tuple[str, list[dict[str, Any]], bool | None]:
+    """Normalize only a full bound-account read (Codex app-server v0.171.0).
+
+    The caller must own an independently authorized account connection and provide
+    its expected account ID, never one taken from the response itself. Rolling
+    notifications omit account identity and must trigger an authorized reread.
+    Percentages describe quota consumption, not admission, money or token counts.
+    """
+    if not isinstance(response, dict) or not isinstance(expected_account_id, str) or not expected_account_id:
+        return "unknown", [], None
+    if response.get("accountId") != expected_account_id:
+        return "unknown", [], None
+    sample = _date(checked_at)
+    current = now or datetime.now(UTC)
+    if sample is None:
+        return "unknown", [], None
+    if not 0 <= (current - sample).total_seconds() <= 300:
+        return "stale", [], None
+    # Prefer the exact codex bucket. Do not substitute other model balances.
+    buckets = response.get("rateLimitsByLimitId")
+    row = buckets.get("codex") if isinstance(buckets, dict) else response.get("rateLimits") if buckets is None else None
+    if not isinstance(row, dict) or row.get("limitId") not in ("codex", None):
+        return "unknown", [], None
+    admission = response.get("ordinaryUsageAllowed")
+    admission = admission if type(admission) is bool else None
+    windows = []
+    for key, label in (("primary", "主额度窗口"), ("secondary", "第二额度窗口")):
+        window = row.get(key)
+        if window is None:
+            continue
+        if not isinstance(window, dict):
+            return "unknown", [], None
+        used, minutes, reset = (
+            window.get("usedPercent"), window.get("windowDurationMins"), window.get("resetsAt"),
+        )
+        if type(used) is not int or not 0 <= used <= 100 or type(minutes) is not int or minutes <= 0:
+            return "unknown", [], None
+        if type(reset) is not int:
+            return "unknown", [], None
+        try:
+            end = datetime.fromtimestamp(reset, UTC)
+        except (ValueError, OverflowError, OSError):
+            return "unknown", [], None
+        if end <= current:
+            return "stale", [], None
+        windows.append({
+            "label": f"Codex {label}", "unit": "%", "remaining": 100 - used,
+            "used": used, "limit": 100, "verified": True,
+            "sampled_at": sample.isoformat(), "resets_at": end.isoformat(),
+            "refresh_window": f"{minutes} 分钟（供应商记录）",
+        })
+    return ("verified", windows, admission) if windows else ("unknown", [], None)

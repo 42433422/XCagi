@@ -44,6 +44,7 @@ class ContextRequest(BaseModel):
         "capabilities",
         "enterprise_state",
         "execute_capability",
+        "model_resources",
     ]
     query: str = Field(default="", max_length=800)
     memory_id: str = Field(default="", max_length=80)
@@ -119,8 +120,8 @@ def _owner(market_user_id: int) -> tuple[str | None, str]:
     )
 
 
-def _execution_context(market_user_id: int) -> dict[str, Any]:
-    """Resolve a live host session; the bridge never treats a user ID as a grant."""
+def _live_admin_session(market_user_id: int):
+    """Resolve and bind the original live host session, not a model-provided session."""
     from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
 
     owner = _owner_record(market_user_id)
@@ -145,6 +146,12 @@ def _execution_context(market_user_id: int) -> dict[str, Any]:
         binding = bind_agent_actor_scope(session_id=session_id, user_id=str(owner.id))
     except ValueError as exc:
         raise HTTPException(403, "管理员登录会话已失效") from exc
+    return owner, session_id, binding
+
+
+def _execution_context(market_user_id: int) -> dict[str, Any]:
+    """Resolve a live host session; the bridge never treats a user ID as a grant."""
+    owner, _session_id, binding = _live_admin_session(market_user_id)
     return {
         "user_id": str(owner.id),
         "actor_id": str(owner.id),
@@ -212,9 +219,64 @@ def _recall(persona_user_id: str | None, owner: str, query: str) -> dict:
     return {"style": style, "statements": [hit["content"][:600] for hit in hits[:3]]}
 
 
+def _live_model_resource_session(market_user_id: int):
+    """Recheck the panel's current-admin authority before reading its global ledger."""
+    from app.application.session_account_meta import load_session_account_meta
+
+    owner, session_id, binding = _live_admin_session(market_user_id)
+    # Reuse the same live session authority as the original model-resources panel.
+    # The sealed host binding alone cannot prove current marketplace admin status.
+    meta = load_session_account_meta(session_id, require_current_admin=True) or {}
+    if (
+        meta.get("account_kind") != "admin"
+        or meta.get("market_is_admin") is not True
+        or meta.get("market_user_id") != market_user_id
+        or meta.get("local_user_id") != owner.id
+        or meta.get("tenant_id") != owner.tenant_id
+        or meta.get("impersonating_market_user_id") is not None
+    ):
+        raise HTTPException(403, "管理员登录会话已失效")
+    return owner, session_id, binding, meta
+
+
+async def _model_resources(body: ContextRequest) -> dict:
+    from starlette.concurrency import run_in_threadpool
+
+    from app.application.market_account import _owned_platform_quota_snapshot_for_session
+    from app.fastapi_routes.xcmax_admin import _usage_summary
+
+    owner, session_id, binding, meta = await run_in_threadpool(
+        _live_model_resource_session, body.market_user_id,
+    )
+    result = await _usage_summary.model_resources_projection(
+        lambda: _owned_platform_quota_snapshot_for_session(
+            session_id, owner_id=int(owner.id), expected_market_owner_id=body.market_user_id,
+        ),
+    )
+    current, current_session, current_binding, current_meta = await run_in_threadpool(
+        _live_model_resource_session, body.market_user_id,
+    )
+    if (
+        current.id != owner.id or current_session != session_id
+        or current_binding != binding or current_meta != meta
+    ):
+        raise HTTPException(403, "管理员登录状态已变化")
+    return result
+
+
 @router.post("/context")
-def admin_context(body: ContextRequest, request: Request) -> dict:
+async def admin_context(body: ContextRequest, request: Request) -> dict:
+    from starlette.concurrency import run_in_threadpool
+
     _check_bridge_key(request)
+    if body.operation == "model_resources":
+        if body.model_fields_set - {"market_user_id", "operation"}:
+            raise HTTPException(422, "模型资源查询不接受任何账号或操作参数")
+        return await _model_resources(body)
+    return await run_in_threadpool(_admin_context, body)
+
+
+def _admin_context(body: ContextRequest) -> dict:
     if body.operation in {"capabilities", "enterprise_state", "execute_capability"}:
         return _capability_request(body)
     persona_user_id, owner = _owner(body.market_user_id)
