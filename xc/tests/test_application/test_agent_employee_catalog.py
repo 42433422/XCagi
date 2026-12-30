@@ -43,7 +43,7 @@ def agent_and_direct_packs(tmp_path, monkeypatch):
     monkeypatch.setattr(
         loader,
         "verify_direct_python_pack_trust",
-        lambda path: (path.name != "untrusted-direct", "fixture"),
+        lambda path, *, context: (context is None and path.name != "untrusted-direct", "fixture"),
     )
     monkeypatch.setattr(
         "app.mod_sdk.employee_directory.build_employee_directory",
