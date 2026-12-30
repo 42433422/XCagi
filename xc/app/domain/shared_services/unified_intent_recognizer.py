@@ -59,6 +59,19 @@ class RecognizerResult:
     raw_results: dict[str, Any]
 
 
+def _model_result(
+    result: dict[str, Any] | None, *, keep_slots: bool = False
+) -> dict[str, Any] | None:
+    if not result or not result.get("intent"):
+        return None
+    return {
+        "primary_intent": result["intent"],
+        "tool_key": result["intent"],
+        "confidence": result.get("confidence", 0.0),
+        "slots": result.get("slots", {}) if keep_slots else {},
+    }
+
+
 class UnifiedIntentRecognizer:
     """
     统一意图识别器
@@ -361,14 +374,7 @@ class UnifiedIntentRecognizer:
             if not self._distilled_recognizer:
                 return None
             result = self._distilled_recognizer.recognize(message)
-            if result and result.get("intent"):
-                return {
-                    "primary_intent": result["intent"],
-                    "tool_key": result["intent"],
-                    "confidence": result.get("confidence", 0.0),
-                    "slots": {},
-                }
-            return None
+            return _model_result(result)
         except RECOVERABLE_ERRORS as e:
             logger.error("蒸馏模型识别失败: %s", e)
             return None
@@ -379,14 +385,7 @@ class UnifiedIntentRecognizer:
             if not self._bert_recognizer:
                 return None
             result = self._bert_recognizer.predict(message)
-            if result and result.get("intent"):
-                return {
-                    "primary_intent": result["intent"],
-                    "tool_key": result["intent"],
-                    "confidence": result.get("confidence", 0.0),
-                    "slots": {},
-                }
-            return None
+            return _model_result(result)
         except RECOVERABLE_ERRORS as e:
             logger.error("BERT识别失败: %s", e)
             return None
@@ -404,14 +403,7 @@ class UnifiedIntentRecognizer:
             # 新建/运行另一个 loop 会抛 "Cannot run the event loop while
             # another loop is running"，协程也会变成 never awaited。
             result = run_coroutine_sync(self._deepseek_recognizer.recognize(message, context))
-            if result and result.get("intent"):
-                return {
-                    "primary_intent": result["intent"],
-                    "tool_key": result["intent"],
-                    "confidence": result.get("confidence", 0.0),
-                    "slots": result.get("slots", {}),
-                }
-            return None
+            return _model_result(result, keep_slots=True)
         except RECOVERABLE_ERRORS as e:
             logger.error("DeepSeek识别失败: %s", e)
             return None

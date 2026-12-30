@@ -1,5 +1,5 @@
 {
-  "lines": 3172708,
+  "lines": 3172658,
   "updated": "2026-12-30",
-  "note": "Reuse the existing Rust contract copier on observation snapshots and a shared strict JSON encoder"
+  "note": "Share native XCAGI plan and receipt snapshots, check original goal segments and consolidate intent adapters"
 }

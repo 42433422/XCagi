@@ -13,6 +13,7 @@ from typing import Any
 
 from xcagi_core import (
     REVERIFICATION_STATES,
+    clone_contract,
     execution_outcome,
     original_receipts_match,
     result_error,
@@ -133,7 +134,7 @@ def public_verification_report(run: AgentRun) -> dict[str, Any]:
 
 
 def _read_context(run: AgentRun, current: dict[str, Any] | None) -> dict[str, Any]:
-    context = copy.deepcopy(run.metadata.get("runtime_context") or {})
+    context = clone_contract(run.metadata.get("runtime_context") or {})
     if current is None:
         return context
 
@@ -157,7 +158,7 @@ def _read_context(run: AgentRun, current: dict[str, Any] | None) -> dict[str, An
     for key in ("_actor_authorization", "_mod_authorization"):
         context.pop(key, None)
         if isinstance(current.get(key), dict):
-            context[key] = copy.deepcopy(current[key])
+            context[key] = clone_contract(current[key])
     return context
 
 
@@ -459,7 +460,7 @@ def reverify_run(
             run.status = "blocked"
         run.metadata["execution"] = {**(run.metadata.get("execution") or {}), "state": "idle"}
     run.metadata["verification"] = report
-    run.final_output["verification"] = copy.deepcopy(report)
+    run.final_output["verification"] = clone_contract(report)
     run.add_event(
         "verification.rechecked",
         "已重新读取原任务结果，未重复执行业务动作",

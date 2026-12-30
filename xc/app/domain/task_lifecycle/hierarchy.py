@@ -497,18 +497,14 @@ def hierarchy_snapshot(
             )
         repair_view["replacements"] = clone_contract(replacements)
     digest = hierarchy_identity(plan, calls)
+    status = snapshots[ROOT_NODE_ID]["state"]
+    verified = status == "verified"
     return {
-        "version": plan["version"],
-        "hierarchy_digest": digest,
-        "digest": digest,
-        "root_node_id": ROOT_NODE_ID,
-        "nodes": snapshots,
+        "version": plan["version"], "hierarchy_digest": digest, "digest": digest,
+        "root_node_id": ROOT_NODE_ID, "nodes": snapshots,
         "execution_dependencies": clone_contract(plan["execution_dependencies"]),
-        "active_leaf_node_ids": active,
-        "ready_node_ids": ready,
-        "status": snapshots[ROOT_NODE_ID]["state"],
-        "completed": snapshots[ROOT_NODE_ID]["state"] == "verified",
-        "all_business_verified": snapshots[ROOT_NODE_ID]["state"] == "verified",
+        "active_leaf_node_ids": active, "ready_node_ids": ready,
+        "status": status, "completed": verified, "all_business_verified": verified,
         "original_goal_verification_required": True,
         **{k: clone_contract(plan[k]) for k in ("quality", "requirements", "requirements_status", "decision")},
         "recent_revisions": [
@@ -565,16 +561,12 @@ def validate_hierarchy_call(
     return resolved
 
 
-def hierarchy_view(
-    snapshot: dict[str, Any], *, node_id: str = ROOT_NODE_ID, offset: int = 0, limit: int = 24
-) -> dict[str, Any]:
-    """Bound model-facing tree pages without truncating authoritative evidence."""
+def hierarchy_page(snapshot, node_id=ROOT_NODE_ID, offset=0, limit=24):
+    """Share validated breadth-first paging without copying private node data for feedback."""
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 32:
         _reject("hierarchy_page_invalid", "任务树分页起点须非负，分页数量须为 1 至 32")
     nodes = snapshot["nodes"]
-    if not isinstance(node_id, str) or (
-        node_id not in nodes and not (not nodes and node_id == ROOT_NODE_ID)
-    ):
+    if not isinstance(node_id, str) or (node_id not in nodes if nodes else node_id != ROOT_NODE_ID):
         _reject("hierarchy_node_missing", "分页目标不属于当前任务树")
     ordered = [node_id] if nodes else []
     seen = set()
@@ -583,21 +575,28 @@ def hierarchy_view(
             _reject("hierarchy_cycle", "任务树分页遇到重复归属")
         seen.add(current)
         ordered.extend(nodes[current]["child_node_ids"])
-    page = ordered[offset : offset + limit]
+    end, total = offset + limit, len(ordered)
+    page = ordered[offset:end]
+    return page, {
+        "total_nodes": total, "offset": offset, "next_offset": end if end < total else None,
+        "truncated": len(page) < total,
+    }
+
+
+def hierarchy_view(
+    snapshot: dict[str, Any], *, node_id: str = ROOT_NODE_ID, offset: int = 0, limit: int = 24
+) -> dict[str, Any]:
+    """Bound model-facing tree pages without truncating authoritative evidence."""
+    page, pagination = hierarchy_page(snapshot, node_id, offset, limit)
+    nodes = snapshot["nodes"]
     selected = nodes.get(node_id)
+    fields = ("node_id", "parent_node_id", "kind", "state")
     return {
         **snapshot,
         "nodes": {key: clone_contract(nodes[key]) for key in page},
         "execution_dependencies": {
             key: clone_contract(snapshot["execution_dependencies"].get(key, [])) for key in page
         },
-        "selected_root": (
-            {key: selected[key] for key in ("node_id", "parent_node_id", "kind", "state")}
-            if selected
-            else None
-        ),
-        "total_nodes": len(ordered),
-        "offset": offset,
-        "next_offset": offset + limit if offset + limit < len(ordered) else None,
-        "truncated": len(page) < len(ordered),
+        "selected_root": {key: selected[key] for key in fields} if selected else None,
+        **pagination,
     }

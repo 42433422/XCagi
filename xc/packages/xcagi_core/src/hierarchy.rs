@@ -6,7 +6,7 @@ use crate::verification::Row;
 use pyo3::{
     exceptions::{PyKeyError, PyValueError},
     prelude::*,
-    types::{PyDict, PySet},
+    types::{PyDict, PyList, PySet},
 };
 use std::collections::{HashMap, HashSet};
 pub type Links = HashMap<String, String>;
@@ -474,6 +474,7 @@ fn hierarchy_evidence<'py>(
     nodes: &Row<'py>,
     rows: &Bound<'py, PyAny>,
 ) -> PyResult<HashMap<String, Bound<'py, PySet>>> {
+    use std::collections::hash_map::Entry;
     let mut groups = HashMap::new();
     for row in rows.try_iter()? {
         let row = row?;
@@ -481,10 +482,8 @@ fn hierarchy_evidence<'py>(
         if let Ok(id) = key.extract::<&str>() {
             if nodes.contains(id)? {
                 let ids = match groups.entry(id.to_owned()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(PySet::empty(nodes.py())?)
-                    }
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(PySet::empty(nodes.py())?),
                 };
                 ids.add(row.get_item("child_run_id")?)?;
             }
@@ -494,7 +493,34 @@ fn hierarchy_evidence<'py>(
 }
 
 #[cfg(feature = "python")]
-native_functions!(pub register; hierarchy_evidence);
+#[pyfunction]
+fn hierarchy_goal_ids<'py>(
+    nodes: &Row<'py>,
+    active: bool,
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let pending = PyList::empty(nodes.py());
+    let completed = PyList::empty(nodes.py());
+    // Dispatch needs the current leaves. Review must retain superseded failures.
+    for (id, node) in nodes {
+        let row = node.cast::<PyDict>()?;
+        let state = if active {
+            node.get_item(pyo3::intern!(nodes.py(), "state"))?
+        } else {
+            dict_field!(row, "state")
+        };
+        if state.eq(pyo3::intern!(nodes.py(), "verified"))? {
+            completed.append(id)?;
+        } else if !dict_field!(row, "child_node_ids").is_truthy()?
+            && (!active || !dict_field!(row, "replacement_node_id").is_truthy()?)
+        {
+            pending.append(id)?;
+        }
+    }
+    Ok((pending, completed))
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub register; hierarchy_evidence, hierarchy_goal_ids);
 
 #[test]
 fn cycle_and_unverified_leaves_do_not_pass() {

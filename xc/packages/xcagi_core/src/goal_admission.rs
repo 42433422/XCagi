@@ -421,6 +421,7 @@ pub(crate) use python::{register, settled_review_available};
 mod python {
     use crate::runtime_receipts::attr;
     use crate::verification::{child, flag, text, Row};
+    use pyo3::intern;
     use pyo3::{
         prelude::*,
         types::{PyDict, PyInt, PyList, PySet, PyString},
@@ -557,7 +558,6 @@ mod python {
         obligations: &Bound<'_, PyList>,
         review: &Value<'_>,
     ) -> PyResult<bool> {
-        use pyo3::intern;
         let py = review.py();
         if attr!(review, "omissions").is_truthy()? || attr!(review, "unresolved").is_truthy()? {
             return Ok(false);
@@ -575,6 +575,65 @@ mod python {
         Ok(pending.is_empty())
     }
 
+    #[pyfunction]
+    fn inventory_pristine(
+        run: &Value<'_>,
+        metadata: &Row<'_>,
+        ledger: &InventoryLedger,
+    ) -> PyResult<bool> {
+        if dict_field!(metadata, "calls").is_truthy()?
+            || dict_field!(metadata, "thread_id").is_truthy()?
+            || attr!(run, "tool_calls").is_truthy()?
+        {
+            return Ok(false);
+        }
+        for step in attr!(run, "steps").try_iter()? {
+            let step = step?;
+            if attr!(step, "attempt_count").is_truthy()?
+                || matches!(
+                    attr!(step, "status").extract::<&str>(),
+                    Ok("completed" | "failed" | "running")
+                )
+            {
+                return Ok(false);
+            }
+        }
+        let events = attr!(run, "events");
+        Ok(!inventory_event(&events, "runtime.xiaox.turn.started", None)? && !ledger.foreign)
+    }
+
+    #[pyfunction]
+    fn inventory_event(
+        events: &Value<'_>,
+        kind: &str,
+        expected: Option<&Row<'_>>,
+    ) -> PyResult<bool> {
+        for event in events.try_iter()? {
+            if matches_event(&event?, kind, expected)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn matches_event(event: &Value<'_>, kind: &str, expected: Option<&Row<'_>>) -> PyResult<bool> {
+        if !attr!(event, "event_type").eq(kind)? {
+            return Ok(false);
+        }
+        if let Some(fields) = expected {
+            let row = attr!(event, "data").cast_into::<PyDict>()?;
+            for (key, value) in fields {
+                let seen = row
+                    .get_item(key)?
+                    .unwrap_or_else(|| event.py().None().into_bound(event.py()));
+                if !seen.eq(value)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Bind only a unique matching freeze. Later execution must not affect its proof.
     #[pyfunction]
     fn inventory_freeze_error(
@@ -583,25 +642,13 @@ mod python {
         ids: &Bound<'_, PySet>,
         allowed: &Bound<'_, PySet>,
     ) -> PyResult<&'static str> {
-        use pyo3::intern;
         let py = events.py();
         let kind = intern!(py, "event_type");
-        let data = intern!(py, "data");
         let mut position = None;
-        'events: for (i, event) in events.iter().enumerate() {
-            if !event.getattr(kind)?.eq("runtime.goal.inventory.frozen")? {
-                continue;
-            }
-            let row = event.getattr(data)?.cast_into::<PyDict>()?;
-            for (key, value) in frozen {
-                let seen = row
-                    .get_item(key)?
-                    .unwrap_or_else(|| py.None().into_bound(py));
-                if !seen.eq(value)? {
-                    continue 'events;
-                }
-            }
-            if position.replace(i).is_some() {
+        for (i, event) in events.iter().enumerate() {
+            if matches_event(&event, "runtime.goal.inventory.frozen", Some(frozen))?
+                && position.replace(i).is_some()
+            {
                 return Ok("identity");
             }
         }
@@ -680,6 +727,66 @@ mod python {
             .transpose()
     }
     type Value<'py> = Bound<'py, PyAny>;
+
+    // Resume binds the segment envelope to the plan before examining SQL calls.
+    #[pyfunction]
+    fn segment_checkpoint_error(
+        job: &Row<'_>,
+        metadata: &Row<'_>,
+        checkpoint: &Value<'_>,
+        plan: Option<&Value<'_>>,
+        identity: &Value<'_>,
+        policy: (Value<'_>, Value<'_>, Value<'_>),
+    ) -> PyResult<&'static str> {
+        let (version, digest, input) = &policy;
+        let Ok(row) = checkpoint.cast::<PyDict>() else {
+            return Ok("envelope");
+        };
+        let fields = ["input", "plan_digest", "responses", "digest"];
+        if row.len() != fields.len() {
+            return Ok("envelope");
+        }
+        for key in fields {
+            if !row.contains(key)? {
+                return Ok("envelope");
+            }
+        }
+        let saved = checkpoint.get_item("input")?;
+        let responses = checkpoint.get_item("responses")?;
+        let Ok(segments) = responses.cast::<PyList>() else {
+            return Ok("envelope");
+        };
+        if let Some(p) = plan {
+            if !saved.eq(identity)?
+                || !checkpoint
+                    .get_item("plan_digest")?
+                    .eq(p.get_item("digest")?)?
+                || segments.len() > p.get_item("groups")?.len()?
+            {
+                return Ok("envelope");
+            }
+        }
+        let data = row.copy()?;
+        let stamp = data.call_method1("pop", ("digest",))?;
+        if !stamp.eq(digest.call1((data,))?)? {
+            return Ok("envelope");
+        }
+        if !saved.eq(input.call1((job,))?)?
+            || !dict_field!(job, "input_digest")
+                .extract::<&str>()
+                .is_ok_and(|s| !s.is_empty())
+            || !dict_field!(job, "version").eq(version)?
+        {
+            return Ok("job");
+        }
+        let calls = dict_field!(metadata, "model_requests");
+        let calls = if calls.is_truthy()? {
+            calls.cast_into::<PyDict>()?
+        } else {
+            PyDict::new(job.py())
+        };
+        segment_proof_error(job, &calls, segments, version, digest, plan.is_some())
+    }
 
     /// Each segment must have one settled SQL original. Compare full payloads even
     /// when the stored digest matches. The index lives only for this snapshot.
@@ -1070,7 +1177,7 @@ mod python {
         native_functions!(m;
             phase_history, checkpoint_claim, checkpoint_exhausted, checkpoint_kind,
             failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
-            segment_proof_error, replay_review_call, unique_unknown_request,
+            segment_proof_error, segment_checkpoint_error, inventory_pristine, inventory_event, replay_review_call, unique_unknown_request,
         )?;
         m.add_class::<InventoryLedger>()?;
         native_functions!(m; inventory_request_allowed, inventory_freeze_error, inventory_review_valid, restore_phase_evidence)

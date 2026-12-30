@@ -21,6 +21,7 @@ from xcagi_core import (
     VERIFICATION_PROTOCOL as PROTOCOL,
 )
 from xcagi_core import (
+    clone_contract,
     preview_proof,
     receipt_retention,
     verification_binding,
@@ -83,7 +84,7 @@ def freeze_verification_contract(
     }
     declared = (step.tool_id, step.action)
     capture, contract["result_semantics"] = verification_capture(declared, spec)
-    contract["output_schema"] = copy.deepcopy(spec.output_schema) if spec else {}
+    contract["output_schema"] = clone_contract(spec.output_schema) if spec else {}
     if capture == "report":
         from app.application.agent_orchestrator.verification_reports import capture_report_baseline
 
@@ -181,7 +182,7 @@ def freeze_verification_contract(
     contract["contract_sha256"] = canonical_hash(contract)
     call.metadata["verification_contract"] = contract
     _pending_report(call, "awaiting_execution_receipt")
-    return copy.deepcopy(contract)
+    return clone_contract(contract)
 
 
 def bind_execution_receipt(call: ToolCall) -> None:
@@ -216,7 +217,7 @@ def verify_step_result(
         "status": "inconclusive",
         "accepted": False,
         "code": "verification_binding_invalid",
-        "scope": copy.deepcopy(contract.get("scope") or {}),
+        "scope": clone_contract(contract.get("scope") or {}),
         "step_id": step.step_id,
         "call_id": call.call_id,
         "contract_sha256": contract.get("contract_sha256", ""),
@@ -254,7 +255,7 @@ def verify_step_result(
             evidence_sha256=canonical_hash([]),
         )
     report["report_sha256"] = canonical_hash(report)
-    call.metadata["verification"] = copy.deepcopy(report)
+    call.metadata["verification"] = clone_contract(report)
     return report
 
 
@@ -293,9 +294,9 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
 
         return verify_independent_result(
             run=run,
-            step=replace(step, params=copy.deepcopy(call.params)),
+            step=replace(step, params=clone_contract(call.params)),
             call=call,
-            output=copy.deepcopy(call.output),
+            output=clone_contract(call.output),
             context=dict(context),
         )
 
@@ -395,7 +396,7 @@ def preview_continuation_params(run: AgentRun, step: AgentStep, call: ToolCall) 
     ) is not True:
         return None
     original = copy.deepcopy(step)
-    original.params, original.output = copy.deepcopy(call.params), copy.deepcopy(call.output)
+    original.params, original.output = clone_contract(call.params), clone_contract(call.output)
     if not _accepted_report_valid(run, original, call):
         return None
     if not preview_proof(call.metadata["verification"], call.output, PROTOCOL, True):
@@ -464,13 +465,13 @@ def _verified_output_for_call(
         (verified_original, plan_admission_receipt),
     )
     if kind == "original":
-        return copy.deepcopy(step.output)
+        return clone_contract(step.output)
     if kind in {"pending", "unknown"}:
-        output = copy.deepcopy(step.output)
+        output = clone_contract(step.output)
         output.update(
             success=False,
             retryable=False,
-            verification=copy.deepcopy(call.metadata.get("verification") or {}) if call else {},
+            verification=clone_contract(call.metadata.get("verification") or {}) if call else {},
         )
         if kind == "pending" and call is not None:
             output["execution_state"] = execution_result_pending_state(call.output)
@@ -484,10 +485,10 @@ def _verified_output_for_call(
         return output
     if call is None:
         raise ValueError("核验结果缺少原执行回执")
-    receipt = copy.deepcopy(call.output)
+    receipt = clone_contract(call.output)
     if kind == "running":
         return {
-            **copy.deepcopy(call.output),
+            **clone_contract(call.output),
             "running": True,
             "accessibility_trusted": proof,
             "message": "已核实应用正在运行",
@@ -496,10 +497,10 @@ def _verified_output_for_call(
     details: dict[str, Any] = {}
     if kind == "delivery":
         message = "子任务交付已由原 SQL 与独立业务证据核验"
-        details["data"] = copy.deepcopy(proof)
+        details["data"] = clone_contract(proof)
     elif kind == "admission":
         message = "任务准入已核验；子任务仍须独立审批，业务尚未完成"
-        details.update(data={"agent_run_id": proof["task_id"]}, admission=copy.deepcopy(proof))
+        details.update(data={"agent_run_id": proof["task_id"]}, admission=clone_contract(proof))
     elif kind == "completed":
         message = "原任务已由独立业务证据核验完成"
     elif kind == "receipt":
@@ -512,7 +513,7 @@ def _verified_output_for_call(
         "execution_state": "completed",
         "message": message,
         **details,
-        "verification": copy.deepcopy(call.metadata["verification"]),
+        "verification": clone_contract(call.metadata["verification"]),
         "execution_receipt": receipt,
     }
 
@@ -546,7 +547,7 @@ def summarize_verification(run: AgentRun) -> dict[str, Any]:
     reports = []
     for step, call in _active_step_calls(run):
         if call is not None and call.metadata.get("verification_contract"):
-            report = copy.deepcopy(call.metadata.get("verification") or {})
+            report = clone_contract(call.metadata.get("verification") or {})
             if report.get("status") in ACCEPTED_STATUSES and _step_blocked(run, step, call):
                 report.update(
                     status="inconclusive", accepted=False, code="verification_binding_changed"
@@ -582,7 +583,7 @@ def project_verification(run: AgentRun) -> dict[str, Any]:
     """Keep task/UI projections current even if the next verification read crashes."""
     report = summarize_verification(run)
     run.metadata["verification"] = report
-    run.final_output["verification"] = copy.deepcopy(report)
+    run.final_output["verification"] = clone_contract(report)
     return report
 
 

@@ -11,33 +11,23 @@
 
 import logging
 import os
-from collections.abc import Callable
-from typing import Any, ParamSpec, TypeVar
+from typing import Any
 
-from app.domain.shared_services.bert_intent_labels import INTENT_LABELS as DEFAULT_INTENT_LABELS
+from app.domain.shared_services.bert_intent_labels import (
+    ID_TO_LABEL,
+    LABEL_TO_ID,
+)
+from app.domain.shared_services.bert_intent_labels import (
+    INTENT_LABELS as DEFAULT_INTENT_LABELS,  # noqa: F401
+)
+from app.domain.shared_services.bert_intent_service import _intent_sdk, bert_intent_scores
 from app.utils.distillation_paths import get_distillation_checkpoints_dir
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
 CHECKPOINT_DIR = get_distillation_checkpoints_dir()
-
-
-_ModelParams = ParamSpec("_ModelParams")
-_ModelResult = TypeVar("_ModelResult")
-
-
-def _call_model_sdk(
-    operation: Callable[_ModelParams, _ModelResult],
-    /,
-    *args: _ModelParams.args,
-    **kwargs: _ModelParams.kwargs,
-) -> _ModelResult:
-    """Normalize runtime failures only at a Transformers/PyTorch SDK call."""
-    try:
-        return operation(*args, **kwargs)
-    except RuntimeError as exc:
-        raise OSError(f"模型运行库调用失败：{exc}") from exc
+_call_model_sdk = _intent_sdk("模型运行库调用失败")
 
 
 class DistilledIntentRecognizer:
@@ -82,39 +72,27 @@ class DistilledIntentRecognizer:
             self.label2id = None
 
             config_path = os.path.join(self.model_path, "config.json")
-            if os.path.exists(config_path):
-                with open(config_path, encoding="utf-8") as f:
-                    config = json.load(f)
-                    raw_id2label = config.get("id2label", {})
-                    raw_label2id = config.get("label2id", {})
-
-                    if raw_id2label and "LABEL_0" in raw_id2label.values():
-                        logger.info("检测到蒸馏模型，使用标准意图标签映射")
-                        self.id2label = {i: label for i, label in enumerate(DEFAULT_INTENT_LABELS)}
-                        self.label2id = {v: k for k, v in self.id2label.items()}
-                    else:
-                        self.id2label = {int(k): v for k, v in raw_id2label.items()}
-                        self.label2id = {v: int(k) for k, v in raw_label2id.items()}
+            has_config = os.path.exists(config_path)
+            path = config_path if has_config else os.path.join(CHECKPOINT_DIR, "vocab.json")
+            if has_config or os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    labels = json.load(f)
+                raw_ids = labels.get("id2label", {})
+                if raw_ids and "LABEL_0" in raw_ids.values():
+                    logger.info("检测到蒸馏模型，使用标准意图标签映射")
+                else:
+                    self.id2label = {int(k): v for k, v in raw_ids.items()}
+                    # Historical config stores numeric keys, vocab already maps labels to IDs.
+                    raw_labels = labels.get("label2id", {})
+                    self.label2id = (
+                        {v: int(k) for k, v in raw_labels.items()} if has_config else raw_labels
+                    )
             else:
-                vocab_path = os.path.join(CHECKPOINT_DIR, "vocab.json")
-                if os.path.exists(vocab_path):
-                    with open(vocab_path, encoding="utf-8") as f:
-                        vocab = json.load(f)
-                        raw_id2label = vocab.get("id2label", {})
-                        if raw_id2label and "LABEL_0" in raw_id2label.values():
-                            logger.info("检测到蒸馏模型，使用标准意图标签映射")
-                            self.id2label = {
-                                i: label for i, label in enumerate(DEFAULT_INTENT_LABELS)
-                            }
-                            self.label2id = {v: k for k, v in self.id2label.items()}
-                        else:
-                            self.id2label = {int(k): v for k, v in raw_id2label.items()}
-                            self.label2id = vocab.get("label2id", {})
+                logger.warning("无法加载标签映射，使用默认标签")
 
             if self.id2label is None:
-                logger.warning("无法加载标签映射，使用默认标签")
-                self.id2label = {i: label for i, label in enumerate(DEFAULT_INTENT_LABELS)}
-                self.label2id = {v: k for k, v in self.id2label.items()}
+                self.id2label = ID_TO_LABEL.copy()
+                self.label2id = LABEL_TO_ID.copy()
 
             tokenizer = _call_model_sdk(
                 AutoTokenizer.from_pretrained, self.model_path, local_files_only=True
@@ -158,25 +136,16 @@ class DistilledIntentRecognizer:
         import torch.nn.functional as F
 
         try:
-            inputs = _call_model_sdk(
+            _, confidence, predicted_idx = bert_intent_scores(
+                torch,
                 self.tokenizer,
+                self.model,
                 text,
                 max_length=128,
-                padding="max_length",
-                truncation=True,
-                return_tensors="pt",
+                device=getattr(self.model, "device", None),
+                call=_call_model_sdk,
+                softmax=F.softmax,
             )
-
-            if hasattr(self.model, "device"):
-                device = self.model.device
-                inputs = {k: _call_model_sdk(v.to, device) for k, v in inputs.items()}
-
-            with torch.no_grad():
-                outputs = _call_model_sdk(self.model, **inputs)
-                logits = outputs.logits
-                probs = _call_model_sdk(F.softmax, logits, dim=-1)
-                confidence, predicted_idx = _call_model_sdk(torch.max, probs, dim=-1)
-
             predicted_idx = _call_model_sdk(predicted_idx.item)
             confidence = _call_model_sdk(confidence.item)
             label_map = self.id2label or {}

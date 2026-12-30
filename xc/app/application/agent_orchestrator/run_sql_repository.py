@@ -412,7 +412,7 @@ def preserve_run_evidence(
             return copy.deepcopy(item)
         if getattr(replacement, "attempt_count", 0) <= getattr(item, "attempt_count", 0):
             observation = None if step else unchanged_receipt_observation(item, replacement)
-            replacement.__dict__.update(copy.deepcopy(item.__dict__))
+            replacement.__dict__.update(clone_contract(item.__dict__))
             if observation is not None:
                 replacement.metadata["verification"] = observation
 
