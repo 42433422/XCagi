@@ -263,7 +263,9 @@ fn stale_cursor_and_terminal_receipts_cannot_reopen() {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{register, RecordLayout};
+pub(crate) use python::{
+    register, request_merge_allowed as python_request_merge_allowed, RecordLayout,
+};
 
 #[cfg(feature = "python")]
 mod python {
@@ -561,7 +563,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn request_merge_allowed<'py>(
+    pub(crate) fn request_merge_allowed<'py>(
         original: &Bound<'py, PyDict>,
         candidate: &Bound<'py, PyDict>,
         cas: bool,

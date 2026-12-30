@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import psutil
-from xcagi_core import worker_environment, worker_interruption, worker_stream_frame
+from xcagi_core import worker_environment, worker_interruption, worker_stream_drain
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -220,20 +220,11 @@ def _relay_stream(connection, lifetime, drained, failed, stopped, *, keep_connec
     """Deliver in order without letting an observer disable process deadlines."""
     from app.utils.operational_errors import BOUNDARY_ERRORS
 
-    publishers = {
-        "note": lifetime.publish_note,
-        "delta": lifetime.publish_delta,
-        "tool": lifetime.publish_tool_record,
-    }
     try:
-        while not stopped.is_set():
-            kind, value = worker_stream_frame(json.loads(connection.recv_bytes(_STREAM_FRAME_LIMIT)))
-            if kind == "end":
-                if value:
-                    failed.set()
-                break
-            if not stopped.is_set():
-                publishers[kind](value)
+        if worker_stream_drain(
+            connection.recv_bytes, _STREAM_FRAME_LIMIT, json.loads, stopped.is_set, lifetime
+        ):
+            failed.set()
     except BOUNDARY_ERRORS:
         if not stopped.is_set():
             failed.set()

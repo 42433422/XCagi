@@ -638,7 +638,7 @@ mod python {
             parse_cost_units, extract_ai_cost_budget_units, assess_budget, commit_budget,
             child_cost_units, refresh_ai_cost, refresh_llm_totals, merge_llm_call,
             preserve_llm_receipts, recorded_llm_usage, settle_child_cost, parent_headroom,
-            review_reserve,
+            review_reserve, preserve_model_requests,
         )
     }
 }

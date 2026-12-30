@@ -1,7 +1,9 @@
 import json
+
 import pytest
-from test_mod_publish_plan import commit_main, git, plan
-from test_mod_publish_plan import repository as repository
+
+from tests.test_dev.test_mod_publish_plan import commit_main, git, plan
+from tests.test_dev.test_mod_publish_plan import repository as repository
 
 MOD = "xc/mods/host-one"
 

@@ -88,52 +88,31 @@ def test_proposal_inputs_and_acceptance_are_retained_and_references_use_host_tas
     assert rows == original
 
 
+def _proposal(index, **patch):
+    rows = _assignments()
+    rows[index].update(patch)
+    return rows
+
+
 @pytest.mark.parametrize(
-    "fault",
+    "rows",
     [
-        "empty",
-        "too_many",
-        "duplicate",
-        "missing",
-        "cycle",
-        "self",
-        "bool",
-        "identity",
-        "reference",
-        "nested",
-        "authority",
-        "input_identity",
-        "schema",
+        pytest.param([], id="empty"),
+        pytest.param(_assignments(257), id="too_many"),
+        pytest.param(_proposal(1, task_id=_assignments(1)[0]["task_id"]), id="duplicate"),
+        pytest.param(_proposal(1, depends_on=["missing"]), id="missing"),
+        pytest.param(_proposal(0, depends_on=["work_1"]), id="cycle"),
+        pytest.param(_proposal(0, depends_on=["work_0"]), id="self"),
+        pytest.param(_proposal(0, employee_id=True), id="bool"),
+        pytest.param(_proposal(0, tenant_id="other-tenant"), id="identity"),
+        pytest.param(_proposal(0, input={"name": "{{work_1.data.name}}"}), id="reference"),
+        pytest.param(_proposal(0, input={"assignments": _assignments(1)}), id="nested"),
+        pytest.param(_proposal(0, input={"_actor_authorization": {"role": "admin"}}), id="authority"),
+        pytest.param(_proposal(0, input={"tenant_id": "other-tenant"}), id="input_identity"),
+        pytest.param(_proposal(0, output_schema={"$ref": "https://example.invalid/schema"}), id="schema"),
     ],
 )
-def test_invalid_proposals_are_rejected_before_building_an_executable_graph(fault):
-    rows = _assignments()
-    if fault == "empty":
-        rows = []
-    elif fault == "too_many":
-        rows = _assignments(257)
-    elif fault == "duplicate":
-        rows[1]["task_id"] = rows[0]["task_id"]
-    elif fault == "missing":
-        rows[1]["depends_on"] = ["missing"]
-    elif fault == "cycle":
-        rows[0]["depends_on"] = ["work_1"]
-    elif fault == "self":
-        rows[0]["depends_on"] = ["work_0"]
-    elif fault == "bool":
-        rows[0]["employee_id"] = True
-    elif fault == "identity":
-        rows[0]["tenant_id"] = "other-tenant"
-    elif fault == "reference":
-        rows[0]["input"] = {"name": "{{work_1.data.name}}"}
-    elif fault == "nested":
-        rows[0]["input"] = {"assignments": _assignments(1)}
-    elif fault == "authority":
-        rows[0]["input"] = {"_actor_authorization": {"role": "admin"}}
-    elif fault == "input_identity":
-        rows[0]["input"] = {"tenant_id": "other-tenant"}
-    else:
-        rows[0]["output_schema"] = {"$ref": "https://example.invalid/schema"}
+def test_invalid_proposals_are_rejected_before_building_an_executable_graph(rows):
     with pytest.raises(CollaborationPlanError):
         _plan(rows)
 
@@ -231,34 +210,21 @@ def test_assignment_proposal_cannot_be_hidden_behind_a_continuity_operation(
     dispatch.assert_not_called()
 
 
-def test_registered_employee_assignments_use_real_sql_and_original_business_readback(
-    continuity_case, monkeypatch
-):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.result_verification import (
-        bind_execution_receipt,
-        freeze_verification_contract,
-        verified_step_output,
-        verify_step_result,
-    )
+def _customer_reads(**filters):
+    rows = _assignments()
+    for row in rows:
+        step = {"step_id": "read", "tool_id": "business_db", "action": "read"}
+        step["params"] = {"entity": "customers", **filters}
+        row["input"] = {"continuity_action": "start", "steps": [step]}
+    return rows
+
+
+def _execute_assignments(case, rows):
+    from app.application.agent_orchestrator.result_verification import freeze_verification_contract
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from tests.test_application.test_verification_readback import invocation
 
-    case = continuity_case
-    rows = _assignments()
-    for row in rows:
-        row["input"] = {
-            "continuity_action": "start",
-            "steps": [
-                {
-                    "step_id": "read",
-                    "tool_id": "business_db",
-                    "action": "read",
-                    "params": {"entity": "customers"},
-                }
-            ],
-        }
     host = invocation(
         case.actor,
         tool="employee",
@@ -280,7 +246,23 @@ def test_registered_employee_assignments_use_real_sql_and_original_business_read
         host.run, host.step, host.call, get_tool_action_spec("employee", "execute"), host.context
     )
     case.repository.save(host.run)
-    output = AgentToolExecutor().execute(host.step, runtime_context=host.context)
+    return host, AgentToolExecutor().execute(host.step, runtime_context=host.context)
+
+
+def test_registered_employee_assignments_use_real_sql_and_original_business_readback(
+    continuity_case, monkeypatch
+):
+    from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.result_verification import (
+        bind_execution_receipt,
+        verified_step_output,
+        verify_step_result,
+    )
+    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+
+    case = continuity_case
+    rows = _customer_reads()
+    host, output = _execute_assignments(case, rows)
     observed_child = case.repository.get(str((output.get("data") or {}).get("agent_run_id") or ""))
     assert observed_child is not None and observed_child.status == "waiting_user", output
     assert not any(tool == "business_db" for tool, _, _ in case.calls)
@@ -393,19 +375,7 @@ def test_original_pending_group_delivery_is_consumed_by_a_real_dependent_busines
     monkeypatch.setattr(
         "app.application.customer_app_service.get_customers_session", case.actor.factory
     )
-    rows = _assignments()
-    for row in rows:
-        row["input"] = {
-            "continuity_action": "start",
-            "steps": [
-                {
-                    "step_id": "read",
-                    "tool_id": "business_db",
-                    "action": "read",
-                    "params": {"entity": "customers", "keyword": customer},
-                }
-            ],
-        }
+    rows = _customer_reads(keyword=customer)
     reference = (
         "{{group.data.assignment_outputs.work_0.data.result_payload."
         "node_outputs.read.data[0].customer_name}}"
@@ -479,11 +449,7 @@ def test_self_reported_assignment_success_cannot_release_a_dependent_task(
     continuity_case, monkeypatch
 ):
     from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.result_verification import freeze_verification_contract
-    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.employee_runtime.agent import EmployeeAgent
-    from tests.test_application.test_verification_readback import invocation
 
     case = continuity_case
     claims = []
@@ -505,28 +471,7 @@ def test_self_reported_assignment_success_cannot_release_a_dependent_task(
         }
 
     monkeypatch.setattr(EmployeeAgent, "run", model_claim)
-    host = invocation(
-        case.actor,
-        tool="employee",
-        action="execute",
-        params={
-            "employee_id": "clerk",
-            "task": "Read both customer subsets",
-            "input": {"assignments": _assignments()},
-        },
-    )
-    host.context.update(
-        workspace_root=str(case.workspace),
-        workspace_path=str(case.workspace),
-        node_id=host.step.node_id,
-        chat_approval_mode="auto",
-    )
-    host.run.metadata["runtime_context"] = copy.deepcopy(host.context)
-    freeze_verification_contract(
-        host.run, host.step, host.call, get_tool_action_spec("employee", "execute"), host.context
-    )
-    case.repository.save(host.run)
-    output = AgentToolExecutor().execute(host.step, runtime_context=host.context)
+    host, output = _execute_assignments(case, _assignments())
     child = case.repository.get(output["data"]["agent_run_id"])
     assert child.status == "waiting_user"
     child = AgentOrchestrator(repository=case.repository).continue_run(

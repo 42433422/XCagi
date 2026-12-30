@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-import copy
 import uuid
 from dataclasses import MISSING, fields
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from xcagi_core import MODEL_TERMINAL_STATES as _TERMINAL
-from xcagi_core import RecordLayout, request_merge_allowed
+from xcagi_core import RecordLayout
 from xcagi_core import merge_llm_call as merge_llm_call
+from xcagi_core import preserve_model_requests as _preserve_requests
 from xcagi_core import read_result_history as read_result_history
 from xcagi_core import readable_plan_history as readable_plan_history
 from xcagi_core import recorded_llm_usage as recorded_llm_usage
 from xcagi_core import refresh_llm_totals as refresh_llm_totals
 
+from app.utils.path_io.json_records import canonical_digest
 from app.utils.scalars import coerce_float as coerce_float
 from app.utils.scalars import coerce_int as coerce_int
 from app.utils.time import utc_now_iso as utc_now_iso
@@ -75,55 +76,7 @@ def project_llm_totals(run: AgentRun, output: dict, *, retained: dict | None = N
 
 def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_swap: bool) -> None:
     """Keep gateway request evidence; only the original snapshot CAS may settle it."""
-    old = previous.metadata.get("xiaox_runtime")
-    if not isinstance(old, dict) or not old.get("model_requests"):
-        return
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    if "xiaox_runtime" not in run.metadata:
-        run.metadata["xiaox_runtime"] = copy.deepcopy(old)
-    new = run.metadata["xiaox_runtime"]
-    if not isinstance(new, dict):
-        raise ValueError("model request receipt container cannot change")
-    before, incoming = old["model_requests"], new.get("model_requests", {})
-    if not isinstance(before, dict) or not isinstance(incoming, dict):
-        raise ValueError("model request receipts must retain their identities")
-    if any(not isinstance(row, dict) for rows in (before, incoming) for row in rows.values()):
-        raise ValueError("model request receipts must be objects")
-
-    def held(rows):
-        return sum(
-            max(0, int(row.get("reserved_units") or 0))
-            for row in rows.values()
-            if row.get("state") not in _TERMINAL
-        )
-
-    # An ordinary stale save carries an older aggregate, while the model
-    # evidence may already have been restored to the latest durable snapshot.
-    budget, requests = (run, incoming) if compare_and_swap else (previous, before)
-    other_holds = max(0, int(budget.metadata.get("reserved_cost_units") or 0) - held(requests))
-    merged = copy.deepcopy(incoming)
-    for request_id, original in before.items():
-        candidate = incoming.get(request_id)
-        if candidate is None or not request_merge_allowed(
-            original, candidate, compare_and_swap, _TERMINAL, canonical_digest
-        ):
-            merged[request_id] = copy.deepcopy(original)
-            continue
-        merged[request_id] = {**copy.deepcopy(original), **copy.deepcopy(candidate)}
-        for prefix in ("verification", "inventory"):
-            row = merged[request_id]
-            body, digest = f"{prefix}_response", f"{prefix}_response_digest"
-            if body in row and digest in row and canonical_digest(row[body]) != row[digest]:
-                raise ValueError("model request receipt response does not match its digest")
-    new["model_requests"] = merged
-    required = bool((new if compare_and_swap else old).get("model_reconciliation_required"))
-    required = required or any(
-        row.get("state") not in _TERMINAL | {"reserved"} for row in merged.values()
-    )
-    if required or "model_reconciliation_required" in old or "model_reconciliation_required" in new:
-        new["model_reconciliation_required"] = required
-    run.metadata["reserved_cost_units"] = other_holds + held(merged)
+    _preserve_requests(run.metadata, previous.metadata, compare_and_swap, _TERMINAL, canonical_digest)
 
 
 def new_id(prefix: str) -> str:

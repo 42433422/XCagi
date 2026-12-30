@@ -42,7 +42,8 @@ PINNED_STORE_TREES = {
     # idempotent receipt readback; 34 targeted tests, independent formatted tree review.
     # Expired support offer: exact-tree independent review; same original report
     # is reconfirmed within the original consent boundary, 35 targeted tests.
-    "modstore_server": "1f8de6412c2ef727fd71fbe5c98bbaf89dea77ca",
+    # Independent review of 14 files, 160 refusal comparisons and 278 targeted tests.
+    "modstore_server": "ca6fab21a1d43a64f854d12ef2abe80b62cb2f1e",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

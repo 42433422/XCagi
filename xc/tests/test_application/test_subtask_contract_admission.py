@@ -10,6 +10,7 @@ import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from itertools import product
 
 import pytest
 from sqlalchemy.orm import object_session
@@ -599,14 +600,22 @@ def test_child_commitment_requires_valid_original_cost_records(env, field, value
     parent.metadata["xiaox_runtime"] = {"calls": {"original": call}}
     record = child.metadata if field == "ai_cost_units_total" else call
     record[field] = value
+    # A bad ledger entry must fail before the next sibling's SQL read.
+    parent.metadata["child_results"]["unread"] = {}
     with pytest.raises(SubtaskContractError, match=field):
-        unaccounted_child_budget(parent, lambda _: child)
+        unaccounted_child_budget(parent, {child.run_id: child}.__getitem__)
+    del parent.metadata["child_results"]["unread"]
     assert record[field] is value
     record[field] = "0"
     assert unaccounted_child_budget(parent, lambda _: child) == 80
 
 
-def _sql_controlled_child(env, *, controlled_run, action, command_status):
+@pytest.fixture(
+    params=product(("requested", "applied"), ("cancel", "pause"), ("child", "ancestor")),
+    ids="-".join,
+)
+def controlled_child(env, request):
+    command_status, action, controlled_run = request.param
     root, _, child = _three_generations(env, "control-middle", "control-child")
     target = child if controlled_run == "child" else root
     command = env.repository.request_task_control(
@@ -621,37 +630,21 @@ def _sql_controlled_child(env, *, controlled_run, action, command_status):
     return child
 
 
-@pytest.mark.parametrize("controlled_run", ["child", "ancestor"])
-@pytest.mark.parametrize("action", ["cancel", "pause"])
-@pytest.mark.parametrize("command_status", ["requested", "applied"])
-def test_sql_control_stops_dispatch_before_real_tool_io(
-    env, controlled_run, action, command_status
-):
-    child = _sql_controlled_child(
-        env, controlled_run=controlled_run, action=action, command_status=command_status
-    )
+def test_sql_control_stops_dispatch_before_real_tool_io(env, controlled_child):
     with tenant_scope(env.actor.tenant_id):
-        result = env.runner.execute_dispatched_run(child.run_id)
+        result = env.runner.execute_dispatched_run(controlled_child.run_id)
     assert result.status in {"blocked", "cancelled", "paused"}, (result.status, result.error)
     assert env.invocations == []
     assert result.tool_calls == []
 
 
-@pytest.mark.parametrize("controlled_run", ["child", "ancestor"])
-@pytest.mark.parametrize("action", ["cancel", "pause"])
-@pytest.mark.parametrize("command_status", ["requested", "applied"])
-def test_sql_control_rechecked_inside_business_commit_transaction(
-    env, controlled_run, action, command_status
-):
+def test_sql_control_rechecked_inside_business_commit_transaction(env, controlled_child):
     from app.application.agent_orchestrator.subtask_contract_sql import check_subtask_write
     from app.db.models import JournalEntry
 
-    child = _sql_controlled_child(
-        env, controlled_run=controlled_run, action=action, command_status=command_status
-    )
     with pytest.raises(SubtaskContractError):
         with tenant_scope(env.actor.tenant_id), env.actor.factory.begin() as db:
-            check_subtask_write(db, env.repository, child.run_id)
+            check_subtask_write(db, env.repository, controlled_child.run_id)
             db.add(_journal_entry(env, "DENIED-AFTER-CONTROL"))
     with env.actor.factory() as db:
         assert db.query(JournalEntry).count() == 0

@@ -47,6 +47,36 @@ fn worker_stream_frame<'py>(
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid tool stream event"))
 }
 
+// A stopped relay may have been blocked in recv. Never publish after that
+// stop, but preserve a terminal persistence failure already on the wire.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn worker_stream_drain(
+    recv: &Bound<'_, PyAny>,
+    limit: usize,
+    decode: &Bound<'_, PyAny>,
+    stopped: &Bound<'_, PyAny>,
+    lifetime: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    let note = lifetime.getattr("publish_note")?;
+    let delta = lifetime.getattr("publish_delta")?;
+    let tool = lifetime.getattr("publish_tool_record")?;
+    while !stopped.call0()?.is_truthy()? {
+        let frame = decode.call1((recv.call1((limit,))?,))?;
+        let (kind, value) = worker_stream_frame(&frame)?;
+        let publish = match kind {
+            "note" => &note,
+            "delta" => &delta,
+            "tool" => &tool,
+            _ => return value.extract(),
+        };
+        if !stopped.call0()?.is_truthy()? {
+            publish.call1((value,))?;
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 fn worker_session_id<'py>(
@@ -61,4 +91,4 @@ fn worker_session_id<'py>(
 }
 
 #[cfg(feature = "python")]
-native_functions!(pub(super) register; worker_stream_frame, worker_session_id);
+native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain);

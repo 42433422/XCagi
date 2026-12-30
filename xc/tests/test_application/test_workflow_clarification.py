@@ -9,6 +9,7 @@ import pytest
 from app.application.ai_chat_app_service import AIChatApplicationService
 from app.application.workflow.clarification_node import (
     build_clarify_node,
+    detect_erp_clarification,
     insert_clarify_node,
     make_pending_entry,
     needs_clarification,
@@ -239,50 +240,19 @@ class TestResolveConfirmedTarget:
         assert resolve_confirmed_target("随便", []) is None
 
 
+def _erp_plan(plan_id, intent, node, *, todo=None):
+    return PlanGraph(plan_id, intent, todo_steps=[todo or intent], nodes=[node], risk_level=node.risk)
+
+
 def _stock_out_plan(quantity: str) -> PlanGraph:
-    return PlanGraph(
-        plan_id="p1",
-        intent="出库",
-        todo_steps=["出库"],
-        nodes=[
-            WorkflowNode(
-                node_id="out_node",
-                tool_id="inventory",
-                action="stock_out",
-                params={"product_id": 1, "warehouse_id": 1, "quantity": quantity},
-                risk="high",
-                idempotent=False,
-            )
-        ],
-        risk_level="high",
-    )
-
-
-def _report_plan() -> PlanGraph:
-    return PlanGraph(
-        plan_id="p2",
-        intent="销售报表",
-        todo_steps=["报表"],
-        nodes=[
-            WorkflowNode(
-                node_id="report_node",
-                tool_id="reports",
-                action="sales_summary",
-                params={},
-                risk="low",
-                idempotent=True,
-            )
-        ],
-        risk_level="low",
-    )
+    params = {"product_id": 1, "warehouse_id": 1, "quantity": quantity}
+    return _erp_plan("p1", "出库", WorkflowNode("out_node", "inventory", "stock_out", params, risk="high"))
 
 
 class TestErpClarification:
     """detect_erp_clarification：多单位/报表口径/冲销确认/批量范围。"""
 
     def test_multi_unit_asks_question(self):
-        from app.application.workflow.clarification_node import detect_erp_clarification
-
         items = detect_erp_clarification(
             _stock_out_plan("500"), user_message="出 500 斤，按 250 公斤换算"
         )
@@ -291,8 +261,6 @@ class TestErpClarification:
         assert items[0]["severity"] in ("high", "medium")
 
     def test_multi_unit_does_not_execute_directly(self):
-        from app.application.workflow.clarification_node import detect_erp_clarification
-
         items = detect_erp_clarification(
             _stock_out_plan("500"), user_message="出 500 斤，按 250 公斤换算"
         )
@@ -304,37 +272,20 @@ class TestErpClarification:
         assert clarify.tool_id == "clarify" and clarify.action == "ask"
 
     def test_no_ambiguity_when_plain_quantity(self):
-        from app.application.workflow.clarification_node import detect_erp_clarification
-
         items = detect_erp_clarification(_stock_out_plan("500"), user_message="出库 500")
         assert not any(i["reason"] == "multi_unit" for i in items)
 
     def test_report_scope_missing_date_and_group(self):
-        from app.application.workflow.clarification_node import detect_erp_clarification
-
-        items = detect_erp_clarification(_report_plan(), user_message="看下销售")
+        report = WorkflowNode("report_node", "reports", "sales_summary", idempotent=True)
+        plan = _erp_plan("p2", "销售报表", report, todo="报表")
+        items = detect_erp_clarification(plan, user_message="看下销售")
         reasons = {i["reason"] for i in items}
         assert "report_scope" in reasons
 
     def test_reversal_confirm(self):
-        from app.application.workflow.clarification_node import detect_erp_clarification
-
-        plan = PlanGraph(
-            plan_id="p3",
-            intent="冲销",
-            todo_steps=["冲销"],
-            nodes=[
-                WorkflowNode(
-                    node_id="je",
-                    tool_id="finance",
-                    action="journal_entry_create",
-                    params={"lines": [{"account_code": "1001", "debit": 100}]},
-                    risk="high",
-                    idempotent=False,
-                )
-            ],
-            risk_level="high",
-        )
+        params = {"lines": [{"account_code": "1001", "debit": 100}]}
+        entry = WorkflowNode("je", "finance", "journal_entry_create", params, risk="high")
+        plan = _erp_plan("p3", "冲销", entry)
         items = detect_erp_clarification(plan, user_message="冲销这笔分录")
         assert any(i["reason"] == "reversal_confirm" for i in items)
 

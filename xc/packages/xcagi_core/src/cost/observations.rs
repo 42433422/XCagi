@@ -2,6 +2,7 @@
 //! Keep the first observation, including its original creation time, on settlement.
 use super::*;
 use crate::lifecycle::{model_observation, Observation};
+use crate::record::python_request_merge_allowed as can_merge;
 use pyo3::sync::PyOnceLock;
 
 fn detached<'p>(item: &Obj<'p>) -> PyResult<Obj<'p>> {
@@ -207,4 +208,130 @@ pub(super) fn preserve_llm_receipts<'p>(run: &Obj<'p>, previous: Option<&Obj<'p>
         commit_budget(&meta, None)?;
     }
     Ok(())
+}
+
+// Keep the model's reservation separate from employee commitments sharing
+// the same balance. Python integers retain the exact units of archived rows.
+type States<'p> = Bound<'p, pyo3::types::PyFrozenSet>;
+fn holds<'p>(calls: &Row<'p>, terminal: &States<'p>) -> PyResult<Obj<'p>> {
+    let py = calls.py();
+    let mut total = zero(py);
+    for (_, call) in calls {
+        let row = call.cast::<PyDict>()?;
+        let state = dict_field!(row, "state");
+        if !terminal.contains(&state)? {
+            let units = posted(row, "reserved_units")?;
+            if units.gt(0)? {
+                total = total.add(units)?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// As in Codex account_thread_goal_usage, only the owning snapshot may
+/// settle a reservation. A stale writer can still contribute new request IDs.
+#[pyfunction]
+pub(super) fn preserve_model_requests<'p>(
+    meta: &Row<'p>,
+    prior: &Row<'p>,
+    cas: bool,
+    terminal: &States<'p>,
+    digest: &Obj<'p>,
+) -> PyResult<()> {
+    let Some(old) = child(prior, "xiaox_runtime")? else {
+        return Ok(());
+    };
+    let before = dict_field!(&old, "model_requests");
+    if !before.is_truthy()? {
+        return Ok(());
+    }
+    let py = meta.py();
+    let runtime = intern!(py, "xiaox_runtime");
+    let new = match meta.get_item(runtime)? {
+        Some(value) => value,
+        None => {
+            let copy = detached(&old)?;
+            meta.set_item(runtime, &copy)?;
+            copy
+        }
+    };
+    let invalid = PyValueError::new_err;
+    let new = new
+        .cast::<PyDict>()
+        .map_err(|_| invalid("model request receipt container cannot change"))?;
+    let field = intern!(py, "model_requests");
+    let incoming = new
+        .get_item(field)?
+        .unwrap_or_else(|| PyDict::new(py).into_any());
+    let (Ok(before), Ok(incoming)) = (before.cast::<PyDict>(), incoming.cast::<PyDict>()) else {
+        return Err(invalid(
+            "model request receipts must retain their identities",
+        ));
+    };
+    if before
+        .iter()
+        .chain(incoming.iter())
+        .any(|(_, row)| !row.is_instance_of::<PyDict>())
+    {
+        return Err(invalid("model request receipts must be objects"));
+    }
+    let (source, budget, requests) = if cas {
+        (new, meta, incoming)
+    } else {
+        (&old, prior, before)
+    };
+    let balance = posted(budget, "reserved_cost_units")?.sub(holds(requests, terminal)?)?;
+    let other = higher(zero(py), balance)?;
+    // Preserve incoming insertion order without deep-copying overlapping
+    // receipts twice. Every surviving body must be detached from both writers.
+    let merged = incoming.copy()?;
+    for (key, value) in incoming {
+        if !before.contains(&key)? {
+            merged.set_item(key, detached(&value)?)?;
+        }
+    }
+    for (key, original) in before {
+        let saved = original.cast::<PyDict>()?;
+        let row = detached(&original)?.cast_into::<PyDict>()?;
+        if let Some(candidate) = incoming.get_item(&key)? {
+            if can_merge(saved, candidate.cast()?, cas, terminal, digest)? {
+                row.update(detached(&candidate)?.cast()?)?;
+                for (body, hash) in [
+                    ("verification_response", "verification_response_digest"),
+                    ("inventory_response", "inventory_response_digest"),
+                ] {
+                    if let (Some(data), Some(expected)) = (row.get_item(body)?, row.get_item(hash)?)
+                    {
+                        if digest.call1((data,))?.ne(expected)? {
+                            return Err(invalid(
+                                "model request receipt response does not match its digest",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        merged.set_item(key, row)?;
+    }
+    new.set_item(field, &merged)?;
+    let flag = intern!(py, "model_reconciliation_required");
+    // A corrupt hold must not suppress the original reconciliation marker.
+    let mut required = dict_field!(source, "model_reconciliation_required").is_truthy()?;
+    if !required {
+        for (_, call) in &merged {
+            let state = dict_field!(call.cast::<PyDict>()?, "state");
+            if !terminal.contains(&state)? && !state.eq(intern!(py, "reserved"))? {
+                required = true;
+                break;
+            }
+        }
+    }
+    if required || old.contains(flag)? || new.contains(flag)? {
+        new.set_item(flag, required)?;
+    }
+    meta.set_item(
+        intern!(py, "reserved_cost_units"),
+        other.add(holds(&merged, terminal)?)?,
+    )
 }

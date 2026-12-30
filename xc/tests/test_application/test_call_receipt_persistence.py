@@ -263,17 +263,31 @@ def test_partial_historical_settlement_cannot_rebind_its_known_identity(storage,
     assert read(run.run_id)["llm_calls"] == [call.to_dict()]
 
 
-def _assert_immutable(storage, receipt, field, replacement, error):
+def _request(meta):
+    return meta["xiaox_runtime"]["model_requests"]["original-request"]
+
+
+def _snapshot(storage, receipt, *, held=None, **runtime):
     _, read, owner, run = storage
-    expected = copy.deepcopy(receipt)
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
+    if held is not None:
+        run.metadata["reserved_cost_units"] = held
+    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}, **runtime}
     owner.save(run)
-    prior = owner.get(run.run_id)
-    changed = copy.deepcopy(prior)
-    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = replacement
+    return owner, owner.get(run.run_id), lambda: read(run.run_id)["metadata"]
+
+
+def _updated(before, **fields):
+    candidate = copy.deepcopy(before)
+    _request(candidate.metadata).update(fields)
+    return candidate
+
+
+def _assert_immutable(storage, receipt, field, replacement, error):
+    expected = copy.deepcopy(receipt)
+    owner, prior, read = _snapshot(storage, receipt)
     with pytest.raises(ValueError, match=error):
-        owner.save_if_unchanged(changed, prior)
-    assert read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"] == expected
+        owner.save_if_unchanged(_updated(prior, **{field: replacement}), prior)
+    assert _request(read()) == expected
 
 
 def _unsettled_request(state="unknown"):
@@ -292,40 +306,26 @@ def _unsettled_request(state="unknown"):
 @pytest.mark.parametrize("state", ["reserved", "unknown"])
 @pytest.mark.parametrize("missing", ["runtime", "requests", "entries"])
 def test_stale_save_cannot_erase_unsettled_gateway_request(storage, state, missing):
-    repository, read, owner, run = storage
+    _, _, owner, run = storage
     stale = owner.get(run.run_id)
     original = _unsettled_request(state)
-    run.metadata["xiaox_runtime"] = {
-        "version": 1,
-        "model_requests": {"original-request": original},
-        "model_reconciliation_required": state == "unknown",
-    }
-    run.metadata["reserved_cost_units"] = 5
-    owner.save(run)
+    owner, _, read = _snapshot(storage, original, held=5, version=1, model_reconciliation_required=state == "unknown")
     if missing != "runtime":
         stale.metadata["xiaox_runtime"] = {"version": 1}
         if missing == "entries":
             stale.metadata["xiaox_runtime"]["model_requests"] = {}
     owner.save(stale)
-    stored = read(run.run_id)["metadata"]
+    stored = read()
     assert stored["xiaox_runtime"]["model_requests"] == {"original-request": original}
     assert stored["xiaox_runtime"]["model_reconciliation_required"] == (state == "unknown")
     assert stored["reserved_cost_units"] == 5
 
 
 def test_only_original_snapshot_can_settle_model_hold_and_late_save_cannot_restore_it(storage):
-    repository, read, owner, run = storage
-    run.metadata["xiaox_runtime"] = {
-        "version": 1,
-        "model_requests": {"original-request": _unsettled_request()},
-        "model_reconciliation_required": True,
-    }
-    run.metadata["reserved_cost_units"] = 7  # Five model units and two child units.
-    owner.save(run)
-    before = owner.get(run.run_id)
-    returned = copy.deepcopy(before)
-    receipt = returned.metadata["xiaox_runtime"]["model_requests"]["original-request"]
-    receipt.update(
+    # Five model units and two child units.
+    owner, before, read = _snapshot(storage, _unsettled_request(), held=7, version=1, model_reconciliation_required=True)
+    returned = _updated(
+        before,
         state="completed",
         usage={"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
         cost_units=1,
@@ -335,63 +335,40 @@ def test_only_original_snapshot_can_settle_model_hold_and_late_save_cannot_resto
     returned.metadata["xiaox_runtime"]["model_reconciliation_required"] = False
     returned.metadata["reserved_cost_units"] = 2
     owner.save(copy.deepcopy(returned))
-    assert (
-        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"]["state"]
-        == "unknown"
-    )
-    current = owner.get(run.run_id)
-    assert owner.save_if_unchanged(returned, current) is True
-    final_receipt = read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]
+    assert _request(read())["state"] == "unknown"
+    assert owner.save_if_unchanged(returned, owner.get(before.run_id)) is True
+    final_receipt = read()["xiaox_runtime"]["model_requests"]
     assert final_receipt["original-request"]["state"] == "completed"
     owner.save(before)
-    stored = read(run.run_id)["metadata"]
+    stored = read()
     assert stored["xiaox_runtime"]["model_requests"] == final_receipt
     assert stored["xiaox_runtime"]["model_reconciliation_required"] is False
     assert stored["reserved_cost_units"] == 2
 
 
 def test_gateway_terminal_usage_is_immutable_but_diagnostics_can_be_added(storage):
-    _, read, owner, run = storage
-    receipt = {**_unsettled_request(), "state": "failed", "usage": {"total_tokens": 5}}
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
-    owner.save(run)
-    before = owner.get(run.run_id)
-    diagnostics = copy.deepcopy(before)
-    diagnostics.metadata["xiaox_runtime"]["model_requests"]["original-request"]["diagnostic"] = {
-        "failure_kind": "original-failure",
-    }
-    assert owner.save_if_unchanged(diagnostics, before) is True
-    before = owner.get(run.run_id)
-    changed = copy.deepcopy(before)
-    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"]["usage"] = {
-        "total_tokens": 500,
-    }
+    receipt = {**_unsettled_request("failed"), "usage": {"total_tokens": 5}}
+    owner, before, read = _snapshot(storage, receipt)
+    diagnostic = {"failure_kind": "original-failure"}
+    assert owner.save_if_unchanged(_updated(before, diagnostic=diagnostic), before) is True
+    before = owner.get(before.run_id)
     with pytest.raises(ValueError, match="model.*receipt"):
-        owner.save_if_unchanged(changed, before)
-    assert read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"] == {
-        **receipt,
-        "diagnostic": {"failure_kind": "original-failure"},
-    }
+        owner.save_if_unchanged(_updated(before, usage={"total_tokens": 500}), before)
+    assert _request(read()) == {**receipt, "diagnostic": diagnostic}
 
 
 @pytest.mark.parametrize("state", ["unknown", "completed"])
 def test_exact_snapshot_cannot_move_original_request_back_to_reserved(storage, state):
-    repository, read, owner, run = storage
     original = _unsettled_request(state)
-    run.metadata["xiaox_runtime"] = {
-        "model_requests": {"original-request": original},
-        "model_reconciliation_required": state == "unknown",
-    }
-    run.metadata["reserved_cost_units"] = 5 if state == "unknown" else 0
-    owner.save(run)
-    before = owner.get(run.run_id)
-    late = copy.deepcopy(before)
-    late.metadata["xiaox_runtime"]["model_requests"]["original-request"]["state"] = "reserved"
+    owner, before, read = _snapshot(
+        storage, original, held=5 if state == "unknown" else 0, model_reconciliation_required=state == "unknown"
+    )
+    late = _updated(before, state="reserved")
     late.metadata["xiaox_runtime"]["model_reconciliation_required"] = False
     late.metadata["reserved_cost_units"] = 5
     assert owner.save_if_unchanged(late, before) is True
-    stored = read(run.run_id)["metadata"]
-    assert stored["xiaox_runtime"]["model_requests"]["original-request"] == original
+    stored = read()
+    assert _request(stored) == original
     assert stored["xiaox_runtime"]["model_reconciliation_required"] == (state == "unknown")
     assert stored["reserved_cost_units"] == (5 if state == "unknown" else 0)
 
@@ -431,37 +408,19 @@ def test_terminal_gateway_identity_and_verification_body_are_immutable(
 def test_late_verification_body_must_match_its_original_digest(storage, saved_digest):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
-    repository, read, owner, run = storage
-    original_response = {"answer": "original"}
+    response = {"answer": "original"}
+    digest = canonical_digest(response)
     receipt = _unsettled_request("completed")
     if saved_digest:
-        receipt["verification_response_digest"] = canonical_digest(original_response)
-    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
-    owner.save(run)
-    before = owner.get(run.run_id)
-    mismatched = copy.deepcopy(before)
-    mismatched.metadata["xiaox_runtime"]["model_requests"]["original-request"].update(
-        verification_response={"answer": "changed"},
-        verification_response_digest=canonical_digest(original_response),
-    )
+        receipt["verification_response_digest"] = digest
+    owner, before, read = _snapshot(storage, receipt)
+    invalid = _updated(before, verification_response={"answer": "changed"}, verification_response_digest=digest)
     with pytest.raises(ValueError, match="model.*receipt"):
-        owner.save_if_unchanged(mismatched, before)
-    assert (
-        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"]
-        == receipt
-    )
-    valid = copy.deepcopy(before)
-    valid.metadata["xiaox_runtime"]["model_requests"]["original-request"].update(
-        verification_response=original_response,
-        verification_response_digest=canonical_digest(original_response),
-    )
+        owner.save_if_unchanged(invalid, before)
+    assert _request(read()) == receipt
+    valid = _updated(before, verification_response=response, verification_response_digest=digest)
     assert owner.save_if_unchanged(valid, before) is True
-    assert (
-        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"][
-            "verification_response"
-        ]
-        == original_response
-    )
+    assert _request(read())["verification_response"] == response
 
 
 @pytest.mark.parametrize(

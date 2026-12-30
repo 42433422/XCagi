@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.application.agent_orchestrator.clarification import (
@@ -12,44 +14,27 @@ from app.application.agent_orchestrator.clarification import (
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 
 
-def _run() -> AgentRun:
-    run = AgentRun(user_id="2", message="清理一下全部数据库", run_id="run_plan_confirm")
-    run.status = "waiting_user"
-    run.steps = [
-        AgentStep(
-            node_id="preview_scope",
-            tool_id="business_db",
-            action="read",
-            params={"entity": "customers"},
-            status="completed",
-            output={"success": True, "data": []},
-        ),
-        AgentStep(
-            node_id="confirm_clear",
-            tool_id="clarify",
-            action="ask",
-            params={"question": "回复「确认」执行"},
-            status="waiting_user",
-            output={"requires_confirmation": True, "answer_key": "confirmed"},
-            depends_on=["preview_scope"],
-        ),
-        AgentStep(
-            node_id="clear_customers",
-            tool_id="customers",
-            action="clear",
-            params={},
-            risk="high",
-            status="pending",
-            depends_on=["confirm_clear"],
-        ),
-    ]
-    return run
+@pytest.fixture
+def gate():
+    preview = AgentStep(
+        "preview_scope", "business_db", "read", {"entity": "customers"},
+        status="completed", output={"success": True, "data": []},
+    )
+    confirm = AgentStep(
+        "confirm_clear", "clarify", "ask", {"question": "回复「确认」执行"},
+        status="waiting_user", depends_on=[preview.node_id],
+        output={"requires_confirmation": True, "answer_key": "confirmed"},
+    )
+    clear = AgentStep("clear_customers", "customers", "clear", risk="high", depends_on=[confirm.node_id])
+    run = AgentRun(
+        user_id="2", message="清理一下全部数据库", run_id="run_plan_confirm",
+        status="waiting_user", steps=[preview, confirm, clear],
+    )
+    return run, confirm
 
 
-def test_unbound_clarify_is_a_plan_confirmation():
-    run = _run()
-    confirm = next(step for step in run.steps if step.node_id == "confirm_clear")
-    assert is_plan_confirmation(confirm) is True
+def test_unbound_clarify_is_a_plan_confirmation(gate):
+    assert is_plan_confirmation(gate[1]) is True
 
 
 @pytest.mark.parametrize(
@@ -64,55 +49,36 @@ def test_bound_or_detailed_clarify_is_not_a_plan_confirmation(params):
     assert is_plan_confirmation(step) is False
 
 
-def test_confirm_completes_the_gate_and_resumes_the_same_run():
-    run = _run()
-    confirm = next(step for step in run.steps if step.node_id == "confirm_clear")
-    apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=True)
-    assert confirm.status == "completed"
-    assert confirm.output["answer_confirmed"] is True
-    assert run.status == "queued"
-    assert run.error == ""
-    # 预览步骤保持已完成，目标清空节点仍未执行。
+@pytest.mark.parametrize("approved", [True, False])
+def test_confirmation_preserves_original_business_steps(gate, approved):
+    run, confirm = gate
+    apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=approved)
+    assert confirm.status == ("completed" if approved else "failed")
+    assert confirm.output["answer_confirmed"] is approved
+    assert run.status == ("queued" if approved else "cancelled")
+    assert run.error == ("" if approved else "用户取消确认")
     assert run.steps[0].status == "completed"
     assert run.steps[2].status == "pending"
+    with pytest.raises(ClarificationAnswerError):
+        apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=approved)
 
 
-def test_cancel_stops_the_plan_without_touching_business_steps():
-    run = _run()
-    confirm = next(step for step in run.steps if step.node_id == "confirm_clear")
-    apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=False)
-    assert confirm.status == "failed"
-    assert run.status == "cancelled"
-    assert run.steps[2].status == "pending"
-
-
-def test_plan_confirmation_requires_a_waiting_gate():
-    run = _run()
+def test_plan_confirmation_requires_a_waiting_gate(gate):
+    run, confirm = gate
     run.status = "running"
-    confirm = next(step for step in run.steps if step.node_id == "confirm_clear")
     with pytest.raises(ClarificationAnswerError):
         apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=True)
 
 
-def test_orchestrator_resumes_in_place_instead_of_replanning(monkeypatch):
+@pytest.mark.parametrize("selector", ["step_id", "node_id"])
+def test_orchestrator_resumes_in_place_instead_of_replanning(monkeypatch, gate, selector):
     from app.application.agent_orchestrator import AgentOrchestrator
 
-    class _Repo:
-        def __init__(self, run):
-            self.run = run
-
-        def get(self, run_id):
-            return self.run if run_id == self.run.run_id else None
-
-        def save_if_unchanged(self, run, previous):
-            return True
-
-        def save(self, run):
-            return run
-
-    run = _run()
+    run, confirm = gate
     orchestrator = AgentOrchestrator.__new__(AgentOrchestrator)
-    orchestrator._repo = _Repo(run)
+    orchestrator._repo = SimpleNamespace(
+        get={run.run_id: run}.get, save_if_unchanged=lambda current, previous: True,
+    )
     executed = []
 
     monkeypatch.setattr(
@@ -123,11 +89,10 @@ def test_orchestrator_resumes_in_place_instead_of_replanning(monkeypatch):
             setattr(current, "status", "completed"),
         ),
     )
-    confirm = next(step for step in run.steps if step.node_id == "confirm_clear")
     result = orchestrator.continue_plan_confirmation(
         run.run_id,
         answered_by="2",
-        clarification_step_id=confirm.step_id,
+        clarification_step_id=getattr(confirm, selector),
         confirmed=True,
     )
     assert result is run

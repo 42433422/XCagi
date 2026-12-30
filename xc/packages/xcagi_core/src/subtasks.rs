@@ -812,6 +812,69 @@ mod python {
         )
     }
 
+    /// Codex control/budget accounts for a shared parent once. Index original
+    /// aliases before SQL reads, then stop at the first unknown commitment.
+    #[pyfunction]
+    fn child_commitments<'p>(
+        parent: &Value<'p>,
+        calls: &Value<'p>,
+        snapshot: &Value<'p>,
+        reconcile: &Value<'p>,
+        bounded: &Value<'p>,
+        posted: &Value<'p>,
+    ) -> PyResult<Option<Value<'p>>> {
+        use pyo3::intern;
+        let py = calls.py();
+        let groups = PyDict::new(py);
+        let key = intern!(py, "child_task_id");
+        for row in calls.try_iter()? {
+            let row = row?;
+            let task = if let Ok(data) = row.cast_exact::<PyDict>() {
+                let Some(id) = data.get_item(key)? else {
+                    continue;
+                };
+                id
+            } else {
+                row.call_method1(intern!(py, "get"), (key,))?
+            };
+            if !task.is_string() {
+                continue;
+            }
+            if let Some(rows) = groups.get_item(&task)? {
+                rows.cast::<PyList>()?.append(row)?;
+            } else {
+                // Appending leaves room for aliases without immediately resizing.
+                let rows = PyList::empty(py);
+                rows.append(row)?;
+                groups.set_item(task, rows)?;
+            }
+        }
+        let mut total = 0i32.into_pyobject(py)?.into_any();
+        let meta = parent.getattr(intern!(py, "metadata"))?;
+        let children = if let Ok(data) = meta.cast_exact::<PyDict>() {
+            dict_field!(data, "child_results")
+        } else {
+            meta.call_method1(intern!(py, "get"), (intern!(py, "child_results"),))?
+        };
+        if !children.is_truthy()? {
+            return Ok(Some(total));
+        }
+        let empty = PyList::empty(py);
+        for item in children.try_iter()? {
+            let (child, spent, limit, task): (Value, Value, Option<Value>, Value) =
+                snapshot.call1((item?,))?.extract()?;
+            let group = groups.get_item(task)?;
+            let aliases = group.as_ref().map_or(Ok(&empty), |v| v.cast::<PyList>())?;
+            let Some(amount) =
+                child_commitment(&child, spent, limit, aliases, reconcile, bounded, posted)?
+            else {
+                return Ok(None);
+            };
+            total = total.add(amount)?;
+        }
+        Ok(Some(total))
+    }
+
     #[pyfunction]
     fn employee_runtime_events<'p>(run: &Value<'p>) -> PyResult<Bound<'p, PyList>> {
         let events = PyList::empty(run.py());
@@ -1015,7 +1078,7 @@ mod python {
         subtask_contract_link, subtask_context_matches, independent_handoff_read,
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
         subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
-        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence,
+        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence, child_commitments,
     );
 }
 #[test]

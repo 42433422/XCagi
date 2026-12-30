@@ -164,8 +164,7 @@ def _delegated_recovery_reads(parent: Any, run: Any, task_id: str) -> set[str]:
     if len(run.steps) != 1 or context.get("source") != "xiaox_runtime" or not goal_node_id:
         return set()
     step = run.steps[0]
-    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-    for call in calls.values():
+    for call in _child_calls(parent):
         if (
             call.get("child_task_id") != task_id
             or call.get("goal_node_id") != goal_node_id
@@ -202,44 +201,37 @@ def recorded_budget_units(record: dict[str, Any], key: str) -> int:
     return units
 
 
+def _child_calls(parent: Any) -> Any:
+    runtime = parent.metadata.get("xiaox_runtime") or {}
+    return (runtime.get("calls") or {}).values()
+
+
 def unaccounted_child_budget(parent: Any, read_run: Callable[[str], Any]) -> int:
     """Count unsettled child commitments once, excluding aliases debited in the parent ledger."""
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 
-    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-    aliases: dict[str, list] = {}
-    for row in calls.values():
-        if isinstance(key := row.get("child_task_id"), str):
-            aliases.setdefault(key, []).append(row)
+    def snapshot(child_id: str) -> tuple[Any, int, int | None, str]:
+        child = read_run(child_id)
+        if child is None or not child.metadata.get(CONTRACT_KEY):
+            raise SubtaskContractError("subtask_budget_unknown", "原子任务预算缺少可核对回执")
+        contract = validate_contract(child.metadata[CONTRACT_KEY])
+        spent = recorded_budget_units(child.metadata, "ai_cost_units_total")
+        return child, spent, contract.budget.cost_units, contract.task_id
 
     def bounded() -> bool:
         context = parent.metadata.get("runtime_context") or {}
         return costs.extract_ai_cost_budget_units(parent.metadata, context) is not None
 
-    total = 0
-    for child_id in parent.metadata.get("child_results") or {}:
-        child = read_run(child_id)
-        if child is None or not child.metadata.get(CONTRACT_KEY):
-            raise SubtaskContractError("subtask_budget_unknown", "原子任务预算缺少可核对回执")
-        contract = validate_contract(child.metadata[CONTRACT_KEY])
-        commitment = xcagi_core.child_commitment(
-            child,
-            recorded_budget_units(child.metadata, "ai_cost_units_total"),
-            contract.budget.cost_units,
-            aliases.get(contract.task_id, []),
-            requires_retry_reconciliation,
-            bounded,
-            recorded_budget_units,
-        )
-        if commitment is None:
-            raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
-        total += commitment
+    total = xcagi_core.child_commitments(
+        parent, _child_calls(parent), snapshot, requires_retry_reconciliation, bounded, recorded_budget_units
+    )
+    if total is None:
+        raise SubtaskContractError("subtask_budget_unknown", "在途子任务没有明确预算上限")
     return total
 
 
 def reservation_aliases(parent: Any, task_id: str) -> list[dict[str, Any]]:
-    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-    return [row for row in calls.values() if row.get("child_task_id") == task_id]
+    return [row for row in _child_calls(parent) if row.get("child_task_id") == task_id]
 
 
 def allocated_child_budget(parent: Any, reader: Callable[[], Callable[[str], Any]]) -> int:
