@@ -200,6 +200,7 @@ impl View for Obj<'_> {
             function_call tool_call_id errors reason failed pending backlog blocked scope_issues
             blocked_missing_routing_decision blocked_independent_result_unavailable source_error
             thread_id turn_id host_attempt callId dispatch
+            executed may_have_executed steps_completed rgb tolerance
             created_at execution_receipt_verified contract_checked snapshot_id include_controls
             root_run_id task_title title task_attempt workspace workspace_id worktree_path workspace_path cwd isolation workspace_isolation client_request_id
             verification_recovery next_attempt_at lease_until reason_code para_ack_checked

@@ -569,3 +569,19 @@ def test_desktop_reobservation_is_bound_to_the_original_generation():
     assert reassessment_reason(stale) == "execution_environment_changed"
     stale["reconciliation_required"] = True
     assert reassessment_reason(stale) == "original_effect_requires_reconciliation"
+
+
+@pytest.mark.parametrize("rgb", [[0, 1, 2], [0, 1], [], [False, 1, 2], [0, 1, 256]])
+def test_live_pixel_checks_and_independent_readback_require_the_same_rgb(rgb):
+    from xcagi_core import desktop_pixel_checks
+
+    from app.domain.autonomy.computer_use_policy import visual_pixels_match
+
+    pixels = [{"rgb": rgb, "tolerance": 1}]
+    observed = {"actual_pixels": [[1, 0, 3]], "observed_at": 10}
+    accepted = len(rgb) == 3 and type(rgb[0]) is int and rgb[2] == 2
+    assert desktop_pixel_checks(pixels, observed["actual_pixels"]) == [accepted]
+    expected = {"pixels": pixels}
+    assert visual_pixels_match(expected, observed, {"frozen_at": 10}) is accepted
+    assert not visual_pixels_match(expected, observed, {"frozen_at": 11})
+    assert not visual_pixels_match(expected, {**observed, "actual_pixels": []}, {"frozen_at": 10})

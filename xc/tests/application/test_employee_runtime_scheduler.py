@@ -2,13 +2,68 @@
 
 from __future__ import annotations
 
+import copy
+import json
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.application.employee_runtime import scheduler
+from app.application.agent_orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.run_repository import (
+    get_agent_run_repository,
+    set_agent_run_repository_for_tests,
+)
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+from app.application.employee_runtime import (
+    scheduler,
+    scheduler_canonical,
+    scheduler_discovery,
+    scheduler_execution,
+)
+from app.application.employee_runtime.scheduler_canonical import (
+    registered_contexts,
+    registration_enabled,
+    set_registration,
+    submit_occurrence,
+)
+from app.application.employee_runtime.scheduler_execution import _latest_due_slot
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
+from app.db.models.user import Session
+from app.domain.task_lifecycle.control import SessionBook
+from app.utils.time import utc_now_naive
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+
+
+def _reopen_repository(case):
+    reopened = SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
+    set_agent_run_repository_for_tests(reopened)
+    return reopened
+
+
+def _reject_occurrence(case, run_id, reason):
+    AgentOrchestrator(repository=case.repository).reject_waiting_step(
+        run_id, rejector=str(case.actor.user_id), reason=reason
+    )
+    case.queue.resolve_approval(run_id, "reject", str(case.actor.user_id))
+
+
+def _approve_occurrence(case, run_id):
+    case.queue.resolve_approval(run_id, "approve", str(case.actor.user_id))
+    return AgentOrchestrator(repository=case.repository).continue_run(
+        run_id, approved_by=str(case.actor.user_id), runtime_context=case.actor.context
+    )
+
+
+def _assert_run_count(case, expected):
+    with case.actor.factory() as db:
+        assert db.query(AgentRunRecord).count() == expected
 
 
 def _not_executed_failure(error):
@@ -20,9 +75,6 @@ def _not_executed_failure(error):
 
 
 def _project_outcome(result):
-    import copy
-    from datetime import UTC, datetime
-
     job = copy.deepcopy(scheduler._jobs["daily-orchestrator"])
     scheduler._apply_job_outcome(
         job,
@@ -76,8 +128,6 @@ def test_disabled_scheduler_still_reports_job(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_global_cron_disable_idles_loaded_jobs_without_losing_slot(monkeypatch):
-    from datetime import UTC, datetime, timedelta
-
     job = scheduler._jobs["daily-orchestrator"]
     slot = datetime.now(UTC) - timedelta(days=1)
     retry = datetime.now(UTC) - timedelta(seconds=1)
@@ -140,9 +190,6 @@ def test_run_unknown_job_returns_error() -> None:
 
 def test_manifest_jobs_are_discovered(monkeypatch: pytest.MonkeyPatch) -> None:
     """manifest 声明 schedule 的员工应被加入调度。"""
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
     tz = ZoneInfo("Asia/Shanghai")
     fake_jobs = {
         "test-qa-runner": scheduler.EmployeeCronJob(
@@ -219,9 +266,6 @@ def test_cron_failure_does_not_add_an_independent_retry_loop(monkeypatch):
 
 
 def test_canonical_pending_projection_clears_legacy_retry_deadline(monkeypatch):
-    import copy
-    from datetime import UTC, datetime
-
     job = copy.deepcopy(scheduler._jobs["daily-orchestrator"])
     job.retry_count = 2
     job.next_retry_at = datetime.now(UTC)
@@ -258,8 +302,6 @@ def test_no_retry_when_max_retries_zero(monkeypatch):
 
 
 def test_alert_hook_invoked_on_final_failure():
-    from datetime import UTC, datetime, timedelta
-
     scheduler._jobs["daily-orchestrator"].next_run_at = datetime.now(UTC) - timedelta(days=1)
     calls = []
     scheduler.set_alert_hook(lambda *args: calls.append(args))
@@ -341,10 +383,6 @@ def test_untrusted_receipt_claims_do_not_replace_original_sql_state(
 def test_executor_exception_after_effect_is_not_retried(
     canonical_cron, monkeypatch, local_tools, error
 ):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-
     case = canonical_cron
     effects = []
 
@@ -356,15 +394,10 @@ def test_executor_exception_after_effect_is_not_retried(
         "app.application.employee_runtime.executor.execute_employee_task_local", execute
     )
     first = case.invoke()["result"]
-    case.queue.resolve_approval(first["run_id"], "approve", str(case.actor.user_id))
-    AgentOrchestrator(repository=case.repository).continue_run(
-        first["run_id"], approved_by=str(case.actor.user_id), runtime_context=case.actor.context
-    )
+    _approve_occurrence(case, first["run_id"])
     assert effects == ["effect happened"]
     monkeypatch.setattr(scheduler, "_jobs", {})
-    set_agent_run_repository_for_tests(
-        SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
-    )
+    _reopen_repository(case)
     for source in ("manual", "cron"):
         replay = case.invoke(source=source)
         assert replay["error_code"] == "employee_cron_pending_execution"
@@ -416,20 +449,13 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
         raise TimeoutError("receipt lost after action")
 
     monkeypatch.setattr(executor, "_actions_fhd", action)
-    from app.application.agent_orchestrator import AgentOrchestrator
-
     case = canonical_cron
     # A tenant actor invokes an ordinary employee; host management packs keep their platform gate.
     scheduler._jobs["daily-orchestrator"].employee_id = "receipt-clerk"
     case.actor.context["workspace_root"] = str(tmp_path)
     first = case.invoke(input_data={"file_path": str(source_file)}, workspace_root=str(tmp_path))
     original_id = first["result"]["run_id"]
-    case.queue.resolve_approval(original_id, "approve", str(case.actor.user_id))
-    resumed = AgentOrchestrator(repository=case.repository).continue_run(
-        original_id,
-        approved_by=str(case.actor.user_id),
-        runtime_context=case.actor.context,
-    )
+    resumed = _approve_occurrence(case, original_id)
     first = case.invoke(input_data={"file_path": str(source_file)}, workspace_root=str(tmp_path))
     assert effect.exists(), (resumed.status, resumed.error, [step.output for step in resumed.steps])
     assert effect.read_text() == "effect\n"  # The real EmployeeAgent reached and caught the action.
@@ -468,8 +494,6 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
     ],
 )
 def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cron, changed):
-    import copy
-
     from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 
     case = canonical_cron
@@ -514,8 +538,6 @@ def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cro
 def test_failed_receipt_without_no_effect_proof_is_held(
     canonical_cron, monkeypatch, local_tools, execution, message
 ):
-    from app.application.agent_orchestrator import AgentOrchestrator
-
     case = canonical_cron
     receipt = {"success": False, "error": message}
     if execution is not None:
@@ -525,10 +547,7 @@ def test_failed_receipt_without_no_effect_proof_is_held(
         return_value=receipt,
     ) as execute:
         first = case.invoke()["result"]
-        case.queue.resolve_approval(first["run_id"], "approve", str(case.actor.user_id))
-        AgentOrchestrator(repository=case.repository).continue_run(
-            first["run_id"], approved_by=str(case.actor.user_id), runtime_context=case.actor.context
-        )
+        _approve_occurrence(case, first["run_id"])
         for source in ("manual", "cron"):
             replay = case.invoke(source=source)
             assert replay["result"]["run_id"] == first["run_id"]
@@ -546,14 +565,7 @@ def test_unregistered_automatic_scope_never_invokes_local_runtime(canonical_cron
 
 @pytest.fixture
 def canonical_cron(monkeypatch, trusted_actor, tmp_path):
-    from types import SimpleNamespace
-
     from app.application.agent_orchestrator import task_execution_repository as execution
-    from app.application.agent_orchestrator.run_repository import (
-        get_agent_run_repository,
-        set_agent_run_repository_for_tests,
-    )
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.tool_permission import clear_idempotent_replay_for_tests
     from app.utils.resilience import rate_limiter
 
@@ -608,11 +620,7 @@ def canonical_cron(monkeypatch, trusted_actor, tmp_path):
 def test_canonical_cron_reopens_original_sql_occurrence_without_executor(
     canonical_cron, monkeypatch
 ):
-    from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
-    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
-
     case = canonical_cron
     with patch("app.application.employee_runtime.executor.execute_employee_task_local") as execute:
         first = case.invoke()
@@ -621,8 +629,7 @@ def test_canonical_cron_reopens_original_sql_occurrence_without_executor(
         assert original["state_dimensions"]["approval_status"] == "pending"
         assert original["state_dimensions"]["execution_status"] == "not_started"
         monkeypatch.setattr(scheduler, "_jobs", {})
-        reopened = SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
-        set_agent_run_repository_for_tests(reopened)
+        reopened = _reopen_repository(case)
         replay = case.invoke()
         listed = scheduler.get_employee_cron_jobs(runtime_context=case.actor.context)[0]
         assert replay["result"]["run_id"] == listed["result"]["run_id"] == original["run_id"]
@@ -637,11 +644,6 @@ def test_canonical_cron_reopens_original_sql_occurrence_without_executor(
 
 
 def test_canonical_cron_terminal_read_unlocks_without_starting_next_occurrence(canonical_cron):
-    from datetime import timedelta
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
-
     case = canonical_cron
     first = case.invoke()["result"]
     rejected = AgentOrchestrator(repository=case.repository).reject_waiting_step(
@@ -653,8 +655,7 @@ def test_canonical_cron_terminal_read_unlocks_without_starting_next_occurrence(c
     assert read["pending_execution"] == {}
     assert read["result"]["run_id"] == first["run_id"]
     assert read["result"]["execution_state"] == "rejected"
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
     same = case.invoke()["result"]
     assert same["run_id"] == first["run_id"]
     scheduler._jobs["daily-orchestrator"].next_run_at += timedelta(days=1)
@@ -668,11 +669,6 @@ def test_canonical_cron_terminal_read_unlocks_without_starting_next_occurrence(c
 
 
 def test_canonical_cron_concurrent_slot_is_one_original_run(canonical_cron):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
-
     case = canonical_cron
     barrier = Barrier(3)
 
@@ -689,10 +685,6 @@ def test_canonical_cron_concurrent_slot_is_one_original_run(canonical_cron):
 
 
 def test_canonical_cron_owner_tenant_and_input_cannot_replace_original(canonical_cron):
-    import copy
-
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     first = case.invoke(input_data={"value": "original"})["result"]
     conflict = case.invoke(input_data={"value": "changed"})
@@ -714,18 +706,12 @@ def test_canonical_cron_owner_tenant_and_input_cannot_replace_original(canonical
         runtime_context=other.context,
     )["result"]
     assert other_run["run_id"] != first["run_id"]
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 2
+    _assert_run_count(case, 2)
 
 
 def test_canonical_cron_original_unknown_effect_survives_restart(
     canonical_cron, monkeypatch, local_tools
 ):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     effects = []
 
@@ -747,15 +733,13 @@ def test_canonical_cron_original_unknown_effect_survives_restart(
 
     assert child_result_state(resumed) == "unknown", resumed.to_dict()
     monkeypatch.setattr(scheduler, "_jobs", {})
-    reopened = SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
-    set_agent_run_repository_for_tests(reopened)
+    _reopen_repository(case)
     replay = case.invoke()["result"]
     assert replay["run_id"] == first["run_id"]
     assert replay["execution_state"] == "unknown"
     assert replay["retryable"] is False
     assert effects == [first["run_id"]]
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
 
 
 @pytest.mark.parametrize(
@@ -773,19 +757,9 @@ def test_canonical_cron_original_unknown_effect_survives_restart(
     ],
 )
 def test_cron_terminal_label_cannot_hide_unresolved_original_evidence(canonical_cron, damage):
-    import json
-    from datetime import timedelta
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.control import SessionBook
-
     case = canonical_cron
     first = case.invoke()["result"]
-    AgentOrchestrator(repository=case.repository).reject_waiting_step(
-        first["run_id"], rejector=str(case.actor.user_id), reason="original declined"
-    )
-    case.queue.resolve_approval(first["run_id"], "reject", str(case.actor.user_id))
+    _reject_occurrence(case, first["run_id"], "original declined")
     # Explicitly inject corrupted/missing durable evidence. A terminal display
     # label is insufficient to authorize another occurrence after any of these.
     with case.actor.factory.begin() as db:
@@ -818,13 +792,10 @@ def test_cron_terminal_label_cannot_hide_unresolved_original_evidence(canonical_
     scheduler._jobs["daily-orchestrator"].next_run_at += timedelta(days=1)
     replay = case.invoke(source="cron")["result"]
     assert replay["run_id"] == first["run_id"] and replay["deduplicated"] is True
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
 
 
 def test_cron_run_and_parked_queue_rollback_together(canonical_cron, monkeypatch):
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
-
     case = canonical_cron
     park = case.queue.enqueue_waiting_approval_in_session
 
@@ -846,8 +817,6 @@ def test_cron_run_and_parked_queue_rollback_together(canonical_cron, monkeypatch
 
 
 def test_cron_reopened_automatic_tick_uses_registered_owner(canonical_cron, monkeypatch):
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     original = case.invoke()["result"]
     monkeypatch.setattr(scheduler, "_jobs", {})
@@ -857,27 +826,13 @@ def test_cron_reopened_automatic_tick_uses_registered_owner(canonical_cron, monk
     execute.assert_not_called()
     replay = case.invoke()["result"]
     assert replay["run_id"] == original["run_id"]
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
 
 
 def test_cron_different_due_dates_cannot_race_past_pending_predecessor(canonical_cron, monkeypatch):
-    import copy
-    from concurrent.futures import ThreadPoolExecutor
-    from datetime import timedelta
-    from threading import Barrier
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime import scheduler_canonical
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     original = case.invoke()["result"]
-    AgentOrchestrator(repository=case.repository).reject_waiting_step(
-        original["run_id"], rejector=str(case.actor.user_id), reason="declined"
-    )
-    case.queue.resolve_approval(original["run_id"], "reject", str(case.actor.user_id))
+    _reject_occurrence(case, original["run_id"], "declined")
     barrier = Barrier(2)
     publish = scheduler_canonical._publish_occurrence
 
@@ -905,15 +860,10 @@ def test_cron_different_due_dates_cannot_race_past_pending_predecessor(canonical
     with ThreadPoolExecutor(max_workers=2) as workers:
         results = list(workers.map(submit, (1, 2)))
     assert any(result and result["execution_state"] == "waiting_approval" for result in results)
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 2
+    _assert_run_count(case, 2)
 
 
 def test_automatic_cron_rechecks_unaccounted_slot(canonical_cron, monkeypatch):
-    from datetime import UTC, datetime
-
-    from app.application.employee_runtime import scheduler_canonical
-
     case = canonical_cron
     first = case.invoke()["result"]
     job = scheduler._jobs["daily-orchestrator"]
@@ -938,10 +888,6 @@ def test_automatic_cron_rechecks_unaccounted_slot(canonical_cron, monkeypatch):
 
 
 def test_cron_recovery_uses_elapsed_slot_not_future_slot(canonical_cron):
-    from datetime import UTC, datetime, timedelta
-
-    from app.application.employee_runtime.scheduler_execution import _latest_due_slot
-
     job = scheduler._jobs["daily-orchestrator"]
     now = datetime.now(UTC)
     elapsed = _latest_due_slot(job, now)
@@ -949,9 +895,6 @@ def test_cron_recovery_uses_elapsed_slot_not_future_slot(canonical_cron):
 
 
 def test_automatic_cron_waits_for_scheduled_dependency(canonical_cron, monkeypatch):
-    import copy
-
-    from app.application.employee_runtime import scheduler_canonical
     from tests.application.test_employee_cron_scoped_admission import enrolled
 
     case = canonical_cron
@@ -979,7 +922,6 @@ def test_automatic_cron_waits_for_scheduled_dependency(canonical_cron, monkeypat
 
 
 def test_scheduler_start_before_todays_slot_does_not_dispatch_yesterday(monkeypatch):
-    from datetime import UTC, datetime
     from unittest.mock import MagicMock
 
     class FrozenClock(datetime):
@@ -1005,10 +947,6 @@ def test_scheduler_start_before_todays_slot_does_not_dispatch_yesterday(monkeypa
 
 
 def test_admission_retry_crossing_daily_boundary_preserves_original_slot(canonical_cron, monkeypatch):
-    from datetime import UTC, datetime, timedelta
-
-    from app.application.employee_runtime import scheduler_canonical, scheduler_execution
-
     case = canonical_cron
     original = case.invoke()["result"]
     job = scheduler._jobs["daily-orchestrator"]
@@ -1033,10 +971,6 @@ def test_admission_retry_crossing_daily_boundary_preserves_original_slot(canonic
 
 
 def test_dependency_receipt_from_last_night_unblocks_early_morning_job(monkeypatch):
-    from datetime import UTC, datetime
-
-    from app.application.employee_runtime import scheduler_canonical, scheduler_execution
-
     upstream = scheduler.EmployeeCronJob("up", "up", "work", "daily", 23, 0, "UTC", True)
     downstream_slot = datetime(2026, 1, 2, 1, tzinfo=UTC)
     context = {"user_id": 7, "tenant_id": 42}
@@ -1072,15 +1006,6 @@ def test_dependency_receipt_from_last_night_unblocks_early_morning_job(monkeypat
 def test_delayed_dependency_uses_only_original_settled_slot(
     canonical_cron, monkeypatch, local_tools, tmp_path, condition
 ):
-    import json
-    from datetime import UTC, datetime, timedelta
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.employee_runtime import scheduler_canonical, scheduler_execution
-    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
-
     case = canonical_cron
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
     clock = datetime(2026, 1, 1, 6, tzinfo=UTC)
@@ -1149,8 +1074,7 @@ def test_delayed_dependency_uses_only_original_settled_slot(
     clock += timedelta(days=1)
     assert tick(up)["admitted"] and active(up)["run_id"] != original
     newer = active(up)["run_id"]
-    reopened = SQLAlchemyAgentRunRepository(session_factory=case.actor.factory)
-    set_agent_run_repository_for_tests(reopened)
+    reopened = _reopen_repository(case)
     if condition != "settled":
         # A later successful execution can never replace the original evidence.
         complete(newer)
@@ -1217,9 +1141,6 @@ def test_delayed_dependency_uses_only_original_settled_slot(
 
 
 def test_restart_recovers_today_slot_without_consuming_future_manual_slot():
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
     tz = ZoneInfo("Asia/Shanghai")
     before = datetime(2026, 12, 6, 7, 0, tzinfo=tz)
     after = before.replace(hour=9)
@@ -1232,16 +1153,6 @@ def test_restart_recovers_today_slot_without_consuming_future_manual_slot():
 
 @pytest.mark.parametrize("restart_minute", [10, 45])
 def test_fall_back_restart_reuses_daily_sql_run(canonical_cron, monkeypatch, restart_minute):
-    from datetime import UTC, datetime
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.employee_runtime import (
-        scheduler_canonical,
-        scheduler_discovery,
-        scheduler_execution,
-    )
-    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
-
     case = canonical_cron
     clock = datetime(2026, 10, 31, 12, tzinfo=UTC)
 
@@ -1271,10 +1182,7 @@ def test_fall_back_restart_reuses_daily_sql_run(canonical_cron, monkeypatch, res
     clock = datetime(2026, 11, 1, 5, 45, tzinfo=UTC)
     first = restart_and_tick()
     assert first["scheduled_for"] == "2026-11-01T05:30:00+00:00"
-    AgentOrchestrator(repository=case.repository).reject_waiting_step(
-        first["run_id"], rejector=str(case.actor.user_id), reason="declined daily occurrence"
-    )
-    case.queue.resolve_approval(first["run_id"], "reject", str(case.actor.user_id))
+    _reject_occurrence(case, first["run_id"], "declined daily occurrence")
 
     # Both 01:10 EST and 01:45 EST follow the original 01:30 EDT occurrence.
     clock = datetime(2026, 11, 1, 6, restart_minute, tzinfo=UTC)
@@ -1292,11 +1200,6 @@ def test_fall_back_restart_reuses_daily_sql_run(canonical_cron, monkeypatch, res
 
 
 def test_fall_back_admission_recheck_uses_elapsed_seconds(canonical_cron, monkeypatch):
-    from datetime import UTC, datetime, timedelta
-
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime import scheduler_canonical, scheduler_execution
-
     instant = datetime(2026, 11, 1, 6, 45, tzinfo=UTC)
 
     class Clock(datetime):
@@ -1320,11 +1223,6 @@ def test_fall_back_admission_recheck_uses_elapsed_seconds(canonical_cron, monkey
 
 
 def test_daily_schedule_recovers_across_spring_gap():
-    from datetime import UTC, datetime
-    from zoneinfo import ZoneInfo
-
-    from app.application.employee_runtime.scheduler_execution import _latest_due_slot
-
     tz = ZoneInfo("America/New_York")
     before = datetime(2026, 3, 8, 7, 10, tzinfo=UTC).astimezone(tz)
     after = datetime(2026, 3, 8, 7, 45, tzinfo=UTC).astimezone(tz)
@@ -1357,19 +1255,13 @@ def test_unregistered_cron_is_visible(canonical_cron):
 
 
 def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, monkeypatch):
-    from datetime import datetime, timedelta
-
-    from app.application.employee_runtime import scheduler_execution
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     registered = scheduler.set_employee_cron_registration(
         job.job_id, enabled=True, runtime_context=case.actor.context,
     )
     assert registered["success"], registered
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 0
+    _assert_run_count(case, 0)
     listed = scheduler.get_employee_cron_jobs(runtime_context=case.actor.context)[0]
     assert listed["registration_enabled"] is True and not listed["registration_required"]
     # Move the clock past enrollment to the next real daily slot.
@@ -1384,8 +1276,7 @@ def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, m
     monkeypatch.setattr(scheduler_execution, "datetime", AtDue)
     tick = scheduler.run_employee_cron_job(job.job_id, source="cron")
     assert tick["registered_scopes"] == 1 and tick["admitted"], tick
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
     assert scheduler.set_employee_cron_registration(
         job.job_id, enabled=False, runtime_context=case.actor.context,
     )["success"]
@@ -1394,14 +1285,8 @@ def test_explicit_cron_registration_without_run_and_revocation(canonical_cron, m
 
 
 def test_cron_renewal_requires_sealed_original_and_matching_live_account(canonical_cron):
-    import copy
-    from datetime import timedelta
-
     from app.application.employee_runtime.scheduler_canonical import renew_registered_context
-    from app.db.models.user import Session
     from app.infrastructure.auth.agent_mod_scope import validate_actor_context
-    from app.utils.time import utc_now_naive
-
     case = canonical_cron
     old = case.actor.context
     with case.actor.factory.begin() as db:
@@ -1417,9 +1302,6 @@ def test_cron_renewal_requires_sealed_original_and_matching_live_account(canonic
 
 
 def test_registration_conflict_keeps_error_details_in_server_log(canonical_cron, monkeypatch, caplog):
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime import scheduler_canonical
-
     def reject(*args, **kwargs):
         raise UnifiedTaskConflictError("internal registration details")
 
@@ -1433,15 +1315,6 @@ def test_registration_conflict_keeps_error_details_in_server_log(canonical_cron,
 
 
 def test_registration_generation_fences_new_occurrence(canonical_cron):
-    from datetime import UTC, datetime, timedelta
-
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts,
-        set_registration,
-        submit_occurrence,
-    )
-
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     job.next_run_at = datetime.now(UTC) + timedelta(days=1)
@@ -1468,8 +1341,6 @@ def test_registration_generation_fences_new_occurrence(canonical_cron):
 
 
 def test_manifest_collaboration_is_not_a_cron_dependency():
-    from zoneinfo import ZoneInfo
-
     manifest = {
         "depends_on": ["collaboration-only"],
         "employee_config_v2": {
@@ -1482,28 +1353,17 @@ def test_manifest_collaboration_is_not_a_cron_dependency():
     assert job.schedule_depends_on == ["upstream"]
 
 
-
 @pytest.mark.parametrize("kind", ["sqlite", "40P01", "40001", "55P03", "08006"])
 def test_cron_publish_contention_preserves_original_without_replay(
     canonical_cron, monkeypatch, kind
 ):
-    import copy
     import sqlite3
-    from datetime import timedelta
 
     from sqlalchemy.exc import OperationalError
 
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime import scheduler_canonical
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     original = case.invoke()["result"]
-    AgentOrchestrator(repository=case.repository).reject_waiting_step(
-        original["run_id"], rejector=str(case.actor.user_id), reason="declined"
-    )
-    case.queue.resolve_approval(original["run_id"], "reject", str(case.actor.user_id))
+    _reject_occurrence(case, original["run_id"], "declined")
     if kind == "sqlite":
         driver_error = sqlite3.OperationalError("database is locked")
     else:
@@ -1534,14 +1394,11 @@ def test_cron_publish_contention_preserves_original_without_replay(
         assert caught.value is error
     else:
         assert caught.value.__cause__ is error
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)
 
 
 @pytest.mark.parametrize("weekdays", [[], [True], [0], [8], [1, 1], ["1"], None])
 def test_manifest_rejects_invalid_weekdays(weekdays):
-    from zoneinfo import ZoneInfo
-
     manifest = {"employee_config_v2": {"metadata": {"schedule": {
         "enabled": True, "weekdays": weekdays,
     }}}}
@@ -1551,8 +1408,6 @@ def test_manifest_rejects_invalid_weekdays(weekdays):
 
 @pytest.mark.parametrize("monthdays", [[], None, [True], [1, 1], [0], [32], ["1"], [1.0], "1", 1])
 def test_manifest_does_not_silently_downgrade_monthdays(monthdays):
-    from zoneinfo import ZoneInfo
-
     manifest = {"employee_config_v2": {"metadata": {"schedule": {
         "enabled": True, "monthdays": monthdays,
     }}}}
@@ -1561,8 +1416,6 @@ def test_manifest_does_not_silently_downgrade_monthdays(monthdays):
 
 
 def test_manifest_rejects_monthdays_with_weekdays():
-    from zoneinfo import ZoneInfo
-
     manifest = {"employee_config_v2": {"metadata": {"schedule": {
         "enabled": True, "monthdays": [1, 15], "weekdays": [1, 3],
     }}}}
@@ -1571,9 +1424,6 @@ def test_manifest_rejects_monthdays_with_weekdays():
 
 
 def test_weekday_manifest_and_slot_calculation():
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
     tz = ZoneInfo("Asia/Shanghai")
     manifest = {"employee_config_v2": {"metadata": {"schedule": {
         "enabled": True, "hour": 9, "minute": 0, "weekdays": [5, 3, 1, 2, 4],
@@ -1596,8 +1446,6 @@ def test_weekday_manifest_and_slot_calculation():
 
 
 def test_weekday_change_invalidates_frozen_due_slot():
-    from datetime import UTC, datetime
-
     old = scheduler.EmployeeCronJob("job", "job", "task", "daily", 9, 0, "UTC", True)
     old.next_run_at = datetime(2026, 12, 5, 9, tzinfo=UTC)
     old.next_retry_at = datetime(2026, 12, 5, 10, tzinfo=UTC)
@@ -1611,17 +1459,6 @@ def test_weekday_change_invalidates_frozen_due_slot():
 
 
 def test_weekday_registration_requires_explicit_renewal(canonical_cron):
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts,
-        registration_enabled,
-        set_registration,
-        submit_occurrence,
-    )
-
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     local = datetime.now(ZoneInfo(job.timezone))
@@ -1664,11 +1501,6 @@ def test_weekday_registration_requires_explicit_renewal(canonical_cron):
     ([30], "2027-03-01T10", "2027-01-30", "2027-03-30"),
 ])
 def test_monthdays_share_local_slots_for_manual_recovery_and_dependencies(days, now, previous, following):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    from app.application.employee_runtime.scheduler_execution import _latest_due_slot
-
     tz = ZoneInfo("Asia/Shanghai")
     manifest = {"employee_config_v2": {"metadata": {"schedule": {
         "enabled": True, "monthdays": days, "hour": 9,
@@ -1691,9 +1523,6 @@ def test_monthdays_share_local_slots_for_manual_recovery_and_dependencies(days, 
 
 
 def test_monthdays_local_dst_gap_fold_and_refresh():
-    from datetime import UTC, datetime
-    from zoneinfo import ZoneInfo
-
     tz = ZoneInfo("America/New_York")
     spring = datetime(2026, 3, 8, tzinfo=tz)
     assert scheduler._next_daily_run(spring, 2, 30, (), (8,)) == spring.replace(hour=3, minute=30)
@@ -1711,16 +1540,6 @@ def test_monthdays_local_dst_gap_fold_and_refresh():
 
 
 def test_monthdays_explicit_registration_recovery_generation_and_original_run(canonical_cron):
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
-    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
-    from app.application.employee_runtime.scheduler_canonical import (
-        registered_contexts,
-        registration_enabled,
-        submit_occurrence,
-    )
-
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     context = case.actor.context
@@ -1760,7 +1579,6 @@ def test_monthdays_explicit_registration_recovery_generation_and_original_run(ca
 
 def test_monthdays_enrollment_rejects_stale_rule_and_legacy_monthly_run():
     from dataclasses import replace
-    from types import SimpleNamespace
 
     from app.application.employee_runtime.scheduler_canonical import _legacy_daily_run
     from app.domain.employee.registration_window import registered_schedule_matches
@@ -1787,9 +1605,6 @@ def test_monthdays_enrollment_rejects_stale_rule_and_legacy_monthly_run():
 
 
 def test_monthly_manual_run_cannot_become_daily_enrollment(canonical_cron):
-    from app.application.employee_runtime.scheduler_canonical import registered_contexts
-    from app.db.models.agent import AgentRunRecord
-
     case = canonical_cron
     job = scheduler._jobs["daily-orchestrator"]
     job.schedule, job.weekdays, job.monthdays = "monthly", (), (1, 15)
@@ -1801,5 +1616,4 @@ def test_monthly_manual_run_cannot_become_daily_enrollment(canonical_cron):
     assert listed["result"]["run_id"] == manual["run_id"]
     assert listed["registration_enabled"] is False
     assert listed["registration_required"] is True
-    with case.actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 1
+    _assert_run_count(case, 1)

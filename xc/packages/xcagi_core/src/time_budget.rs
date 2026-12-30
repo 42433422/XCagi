@@ -293,6 +293,78 @@ fn totals(state: &Bound<'_, PyAny>, measured: &[[f64; 2]]) -> PyResult<(f64, f64
     Ok((total, valid(Some(reserved + legacy))?))
 }
 
+/// Like Codex's memory job ownership token, worker reuse never renews the
+/// previous generation. The SQL lookup already binds the run on a read.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn time_claim_matches(segment: &Bound<'_, PyAny>, row: &Bound<'_, PyAny>) -> PyResult<bool> {
+    use pyo3::intern;
+    let py = row.py();
+    let owner = segment.get_item(intern!(py, "lease_owner"))?;
+    let count = segment.get_item(intern!(py, "execution_count"))?;
+    Ok(owner.eq(row.getattr(intern!(py, "lease_owner"))?)?
+        && count.eq(row.getattr(intern!(py, "execution_count"))?)?)
+}
+
+/// Work only on the locked queue projection. Recheck parent authority on
+/// each matching segment; no amount of elapsed time grants that authority.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn advance_queue_time<'p>(
+    segments: &Bound<'p, PyAny>,
+    row: &Bound<'p, PyAny>,
+    child: &Bound<'p, PyAny>,
+    owns: &Bound<'p, PyAny>,
+    stamp: &Bound<'p, PyAny>,
+    now: &Bound<'p, PyAny>,
+    finished: bool,
+) -> PyResult<(bool, bool)> {
+    use crate::context::View;
+    use pyo3::intern;
+    let py = row.py();
+    let observed = intern!(py, "observed_at");
+    let expiry = intern!(py, "lease_expires_at");
+    let mut changed = false;
+    let mut mismatch = false;
+    for item in segments.try_iter()? {
+        let segment = item?;
+        if !segment.field("finished_at")?.is_none()
+            || !segment
+                .get_item(intern!(py, "lease_run_id"))?
+                .eq(row.getattr(intern!(py, "run_id"))?)?
+            || !time_claim_matches(&segment, row)?
+        {
+            continue;
+        }
+        if !owns.call1((child,))?.is_truthy()? {
+            mismatch = true;
+            continue;
+        }
+        // These three scalar fields are the only mutable part of the segment.
+        // Compare them directly, without cloning the full execution history.
+        let prior = segment.get_item(observed)?;
+        let heartbeat = stamp.call1((row.getattr(intern!(py, "heartbeat_at"))?,))?;
+        let mut seen = if heartbeat.gt(&prior)? {
+            heartbeat
+        } else {
+            prior.clone()
+        };
+        let expires = stamp.call1((row.getattr(expiry)?,))?;
+        changed |= finished || segment.field("lease_expires_at")?.ne(&expires)?;
+        segment.set_item(expiry, expires)?;
+        if finished {
+            let stop = stamp.call1((now,))?;
+            if stop.gt(&seen)? {
+                seen = stop;
+            }
+            segment.set_item(intern!(py, "finished_at"), &seen)?;
+        }
+        changed |= seen.ne(prior)?;
+        segment.set_item(observed, seen)?;
+    }
+    Ok((changed, mismatch))
+}
+
 /// Only host observations can advance an open child. Post evidence before
 /// replacing its reserve, including the deadline tail of a lost lease.
 #[cfg(feature = "python")]
@@ -608,6 +680,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         verification_time_seconds, review_envelope, review_output_tokens, verification_window,
         active_time_remaining, time_seconds, interval_union, validate_active_time,
         preserve_time_budget, fold_time_segments, active_time_totals,
+        time_claim_matches, advance_queue_time,
     )
 }
 

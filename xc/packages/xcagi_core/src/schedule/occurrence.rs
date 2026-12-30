@@ -225,8 +225,83 @@ pub fn notice_event<V: crate::dimensions::RunData + crate::context::Meter>(
 
 #[cfg(feature = "python")]
 mod host {
-    use pyo3::prelude::*;
+    use crate::context::View;
+    use pyo3::{intern, prelude::*, types::PyDict};
     type Obj<'p> = Bound<'p, PyAny>;
+
+    type Legacy<'p> = (Obj<'p>, Obj<'p>, Obj<'p>, Obj<'p>);
+
+    // As in Codex agent/control/resume, compare the stored identity with
+    // the original host record. This never authorizes a job or a new slot.
+    #[pyfunction(signature=(record,job,legacy=None))]
+    fn employee_cron_matches<'p>(
+        record: &Obj<'p>,
+        job: &Obj<'p>,
+        legacy: Option<Legacy<'p>>,
+    ) -> PyResult<bool> {
+        if !record.is_object()
+            || record
+                .field("job_id")?
+                .ne(job.getattr(intern!(job.py(), "job_id"))?)?
+            || record
+                .field("employee_id")?
+                .ne(job.getattr(intern!(job.py(), "employee_id"))?)?
+        {
+            return Ok(false);
+        }
+        let Some((context, owner, saved, tenant)) = legacy else {
+            return Ok(true);
+        };
+        if !context.is_object() || !owner.is_truthy()? || owner.ne(saved)? {
+            return Ok(false);
+        }
+        for (key, expected) in [("user_id", owner), ("tenant_id", tenant)] {
+            let value = context.field(key)?;
+            let value = if value.is_truthy()? {
+                value.str()?
+            } else {
+                intern!(context.py(), "").clone()
+            };
+            if value.as_any().ne(expected)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // Only the already scoped SQL groups are counted. Unsettled executions
+    // contribute to totals, never to the success or failure projection.
+    #[pyfunction]
+    fn employee_cron_stats<'p>(rows: &Obj<'p>) -> PyResult<Bound<'p, PyDict>> {
+        let py = rows.py();
+        let result = PyDict::new(py);
+        let mut total = 0i32.into_pyobject(py)?.into_any();
+        let (mut success, mut failure) = (total.clone(), total.clone());
+        let mut last = py.None().into_bound(py);
+        for row in rows.try_iter()? {
+            let row = row?;
+            let state = row.get_item(0)?;
+            let count = row.get_item(1)?;
+            total = total.add(&count)?;
+            state.hash()?;
+            if let Some(name) = state.string() {
+                if super::COMPLETED.contains(&name) {
+                    success = success.add(&count)?;
+                } else if crate::task::TERMINAL.contains(&name) {
+                    failure = failure.add(&count)?;
+                }
+            }
+            let at = row.get_item(2)?;
+            if at.is_truthy()? && (last.is_none() || at.gt(&last)?) {
+                last = at;
+            }
+        }
+        result.set_item("runs_total", total)?;
+        result.set_item("success_count", success)?;
+        result.set_item("failure_count", failure)?;
+        result.set_item("last_run_at", last)?;
+        Ok(result)
+    }
 
     #[pyfunction(signature=(grant,result_ready,saved=None))]
     fn employee_notice_grant<'p>(
@@ -277,7 +352,7 @@ mod host {
         m.add("EMPLOYEE_NOTICE_STATES", (done, ("failed", "unknown")))?;
         native_functions!(m;
             super::employee_notice_outcome, employee_notice_grant, employee_notice_event,
-            employee_cron_correlation,
+            employee_cron_correlation, employee_cron_matches, employee_cron_stats,
         )
     }
 }

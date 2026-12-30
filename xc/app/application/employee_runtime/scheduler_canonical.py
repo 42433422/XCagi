@@ -6,12 +6,17 @@ is the frozen scheduled occurrence; the shared dispatcher owns all execution.
 
 from __future__ import annotations
 
-import copy
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from xcagi_core import employee_cron_correlation, employee_cron_settled
+from xcagi_core import (
+    clone_contract,
+    employee_cron_correlation,
+    employee_cron_matches,
+    employee_cron_settled,
+    employee_cron_stats,
+)
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_audit_scope import child_result_state
@@ -94,8 +99,7 @@ def _assert_context(context: dict[str, Any]) -> None:
 def _assert_original(run: AgentRun, job: EmployeeCronJob, context: dict[str, Any]) -> None:
     saved = run.metadata.get("cron_occurrence") or {}
     if (
-        saved.get("job_id") != job.job_id
-        or saved.get("employee_id") != job.employee_id
+        not employee_cron_matches(saved, job)
         or (run.metadata.get("task_context") or {}).get("task_id") != task_id(job, context)
     ):
         raise UnifiedTaskConflictError("定时任务原执行的身份无法核验")
@@ -120,7 +124,7 @@ def receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
         "deduplicated": replay,
         "retryable": False,
         "requires_reconciliation": state == "unknown",
-        "final_output": copy.deepcopy(run.final_output),
+        "final_output": clone_contract(run.final_output),
     }
 
 
@@ -281,7 +285,7 @@ def _candidate(
         "turn_id": key,
         "idempotency_key": key,
     }
-    inputs = copy.deepcopy(payload)
+    inputs = clone_contract(payload)
     for reserved in (
         "session_id", "user_id", "tenant_id", "workspace_root", "_runtime_context",
         "runtime_context", "_actor_authorization", "_mod_authorization", "run_id",
@@ -534,14 +538,7 @@ def occurrence_stats(
             .group_by(AgentTaskExecutionRecord.state)
             .all()
         )
-    return {
-        "runs_total": sum(row[1] for row in rows),
-        "success_count": sum(row[1] for row in rows if row[0] in {"succeeded", "completed"}),
-        "failure_count": sum(
-            row[1] for row in rows if row[0] in {"failed", "timed_out", "rejected", "cancelled"}
-        ),
-        "last_run_at": max((row[2] for row in rows if row[2]), default=None),
-    }
+    return employee_cron_stats(rows)
 
 
 def bind_cron_actor(context: dict[str, Any], session_id: str, mod_id: str) -> dict[str, Any]:
@@ -708,7 +705,7 @@ def registered_contexts(
                 continue
             item = _registration_payload(row)
             registrations.add(row.user_id)
-            if item.get("job_id") != job.job_id or item.get("employee_id") != job.employee_id:
+            if not employee_cron_matches(item, job):
                 continue
             context = item.get("context")
             if (
@@ -717,7 +714,7 @@ def registered_contexts(
                 and row.user_id == _REGISTRATION_PREFIX + task_id(job, context)
             ):
                 contexts.append({
-                    **copy.deepcopy(context),
+                    **clone_contract(context),
                     "_cron_registration_generation": _registration_generation(item),
                 })
         records = (
@@ -751,18 +748,11 @@ def registered_contexts(
                 continue
             occurrence = run.metadata.get("cron_occurrence")
             context = run.metadata.get("runtime_context")
-            if (
-                not isinstance(occurrence, dict)
-                or occurrence.get("job_id") != job.job_id
-                or occurrence.get("employee_id") != job.employee_id
-                or not isinstance(context, dict)
-                or not run.user_id
-                or run.user_id != record.user_id
-                or str(context.get("user_id") or "") != run.user_id
-                or str(context.get("tenant_id") or "") != tenant_id
-                or not _legacy_daily_run(run, job)
-            ):
+            if not employee_cron_matches(
+                occurrence, job, (context, run.user_id, record.user_id, tenant_id)
+            ) or not _legacy_daily_run(run, job):
                 continue
+            context = cast(dict[str, Any], context)
             owner = _REGISTRATION_PREFIX + task_id(job, context)
             if owner not in registrations:
                 legacy.append((owner, context))
@@ -774,5 +764,5 @@ def registered_contexts(
             blocked = {owner for (owner,) in _candidate_rows(current, UserPreference.user_id, keys)}
         else:
             blocked = set()
-        contexts.extend(copy.deepcopy(context) for owner, context in legacy if owner not in blocked)
+        contexts.extend(clone_contract(context) for owner, context in legacy if owner not in blocked)
         return contexts
