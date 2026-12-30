@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
+import pytest
 
 from modstore_server.account_license_plans import STANDARD_PLAN_ID
 from modstore_server.models import AiModelPrice, get_session_factory
@@ -670,11 +671,40 @@ def test_source_ticket_without_company_policy_is_governed(client, customization,
     start.assert_not_awaited()
 
 
-def test_one_chat_turn_creates_employee_order(client, customization, monkeypatch):
+@pytest.mark.parametrize(
+    "daily,initial,counter,final",
+    [
+        ("100", 999, "1", 999),
+        ("500", 1195.30, "1", 1123.59),
+        ("500", 1195.30, "1150", 1150),
+        ("2500", 5901.18, "1", 5547.11),
+        ("disabled", None, None, None),
+    ],
+)
+def test_one_chat_turn_creates_employee_order(
+    client, customization, monkeypatch, daily, initial, counter, final
+):
     from modstore_server.services import llm
 
     owner, start = customization
     _grant_permanent_purchase(owner.id, STANDARD_PLAN_ID)
+    admin = _make_user("auto_quote_seller", admin=True)
+    _configure(monkeypatch, admin)
+    monkeypatch.setenv(
+        "MODSTORE_CUSTOM_DELIVERY_QUOTE_POLICY",
+        json.dumps(
+            {
+                **POLICY,
+                "authorized_market_admin_ids": [admin.id],
+                **({"autonomous_employee": "uncapped_v1"} if daily != "disabled" else {}),
+                "labor_per_day_cny": daily if daily != "disabled" else "100",
+                "valid_hours": 72,
+                "target_margin_bps": 1500,
+                "minimum_margin_bps": 800,
+                "maximum_discount_bps": 600,
+            }
+        ),
+    )
     outcome = "按窑号汇总每班釉料损耗并列出批次差异"
     message = "请给我们开发一名专属窑炉核算员工，现有员工都无法" + outcome
 
@@ -687,6 +717,7 @@ def test_one_chat_turn_creates_employee_order(client, customization, monkeypatch
                     intent="custom_employee",
                     disposition="actionable",
                     reason="专属核算",
+                    effort={"days": 2, "input_k": 8, "output_k": 4},
                     evidence_excerpt=outcome,
                 )
             ),
@@ -703,4 +734,28 @@ def test_one_chat_turn_creates_employee_order(client, customization, monkeypatch
     assert order["custom_delivery"]["kind"] == "employee"
     assert order["custom_delivery"]["acceptance_criteria"] == outcome
     assert order["custom_delivery"]["requirements"] == message
+    start.assert_not_awaited()
+
+    quote = order["custom_delivery"]["crm"]["quote"]
+    if initial is None:
+        assert quote["status"] == "draft" and "报价待核实" in response.json()["message"]["content"]
+        return
+    assert quote["amount"] == initial
+    assert (
+        datetime.fromisoformat(quote["valid_until"]) - datetime.fromisoformat(quote["updated_at"])
+    ).total_seconds() == 72 * 3600
+    assert f"{initial:.2f}" in response.json()["message"]["content"]
+    route = f"{ENDPOINT}/{order['id']}/quote-decision"
+    decision = {"revision": 1, "terms_sha256": quote["terms_sha256"], "action": "counter"}
+    with _as_user(owner):
+        revised = client.post(route, json={**decision, "counter_amount": counter})
+        assert revised.status_code == 200, revised.text
+        offer = revised.json()["custom_delivery"]["crm"]["quote"]
+        assert offer["amount"] == final
+        assert offer["revision"] == 2 and offer["status"] == "sent"
+        assert client.post(route, json={**decision, "action": "accept"}).status_code == 409
+        accepted = client.post(
+            route, json={"revision": 2, "terms_sha256": offer["terms_sha256"], "action": "accept"}
+        )
+        assert accepted.json()["custom_delivery"]["crm"]["quote"]["status"] == "accepted"
     start.assert_not_awaited()

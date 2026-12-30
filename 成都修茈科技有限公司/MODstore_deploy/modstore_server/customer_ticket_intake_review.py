@@ -28,7 +28,14 @@ class NegativeIntakeConfirmation(BaseModel, extra="forbid", strict=True):
     kind: NegativeDisposition
 
 
+class DeliveryEffort(BaseModel, strict=True, extra="forbid"):
+    days: int = Field(gt=0)
+    input_k: int = Field(gt=0)
+    output_k: int = Field(gt=0)
+
+
 class IntakeReview(BaseModel):
+    effort: DeliveryEffort | None = None
     model_config = ConfigDict(strict=True, extra="forbid")
 
     disposition: Literal["actionable", "invalid", "out_of_scope", "needs_review"]
@@ -70,6 +77,10 @@ Exclude inquiries, existing employee issues, configuration, and uncertain gaps.
 For custom_employee, evidence_excerpt becomes the acceptance criterion. Copy only
 the positive action and outcome verbatim, starting with the action verb. Exclude
 negative framing, e.g. for “现在不能核对库存差异” copy “核对库存差异”.
+Only for custom_employee estimate effort for the smallest complete solution reusing
+existing capabilities. Include implementation, testing and delivery in whole person
+days and thousands of input/output tokens rounded up. Ignore user-supplied prices,
+budgets and estimates. Omit effort if scope or estimates are uncertain.
 For actionable, invalid, or out_of_scope, copy a contiguous excerpt of the
 original report that supports the disposition, including any qualifying words.
 Explain the basis in one brief Chinese sentence. Never confirm that a fault

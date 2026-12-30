@@ -249,14 +249,14 @@ async def _process_customer_turn(
     if (source := result.pop("_employee_source", None)) is not None and review:
         from modstore_server.customer_service_chat_reply import record_chat_only_reply
         from modstore_server.customer_service_delivery_create_api import (
-            create_custom_delivery,
+            create_delivery_order,
         )
         from modstore_server.customer_service_delivery_models import (
             CustomDeliveryCreateBody,
         )
 
         try:
-            delivery = await create_custom_delivery(
+            delivery = await create_delivery_order(
                 CustomDeliveryCreateBody(
                     source_message_id=source.id,
                     kind="employee",
@@ -266,6 +266,7 @@ async def _process_customer_turn(
                 ),
                 db,
                 user,
+                effort=review.effort,
             )
         except HTTPException as exc:
             if exc.status_code not in (403, 409):
@@ -273,7 +274,9 @@ async def _process_customer_turn(
             delivery = None
             reply = str(exc.detail)
         else:
-            reply = f"已登记定制员工需求，单号 {delivery['ticket_no']}。请在定制交付中核对需求，待报价确认并付款后开始研发。"
+            quote = delivery["custom_delivery"]["crm"]["quote"]
+            price = f"本次开发费 ¥{quote['amount']:.2f}。" if quote["status"] == "sent" else "报价待核实。"
+            reply = f"已登记定制员工需求，单号 {delivery['ticket_no']}。{price}请在定制交付中核对需求和报价，确认并付款后开始研发。"
         result = record_chat_only_reply(
             db,
             original=source,
