@@ -1519,9 +1519,10 @@ class XiaoxToolBridge:
         # Persist before dispatch so a lost response cannot mint another approved action.
         self.store.record_call(binding.run_id, call_id, child_run_id=child.run_id)
         try:
-            self.store.check_current(binding.run_id, generation=binding.generation)
-            self._check_schema(self.authorized_action_spec(binding, args), args)
-            self._check_gate(binding, spec, params)
+            current = self.store.check_current(binding.run_id, generation=binding.generation)
+            self.store.check_tool_start(current.metadata, binding.generation)
+            self._check_schema(self.authorized_action_spec(current, args), args)
+            self._check_gate(current, spec, params)
         except XiaoxBindingError:
             self.orchestrator.cancel_run(child.run_id, requested_by=binding.run.user_id)
             raise

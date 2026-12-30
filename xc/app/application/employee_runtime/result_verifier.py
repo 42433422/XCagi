@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from xcagi_core import employee_pending_result
+from xcagi_core import employee_pending_result, employee_verify_result
 
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_envelopes,
-    execution_result_error,
 )
 from app.domain.task_lifecycle.results import (
     execution_result_awaits_approval as execution_result_awaits_approval,
+)
+from app.domain.task_lifecycle.results import (
+    execution_result_error as execution_result_error,
 )
 from app.domain.task_lifecycle.results import (
     execution_result_requires_reconciliation as execution_result_requires_reconciliation,
@@ -101,28 +103,4 @@ def verify_employee_run_result(
     require_non_empty: bool = True,
 ) -> tuple[bool, str]:
     data = output if isinstance(output, dict) else {}
-    error = execution_result_error(data)
-    if error:
-        return False, error
-    nested = data.get("result")
-    payload = nested if isinstance(nested, dict) else data
-    for envelope in (data, payload):
-        if (
-            "employee_id" in envelope
-            and str(envelope["employee_id"]).strip() != employee_id.strip()
-        ):
-            return False, "员工输出身份与执行员工不一致"
-    outputs = payload.get("outputs")
-    if require_non_empty:
-        if not payload and not payload.get("items") and not payload.get("summary"):
-            return False, "员工输出为空"
-    summary = str(payload.get("summary") or "").strip()
-    if (
-        require_non_empty
-        and not summary
-        and not payload.get("items")
-        and not payload.get("sheets")
-        and not outputs
-    ):
-        return False, "缺少 summary/items/sheets"
-    return True, "ok"
+    return employee_verify_result(data, StepOutputs, employee_id, require_non_empty)

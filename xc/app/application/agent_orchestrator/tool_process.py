@@ -21,7 +21,7 @@ from typing import Any, cast
 
 import psutil
 from xcagi_core import worker_acknowledged as _worker_acknowledged
-from xcagi_core import worker_environment, worker_interruption, worker_stream_drain
+from xcagi_core import worker_environment, worker_interruption, worker_stream_drain, worker_wait
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -35,7 +35,6 @@ from app.utils.deployment import env_flag
 
 _PAYLOAD_LIMIT = 8 * 1024 * 1024
 _STREAM_FRAME_LIMIT = 256 * 1024
-_RESOURCE_POLL_SECONDS = 0.1
 
 
 def _worker_failure(code: str, **details: Any) -> dict[str, Any]:
@@ -145,14 +144,10 @@ class _WorkerProcessSupervisor:
         )
 
     def wait_event(self, event, deadline):
-        interval = _RESOURCE_POLL_SECONDS if self.memory_guard else math.inf
-        while True:
-            self.check()
-            if event.wait(min(interval, max(0, deadline - time.monotonic()))):
-                self.check()
-                return True
-            if time.monotonic() >= deadline:
-                return False
+        if not worker_wait(event.wait, deadline, time.monotonic, self.check if self.memory_guard else None):
+            return False
+        self.check()
+        return True
 
     def close(self):
         if self._closed:
@@ -351,7 +346,7 @@ def _worker_start(
     if initialize and os.name != "nt":
         os.setsid()
     control.send_bytes(b"r")
-    if not start.wait(max(0, deadline - time.monotonic())):
+    if not worker_wait(start.wait, deadline, time.monotonic):
         return False
     if monitored_memory and previous_as is not None:
         import resource

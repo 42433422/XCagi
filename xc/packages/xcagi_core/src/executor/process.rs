@@ -90,6 +90,45 @@ fn worker_session_id<'py>(
     )
 }
 
+#[cfg(feature = "python")]
+fn poll_interval(retained: bool, guarded: bool) -> f64 {
+    match (retained, guarded) {
+        (true, _) => 0.2,
+        (_, true) => 0.1,
+        _ => f64::INFINITY,
+    }
+}
+
+// As in Codex async_watcher, a done ack alone cannot settle an undrained
+// stream. Startup and drain share the original deadline, even across polls.
+#[cfg(feature = "python")]
+#[pyfunction(signature = (wait, deadline, clock, check=None, *, retained=None))]
+fn worker_wait(
+    wait: &Bound<'_, PyAny>,
+    deadline: f64,
+    clock: &Bound<'_, PyAny>,
+    check: Option<&Bound<'_, PyAny>>,
+    retained: Option<&Bound<'_, PyAny>>,
+) -> PyResult<bool> {
+    let interval = poll_interval(retained.is_some(), check.is_some());
+    let now = || clock.call0()?.extract::<f64>();
+    loop {
+        check.map(|guard| guard.call0()).transpose()?;
+        let timeout = (deadline - now()?).max(0.).min(interval);
+        if wait.call1((timeout,))?.is_truthy()? {
+            return Ok(true);
+        }
+        if !interval.is_finite() || now()? >= deadline {
+            return Ok(false);
+        }
+        if let Some(ok) = retained {
+            if !ok.call0()?.is_truthy()? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
 // As in unified_exec, an exit notification can race the final frame. Inspect
 // buffered receipts before settling. Only a one-shot worker may close its pipe
 // before the sentinel, and neither path reaps the process from this wait.
@@ -111,11 +150,7 @@ fn worker_acknowledged(
     let now = || clock.call0()?.extract::<f64>();
     let sentinel = process.getattr("sentinel")?;
     let guard = || memory_guard.map(|g| g.call_method0("check")).transpose();
-    let interval = match (retained, memory_guard) {
-        (Some(_), _) => 0.2,
-        (_, Some(_)) => 0.1,
-        _ => f64::INFINITY,
-    };
+    let interval = poll_interval(retained.is_some(), memory_guard.is_some());
     loop {
         if let Some(worker) = retained {
             if worker.getattr("lost")?.is_truthy()? || now()? >= deadline {
@@ -165,4 +200,4 @@ fn worker_acknowledged(
 }
 
 #[cfg(feature = "python")]
-native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain, worker_acknowledged);
+native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain, worker_acknowledged, worker_wait);

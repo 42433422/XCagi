@@ -301,3 +301,67 @@ fn stop<'p>(
     meta.set_item("tool_call_limit", limit)?;
     Ok(Some(event))
 }
+
+// Codex registry::tool_start_denial rechecks at handoff. The SQL owner charges
+// once at admission; a recheck must not reject the last paid call or spend again.
+#[pyfunction(signature=(meta, generation=None, charge=None))]
+pub fn tool_start_denial<'p>(
+    meta: &Row<'p>,
+    generation: Option<Obj<'p>>,
+    charge: Option<(&str, usize, Obj<'p>, Obj<'p>)>,
+) -> PyResult<(&'static str, bool)> {
+    use crate::context::Meter;
+    const CAP: &str = "tool_call_budget_exhausted";
+    const ALLOW: (&str, bool) = ("", false);
+    if let Some(generation) = generation {
+        let window = dict_field!(meta, "user_feedback_window");
+        if window.field("generation")?.eq(generation)? && window.field("received")?.is_truthy()? {
+            return Ok(("user_feedback_pending", false));
+        }
+    }
+    let reason = dict_field!(meta, "tool_call_limit").field("reason")?;
+    let stop = match reason.string() {
+        Some(CAP) => CAP,
+        Some("tool_loop_detected") => "tool_loop_detected",
+        _ => "",
+    };
+    let Some((name, maximum, repair, interactive)) = charge else {
+        return Ok((stop, false));
+    };
+    let count = match meta.get_item("tool_invocation_count")? {
+        Some(value) => match value.count(0)? {
+            None => return Ok(("invalid_count", false)),
+            Some(n) => n,
+        },
+        None => {
+            let calls = dict_field!(meta, "calls");
+            let n = if calls.is_truthy()? { calls.len()? } else { 0 };
+            n.into_pyobject(meta.py())?.into_any()
+        }
+    };
+    let mut exhausted = count.ge(maximum)? || (repair.is_truthy()? && count.ge(repair)?);
+    if !interactive.is_none() {
+        let Some(limit) = interactive.field("tool_calls")?.count(1)? else {
+            return Ok(("invalid_query", false));
+        };
+        exhausted |= count.ge(limit)?;
+    }
+    if name == "task_plan_read" && (exhausted || !stop.is_empty()) {
+        return Ok(ALLOW);
+    }
+    if exhausted {
+        if stop == CAP {
+            return Ok((CAP, false));
+        }
+        let limit = PyDict::new(meta.py());
+        limit.set_item("reason", CAP)?;
+        limit.set_item("used_tool_calls", count)?;
+        meta.set_item("tool_call_limit", limit)?;
+        return Ok((CAP, true));
+    }
+    if !stop.is_empty() && !matches!(name, "task_evidence" | "request_input") {
+        return Ok((stop, false));
+    }
+    meta.set_item("tool_invocation_count", count.add(1)?)?;
+    Ok(ALLOW)
+}

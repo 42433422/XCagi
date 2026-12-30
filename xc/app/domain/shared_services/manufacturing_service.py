@@ -96,7 +96,7 @@ def _transition(db, order_id: int, before: str, after: str):
     return query.first(), changed == 1
 
 
-def _order_replay(order, bom_id, quantity, warehouse_id):
+def _order_replay(order, bom_id, quantity, warehouse_id) -> dict[str, Any]:
     if order is not None and (order.bom_id, order.quantity, order.warehouse_id) == (
         bom_id,
         quantity,
@@ -203,23 +203,7 @@ class ManufacturingService:
         page: int = 1,
         per_page: int = 50,
     ) -> dict[str, Any]:
-        with get_db() as db:
-            query = db.query(Bom)
-            if status:
-                query = query.filter(Bom.status == status)
-            if product_id:
-                query = query.filter(Bom.product_id == product_id)
-            total = query.count()
-            items = (
-                query.order_by(Bom.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
-            )
-            return {
-                "success": True,
-                "data": [bom.to_dict() for bom in items],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+        return _manufacturing_page(Bom, status, product_id, page, per_page)
 
     def get_bom(self, bom_id: int) -> dict[str, Any]:
         with get_db() as db:
@@ -442,7 +426,7 @@ class ManufacturingService:
                 "consumed": [float(line.quantity) for line in order.lines],
             }
 
-    def _issue_line(self, db, order, line, warehouse_id, operator):
+    def _issue_line(self, db, order, line, warehouse_id, operator) -> dict[str, Any]:
         # FEFO for dated lots, FIFO for undated lots, stable ID as final tie-break.
         ledgers = (
             db.query(InventoryLedger)
@@ -583,26 +567,31 @@ class ManufacturingService:
         page: int = 1,
         per_page: int = 50,
     ) -> dict[str, Any]:
-        with get_db() as db:
-            query = db.query(ManufacturingOrder)
-            if status:
-                query = query.filter(ManufacturingOrder.status == status)
-            if product_id:
-                query = query.filter(ManufacturingOrder.product_id == product_id)
-            total = query.count()
-            items = (
-                query.order_by(ManufacturingOrder.id.desc())
-                .offset((page - 1) * per_page)
-                .limit(per_page)
-                .all()
-            )
-            return {
-                "success": True,
-                "data": [order.to_dict() for order in items],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+        return _manufacturing_page(ManufacturingOrder, status, product_id, page, per_page)
+
+
+def _manufacturing_page(
+    model: type[Bom] | type[ManufacturingOrder],
+    status: str | None,
+    product_id: int | None,
+    page: int,
+    per_page: int,
+) -> dict[str, Any]:
+    with get_db() as db:
+        query = db.query(model)
+        if status:
+            query = query.filter(model.status == status)
+        if product_id:
+            query = query.filter(model.product_id == product_id)
+        total = query.count()
+        items = query.order_by(model.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
+        return {
+            "success": True,
+            "data": [item.to_dict() for item in items],
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+        }
 
 
 # NEURO-DDD: 为 Services 层类添加 instrumentation

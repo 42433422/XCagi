@@ -352,6 +352,50 @@ fn employee_handoff_outcome<'py>(
     Ok("failed")
 }
 
+// A compatible employee reply is not independent proof of a business effect.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_verify_result<'py>(
+    data: &Row<'py>,
+    steps: &Bound<'py, pyo3::types::PyType>,
+    employee_id: &Bound<'py, PyAny>,
+    require_non_empty: bool,
+) -> PyResult<(bool, String)> {
+    use crate::{context::View, envelopes::python_rows, outcomes::scan_error};
+    let error = scan_error(python_rows(data, steps, false))?;
+    if !error.is_empty() {
+        return Ok((false, error));
+    }
+    let strip = intern!(data.py(), "strip");
+    let inner = crate::verification::child(data, "result")?;
+    for row in std::iter::once(data).chain(&inner) {
+        if let Some(id) = row.get_item(intern!(data.py(), "employee_id"))? {
+            if id
+                .str()?
+                .call_method0(strip)?
+                .ne(employee_id.call_method0(strip)?)?
+            {
+                return Ok((false, "员工输出身份与执行员工不一致".into()));
+            }
+        }
+    }
+    let payload = inner.as_ref().unwrap_or(data).as_any();
+    if require_non_empty && !payload.is_truthy()? {
+        return Ok((false, "员工输出为空".into()));
+    }
+    let summary = payload.field("summary")?;
+    let empty = !summary.is_truthy()? || !summary.str()?.call_method0(strip)?.is_truthy()?;
+    if require_non_empty
+        && empty
+        && !payload.field("items")?.is_truthy()?
+        && !payload.field("sheets")?.is_truthy()?
+        && !payload.field("outputs")?.is_truthy()?
+    {
+        return Ok((false, "缺少 summary/items/sheets".into()));
+    }
+    Ok((true, "ok".into()))
+}
+
 /// A pending child keeps its first published identities. As in Codex's
 /// completion path, notification never dispatches the child again.
 #[cfg(feature = "python")]
@@ -423,7 +467,7 @@ fn employee_pending_result<'py>(
 
 #[cfg(feature = "python")]
 native_functions!(pub(crate) register;
-    employee_pending_result, employee_receipts, employee_collaboration_receipts,
+    employee_verify_result, employee_pending_result, employee_receipts, employee_collaboration_receipts,
     employee_wait_summary, employee_wait, employee_handoff_outcome,
 );
 

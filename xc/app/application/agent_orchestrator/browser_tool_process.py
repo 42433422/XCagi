@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
-from xcagi_core import worker_session_id
+from xcagi_core import worker_session_id, worker_wait
 
 from app.application.agent_orchestrator import tool_process as boundary
 from app.application.agent_orchestrator.worker_process_lifecycle import _close_all
@@ -281,9 +281,8 @@ class _BrowserWorker:
             self.start.set()
             self._wait(b"d", deadline)
             result = boundary._read_result(self.folder)
-            while not drained.wait(max(0, min(0.2, deadline - time.monotonic()))):
-                if time.monotonic() >= deadline or not self._memory_ok():
-                    raise TimeoutError("browser worker stream deadline")
+            if not worker_wait(drained.wait, deadline, time.monotonic, retained=self._memory_ok):
+                raise TimeoutError("browser worker stream deadline")
             if failed.is_set():
                 raise RuntimeError("browser worker stream receipt failed")
             record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
@@ -394,7 +393,7 @@ def execute_browser_isolated(
     if isinstance(worker, _StartingWorker):
         if original_session:
             return _failure("mcp_session_lost", session_id=original_session)
-        if not worker.ready.wait(max(0.0, deadline - time.monotonic())):
+        if not worker_wait(worker.ready.wait, deadline, time.monotonic):
             return _failure("mcp_session_busy", unknown=False)
         if worker.worker is None:
             if worker.clean is not True:

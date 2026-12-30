@@ -815,3 +815,45 @@ def test_evidence_consumers_reject_an_unsupported_parent_binding(
             path = f"/api/agent/runs/{child.run_id}/artifacts/original"
             receipts.read_action_artifact(path, context)
     assert setup.store.repository.get(child.run_id).tool_calls == []
+
+
+@pytest.mark.parametrize("phase", ["claim_call", "record_call"])
+@pytest.mark.parametrize("stop", ["tool_loop_detected", "user_feedback_pending"])
+def test_tool_stop_between_admission_and_dispatch(bridge_setup, monkeypatch, phase, stop):
+    setup = bridge_setup
+    original = getattr(setup.store, phase)
+    fresh = _reopen_sql_store(setup)
+    generation = setup.grant.binding.generation
+
+    def interrupt(*args, **kwargs):
+        if phase == "record_call":
+            result = original(*args, **kwargs)
+        change = (
+            {"tool_call_limit": {"reason": stop}} if stop == "tool_loop_detected" else
+            {"user_feedback_window": {"generation": generation, "received": True}}
+        )
+        fresh.update(setup.run.run_id, lambda _, meta: meta.update(change), generation=generation)
+        return result if phase == "record_call" else original(*args, **kwargs)
+
+    monkeypatch.setattr(setup.store, phase, interrupt)
+    dispatch = Mock()
+    monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", dispatch)
+    with binding_error(stop):
+        _execute(setup, _action_args("customers", "query", {}, call_id="stopped"))
+    dispatch.assert_not_called()
+    meta = fresh.get(setup.run.run_id).metadata
+    assert meta["tool_invocation_count"] == 2
+    if phase == "claim_call":
+        assert not meta.get("calls")
+    else:
+        child_id = meta["calls"]["stopped"]["child_run_id"]
+        assert fresh.repository.get(child_id).status == "cancelled"
+        if stop == "tool_loop_detected":
+            assert _evidence(setup, "stopped")["run_id"] == child_id
+
+
+def test_last_paid_action_does_not_charge_again_at_handoff(bridge_setup, monkeypatch):
+    monkeypatch.setattr("app.infrastructure.xiaox.binding._MAX_TOOL_INVOCATIONS", 2)
+    args = _action_args("customers", "query", {"keyword": "direct"}, call_id="last")
+    assert _execute(bridge_setup, args)["success"]
+    assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["tool_invocation_count"] == 2

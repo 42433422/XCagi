@@ -28,35 +28,23 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
 
         支持: __gte, __gt, __lte, __lt, __ne, __in, __like, __ilike
         """
-        LOOKUP_OPS = {
+        operators = {
             "__gte": "__ge__",
             "__gt": "__gt__",
             "__lte": "__le__",
             "__lt": "__lt__",
             "__ne": "__ne__",
+            "__in": "in_",
+            "__like": "like",
+            "__ilike": "ilike",
         }
-
-        for lookup_suffix, op_method in LOOKUP_OPS.items():
-            if key.endswith(lookup_suffix):
-                field_name = key[: -len(lookup_suffix)]
-                if hasattr(model_class, field_name):
-                    attr = getattr(model_class, field_name)
-                    return getattr(attr, op_method)(value)
-
-        if key.endswith("__in"):
-            field_name = key[:-4]
-            if hasattr(model_class, field_name):
-                return getattr(model_class, field_name).in_(value)
-
-        if key.endswith("__like"):
-            field_name = key[:-6]
-            if hasattr(model_class, field_name):
-                return getattr(model_class, field_name).like(f"%{value}%")
-
-        if key.endswith("__ilike"):
-            field_name = key[:-7]
-            if hasattr(model_class, field_name):
-                return getattr(model_class, field_name).ilike(f"%{value}%")
+        for suffix, method in operators.items():
+            if not key.endswith(suffix):
+                continue
+            field = key.removesuffix(suffix)
+            if hasattr(model_class, field):
+                operand = f"%{value}%" if method in ("like", "ilike") else value
+                return getattr(getattr(model_class, field), method)(operand)
 
         # 默认等值匹配
         if hasattr(model_class, key):
@@ -66,6 +54,14 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             return attr == value
 
         return None
+
+    @staticmethod
+    def _filtered(query, model_class, filters):
+        for key, value in (filters or {}).items():
+            condition = UnifiedQueryService._parse_filter(model_class, key, value)
+            if condition is not None:
+                query = query.filter(condition)
+        return query
 
     @staticmethod
     def get_distinct_values(
@@ -91,13 +87,9 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             去重后的值列表
         """
         with get_db() as db:
-            query = db.query(getattr(model_class, field_name))
-
-            if filter_kwargs:
-                for key, value in filter_kwargs.items():
-                    condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                    if condition is not None:
-                        query = query.filter(condition)
+            query = UnifiedQueryService._filtered(
+                db.query(getattr(model_class, field_name)), model_class, filter_kwargs
+            )
 
             if keyword and hasattr(model_class, field_name):
                 attr = getattr(model_class, field_name)
@@ -136,13 +128,7 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             记录列表
         """
         with get_db() as db:
-            query = db.query(model_class)
-
-            if filter_kwargs:
-                for key, value in filter_kwargs.items():
-                    condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                    if condition is not None:
-                        query = query.filter(condition)
+            query = UnifiedQueryService._filtered(db.query(model_class), model_class, filter_kwargs)
 
             if order_by:
                 for field, direction in order_by:
@@ -170,12 +156,7 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             单条记录或 None
         """
         with get_db() as db:
-            query = db.query(model_class)
-
-            for key, value in filter_kwargs.items():
-                condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                if condition is not None:
-                    query = query.filter(condition)
+            query = UnifiedQueryService._filtered(db.query(model_class), model_class, filter_kwargs)
 
             return cast("T | None", query.first())
 
@@ -194,12 +175,7 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             是否存在
         """
         with get_db() as db:
-            query = db.query(model_class)
-
-            for key, value in filter_kwargs.items():
-                condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                if condition is not None:
-                    query = query.filter(condition)
+            query = UnifiedQueryService._filtered(db.query(model_class), model_class, filter_kwargs)
 
             return query.first() is not None
 
@@ -218,12 +194,7 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             记录数量
         """
         with get_db() as db:
-            query = db.query(model_class)
-
-            for key, value in filter_kwargs.items():
-                condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                if condition is not None:
-                    query = query.filter(condition)
+            query = UnifiedQueryService._filtered(db.query(model_class), model_class, filter_kwargs)
 
             return cast("int", query.count())
 
@@ -242,12 +213,7 @@ class UnifiedQueryService(NeuroEventPublisherMixin):
             删除的记录数
         """
         with get_db() as db:
-            query = db.query(model_class)
-
-            for key, value in filter_kwargs.items():
-                condition = UnifiedQueryService._parse_filter(model_class, key, value)
-                if condition is not None:
-                    query = query.filter(condition)
+            query = UnifiedQueryService._filtered(db.query(model_class), model_class, filter_kwargs)
 
             count = query.count()
             if count > 0:

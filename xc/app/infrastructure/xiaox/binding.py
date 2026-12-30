@@ -19,12 +19,14 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from xcagi_core import (
+    XIAOX_TOOL_NAMES,
     ReadWindow,
     commit_tool_observation,
     model_routes_match,
     model_unsettled,
     runtime_binding_supported,
     thread_identity,
+    tool_start_denial,
 )
 from xcagi_core import (
     has_legacy_runtime_binding as has_legacy_runtime_binding,
@@ -45,6 +47,7 @@ from app.application.agent_runtime.verification_budget import (
     runtime_time_exhausted,
     time_budget_write,
 )
+from app.domain.employee.trigger_binding import event_repair_limits
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
 from app.infrastructure.xiaox import lifecycle
@@ -53,6 +56,7 @@ _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
 _MAX_TOOL_INVOCATIONS = 128
 _TOOL_STOP_MESSAGES = {
+    "user_feedback_pending": "原任务已收到补充，请结束本轮并读取新要求",
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
 }
@@ -510,13 +514,13 @@ class XiaoxBindingStore:
         self._validate_authority(run, metadata, read_only=True)
         fold_runtime_time(self.repository, run, metadata, initialize=False)
         self._validate_grant(run, metadata, None)
-        self._check_model_stop(metadata)
+        self.check_tool_start(metadata)
         return metadata
 
     @staticmethod
-    def _check_model_stop(metadata: dict[str, Any]) -> None:
-        reason = (metadata.get("tool_call_limit") or {}).get("reason")
-        if reason in _TOOL_STOP_MESSAGES:
+    def check_tool_start(metadata: dict[str, Any], generation: int | None = None) -> None:
+        reason, _ = tool_start_denial(metadata, generation)
+        if reason:
             raise XiaoxBindingError(reason, _TOOL_STOP_MESSAGES[reason])
 
     def authenticate(self, token: str, audience: str = "mcp") -> XiaoxBinding:
@@ -525,7 +529,7 @@ class XiaoxBindingStore:
         if audience == "mcp" and binding.run.metadata[_KEY].get("active_phase") == "verification":
             raise XiaoxBindingError("verification_only", "独立核验阶段不能调用业务执行通道")
         if audience == "model":
-            self._check_model_stop(binding.run.metadata[_KEY])
+            self.check_tool_start(binding.run.metadata[_KEY])
         return binding
 
     def read_window(self, token: str):
@@ -541,54 +545,24 @@ class XiaoxBindingStore:
         self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int
     ) -> XiaoxBinding:
         """Charge every MCP operation to the original SQL task, including discovery."""
-        from xcagi_core import XIAOX_TOOL_NAMES
-
         if name not in XIAOX_TOOL_NAMES or not isinstance(arguments, dict):
             raise XiaoxBindingError("invalid_arguments", "运行工具或参数无效")
         denied = ""
 
         def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal denied
-            denied = ""
-            window = metadata.get("user_feedback_window") or {}
-            if window.get("generation") == generation and window.get("received"):
-                raise XiaoxBindingError("user_feedback_pending", "原任务已收到补充，请结束本轮并读取新要求")
-            count = metadata.get("tool_invocation_count", len(metadata.get("calls") or {}))
-            if type(count) is not int or count < 0:
-                raise XiaoxBindingError("invalid_budget", "原任务工具调用计数无效")
-            from app.domain.employee.trigger_binding import event_repair_limits
-
-            _, patch_steps, _ = event_repair_limits(run.metadata.get("runtime_context") or {})
-            maximum = (
-                min(_MAX_TOOL_INVOCATIONS, patch_steps) if patch_steps else _MAX_TOOL_INVOCATIONS
+            _, steps, _ = event_repair_limits(run.metadata.get("runtime_context") or {})
+            denied, emit = tool_start_denial(
+                metadata, generation, (name, _MAX_TOOL_INVOCATIONS, steps, run.metadata.get(INTERACTIVE_BUDGET_KEY))
             )
-            interactive = run.metadata.get(INTERACTIVE_BUDGET_KEY)
-            if interactive is not None:
-                query_limit = interactive.get("tool_calls") if isinstance(interactive, dict) else None
-                if type(query_limit) is not int or query_limit <= 0:
-                    raise XiaoxBindingError("invalid_budget", "交互查询工具预算无效")
-                maximum = min(maximum, query_limit)
-            reason = (metadata.get("tool_call_limit") or {}).get("reason")
-            if name == "task_plan_read" and (
-                count >= maximum or reason in _TOOL_STOP_MESSAGES
-            ):
-                return  # Inspect the durable boundary without spending another execution turn.
-            if count >= maximum:
-                denied = "tool_call_budget_exhausted"
-            elif reason in _TOOL_STOP_MESSAGES and name not in {
-                "task_evidence",
-                "task_plan_read",
-                "request_input",
-            }:
-                denied = reason
-            if denied:
-                if reason != denied:
-                    metadata["tool_call_limit"] = {"reason": denied, "used_tool_calls": count}
-                    run.add_event(
-                        "runtime.tool.stopped", _TOOL_STOP_MESSAGES[denied], {"reason": denied}
-                    )
-                return
-            metadata["tool_invocation_count"] = count + 1
+            if denied == "invalid_count":
+                raise XiaoxBindingError("invalid_budget", "原任务工具调用计数无效")
+            if denied == "invalid_query":
+                raise XiaoxBindingError("invalid_budget", "交互查询工具预算无效")
+            if denied == "user_feedback_pending":
+                raise XiaoxBindingError(denied, _TOOL_STOP_MESSAGES[denied])
+            if emit:
+                run.add_event("runtime.tool.stopped", _TOOL_STOP_MESSAGES[denied], {"reason": denied})
 
         binding = self.update(run_id, admit, generation=generation, skip_unchanged=True)
         if denied:

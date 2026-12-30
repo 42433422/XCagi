@@ -257,7 +257,7 @@ pub fn execution_facts(
 #[cfg(feature = "python")]
 pub(crate) use python::{
     assessment, execution_outcome, execution_phase, execution_wait_flags, legacy_rejection,
-    message, register, result_error, step_approval, visit,
+    message, register, result_error, scan_error, step_approval, visit,
 };
 
 /// Approval takes precedence over a simultaneous request for user input.
@@ -664,8 +664,14 @@ mod python {
     }
     #[pyfunction]
     pub(crate) fn result_error(rows: &Bound<'_, PyAny>) -> PyResult<String> {
+        scan_error(rows.try_iter()?)
+    }
+
+    pub(crate) fn scan_error<'py>(
+        rows: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+    ) -> PyResult<String> {
         let mut errors = Errors::default();
-        for item in rows.try_iter()? {
+        for item in rows {
             errors.observe(&item?)?;
             if errors.explicit.is_some() {
                 break;

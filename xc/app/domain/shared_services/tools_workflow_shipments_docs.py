@@ -28,10 +28,12 @@ def _registered_router_mrp(
         except (TypeError, ValueError):
             return None
 
-    if action == "create_bom":
-        return svc.create_bom(dict(params or {}))
-    if action == "query_boms":
-        return svc.query_boms(
+    if action in ("create_bom", "create_order"):
+        create = svc.create_bom if action == "create_bom" else svc.create_order
+        return create(dict(params or {}))
+    if action in ("query_boms", "query_orders"):
+        query = svc.query_boms if action == "query_boms" else svc.query_orders
+        return query(
             status=params.get("status"),
             product_id=_opt_int(params.get("product_id")),
             page=int(params.get("page") or 1),
@@ -43,42 +45,23 @@ def _registered_router_mrp(
             return {"success": False, "message": "缺少 bom_id"}
         return svc.get_bom(bom_id)
     if action == "preview_material_requirements":
-        bom_id = _opt_int(params.get("bom_id"))
+        preview_bom = _opt_int(params.get("bom_id"))
         warehouse_id = _opt_int(params.get("warehouse_id"))
-        if not bom_id or bom_id <= 0 or not warehouse_id or warehouse_id <= 0:
+        if not preview_bom or preview_bom <= 0 or not warehouse_id or warehouse_id <= 0:
             return {"success": False, "message": "缺少有效 BOM 或仓库编号"}
         return svc.preview_material_requirements(
-            bom_id=bom_id, quantity=params.get("quantity"), warehouse_id=warehouse_id
+            bom_id=preview_bom, quantity=params.get("quantity"), warehouse_id=warehouse_id
         )
-    if action == "create_order":
-        return svc.create_order(dict(params or {}))
-    if action == "confirm_order":
+    if action in ("confirm_order", "consume", "finish"):
         order_id = int(params.get("order_id") or 0)
+        warehouse_id = int(params.get("warehouse_id") or 0) if action != "confirm_order" else 0
         if order_id <= 0:
             return {"success": False, "message": "缺少 order_id"}
-        return svc.confirm_order(order_id)
-    if action == "consume":
-        order_id = int(params.get("order_id") or 0)
-        warehouse_id = int(params.get("warehouse_id") or 0)
-        if order_id <= 0:
-            return {"success": False, "message": "缺少 order_id"}
-        return svc.consume(
+        if action == "confirm_order":
+            return svc.confirm_order(order_id)
+        post = svc.consume if action == "consume" else svc.finish
+        return post(
             order_id=order_id, warehouse_id=warehouse_id, operator=params.get("operator")
-        )
-    if action == "finish":
-        order_id = int(params.get("order_id") or 0)
-        warehouse_id = int(params.get("warehouse_id") or 0)
-        if order_id <= 0:
-            return {"success": False, "message": "缺少 order_id"}
-        return svc.finish(
-            order_id=order_id, warehouse_id=warehouse_id, operator=params.get("operator")
-        )
-    if action == "query_orders":
-        return svc.query_orders(
-            status=params.get("status"),
-            product_id=_opt_int(params.get("product_id")),
-            page=int(params.get("page") or 1),
-            per_page=int(params.get("per_page") or 50),
         )
     return {"success": False, "message": f"未注册的 mrp 动作: {action}"}
 

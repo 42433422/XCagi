@@ -726,6 +726,7 @@ def claim_call_in_store(
                 )
             calls[call_id] = copy.deepcopy(matches[0])
             return
+        store.check_tool_start(metadata, generation)
         from app.domain.employee.trigger_binding import event_repair_limits
 
         tokens, steps, _ = event_repair_limits(run.metadata.get("runtime_context") or {})

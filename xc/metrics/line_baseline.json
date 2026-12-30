@@ -1,5 +1,5 @@
 {
-  "lines": 3172607,
+  "lines": 3172550,
   "updated": "2026-12-31",
-  "note": "Reuse immutable call facts for aliases and share accounting service dispatch"
+  "note": "Share tool admission, worker waits, employee result checks and order movement transactions"
 }
