@@ -9,6 +9,12 @@
     <div class="aiopen-scroll">
     <div class="aiopen-stage">
 
+    <div class="aiopen-direction-tabs" role="group" aria-label="MCP 方向">
+      <button type="button" :aria-pressed="direction === 'input'" @click="direction = 'input'">输入</button>
+      <button type="button" :aria-pressed="direction === 'output'" @click="direction = 'output'">输出</button>
+    </div>
+    <AiOpenInputStatus v-if="direction === 'input'" />
+    <div v-show="direction === 'output'">
     <div class="aiopen-hero" :class="`aiopen-hero--${readyStatus}`">
       <div class="aiopen-hero-top">
         <div class="aiopen-hero-badge">AI 工具 · 开放智控</div>
@@ -179,17 +185,21 @@
     </details>
     </div>
     </div>
+    </div>
   </div>
 </template>
 
 <script setup>
 // 入口 façade：状态/行为拆分至 ./aiopen-panel/，此处仅装配（对外 vm 表面与拆分前一致）
-import { onBeforeUnmount, onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import AiOpenInputStatus from './aiopen-panel/AiOpenInputStatus.vue'
+
 import { useAiOpenCursor } from '@/composables/useAiOpenCursor'
 import { useAiOpenPanelState } from './aiopen-panel/useAiOpenPanelState'
 import { useAiOpenPanelActions } from './aiopen-panel/useAiOpenPanelActions'
 import { useAiOpenOpenclaw } from './aiopen-panel/useAiOpenOpenclaw'
 
+const direction = ref('output')
 defineEmits(['back'])
 
 const {

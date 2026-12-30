@@ -1317,3 +1317,33 @@ def test_discovery_timeout_config_round_trip(tmp_path, monkeypatch, discovery_ti
     )
     _config_file(tmp_path, monkeypatch, {"servers": {config.name: asdict(config)}})
     assert mcp_config.load_server_configs() == [config]
+
+
+def test_input_inventory_reads_only_current_discovery_without_secret_or_connection(tmp_path, monkeypatch):
+    path = _config_file(tmp_path, monkeypatch, {"servers": {"docs": {
+        "transport": "http", "url": "https://example.invalid/private",
+        "headers": {"Authorization": "synthetic-secret"},
+        "allowed_tools": ["read"], "read_only_tools": ["read"],
+    }}})
+    called = []
+    monkeypatch.setattr(mcp_registry, "list_tools", lambda config: called.append(config.name) or [
+        McpToolInfo(name="read", description="private-description", input_schema={}, read_only=True),
+    ])
+    class Guard:
+        def replace_mcp_tools(self, _tools):
+            pass
+    monkeypatch.setattr("app.domain.autonomy.autonomy_guard.get_autonomy_guard", lambda: Guard())
+    unobserved = mcp_registry.input_status()
+    assert unobserved["servers"][0]["status"] == "not_observed"
+    assert called == []
+    assert "mcp__docs" in mcp_registry.merge_mcp_tools({})
+    discovered = mcp_registry.input_status()
+    assert discovered["servers"][0]["tools"] == [{"name": "read", "read_only": True}]
+    assert discovered["servers"][0]["status"] == "discovered"
+    assert "synthetic-secret" not in repr(discovered)
+    assert "example.invalid" not in repr(discovered)
+    assert "private-description" not in repr(discovered)
+    assert called == ["docs"]
+    path.write_text('{"servers":{}}', encoding="utf-8")
+    assert mcp_registry.input_status()["servers"] == []
+    assert called == ["docs"]

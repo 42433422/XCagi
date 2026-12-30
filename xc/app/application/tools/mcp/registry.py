@@ -194,6 +194,11 @@ def _discover(
             actions.setdefault(name, dict(_RESOURCE_ACTION_SPECS[name]))
         if config.allowed_tools is not None:
             actions = {name: spec for name, spec in actions.items() if name in config.allowed_tools}
+            from app.application.tools.mcp.input_grants import TOOL_ID
+
+            if tool_id == TOOL_ID:
+                actions = {name: spec for name, spec in actions.items() if spec.get("read_only") is True}
+
             if config.browser and "browser_snapshot" not in actions:
                 actions = {
                     name: spec for name, spec in actions.items() if name in BROWSER_OBSERVATIONS
@@ -220,14 +225,82 @@ def _discover(
     return tools, servers
 
 
+def _current_configs() -> list[McpServerConfig]:
+    if not mcp_enabled():
+        return []
+    configs = load_server_configs()
+    from app.application.tools.mcp.input_grants import (
+        TOOL_ID,
+        any_active_input_grant,
+        managed_config,
+    )
+
+    # This identity is reserved for the fixed credential-free public preset.
+    # A legacy operator cannot replace it with a command, private URL or headers.
+    configs = [config for config in configs if tool_id_for(config.name) != TOOL_ID]
+    if any_active_input_grant():
+        fixed = managed_config()
+        if fixed is not None:
+            configs.append(fixed)
+    return configs
+
+
+def config_digest(configs: list[McpServerConfig]) -> str:
+    return hashlib.sha256(
+        json.dumps([asdict(config) for config in configs], sort_keys=True).encode()
+    ).hexdigest()
+
+
+def input_status(*, include_managed: bool = False) -> dict[str, Any]:
+    """Read the actual registry cache; never launch a subprocess or contact an endpoint."""
+    current = time.time()
+    enabled = mcp_enabled()
+    configs = _current_configs() if enabled else []
+    from app.application.tools.mcp.input_grants import TOOL_ID
+
+    with _CACHE_LOCK:
+        digest = config_digest(configs)
+        fresh = (
+            bool(_CACHE["at"]) and _CACHE["config_digest"] == digest
+            and 0 <= current - float(_CACHE["at"]) < _CACHE_TTL_SECONDS
+        )
+        # Only names/actions from the current config digest are valid. Don't leak
+        # endpoint URLs, command arguments, credentials, schemas or raw errors.
+        discovered = _CACHE["tools"] if fresh else {}
+        identities = [tool_id_for(config.name) for config in configs]
+        rows = []
+        for config, tool_id in zip(configs, identities, strict=True):
+            if tool_id == TOOL_ID and not include_managed:
+                continue
+            ambiguous = identities.count(tool_id) > 1
+            actions = discovered.get(tool_id, {}).get("actions", {}) if not ambiguous else {}
+            rows.append({
+                "id": tool_id,
+                "transport": config.transport,
+                "status": "identity_conflict" if ambiguous else (
+                    "discovered" if actions else "unavailable" if fresh else "not_observed"
+                ),
+                "scope": "operator_configuration",
+                "tools": [
+                    {"name": name, "read_only": spec.get("read_only") is True}
+                    for name, spec in sorted(actions.items())
+                ],
+            })
+        return {
+            "success": True,
+            "enabled": enabled,
+            "sampled_at": float(_CACHE["at"]) if fresh else None,
+            "management": "operator_configuration",
+            "servers": rows,
+        }
+
+
 def _snapshot(now: float | None = None) -> tuple[dict[str, Any], dict[str, McpServerConfig]]:
     current = time.time() if now is None else now
     with _CACHE_LOCK:
         try:
-            configs = load_server_configs() if mcp_enabled() else []
-            digest = hashlib.sha256(
-                json.dumps([asdict(config) for config in configs], sort_keys=True).encode()
-            ).hexdigest()
+            configs = _current_configs()
+            digest = config_digest(configs)
             if (
                 _CACHE["at"]
                 and _CACHE["config_digest"] == digest
@@ -269,6 +342,13 @@ def call_mcp_tool(
     runtime_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行外部 MCP 工具；未发现或已过期时返回明确错误。"""
+    from app.application.tools.mcp.input_grants import TOOL_ID as MANAGED_INPUT_TOOL
+
+    if tool_id == MANAGED_INPUT_TOOL:
+        from app.application.tools.mcp.input_grants import live_input_allowed
+
+        if not live_input_allowed(runtime_context or {}, tool_id, action):
+            return {"success": False, "error_code": "mcp_input_scope_denied", "retryable": False}
     try:
         tools, servers = _snapshot()
     except BOUNDARY_ERRORS as exc:
@@ -392,6 +472,22 @@ def call_mcp_tool(
             }
         if original_session:
             options["expected_session_id"] = original_session
+    if tool_id == MANAGED_INPUT_TOOL:
+        from app.application.tools.mcp.input_grants import managed_config
+
+        def still_managed() -> bool:
+            return (
+                config == managed_config() and mcp_enabled()
+                and live_input_allowed(runtime_context or {}, tool_id, action)
+            )
+
+        if not still_managed() or spec.get("read_only") is not True:
+            return {"success": False, "error_code": "mcp_input_scope_denied", "retryable": False}
+        options.update(
+            expected_contract=spec.get("mcp_contract_sha256"),
+            confirm_catalog_config=still_managed,
+            retry_safe=False,
+        )
     result = call_tool(config, str(action), arguments, **options)
     structured = result.get("structured_content", result.get("structuredContent"))
     if action in RESOURCE_ACTIONS or not isinstance(structured, dict):

@@ -216,6 +216,31 @@ def load_server_configs(path: Path | None = None) -> list[McpServerConfig]:
     return configs
 
 
+def x_docs_input_proposal() -> dict:
+    """Reviewed public documentation-only preset, not an installed connection.
+
+    Application requires an operator-controlled configuration and a separately
+    reviewed actor/tool binding. This returns no secrets and performs no I/O.
+    """
+    return {
+        "id": "x-docs",
+        "status": "proposal_only",
+        "documentation": "https://docs.x.com/tools/mcp",
+        "config": {
+            "transport": "http",
+            "url": "https://docs.x.com/mcp",
+            "allowed_tools": ["search_x", "get_page_x"],
+            "read_only_tools": ["search_x", "get_page_x"],
+            "timeout_seconds": 30,
+            "discovery_timeout_seconds": 20,
+            "session_mode": "stateless",
+        },
+        "requires_owner_binding": True,
+        "account_access": False,
+        "paid_calls": False,
+    }
+
+
 __all__ = [
     "McpServerConfig",
     "default_config_path",

@@ -660,14 +660,28 @@ def call_tool(
                 retry_safe=safe_read,
             )
         else:
+            async def stateless_operation(session):
+                if expected_contract is not None or confirm_catalog_config is not None:
+                    # A scoped stateless input must re-establish the exact schema and
+                    # owner grant on the same connection, immediately before calling.
+                    catalog = _SessionCatalog()
+                    if not await catalog.permits(
+                        session, tool_name, expected_contract, confirm_catalog_config
+                    ):
+                        return _CATALOG_STALE
+                return await session.call_tool(tool_name, copy.deepcopy(frozen_arguments))
+
             result = _run_with_reconnect(
-                lambda: _with_session(
-                    config,
-                    lambda session: session.call_tool(tool_name, copy.deepcopy(frozen_arguments)),
-                ),
+                lambda: _with_session(config, stateless_operation),
                 config.timeout_seconds,
                 retry_safe=safe_read,
             )
+        if result is _CATALOG_STALE:
+            return {
+                "success": False, "error_code": "mcp_session_catalog_changed",
+                "execution_status": "not_started", "outcome": "not_started",
+                "retryable": False, "server": config.name,
+            }
         error_code = _result_error(result, tool_name)
         structured = _field(result, "structured_content", "structuredContent")
         if not error_code and tool_name in {"mcp_read_resource", "mcp_get_prompt"}:

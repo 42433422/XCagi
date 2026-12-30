@@ -208,6 +208,10 @@ def workflow_registry(
         specs = {key: spec for key, spec in specs.items() if key[0] in tool_ids}
     registry = _project_registry(include_aiopen=include_aiopen, specs=specs)
     if runtime_context is None:
+        # A catalog without a sealed actor cannot expose the managed input grant.
+        from app.application.tools.mcp.input_grants import TOOL_ID as MANAGED_INPUT_TOOL
+
+        registry.pop(MANAGED_INPUT_TOOL, None)
         return registry
     try:
         return _authorized_registry(registry, dict(runtime_context), specs=specs)[0]

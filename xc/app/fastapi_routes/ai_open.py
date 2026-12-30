@@ -34,6 +34,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from app.application.agent_orchestrator.chat_trace import create_chat_trace_run
 from app.application.aiopen.catalog_builder import (
@@ -641,6 +642,122 @@ def aiopen_keys_revoke(
 # ---------------------------------------------------------------------------
 # 控制台面板
 # ---------------------------------------------------------------------------
+
+
+class McpInputDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: StrictInt = Field(ge=0)
+    active: StrictBool
+    employee_id: str = Field(default="", max_length=128)
+
+
+def _mcp_input_owner(request: Request):
+    from app.application.tools.mcp.input_grants import live_input_owner
+    from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+    return live_input_owner(request_runtime_context(request))
+
+
+def _input_management_denied(request: Request):
+    from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
+
+    if request.headers.get("X-AIOPEN-Key") is not None:
+        return JSONResponse({"success": False}, status_code=403)
+    return require_live_market_admin_session(request)
+
+
+@router.get("/api/aiopen/input/status")
+def aiopen_input_status(request: Request):
+    """Current operator inventory and the authenticated owner's own fixed grant."""
+    if (denied := _input_management_denied(request)) is not None:
+        return denied
+    from dataclasses import asdict
+
+    from app.application.tools.mcp.input_grants import read_grant
+    from app.application.tools.mcp.registry import input_status
+    from app.db import HostSessionLocal
+    from app.infrastructure.mcp.config import x_docs_input_proposal
+
+    owner = _mcp_input_owner(request)
+    grant = None
+    if owner is not None:
+        with HostSessionLocal() as db:
+            grant = read_grant(db, owner)
+    return JSONResponse(
+        {**input_status(include_managed=bool(grant and grant.active)), "proposals": [x_docs_input_proposal()],
+         "owner_grant": asdict(grant) if grant is not None else None},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/api/aiopen/input/x-docs/decision")
+def aiopen_input_decision(body: McpInputDecision, request: Request):
+    """Approve/revoke the fixed public documentation preset, never take a URL or secret."""
+    if (denied := _input_management_denied(request)) is not None:
+        return denied
+    from dataclasses import asdict
+
+    from app.application.tools.mcp.input_grants import (
+        InputGrantConflict,
+        employee_declares_input,
+        write_grant,
+    )
+    from app.db import HostSessionLocal
+
+    owner = _mcp_input_owner(request)
+    if owner is None:
+        return JSONResponse({"success": False, "message": "需要当前管理端本人授权"}, status_code=403)
+    if body.active and body.employee_id and not employee_declares_input(body.employee_id):
+        return JSONResponse(
+            {"success": False, "message": "员工未安装或其原能力声明未获准此文档工具"},
+            status_code=403,
+        )
+    try:
+        with HostSessionLocal() as db:
+            grant = write_grant(
+                db, owner, active=body.active, employee_id=body.employee_id,
+                expected_revision=body.expected_revision,
+            )
+            if _mcp_input_owner(request) != owner:
+                db.rollback()
+                return JSONResponse({"success": False}, status_code=403)
+            db.commit()
+    except InputGrantConflict:
+        return JSONResponse({"success": False, "message": "授权已变化，请刷新"}, status_code=409)
+    except ValueError:
+        return JSONResponse({"success": False, "message": "无效员工或授权范围"}, status_code=403)
+    return JSONResponse({"success": True, "owner_grant": asdict(grant)}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/aiopen/input/x-docs/test")
+def aiopen_input_test(request: Request):
+    """Discover only the fixed public preset (not other global operator commands)."""
+    if (denied := _input_management_denied(request)) is not None:
+        return denied
+    from app.application.tools.mcp.input_grants import managed_config, read_grant
+    from app.db import HostSessionLocal
+    from app.infrastructure.mcp.client import list_tools
+    from app.infrastructure.mcp.config import mcp_enabled
+
+    owner = _mcp_input_owner(request)
+    if owner is None or not mcp_enabled():
+        return JSONResponse({"success": False}, status_code=403)
+    with HostSessionLocal() as db:
+        grant = read_grant(db, owner)
+    if not grant.active:
+        return JSONResponse({"success": False}, status_code=403)
+    config = managed_config()
+    if config is None:
+        return JSONResponse({"success": False}, status_code=503)
+    found = list_tools(config)
+    with HostSessionLocal() as db:
+        if _mcp_input_owner(request) != owner or read_grant(db, owner) != grant or not mcp_enabled():
+            return JSONResponse({"success": False}, status_code=403)
+    allowed = sorted({item.name for item in found if item.name in config.read_only_tools and item.read_only is True})
+    return JSONResponse(
+        {"success": bool(allowed), "tools": allowed, "operation": "discovery_only"},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/api/aiopen/panel")
