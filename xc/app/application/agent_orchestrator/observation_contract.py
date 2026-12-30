@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from xcagi_core import (
+    clone_contract,
     missing_observations,
     observation_authority,
     observation_count,
@@ -131,7 +132,7 @@ def record_observation(
         or not any(item is tool_call for item in run.tool_calls)
     ):
         raise ValueError("observation_call_scope_mismatch")
-    refs = copy.deepcopy(list(evidence_refs))
+    refs = clone_contract(list(evidence_refs))
     if any(ref.get("run_id", run.run_id) != run.run_id for ref in refs):
         raise ValueError("observation_evidence_scope_mismatch")
     proof = _evidence_proof(run, refs, step, tool_call)
@@ -142,7 +143,7 @@ def record_observation(
         # success hint or a later verification substitute for the observed call.
         payload, observed_at = _tool_payload(step, tool_call, proof)
         classification = payload.pop("knowledge_kind")
-    body = copy.deepcopy(payload)
+    body = clone_contract(payload)
     kind, trust, confidence = observation_authority(source, classification, proof, body)
     observation_id = (
         "obs_"
@@ -157,7 +158,7 @@ def record_observation(
             or previous.data.get("knowledge_kind") != kind
         ):
             raise ValueError("observation_identity_conflict")
-        return {**copy.deepcopy(previous.data), "sequence": previous.sequence}
+        return {**clone_contract(previous.data), "sequence": previous.sequence}
     observed = _instant(observed_at)
     task = task_context_of(run)
     observation = Observation(
@@ -188,9 +189,9 @@ def record_observation(
     event.event_id = observation_id
     if step is not None:
         actual_step = next(item for item in run.steps if item.step_id == step.step_id)
-        actual_step.observations.append(copy.deepcopy(observation))
+        actual_step.observations.append(clone_contract(observation))
     run.metadata["observation_count"] = observation_count(run.events, PROTOCOL)
-    return copy.deepcopy(observation)
+    return clone_contract(observation)
 
 
 def _tool_source_id(call: ToolCall) -> str:
@@ -215,7 +216,7 @@ def append_runtime_user_answer(
         {
             "question": question.get("question") if question else None,
             "answer": answer,
-            "input_data": copy.deepcopy(input_data),
+            "input_data": clone_contract(input_data),
             **({"request_key": request_key} if isinstance(request_key, str) else {}),
         },
     )
@@ -236,7 +237,7 @@ def record_user_feedback(
     payload = {
         "kind": "user_correction",
         "source_event_type": event.event_type,
-        "fields": copy.deepcopy(fields),
+        "fields": clone_contract(fields),
         "answered_by": run.user_id,
         "business_effect_verified": False,
     }
@@ -265,28 +266,15 @@ def record_tool_observation(
     run: AgentRun, step: AgentStep, *, tool_call: ToolCall, success: bool
 ) -> dict[str, Any]:
     """Reconcile the hint with the original bound receipt, not tool assertions."""
-    raw = tool_call.output
-    refs = [
-        {
-            "kind": "tool_receipt",
-            "run_id": run.run_id,
-            "call_id": tool_call.call_id,
-            "content_sha256": canonical_hash(raw),
-            "contract_sha256": (tool_call.metadata.get("verification_contract") or {}).get(
-                "contract_sha256"
-            ),
-        }
-    ]
-    report = tool_call.metadata.get("verification") or {}
-    if report.get("report_sha256"):
-        refs.append(
-            {
-                "kind": "verification_report",
-                "run_id": run.run_id,
-                "call_id": tool_call.call_id,
-                "content_sha256": report["report_sha256"],
-            }
-        )
+    owner = {"run_id": run.run_id, "call_id": tool_call.call_id}
+    metadata = tool_call.metadata
+    refs = [{
+        "kind": "tool_receipt", **owner,
+        "content_sha256": canonical_hash(tool_call.output),
+        "contract_sha256": (metadata.get("verification_contract") or {}).get("contract_sha256"),
+    }]
+    if report_hash := (metadata.get("verification") or {}).get("report_sha256"):
+        refs.append({"kind": "verification_report", **owner, "content_sha256": report_hash})
     return record_observation(
         run,
         source="tool",
@@ -336,7 +324,7 @@ def recover_tool_observations(run: AgentRun) -> int:
         # Failed attempts retain their own input/output after a later repair;
         # validate against a view of that original step, never its new inputs.
         original = copy.deepcopy(step)
-        original.params, original.output = copy.deepcopy(call.params), copy.deepcopy(call.output)
+        original.params, original.output = clone_contract(call.params), clone_contract(call.output)
         original.attempt_count = int(call.metadata.get("attempt_count") or step.attempt_count)
         if _receipt_bound(run, original, call):
             record_tool_observation(run, original, tool_call=call, success=False)
@@ -351,7 +339,7 @@ def list_observations(
     instant = _instant(now)
     return observation_view(
         events_after(run.run_id, run.events, after_event_id),
-        PROTOCOL, copy.deepcopy, _instant, instant,
+        PROTOCOL, clone_contract, _instant, instant,
     )
 
 

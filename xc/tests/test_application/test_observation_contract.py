@@ -402,6 +402,10 @@ def test_expired_fact_is_unknown_view_without_rewriting_original(repository):
         event.data for event in saved.events if event.event_type == "observation.recorded"
     )
     assert stored["knowledge_kind"] == "fact"
+    # A Mod may share objects within its event. Copies preserve those local aliases only.
+    stored["alias"] = stored["payload"]
+    copied = list_observations(saved, now="2026-01-01T00:06:00Z")[0]
+    assert copied["payload"] is copied["alias"] and copied["payload"] is not stored["payload"]
 
 
 @pytest.mark.parametrize("cursor", ["missing", "other-run", "deleted-event"])

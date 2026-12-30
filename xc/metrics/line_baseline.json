@@ -1,5 +1,5 @@
 {
-  "lines": 3172717,
+  "lines": 3172708,
   "updated": "2026-12-30",
-  "note": "Consolidate observation projections, employee tool scopes, model bindings and built-in business domain registration"
+  "note": "Reuse the existing Rust contract copier on observation snapshots and a shared strict JSON encoder"
 }

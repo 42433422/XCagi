@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from xcagi_core import commit_observations, event_offset
+from xcagi_core import clone_contract, commit_observations, event_offset
 
 from app.application.agent_orchestrator.run_model_support import new_id, record_layout, utc_now_iso
 from app.domain.task_lifecycle.observation import PROTOCOL
@@ -82,7 +81,7 @@ def sequence_run_events(run: AgentRun) -> None:
     """Assign committed order after evidence merge, independent of source clocks."""
     # Validate before mutating anything. A loaded history gap is evidence of
     # missing events, not permission to renumber the surviving records.
-    commit_observations(run, events_after(run.run_id, run.events), PROTOCOL, copy.deepcopy)
+    commit_observations(run, events_after(run.run_id, run.events), PROTOCOL, clone_contract)
 
 
 def events_after(
