@@ -48,9 +48,7 @@ def trial_identity(
             and user.enterprise_verification_sha256
         ):
             local = now.astimezone(_BEIJING)
-            reset = (local + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
+            reset = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
             material = f"enterprise:{user.id}:{local.date().isoformat()}"
             return (
                 hashlib.sha256(material.encode()).hexdigest(),
@@ -78,13 +76,9 @@ def _lock_bucket(db: Session, bucket: str) -> None:
         from sqlalchemy.dialects.postgresql import insert
     else:
         raise HTTPException(503, "在线体验额度暂不可用")
+    db.execute(insert(EmployeeTrialBucket).values(bucket_id=bucket).on_conflict_do_nothing())
     db.execute(
-        insert(EmployeeTrialBucket).values(bucket_id=bucket).on_conflict_do_nothing()
-    )
-    db.execute(
-        select(EmployeeTrialBucket)
-        .where(EmployeeTrialBucket.bucket_id == bucket)
-        .with_for_update()
+        select(EmployeeTrialBucket).where(EmployeeTrialBucket.bucket_id == bucket).with_for_update()
     ).scalar_one()
 
 
@@ -124,9 +118,7 @@ def quota_status(bind, identity, *, now: datetime | None = None) -> dict:
     }
 
 
-def reserve_trial(
-    bind, identity, operation_id: str | None, *, now: datetime | None = None
-) -> str:
+def reserve_trial(bind, identity, operation_id: str | None, *, now: datetime | None = None) -> str:
     bucket, limit, _, _ = identity
     moment = _now(now)
     try:

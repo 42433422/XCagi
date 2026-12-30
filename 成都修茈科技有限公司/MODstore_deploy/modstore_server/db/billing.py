@@ -131,9 +131,7 @@ class EmployeeTrialAttempt(Base):
 
     __tablename__ = "employee_trial_attempts"
     __table_args__ = (
-        UniqueConstraint(
-            "bucket_id", "operation_id", name="uq_employee_trial_operation"
-        ),
+        UniqueConstraint("bucket_id", "operation_id", name="uq_employee_trial_operation"),
     )
     id = Column(Integer, primary_key=True, autoincrement=True)
     bucket_id = Column(

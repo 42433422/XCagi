@@ -103,8 +103,8 @@ async def quote_tool_receipt(
     request_id: str,
     index: int,
 ) -> dict[str, Any]:
-    from modstore_server.xiaoc_life_chat import require_admin_life_capability
     from modstore_server.models import User, get_session_factory
+    from modstore_server.xiaoc_life_chat import require_admin_life_capability
 
     receipt = {
         "request_id": f"admin-quote:{request_id}:{index}" if request_id else "",

@@ -8,6 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from modstore_server.api.deps import get_current_user, get_db
+from modstore_server.customer_delivery_quote_policy import (
+    _money,
+    current_quote_terms,
+    governed_quote,
+    governed_quote_required,
+    payment_locked,
+    unexpired,
+)
 from modstore_server.customer_delivery_workbench_start import persist_delivery_update
 from modstore_server.customer_service_api_helpers import (
     visible_ticket_or_404 as _visible_ticket_or_404,
@@ -18,18 +26,10 @@ from modstore_server.customer_service_delivery_api import (
 )
 from modstore_server.customer_service_delivery_models import (
     CustomDeliveryCrmUpdateBody,
-    CustomDeliveryQuoteProposalBody,
     CustomDeliveryQuoteDecisionBody,
+    CustomDeliveryQuoteProposalBody,
     custom_delivery_crm,
     custom_delivery_pricing_mode,
-)
-from modstore_server.customer_delivery_quote_policy import (
-    current_quote_terms,
-    governed_quote,
-    governed_quote_required,
-    payment_locked,
-    unexpired,
-    _money,
 )
 from modstore_server.models import User
 from modstore_server.payment_cs_internal import find_matching_paid_order
@@ -105,20 +105,11 @@ async def update_custom_delivery_crm(
         if status in {"partial", "paid"} and (body.amount is None or body.amount <= 0):
             raise HTTPException(422, "到账金额必须大于 0")
         if status in {"partial", "paid"} and not body.reference.strip():
-            raise HTTPException(
-                422, "收款状态不能只靠手工点选，请填写支付流水或线下凭证"
-            )
+            raise HTTPException(422, "收款状态不能只靠手工点选，请填写支付流水或线下凭证")
         quote_amount = float(crm.get("quote", {}).get("amount") or 0)
-        if (
-            status == "paid"
-            and quote_amount > 0
-            and float(body.amount or 0) < quote_amount
-        ):
+        if status == "paid" and quote_amount > 0 and float(body.amount or 0) < quote_amount:
             raise HTTPException(409, "到账金额小于已确认报价，应记为部分收款")
-        if (
-            status == "paid"
-            and custom_delivery_pricing_mode(evidence) == "post_delivery_addon"
-        ):
+        if status == "paid" and custom_delivery_pricing_mode(evidence) == "post_delivery_addon":
             order = find_matching_paid_order(
                 int(ticket.user_id),
                 expected_out_trade_no=body.reference.strip(),

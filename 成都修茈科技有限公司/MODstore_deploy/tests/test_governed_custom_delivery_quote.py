@@ -96,9 +96,7 @@ def test_undefined_policy_never_makes_offer(client, customization, monkeypatch):
     start.assert_not_awaited()
 
 
-def test_real_quote_counter_confirm_checkout_receipt(
-    client, customization, monkeypatch, tmp_path
-):
+def test_real_quote_counter_confirm_checkout_receipt(client, customization, monkeypatch, tmp_path):
     from modstore_server import payment_cs_internal
 
     owner, start = customization
@@ -118,9 +116,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
     _grant_permanent_purchase(owner.id, STANDARD_PLAN_ID)
     _grant_permanent_purchase(other.id, STANDARD_PLAN_ID)
     with _as_user(owner):
-        chat = client.post(
-            "/api/customer-service/chat", json={"message": REQUEST["requirements"]}
-        )
+        chat = client.post("/api/customer-service/chat", json={"message": REQUEST["requirements"]})
         assert chat.status_code == 200, chat.text
     session_id = chat.json()["session"]["id"]
     with get_session_factory()() as db:
@@ -141,9 +137,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert client.post(ENDPOINT, json=body).status_code == 404
     with _as_user(owner):
         assert (
-            client.post(
-                ENDPOINT, json={**body, "source_message_id": assistant_id}
-            ).status_code
+            client.post(ENDPOINT, json={**body, "source_message_id": assistant_id}).status_code
             == 404
         )
         result = client.post(ENDPOINT, json=body)
@@ -151,10 +145,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         ticket = result.json()
         replay = client.post(ENDPOINT, json=body)
         assert replay.status_code == 200 and replay.json()["id"] == ticket["id"]
-        assert (
-            client.post(ENDPOINT, json={**body, "title": "另一个范围"}).status_code
-            == 409
-        )
+        assert client.post(ENDPOINT, json={**body, "title": "另一个范围"}).status_code == 409
     tid, number = ticket["id"], ticket["ticket_no"]
     route = f"{ENDPOINT}/{tid}"
     with _as_user(owner):
@@ -190,17 +181,11 @@ def test_real_quote_counter_confirm_checkout_receipt(
             == 409
         )
         assert (
-            client.post(
-                route + "/quote-decision", json=_decision(v1, "accept")
-            ).status_code
-            == 404
+            client.post(route + "/quote-decision", json=_decision(v1, "accept")).status_code == 404
         )
     with _as_user(other):
         assert (
-            client.post(
-                route + "/quote-decision", json=_decision(v1, "accept")
-            ).status_code
-            == 404
+            client.post(route + "/quote-decision", json=_decision(v1, "accept")).status_code == 404
         )
     with _as_user(owner):
         assert client.post(route + "/payment-checkout", json={}).status_code == 409
@@ -210,10 +195,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
                 json=_decision(v1, "counter", counter_amount="380.00"),
             )
         )
-        assert (
-            counter["customer_decision"] == "counter"
-            and counter["counter_amount"] == 380
-        )
+        assert counter["customer_decision"] == "counter" and counter["counter_amount"] == 380
     with _as_user(admin):
         assert (
             client.post(
@@ -239,15 +221,10 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert v2["terms_sha256"] != v1["terms_sha256"]
     with _as_user(owner):
         assert (
-            client.post(
-                route + "/quote-decision", json=_decision(v1, "accept")
-            ).status_code
-            == 409
+            client.post(route + "/quote-decision", json=_decision(v1, "accept")).status_code == 409
         )
         assert (
-            _terms(
-                client.post(route + "/quote-decision", json=_decision(v2, "accept"))
-            )["status"]
+            _terms(client.post(route + "/quote-decision", json=_decision(v2, "accept")))["status"]
             == "accepted"
         )
     with _as_user(admin):
@@ -321,9 +298,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert first.json()["order_id"] == replay.json()["order_id"]
         assert len(calls) == 1
         assert (
-            client.post(
-                route + "/payment-checkout", json={"pay_channel": "wechat"}
-            ).status_code
+            client.post(route + "/payment-checkout", json={"pay_channel": "wechat"}).status_code
             == 409
         )
 
@@ -331,9 +306,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
             response = client.get(ENDPOINT)
             assert response.status_code == 200, response.text
             return next(
-                row["custom_delivery"]
-                for row in response.json()["items"]
-                if row["id"] == tid
+                row["custom_delivery"] for row in response.json()["items"] if row["id"] == tid
             )
 
         order.update(status="paid", total_amount="412.50")  # Wrong stale quote amount.
@@ -357,9 +330,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
     from tests.customer_delivery_fixture import signed_artifact
 
     generation = paid["runs"][-1]["session_id"]
-    record = signed_artifact(
-        tmp_path, monkeypatch, owner.id, tid, generation=generation
-    )
+    record = signed_artifact(tmp_path, monkeypatch, owner.id, tid, generation=generation)
     snapshot = {
         "id": generation,
         "user_id": owner.id,
@@ -375,9 +346,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert session_id == generation and user_id == owner.id
         return dict(snapshot)
 
-    monkeypatch.setattr(
-        workbench_api, "get_workbench_session_snapshot", producer_snapshot
-    )
+    monkeypatch.setattr(workbench_api, "get_workbench_session_snapshot", producer_snapshot)
     with _as_user(other):
         assert client.get(route + "/artifacts/module/download").status_code == 404
     with _as_user(owner):
@@ -388,10 +357,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
             route + "/decision", json={"action": "accept", "note": "模拟内部审核"}
         )
         assert internal.status_code == 200, internal.text
-        assert (
-            internal.json()["custom_delivery"]["acceptance_status"]
-            == "internal_approved"
-        )
+        assert internal.json()["custom_delivery"]["acceptance_status"] == "internal_approved"
     with _as_user(owner):
         accepted = client.post(
             route + "/decision", json={"action": "accept", "note": "模拟客户验收"}
@@ -400,9 +366,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert accepted.json()["custom_delivery"]["stage"] == "delivering"
         downloaded = client.get(route + "/artifacts/module/download")
         assert downloaded.status_code == 200, downloaded.text
-        assert (
-            downloaded.headers["x-delivery-artifact-sha256"] == record["package_sha256"]
-        )
+        assert downloaded.headers["x-delivery-artifact-sha256"] == record["package_sha256"]
         receipt = {
             "artifact_kind": "module",
             "artifact_id": record["id"],
@@ -442,12 +406,7 @@ def test_real_quote_counter_confirm_checkout_receipt(
         assert completed.status_code == 200, completed.text
         assert completed.json()["custom_delivery"]["stage"] == "delivered"
         assert completed.json()["status"] == "resolved"
-        assert (
-            client.post(route + "/installed", json=runtime).json()["receipt"][
-                "replayed"
-            ]
-            is True
-        )
+        assert client.post(route + "/installed", json=runtime).json()["receipt"]["replayed"] is True
     with get_session_factory()() as db:
         row = db.get(CustomerServiceTicket, tid)
         evidence = json.loads(row.evidence_json)
@@ -516,12 +475,7 @@ def test_stale_or_unverified_cost_and_invalid_estimates_fail_closed(
             ).status_code
             == 409
         )
-        assert (
-            client.post(
-                route + "/quote-proposal", json={**BODY, "days": 99}
-            ).status_code
-            == 409
-        )
+        assert client.post(route + "/quote-proposal", json={**BODY, "days": 99}).status_code == 409
         assert (
             client.post(
                 route + "/quote-proposal", json={**BODY, "target_margin_bps": -1000}
@@ -538,12 +492,13 @@ def test_authenticated_butler_quote_tools_delegate_to_original_sql(
 ):
     import asyncio
     from unittest.mock import AsyncMock
+
     from modstore_server import (
         agent_butler_api,
         agent_butler_tools,
         xiaoc_admin_context,
     )
-    from modstore_server.custom_delivery_quote_tools import QUOTE_READ, QUOTE_PROPOSE
+    from modstore_server.custom_delivery_quote_tools import QUOTE_PROPOSE, QUOTE_READ
 
     owner, start = customization
     admin = _make_user("authorized_quote_agent", admin=True)
@@ -563,9 +518,7 @@ def test_authenticated_butler_quote_tools_delegate_to_original_sql(
     )
 
     def names(user):
-        tools = asyncio.run(
-            agent_butler_tools._butler_tools_with_capabilities(user, [])
-        )
+        tools = asyncio.run(agent_butler_tools._butler_tools_with_capabilities(user, []))
         return {tool["function"]["name"] for tool in tools}
 
     assert {QUOTE_READ, QUOTE_PROPOSE} <= names(admin)
@@ -589,41 +542,27 @@ def test_authenticated_butler_quote_tools_delegate_to_original_sql(
             return receipts[0]["result"]
 
         assert action(admin, QUOTE_READ, {"ticket_id": tid})["expected_revision"] == 0
-        assert (
-            action(unlisted, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"]
-            is False
-        )
-        assert (
-            action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY}, "")["success"]
-            is False
-        )
+        assert action(unlisted, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"] is False
+        assert action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY}, "")["success"] is False
         result = action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})
         assert result["success"] is True
-        assert (
-            result["quote"]["status"] == "sent" and result["quote"]["amount"] == 412.5
-        )
+        assert result["quote"]["status"] == "sent" and result["quote"]["amount"] == 412.5
         assert result["expected_revision"] == 1
         # Same model call retry cannot create a new quote revision.
-        assert (
-            action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"] is False
-        )
+        assert action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"] is False
         assert action(admin, QUOTE_READ, {"ticket_id": tid})["expected_revision"] == 1
         state["level"] = 1
-        assert (
-            action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"] is False
-        )
+        assert action(admin, QUOTE_PROPOSE, {"ticket_id": tid, **BODY})["success"] is False
     start.assert_not_awaited()
 
 
-def test_governed_ticket_classification_survives_policy_removal(
-    client, customization, monkeypatch
-):
+def test_governed_ticket_classification_survives_policy_removal(client, customization, monkeypatch):
+    from modstore_server import customer_service_delivery_payment_api as payment
     from modstore_server.customer_delivery_quote_policy import GOVERNED_QUOTE_SCHEMA
     from modstore_server.customer_service_delivery_models import (
         custom_delivery_commerce_blockers,
         custom_delivery_evidence,
     )
-    from modstore_server import customer_service_delivery_payment_api as payment
 
     owner, start = customization
     seller = _make_user("new_quote_policy_seller", admin=True)
@@ -681,9 +620,7 @@ def test_governed_ticket_classification_survives_policy_removal(
     start.assert_not_awaited()
 
 
-def test_source_ticket_without_company_policy_is_governed(
-    client, customization, monkeypatch
-):
+def test_source_ticket_without_company_policy_is_governed(client, customization, monkeypatch):
     from modstore_server import customer_service_orchestrator
     from modstore_server.customer_delivery_quote_policy import GOVERNED_QUOTE_SCHEMA
     from modstore_server.models_cs import CustomerServiceMessage
@@ -698,16 +635,12 @@ def test_source_ticket_without_company_policy_is_governed(
     )
     _grant_permanent_purchase(owner.id, STANDARD_PLAN_ID)
     with _as_user(owner):
-        chat = client.post(
-            "/api/customer-service/chat", json={"message": REQUEST["requirements"]}
-        )
+        chat = client.post("/api/customer-service/chat", json={"message": REQUEST["requirements"]})
     assert chat.status_code == 200, chat.text
     with get_session_factory()() as db:
         source = (
             db.query(CustomerServiceMessage)
-            .filter_by(
-                session_id=chat.json()["session"]["id"], user_id=owner.id, role="user"
-            )
+            .filter_by(session_id=chat.json()["session"]["id"], user_id=owner.id, role="user")
             .one()
             .id
         )

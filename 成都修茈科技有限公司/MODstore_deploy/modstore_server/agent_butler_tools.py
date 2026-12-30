@@ -23,9 +23,8 @@ async def _butler_tools_with_capabilities(
         and getattr(user, "is_admin", False) is True
         and getattr(user, "deleted_at", None) is None
     ):
-        from modstore_server.xiaoc_admin_context import capability_tools_for_user
-
         from modstore_server.custom_delivery_quote_tools import quote_tools_for_user
+        from modstore_server.xiaoc_admin_context import capability_tools_for_user
 
         return tools + await capability_tools_for_user(user) + quote_tools_for_user(user)
     if tools and user is not None and getattr(user, "deleted_at", None) is None:
@@ -46,6 +45,10 @@ async def _partition_with_capabilities(
     receipts: list[dict] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Server capabilities stay on the authenticated chain, never forwarded to the page."""
+    from modstore_server.custom_delivery_quote_tools import (
+        QUOTE_TOOLS,
+        quote_tool_receipt,
+    )
     from modstore_server.xiaoc_admin_context import (
         CAPABILITY_TOOL_OPERATIONS,
         admin_capability_receipt,
@@ -54,11 +57,6 @@ async def _partition_with_capabilities(
         EMPLOYEE_TOOL_NAME,
         employee_delegate_receipt,
         format_employee_receipt_brief,
-    )
-
-    from modstore_server.custom_delivery_quote_tools import (
-        QUOTE_TOOLS,
-        quote_tool_receipt,
     )
 
     is_admin = getattr(user, "is_admin", False) is True

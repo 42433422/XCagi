@@ -19,6 +19,12 @@ from modstore_server.api.rate_limiter import _client_ip
 from modstore_server.catalog_store import market_item_available
 from modstore_server.db.catalog import CatalogItem
 from modstore_server.employee_runtime import load_employee_pack
+from modstore_server.employee_trial_quota import (
+    finish_trial,
+    quota_status,
+    reserve_trial,
+    trial_identity,
+)
 from modstore_server.host_foundation_pack import (
     is_host_foundation_pack,
     is_infrastructure_pkg,
@@ -26,12 +32,6 @@ from modstore_server.host_foundation_pack import (
 from modstore_server.infrastructure.db import get_db
 from modstore_server.knowledge_ingest import parse_upload
 from modstore_server.market_shared import market_item_public
-from modstore_server.employee_trial_quota import (
-    finish_trial,
-    quota_status,
-    reserve_trial,
-    trial_identity,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -145,9 +145,7 @@ def _trial_system_prompt(manifest: dict[str, Any], name: str, description: str) 
 
 
 @router.get("/employee-trial/quota")
-def employee_trial_quota(
-    request: Request, response: Response, db: Session = Depends(get_db)
-):
+def employee_trial_quota(request: Request, response: Response, db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     return {"quota": quota_status(db.get_bind(), trial_identity(request))}
 
@@ -226,14 +224,11 @@ async def employee_trial_chat(
         msgs.append(
             {
                 "role": "user",
-                "content": "请阅读并处理我上传的文件，说明主要内容并给出处理结果。"
-                + file_block,
+                "content": "请阅读并处理我上传的文件，说明主要内容并给出处理结果。" + file_block,
             }
         )
     elif file_block:
-        last_user["content"] = (
-            last_user["content"] or "请阅读并处理我上传的文件。"
-        ) + file_block
+        last_user["content"] = (last_user["content"] or "请阅读并处理我上传的文件。") + file_block
 
     try:
         from modstore_server.agent_butler_api import _resolve_corp_credentials
@@ -251,9 +246,7 @@ async def employee_trial_chat(
     operation = reserve_trial(bind, identity, body.operation_id)
     settled = False
     try:
-        response = await _trial_model_response(
-            provider, model, api_key, base_url, msgs, pid
-        )
+        response = await _trial_model_response(provider, model, api_key, base_url, msgs, pid)
         finish_trial(bind, identity, operation, success=True)
         settled = True
         return {
@@ -268,18 +261,14 @@ async def employee_trial_chat(
             finish_trial(bind, identity, operation, success=False)
 
 
-async def _trial_model_response(
-    provider, model, api_key, base_url, msgs, pid: str
-) -> str:
+async def _trial_model_response(provider, model, api_key, base_url, msgs, pid: str) -> str:
     from modstore_server.agent_butler_orchestrate import _public_model_budget
     from modstore_server.llm_chat_proxy import chat_dispatch
 
     result: dict[str, Any] = {}
     try:
         async with asyncio.timeout(_TRIAL_TIMEOUT_SEC), _public_model_budget():
-            for attempt, token_budget in enumerate(
-                (_TRIAL_PRIMARY_TOKENS, _TRIAL_RETRY_TOKENS)
-            ):
+            for attempt, token_budget in enumerate((_TRIAL_PRIMARY_TOKENS, _TRIAL_RETRY_TOKENS)):
                 raw = await chat_dispatch(
                     provider,
                     api_key=api_key,

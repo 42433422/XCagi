@@ -45,7 +45,7 @@ ADDITIONAL_DIRECT_WORKERS = {
 }
 DIRECT_WORKER_VERSIONS = {employee_id: "1.1.0" for employee_id in ADDITIONAL_DIRECT_WORKERS}
 DIRECT_WORKER_VERSIONS["site-content-editor"] = "1.2.0"
-DIRECT_WORKER_VERSIONS["ecosystem-partner-onboard-officer"] = "1.2.0"
+DIRECT_WORKER_VERSIONS["ecosystem-partner-onboard-officer"] = "1.3.0"
 DIRECT_WORKER_VERSIONS["log-monitor-incident"] = "1.3.0"
 DIRECT_WORKER_VERSIONS["llm-ops-engineer"] = "1.6.0"
 DIRECT_WORKER_VERSIONS["test-qa-runner"] = "2.0.3"
@@ -530,7 +530,7 @@ def test_marketing_manager_retains_deterministic_entry():
     assert manifest["version"] == "1.2.0"
     assert direct["input_schema"]["required"] == ["content_change"]
     assert _deterministic_direct_input_ready(actions, direct["burn_in_fixture"])
-    assert _deterministic_direct_input_ready(actions, {
-        "action": "prepare_daily_marketing", "content_change": {"date": "2020-01-02"}
-    })
+    assert _deterministic_direct_input_ready(
+        actions, {"action": "prepare_daily_marketing", "content_change": {"date": "2020-01-02"}}
+    )
     assert not _deterministic_direct_input_ready(actions, {"action": "prepare_daily_marketing"})

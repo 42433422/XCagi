@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 _CENT = Decimal("0.01")
@@ -32,9 +32,7 @@ def _money(value: Any) -> Decimal:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(
-        json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode()
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
 
 
@@ -165,13 +163,11 @@ def governed_quote(
         + _money(rate.official_input_price_per_1k) * input_k
         + _money(rate.official_output_price_per_1k) * output_k
     )
-    target = (
-        cost / (Decimal(1) - Decimal(policy["target_margin_bps"]) / _BPS)
-    ).quantize(_CENT, rounding=ROUND_CEILING)
-    margin_floor = cost / (Decimal(1) - Decimal(policy["minimum_margin_bps"]) / _BPS)
-    discount_floor = target * (
-        Decimal(1) - Decimal(policy["maximum_discount_bps"]) / _BPS
+    target = (cost / (Decimal(1) - Decimal(policy["target_margin_bps"]) / _BPS)).quantize(
+        _CENT, rounding=ROUND_CEILING
     )
+    margin_floor = cost / (Decimal(1) - Decimal(policy["minimum_margin_bps"]) / _BPS)
+    discount_floor = target * (Decimal(1) - Decimal(policy["maximum_discount_bps"]) / _BPS)
     floor = max(margin_floor, discount_floor).quantize(_CENT, rounding=ROUND_CEILING)
     amount = target if requested_amount is None else _money(requested_amount)
     if (
@@ -215,9 +211,7 @@ def quote_digest(quote: dict[str, Any]) -> str:
     )
 
 
-def current_quote_terms(
-    ticket: Any, evidence: dict[str, Any], quote: dict[str, Any]
-) -> bool:
+def current_quote_terms(ticket: Any, evidence: dict[str, Any], quote: dict[str, Any]) -> bool:
     return bool(
         type(quote.get("revision")) is int
         and quote["revision"] > 0
@@ -234,9 +228,7 @@ def unexpired(quote: dict[str, Any], now: datetime) -> bool:
         return False
 
 
-def confirmed_quote(
-    ticket: Any, evidence: dict[str, Any], quote: dict[str, Any]
-) -> bool:
+def confirmed_quote(ticket: Any, evidence: dict[str, Any], quote: dict[str, Any]) -> bool:
     return bool(
         quote.get("status") == "accepted"
         and current_quote_terms(ticket, evidence, quote)
