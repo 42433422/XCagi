@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from functools import wraps
+from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
 from sqlalchemy.orm import Session
 
@@ -67,3 +68,20 @@ class TaskPorts:
     public_desktop: Projection
     notify_task_creator: Callable[[Payload], None]
     get_task: TaskReader
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_C = TypeVar("_C")
+
+
+def relay_method(
+    component: str, method: Callable[Concatenate[_C, _P], _R]
+) -> Callable[Concatenate[object, _P], _R]:
+    """Expose only the named operation and inherit its signature and defaults."""
+    @wraps(method)
+    def forward(self: object, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        target = getattr(self, component)
+        return cast(_R, getattr(target, method.__name__)(*args, **kwargs))
+
+    return forward

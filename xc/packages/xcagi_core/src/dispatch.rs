@@ -143,6 +143,32 @@ use {
     },
 };
 
+/// Like Codex validate_loaded_v2_child, validate each loaded link before use.
+/// XCAGI requires the original user, tenant and Mod even across employee hops.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn owns_ancestor_lease<'py>(
+    mut run: Bound<'py, PyAny>,
+    lease_run_id: &Bound<'py, PyAny>,
+    scope: &Bound<'py, PyAny>,
+    parent: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    let owner = scope.call1((&run,))?;
+    for _ in 0..64 {
+        run = parent.call1((&run,))?;
+        if run.is_none() || scope.call1((&run,))?.ne(&owner)? {
+            break;
+        }
+        if run
+            .getattr(pyo3::intern!(run.py(), "run_id"))?
+            .eq(lease_run_id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Codex state/src/runtime/reclamation.rs::visit measures the next pass
 /// from completion. An overdue observer still owns its thread and SQL token.
 #[cfg_attr(feature = "python", pyfunction)]
@@ -388,6 +414,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RecoveryScan>()?;
     native_functions!(m;
         queue_pending, queue_xiaox, observer_due, dispatched_state, xiaox_outcome,
-        cross_module_outcome, learning_snapshot, recovery_read_available,
+        cross_module_outcome, learning_snapshot, recovery_read_available, owns_ancestor_lease,
     )
 }

@@ -4,7 +4,7 @@ import json
 import time
 from typing import Any
 
-from xcagi_core import recovered_writes
+from xcagi_core import queue_claim_present, recovered_writes
 
 from app.application.agent_orchestrator.approval_grant import (
     ApprovalGrantError,
@@ -359,7 +359,7 @@ def retry_and_enqueue(
         if record is None:
             return None
         old_payload = record.payload_json
-        run = agent_run_from_dict(json.loads(old_payload))
+        run: AgentRun = agent_run_from_dict(json.loads(old_payload))
         require_execution_identity(run, execution)
         if run.status not in {"failed", "blocked"}:
             return run
@@ -449,7 +449,7 @@ def resume_and_enqueue(
                 raise ApprovalGrantStorageError("恢复任务和队列必须使用同一数据库")
         execution = _locked_row(db, AgentTaskExecutionRecord, run_id)
         if execution is not None:
-            if execution.state in {"running", "claimed"} or execution.lease_owner or execution.lease_expires_at:
+            if queue_claim_present(execution):
                 raise ApprovalGrantError("任务执行器仍持有执行权，请等待结果核对")
             # SQLite ignores FOR UPDATE. A conditional write both rechecks the
             # observation and holds the queue row through run/command updates.
@@ -459,7 +459,7 @@ def resume_and_enqueue(
         if record is None:
             return None
         old_payload = record.payload_json
-        run = agent_run_from_dict(json.loads(old_payload))
+        run: AgentRun = agent_run_from_dict(json.loads(old_payload))
         require_execution_identity(run, execution)
         if run.status != "paused":
             return run

@@ -25,7 +25,6 @@ from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
 from app.domain.task_lifecycle.adapters import (
-    LEASED_STATES,
     canonical_execution_state,
     execution_transition_allowed,
 )
@@ -49,9 +48,7 @@ ExecutionState = TaskState | Literal["claimed", "completed"]
 def can_park_unclaimed_execution(row: Any) -> bool:
     return bool(
         row is not None
-        and row.state not in LEASED_STATES
-        and not row.lease_owner
-        and not row.lease_expires_at
+        and not xcagi_core.queue_claim_present(row)
         and execution_transition_allowed(row.state, "paused")
     )
 

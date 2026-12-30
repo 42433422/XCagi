@@ -100,6 +100,19 @@ mod python {
     };
     pub(super) type Value<'py> = Bound<'py, PyAny>;
 
+    /// Parking and resuming cannot take over even an expired claim. Only
+    /// recovery may do that, under the queue lock and its attempt fence.
+    #[pyfunction]
+    fn queue_claim_present(row: &Value<'_>) -> PyResult<bool> {
+        let py = row.py();
+        let state = row.getattr(intern!(py, "state"))?;
+        Ok(
+            super::task_state("execution", state.extract().unwrap_or("")) == Some("running")
+                || row.getattr(intern!(py, "lease_owner"))?.is_truthy()?
+                || row.getattr(intern!(py, "lease_expires_at"))?.is_truthy()?,
+        )
+    }
+
     /// Codex fences the job key and worker token. The same XCAGI job
     /// must also match its persisted user, tenant and owning task.
     #[pyfunction]
@@ -560,7 +573,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change, queue_takeover, queue_approval_expiry, queue_same_run, queue_approval_window,
+            queue_change, queue_takeover, queue_approval_expiry, queue_same_run, queue_approval_window, queue_claim_present,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

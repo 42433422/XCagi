@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates, queue_enqueue
+from xcagi_core import dispatch_candidates, queue_claim_present, queue_enqueue
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
@@ -159,11 +159,7 @@ class InMemoryTaskExecutionRepository:
                 if current_worker_execution_repository() is not None:
                     yield
                     return
-            if (
-                run.status != "cancelled"
-                and row is not None
-                and (row.state in LEASED_STATES or row.lease_owner or row.lease_expires_at)
-            ):
+            if run.status != "cancelled" and row is not None and queue_claim_present(row):
                 raise LegacyTransitionError("任务执行器仍持有执行权，请等待结果核对")
             try:
                 if run.status == "queued":

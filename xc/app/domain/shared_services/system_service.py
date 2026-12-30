@@ -13,6 +13,7 @@ from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+_STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 class SystemService(NeuroEventPublisherMixin):
@@ -24,137 +25,64 @@ class SystemService(NeuroEventPublisherMixin):
         self.app_path = os.path.abspath(os.path.dirname(__file__))
 
     def get_startup_config(self) -> dict[str, Any]:
-        """
-        获取开机自启配置
-
-        Returns:
-            结果字典：
-                - enabled: 是否已启用开机自启
-                - app_path: 应用路径
-                - app_name: 应用名称
-        """
+        """获取当前用户的开机自启状态与启动路径。"""
+        result: dict[str, Any] = {"enabled": False, "app_path": self.app_path}
         try:
-            if sys.platform == "win32":
-                import winreg
+            if sys.platform != "win32":
+                return {**result, "platform": sys.platform, "message": "当前平台不支持开机自启"}
+            import winreg
 
-                try:
-                    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
-
-                    try:
-                        value, _ = winreg.QueryValueEx(key, self.app_name)
-                        enabled = True
-                        startup_path = value
-                    except FileNotFoundError:
-                        enabled = False
-                        startup_path = None
-                    finally:
-                        winreg.CloseKey(key)
-
-                    return {
-                        "enabled": enabled,
-                        "app_path": self.app_path,
-                        "startup_path": startup_path,
-                        "platform": "windows",
-                    }
-
-                except RECOVERABLE_ERRORS:
-                    logger.exception("获取开机自启配置失败")
-                    return {
-                        "enabled": False,
-                        "app_path": self.app_path,
-                        "message": "开机自启配置暂时不可用",
-                        "platform": "windows",
-                    }
-            else:
-                return {
-                    "enabled": False,
-                    "app_path": self.app_path,
-                    "platform": sys.platform,
-                    "message": "当前平台不支持开机自启",
-                }
-
+            result["platform"] = "windows"
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_KEY, 0, winreg.KEY_READ)
+            try:
+                value, _ = winreg.QueryValueEx(key, self.app_name)
+                return {**result, "enabled": True, "startup_path": value}
+            except FileNotFoundError:
+                return {**result, "startup_path": None}
+            finally:
+                winreg.CloseKey(key)
         except RECOVERABLE_ERRORS:
             logger.exception("获取开机自启配置失败")
-            return {
-                "enabled": False,
-                "app_path": self.app_path,
-                "message": "开机自启配置暂时不可用",
-            }
+            return {**result, "message": "开机自启配置暂时不可用"}
 
     def enable_startup(self) -> dict[str, Any]:
-        """
-        启用开机自启
-
-        Returns:
-            结果字典
-        """
-        try:
-            if sys.platform == "win32":
-                import winreg
-
-                app_exe = sys.executable
-                script_path = os.path.join(self.app_path, "..", "..", "run.py")
-                script_path = os.path.abspath(script_path)
-
-                startup_command = f'"{app_exe}" "{script_path}"'
-
-                try:
-                    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE)
-                    winreg.SetValueEx(key, self.app_name, 0, winreg.REG_SZ, startup_command)
-                    winreg.CloseKey(key)
-
-                    logger.info("开机自启已启用：%s", startup_command)
-
-                    return {
-                        "success": True,
-                        "message": "开机自启已启用",
-                        "command": startup_command,
-                    }
-
-                except RECOVERABLE_ERRORS:
-                    logger.exception("启用开机自启失败")
-                    return {"success": False, "message": "启用开机自启失败"}
-            else:
-                return {"success": False, "message": f"当前平台不支持开机自启：{sys.platform}"}
-
-        except RECOVERABLE_ERRORS:
-            logger.exception("启用开机自启失败")
-            return {"success": False, "message": "启用开机自启失败"}
+        """启用开机自启。"""
+        return self._set_startup(True)
 
     def disable_startup(self) -> dict[str, Any]:
-        """
-        禁用开机自启
+        """禁用开机自启。"""
+        return self._set_startup(False)
 
-        Returns:
-            结果字典
-        """
+    def _set_startup(self, enabled: bool) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"success": False, "message": f"当前平台不支持开机自启：{sys.platform}"}
         try:
-            if sys.platform == "win32":
-                import winreg
+            import winreg
 
-                try:
-                    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_WRITE)
+            if enabled:
+                script = os.path.abspath(os.path.join(self.app_path, "..", "..", "run.py"))
+                command = f'"{sys.executable}" "{script}"'
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_KEY, 0, winreg.KEY_WRITE)
+                if enabled:
+                    winreg.SetValueEx(key, self.app_name, 0, winreg.REG_SZ, command)
+                else:
                     winreg.DeleteValue(key, self.app_name)
-                    winreg.CloseKey(key)
+                winreg.CloseKey(key)
+            except FileNotFoundError:
+                if enabled:
+                    raise
+                return {"success": True, "message": "开机自启原本就未启用"}
 
-                    logger.info("开机自启已禁用")
-
-                    return {"success": True, "message": "开机自启已禁用"}
-
-                except FileNotFoundError:
-                    return {"success": True, "message": "开机自启原本就未启用"}
-                except RECOVERABLE_ERRORS:
-                    logger.exception("禁用开机自启失败")
-                    return {"success": False, "message": "禁用开机自启失败"}
-            else:
-                return {"success": False, "message": f"当前平台不支持开机自启：{sys.platform}"}
-
+            if enabled:
+                logger.info("开机自启已启用：%s", command)
+                return {"success": True, "message": "开机自启已启用", "command": command}
+            logger.info("开机自启已禁用")
+            return {"success": True, "message": "开机自启已禁用"}
         except RECOVERABLE_ERRORS:
-            logger.exception("禁用开机自启失败")
-            return {"success": False, "message": "禁用开机自启失败"}
+            message = "启用开机自启失败" if enabled else "禁用开机自启失败"
+            logger.exception(message)
+            return {"success": False, "message": message}
 
     def get_system_info(self) -> dict[str, Any]:
         """
@@ -227,20 +155,9 @@ class SystemService(NeuroEventPublisherMixin):
         try:
             from app.domain.shared_services.printer_service import PrinterService
 
-            printer_service = PrinterService()
-
-            try:
-                success = printer_service.set_default_printer(printer_name)
-
-                if success:
-                    return {"success": True, "message": f"已设置默认打印机：{printer_name}"}
-                else:
-                    return {"success": False, "message": f"设置默认打印机失败：{printer_name}"}
-
-            except RECOVERABLE_ERRORS:
-                logger.exception("设置默认打印机失败")
-                return {"success": False, "message": "设置默认打印机失败"}
-
+            if PrinterService().set_default_printer(printer_name):
+                return {"success": True, "message": f"已设置默认打印机：{printer_name}"}
+            return {"success": False, "message": f"设置默认打印机失败：{printer_name}"}
         except RECOVERABLE_ERRORS:
             logger.exception("设置默认打印机失败")
             return {"success": False, "message": "设置默认打印机失败"}

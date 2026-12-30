@@ -8,6 +8,8 @@ import time
 from contextlib import ExitStack
 from typing import Any
 
+import xcagi_core as core
+
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import observe_run_phase
 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
@@ -21,21 +23,14 @@ def owns_ancestor_lease(repository, run: AgentRun, lease_run_id: str) -> bool:
     """Keep ancestor execution ownership inside the original user, tenant and Mod."""
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
-    owner = (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
-    for _ in range(64):
-        parent_id = (run.metadata.get("runtime_context") or {}).get("parent_run_id")
-        if not parent_id:
-            break
-        parent = repository.get(str(parent_id))
-        if (
-            parent is None
-            or (parent.user_id, tenant_id_of_run(parent), mod_id_of_run(parent)) != owner
-        ):
-            break
-        if parent.run_id == lease_run_id:
-            return True
-        run = parent
-    return False
+    def scope(item: AgentRun):
+        return item.user_id, tenant_id_of_run(item), mod_id_of_run(item)
+
+    def parent(item: AgentRun):
+        key = (item.metadata.get("runtime_context") or {}).get("parent_run_id")
+        return repository.get(str(key)) if key else None
+
+    return core.owns_ancestor_lease(run, lease_run_id, scope, parent)
 
 
 class DurableExecutionLeaseMixin:

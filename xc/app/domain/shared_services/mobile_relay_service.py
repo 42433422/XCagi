@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import secrets as secrets
-from typing import Any, cast
+from typing import Any
 
 from app.application.mobile_relay_configuration import get_relay_public_base_url
-from app.application.mobile_relay_ports import PairingPorts, TaskPorts
+from app.application.mobile_relay_ports import PairingPorts, TaskPorts, relay_method
 from app.db.session import get_db
 from app.domain.shared_services.mobile_relay_pairing import RelayPairing
 from app.domain.shared_services.mobile_relay_tasks import RelayTaskQueue
@@ -168,151 +168,13 @@ class MobileRelayService:
     def _public_desktop(self, data: dict[str, Any]) -> dict[str, Any]:
         return repository.public_desktop(data)
 
-    def register_desktop(
-        self,
-        *,
-        label: str,
-        device_id: str,
-        capabilities: dict[str, Any] | None = None,
-        relay_base_url: str = "",
-        public_key: str = "",
-        ttl_seconds: int = 24 * 3600,
-    ) -> dict[str, Any]:
-        return cast(
-            dict[str, Any],
-            self._pairing.register_desktop(
-                label=label,
-                device_id=device_id,
-                capabilities=capabilities,
-                relay_base_url=relay_base_url,
-                public_key=public_key,
-                ttl_seconds=ttl_seconds,
-            ),
-        )
+    register_desktop = relay_method("_pairing", RelayPairing.register_desktop)
+    renew_desktop_pairing = relay_method("_pairing", RelayPairing.renew_desktop_pairing)
+    bind_mobile_by_account = relay_method("_pairing", RelayPairing.bind_mobile_by_account)
 
-    def renew_desktop_pairing(
-        self,
-        *,
-        relay_id: str,
-        desktop_token: str,
-        public_key: str = "",
-        ttl_seconds: int = 24 * 3600,
-        local_endpoint: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        return cast(
-            dict[str, Any] | None,
-            self._pairing.renew_desktop_pairing(
-                relay_id=relay_id,
-                desktop_token=desktop_token,
-                public_key=public_key,
-                ttl_seconds=ttl_seconds,
-                local_endpoint=local_endpoint,
-            ),
-        )
-
-    def bind_mobile_by_account(
-        self,
-        *,
-        user_id: int,
-        username: str,
-        relay_id: str = "",
-        pairing_code: str = "",
-        presence_scope: str = "",
-    ) -> dict[str, Any] | None:
-        """Bind a desktop relay to the authenticated mobile account.
-
-        The signed-in phone obtains a relay ID from a QR or LAN exchange, or
-        resolves a six-digit device code through the cloud relay. An existing
-        binding remains owned by its original mobile account.
-        """
-        return cast(
-            dict[str, Any] | None,
-            self._pairing.bind_mobile_by_account(
-                user_id=user_id,
-                username=username,
-                relay_id=relay_id,
-                pairing_code=pairing_code,
-                presence_scope=presence_scope,
-            ),
-        )
-
-    def create_task(
-        self,
-        *,
-        user_id: int,
-        relay_id: str,
-        kind: str,
-        payload: dict[str, Any] | None = None,
-        client_request_id: str | None = None,
-        runtime_context: dict[str, Any] | None = None,
-        presence_scope: str | None = None,
-    ) -> dict[str, Any] | None:
-        return cast(
-            dict[str, Any] | None,
-            self._tasks.create_task(
-                user_id=user_id,
-                relay_id=relay_id,
-                kind=kind,
-                payload=payload,
-                client_request_id=client_request_id,
-                runtime_context=runtime_context,
-                presence_scope=presence_scope,
-            ),
-        )
-
-    def get_task_by_request(
-        self, *, user_id: int, relay_id: str, client_request_id: str,
-        presence_scope: str | None = None,
-    ) -> dict[str, Any] | None:
-        return self._tasks.get_task_by_request(
-            user_id=user_id, relay_id=relay_id, client_request_id=client_request_id,
-            presence_scope=presence_scope,
-        )
-
-    def get_task(
-        self, *, user_id: int, task_id: str, presence_scope: str | None = None
-    ) -> dict[str, Any] | None:
-        return self._tasks.get_task(user_id=user_id, task_id=task_id, presence_scope=presence_scope)
-
-    def cancel_task(
-        self, *, user_id: int, task_id: str, require_online: bool = True,
-        presence_scope: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Cancel an unclaimed task; a running task awaits its original receipt."""
-        return cast(
-            dict[str, Any] | None,
-            self._tasks.cancel_task(
-                user_id=user_id, task_id=task_id, require_online=require_online,
-                presence_scope=presence_scope,
-            ),
-        )
-
-    def poll_desktop(
-        self, *, relay_id: str, desktop_token: str, max_tasks: int = 5
-    ) -> dict[str, Any] | None:
-        return cast(
-            dict[str, Any] | None,
-            self._tasks.poll_desktop(
-                relay_id=relay_id, desktop_token=desktop_token, max_tasks=max_tasks
-            ),
-        )
-
-    def complete_desktop_task(
-        self,
-        *,
-        relay_id: str,
-        desktop_token: str,
-        task_id: str,
-        status: str,
-        result: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        return cast(
-            dict[str, Any] | None,
-            self._tasks.complete_desktop_task(
-                relay_id=relay_id,
-                desktop_token=desktop_token,
-                task_id=task_id,
-                status=status,
-                result=result,
-            ),
-        )
+    create_task = relay_method("_tasks", RelayTaskQueue.create_task)
+    get_task_by_request = relay_method("_tasks", RelayTaskQueue.get_task_by_request)
+    get_task = relay_method("_tasks", RelayTaskQueue.get_task)
+    cancel_task = relay_method("_tasks", RelayTaskQueue.cancel_task)
+    poll_desktop = relay_method("_tasks", RelayTaskQueue.poll_desktop)
+    complete_desktop_task = relay_method("_tasks", RelayTaskQueue.complete_desktop_task)

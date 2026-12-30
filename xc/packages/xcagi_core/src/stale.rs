@@ -564,6 +564,67 @@ mod python {
             |expires| expires.extract().unwrap_or(0.0),
         )
     }
+    // Codex load_suspended_child checks each persisted parent edge on resume.
+    // XCAGI also pins the employee receipt, workspace and all three grants.
+    #[pyfunction]
+    fn stale_handoff_link<'py>(
+        parent: &Value<'py>,
+        child: &Value<'py>,
+        contract: &Value<'py>,
+        recovery: Option<(Value<'py>, Value<'py>, bool)>,
+    ) -> PyResult<bool> {
+        let meta = parent.getattr("metadata")?;
+        let links = meta.read("child_results")?;
+        if !links.is_object() && (recovery.is_none() || !links.is_truthy()?) {
+            return Ok(false);
+        }
+        let receipt = links.call_method1("get", (child.getattr("run_id")?,))?;
+        let origin = meta.read("runtime_context")?;
+        let runtime = child.getattr("metadata")?.read("runtime_context")?;
+        let parent_id = parent.getattr("run_id")?;
+        let changed = |key| runtime.field(key)?.ne(origin.field(key)?);
+        if !receipt.is_object()
+            || receipt.field("parent_run_id")?.ne(&parent_id)?
+            || !crate::subtasks::authority(&runtime, &origin, false)?
+            || changed("workspace_id")?
+            || changed("workspace_path")?
+        {
+            return Ok(false);
+        }
+        if let Some((task, scope, strict)) = recovery {
+            // A frozen child can name its root even when the root itself omitted it.
+            let root = origin.field("root_run_id")?;
+            let expected = if root.is_truthy()? { root } else { parent_id };
+            let actual = runtime.field("root_run_id")?;
+            let employee = runtime.field("employee_id")?;
+            if !employee.is_truthy()?
+                || (actual.is_truthy()? && actual.str()?.as_any().ne(expected.str()?)?)
+                || changed("user_id")?
+                || receipt.field("employee_id")?.ne(employee)?
+                || receipt.field("parent_task_id")?.ne(task)?
+                || receipt.field("user_id")?.ne(scope.get_item(0)?)?
+                || receipt.field("tenant_id")?.ne(scope.get_item(1)?)?
+                || receipt.field("mod_id")?.ne(scope.get_item(2)?)?
+            {
+                return Ok(false);
+            }
+            if !strict {
+                return Ok(true);
+            }
+        }
+        let frozen = contract.call1((parent, child))?;
+        let matches = |key, attr: &'static str| receipt.field(key)?.eq(frozen.getattr(attr)?);
+        Ok(!frozen.is_none()
+            && frozen.getattr("relation")?.eq("handoff")?
+            && matches("contract_digest", "digest")?
+            && matches("user_id", "owner_id")?
+            && matches("parent_task_id", "parent_task_id")?
+            && matches("task_id", "task_id")?
+            && matches("employee_id", "employee_id")?
+            && matches("tenant_id", "tenant_id")?
+            && matches("mod_id", "mod_id")?)
+    }
+
     #[pyfunction]
     fn stale_handoff(
         run: &Value<'_>,
@@ -652,7 +713,7 @@ mod python {
         )?;
         native_functions!(m;
             receipt_projection_allowed, receipt_continuation, recovered_writes, stale_delivery,
-            stale_parked, stale_checkpoint, stale_handoff, stale_ownership, stale_approval,
+            stale_parked, stale_checkpoint, stale_handoff, stale_handoff_link, stale_ownership, stale_approval,
             stale_interruption,
         )
     }
