@@ -1,5 +1,5 @@
 {
-  "lines": 3170958,
+  "lines": 3170957,
   "updated": "2026-12-31",
-  "note": "Consolidate approvals, retries and usage settlement in Rust; reuse existing response and storage ports"
+  "note": "Separate ledger permissions from source outages in original finance mutation tests"
 }
