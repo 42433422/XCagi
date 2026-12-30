@@ -10,6 +10,7 @@ from fastapi import Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, JsonObject, MarketProxy
+from app.fastapi_routes._route_helpers import route_failure
 
 from .common import installation_payload
 
@@ -79,7 +80,7 @@ class Operations:
     async def ops_job_detail(self, request: Request, job_id: str):
         jid = "".join(ch for ch in str(job_id or "") if ch.isalnum() or ch in "-_")[:128]
         if not jid:
-            return JSONResponse({"success": False, "message": "job_id 无效"}, status_code=400)
+            return route_failure(400, message="job_id 无效")
         return await self._proxy(request, "GET", f"/api/ops/orchestrate/jobs/{jid}")
 
     async def ops_duty_runs(
@@ -91,7 +92,7 @@ class Operations:
 
     async def ops_duty_run_detail(self, request: Request, run_id: int):
         if run_id <= 0:
-            return JSONResponse({"success": False, "message": "run_id 无效"}, status_code=400)
+            return route_failure(400, message="run_id 无效")
         return await self._proxy(request, "GET", f"/api/admin/duty-graph/runs/{run_id}")
 
     async def ops_closure_status(self, request: Request):
@@ -148,7 +149,7 @@ class Operations:
             return gate
         pkg_id = str(body.get("employee_id") or body.get("pkg_id") or "").strip()
         if not pkg_id:
-            return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
+            return route_failure(400, message="employee_id 必填")
         try:
             from app.application.ops_closure_status import _installed_employee_pack_ids
             from app.fastapi_routes.mod_store_routes import _install_from_catalog
@@ -163,9 +164,7 @@ class Operations:
             }
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("ops_staffing_install_local failed: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "员工配置安装失败，请查看服务日志"}, status_code=500
-            )
+            return route_failure(500, message="员工配置安装失败，请查看服务日志")
 
     async def ops_staffing_close_gap(
         self,

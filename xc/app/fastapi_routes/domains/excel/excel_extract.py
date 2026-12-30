@@ -16,6 +16,7 @@ from app.application.shipment_excel_elt_security import (
     resolve_elt_output_path,
     resolve_elt_path,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.excel.extract_context import (
     TEMP_EXCEL_DIR as TEMP_EXCEL_DIR,
 )
@@ -230,14 +231,12 @@ def extract_from_excel(data: dict[str, Any] = Body(default_factory=dict)):
         sheet_name = data.get("sheet_name")
         header_row = data.get("header_row", 1)
         if not file_path:
-            return JSONResponse(
-                {"success": False, "message": "请提供 file_path 参数"}, status_code=400
-            )
+            return route_failure(400, message="请提供 file_path 参数")
         result, status = _extract_from_excel(file_path, sheet_name, header_row)
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("提取 Excel 数据失败")
-        return JSONResponse({"success": False, "message": _EXCEL_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_EXCEL_UNAVAILABLE)
 
 
 def _extract_uploaded_excel(
@@ -270,20 +269,15 @@ async def extract_upload(
 ):
     try:
         if excel_file is None or not excel_file.filename:
-            return JSONResponse({"success": False, "message": "请上传 Excel 文件"}, status_code=400)
+            return route_failure(400, message="请上传 Excel 文件")
         if strict_headers and not excel_file.filename.lower().endswith(".xlsx"):
-            return JSONResponse(
-                {"success": False, "message": "请将产品表另存为 .xlsx 格式后重新导入"},
-                status_code=422,
-            )
+            return route_failure(422, message="请将产品表另存为 .xlsx 格式后重新导入")
         if not excel_file.filename.lower().endswith((".xlsx", ".xls")):
-            return JSONResponse(
-                {"success": False, "message": "只支持 .xlsx 和 .xls 格式"}, status_code=400
-            )
+            return route_failure(400, message="只支持 .xlsx 和 .xls 格式")
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         upload_name = secure_filename(excel_file.filename)
         if not upload_name:
-            return JSONResponse({"success": False, "message": "文件名无效"}, status_code=400)
+            return route_failure(400, message="文件名无效")
         filename = f"extract_{timestamp}_{upload_name}"
         body = await excel_file.read()
         return await run_in_threadpool(
@@ -291,7 +285,7 @@ async def extract_upload(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("上传并提取 Excel 数据失败")
-        return JSONResponse({"success": False, "message": _EXCEL_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_EXCEL_UNAVAILABLE)
 
 
 @router.post("/generate")
@@ -301,14 +295,12 @@ def generate_excel(data: dict[str, Any] = Body(default_factory=dict)):
         filename = data.get("filename")
         sheet_name = data.get("sheet_name", "Sheet1")
         if not excel_data:
-            return JSONResponse(
-                {"success": False, "message": "请提供数据 data 参数"}, status_code=400
-            )
+            return route_failure(400, message="请提供数据 data 参数")
         result, status = _generate_excel(excel_data, filename, sheet_name)
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("生成 Excel 文件失败")
-        return JSONResponse({"success": False, "message": _EXCEL_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_EXCEL_UNAVAILABLE)
 
 
 @router.post("/generate/download")
@@ -318,16 +310,14 @@ def download_generated_excel(data: dict[str, Any] = Body(default_factory=dict)):
         filename = data.get("filename")
         sheet_name = data.get("sheet_name", "Sheet1")
         if not excel_data:
-            return JSONResponse(
-                {"success": False, "message": "请提供数据 data 参数"}, status_code=400
-            )
+            return route_failure(400, message="请提供数据 data 参数")
         result, status = _generate_excel(excel_data, filename, sheet_name)
         if status != 200:
             return JSONResponse(result, status_code=status)
         file_path = result.get("file_path")
         download_filename = result.get("filename")
         if not file_path or not Path(file_path).is_file():
-            return JSONResponse({"success": False, "message": "生成的文件不存在"}, status_code=500)
+            return route_failure(500, message="生成的文件不存在")
         return FileResponse(
             file_path,
             filename=download_filename,
@@ -335,7 +325,7 @@ def download_generated_excel(data: dict[str, Any] = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("生成并下载 Excel 文件失败")
-        return JSONResponse({"success": False, "message": _EXCEL_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_EXCEL_UNAVAILABLE)
 
 
 @router.get("/extract/test")
@@ -358,7 +348,7 @@ def import_products(data: dict[str, Any] = Body(default_factory=dict)):
         extracted_data = data.get("data", [])
         options = data.get("options", {})
         if not extracted_data:
-            return JSONResponse({"success": False, "message": "缺少数据"}, status_code=400)
+            return route_failure(400, message="缺少数据")
 
         log_service = get_extract_log_service()
         log_id = log_service.create_log(
@@ -433,9 +423,7 @@ def import_products(data: dict[str, Any] = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("导入产品数据失败")
-        return JSONResponse(
-            {"success": False, "message": "产品导入服务暂时不可用，请稍后重试"}, status_code=500
-        )
+        return route_failure(500, message="产品导入服务暂时不可用，请稍后重试")
 
 
 @router.post("/import/customers", dependencies=[Depends(_CUSTOMER_IMPORT_GUARD)])
@@ -447,7 +435,7 @@ def import_customers(data: dict[str, Any] = Body(default_factory=dict)):
         extracted_data = data.get("data", [])
         options = data.get("options", {})
         if not extracted_data:
-            return JSONResponse({"success": False, "message": "缺少数据"}, status_code=400)
+            return route_failure(400, message="缺少数据")
 
         log_service = get_extract_log_service()
         log_id = log_service.create_log(
@@ -485,9 +473,7 @@ def import_customers(data: dict[str, Any] = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("导入客户数据失败")
-        return JSONResponse(
-            {"success": False, "message": "客户导入服务暂时不可用，请稍后重试"}, status_code=500
-        )
+        return route_failure(500, message="客户导入服务暂时不可用，请稍后重试")
 
 
 from app.fastapi_routes.domains.excel.excel_extract_shipment import (

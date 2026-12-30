@@ -9,11 +9,17 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from app.runtime_integrity import record_runtime_component
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+
+
+def route_failure(status_code: int, /, **fields: Any) -> JSONResponse:
+    """Preserve each route's error fields and their order in the wire response."""
+    return JSONResponse({"success": False, **fields}, status_code=status_code)
 
 
 def require_execution_host(request: Request) -> None:

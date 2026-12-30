@@ -19,6 +19,7 @@ from anyio.lowlevel import RunVar
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.secure_filename import secure_filename
 
@@ -347,13 +348,13 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import get_mod_manager, is_mods_disabled
 
             if is_mods_disabled():
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             mm = get_mod_manager()
             mm.ensure_mods_loaded(request.app)
             mod = mm.get_mod(mod_id)
             if not mod:
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             from app.mod_sdk.runtime_frontend import visible_mod_rows
 
@@ -363,7 +364,7 @@ def _register_mods_endpoints(router) -> None:
                 "frontend": {"runtime": getattr(mod, "frontend_runtime", {})},
             }
             if not visible_mod_rows(request, [candidate]):
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             tools = []
             if include_tools:
@@ -392,7 +393,7 @@ def _register_mods_endpoints(router) -> None:
             }
         except RECOVERABLE_ERRORS:
             logger.exception("get_mod_detail failed")
-            return JSONResponse({"success": False, "error": _MODS_UNAVAILABLE}, status_code=500)
+            return route_failure(500, error=_MODS_UNAVAILABLE)
 
     @router.get("/{mod_id}/rollback")
     def get_mod_rollback(mod_id: str, request: Request):
@@ -415,22 +416,16 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import is_mods_disabled
 
             if is_mods_disabled():
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "message": "扩展已全局关闭（XCAGI_DISABLE_MODS）",
-                    },
-                    status_code=403,
-                )
+                return route_failure(403, message="扩展已全局关闭（XCAGI_DISABLE_MODS）")
             mid = (mod_id or "").strip()
             if not mid:
-                return JSONResponse({"success": False, "message": "缺少 mod_id"}, status_code=400)
+                return route_failure(400, message="缺少 mod_id")
             from app.application.mod_uninstall import uninstall_mod_for_request
 
             ok, msg = uninstall_mod_for_request(request, mid)
             if not ok:
-                return JSONResponse({"success": False, "message": msg}, status_code=400)
+                return route_failure(400, message=msg)
             return {"success": True, "message": msg, "data": {"id": mid}}
         except RECOVERABLE_ERRORS:
             logger.exception("uninstall_mod_disk failed")
-            return JSONResponse({"success": False, "message": _MODS_UNAVAILABLE}, status_code=500)
+            return route_failure(500, message=_MODS_UNAVAILABLE)

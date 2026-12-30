@@ -7,6 +7,7 @@ import json
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import (
     get_logged_in_user,
     resolve_session_user,
@@ -47,10 +48,7 @@ def _require_permission(request: Request, permission_code: str):
 
     auth_service = get_auth_service()
     if not auth_service.has_permission(user, permission_code):
-        return None, JSONResponse(
-            {"success": False, "message": {"code": "FORBIDDEN", "message": "权限不足"}},
-            status_code=403,
-        )
+        return None, route_failure(403, message={"code": "FORBIDDEN", "message": "权限不足"})
     return user, None
 
 

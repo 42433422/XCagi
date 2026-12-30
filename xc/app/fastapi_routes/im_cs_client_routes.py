@@ -33,6 +33,7 @@ from app.application.im_app_service import (
 from app.db import HostSessionLocal, get_host_engine
 from app.db.models.im import ImCustomerServiceAutomationState, ImMessage
 from app.db.models.user import User
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import (
     CurrentUser,
     require_identified_user,
@@ -244,7 +245,7 @@ async def remote_enterprise_cs_messages(
         raise
     except RECOVERABLE_ERRORS:
         logger.exception("remote_enterprise_cs_messages")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -258,7 +259,7 @@ async def remote_enterprise_cs_send(
     """Write one customer message using the canonical production user id."""
     text = str(body.get("body") or "").strip()[:4000]
     if not text:
-        return JSONResponse({"success": False, "message": "消息不能为空"}, status_code=400)
+        return route_failure(400, message="消息不能为空")
     identity = await _validate_market_identity(request)
     _ensure_schema()
     db = HostSessionLocal()
@@ -297,10 +298,10 @@ async def remote_enterprise_cs_send(
     except HTTPException:
         raise
     except ValueError:
-        return JSONResponse({"success": False, "message": "消息参数无效"}, status_code=400)
+        return route_failure(400, message="消息参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("remote_enterprise_cs_send")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -394,10 +395,7 @@ async def _proxy_to_production(
         )
     if not post_started and response.status_code >= 500:
         # 不把上游 HTML 502 页面透传给前端；GET 失败是可以安全重试的明确错误。
-        return JSONResponse(
-            {"success": False, "message": _IM_UNAVAILABLE, "retryable": True},
-            status_code=response.status_code,
-        )
+        return route_failure(response.status_code, message=_IM_UNAVAILABLE, retryable=True)
     try:
         payload = response.json()
     except ValueError:
@@ -417,7 +415,7 @@ async def local_enterprise_cs_messages(
     """Desktop/browser bridge: never trusts or forwards local database ids."""
     token = await _local_market_token(request)
     if not token:
-        return JSONResponse({"success": False, "message": "请重新登录企业账号"}, status_code=401)
+        return route_failure(401, message="请重新登录企业账号")
     return await _proxy_to_production("GET", token, session_id=session_id_from_request(request))
 
 
@@ -430,7 +428,7 @@ async def local_enterprise_cs_send(
     """Desktop/browser bridge for a customer send; only the text crosses nodes."""
     token = await _local_market_token(request)
     if not token:
-        return JSONResponse({"success": False, "message": "请重新登录企业账号"}, status_code=401)
+        return route_failure(401, message="请重新登录企业账号")
     return await _proxy_to_production(
         "POST",
         token,

@@ -10,6 +10,7 @@ from fastapi import Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.application.knowledge.protocols import DatasetAction
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.utils.path_io.upload_helpers import (
     _capability_upload_directory,
@@ -60,43 +61,33 @@ class DocumentUpload:
             suffix = Path(raw_name).suffix.lower()
             original_name = f"{Path(raw_name).stem[: max(1, 240 - len(suffix))]}{suffix}"
             if suffix not in self._extensions:
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "message": f"不支持的资料类型: {suffix or '无扩展名'}",
-                        "allowed_extensions": sorted(self._extensions),
-                    },
-                    status_code=400,
+                return route_failure(
+                    400,
+                    message=f"不支持的资料类型: {suffix or '无扩展名'}",
+                    allowed_extensions=sorted(self._extensions),
                 )
             source_label = str(source or original_name).strip() or original_name
             if len(source_label) > 300:
-                return JSONResponse(
-                    {"success": False, "message": "资料名称不能超过 300 个字符"}, status_code=400
-                )
+                return route_failure(400, message="资料名称不能超过 300 个字符")
             if any(
                 len(str(value or "")) > limit
                 for value, limit in ((tenant_id, 160), (version, 80), (version_label, 120))
             ):
-                return JSONResponse({"success": False, "message": "上传参数过长"}, status_code=400)
+                return route_failure(400, message="上传参数过长")
 
             context = request_runtime_context(request)
             content = bytearray()
             try:
                 while chunk := await file.read(1024 * 1024):
                     if len(content) + len(chunk) > self._max_bytes:
-                        return JSONResponse(
-                            {"success": False, "message": "资料文件不能超过 25 MB"},
-                            status_code=400,
-                        )
+                        return route_failure(400, message="资料文件不能超过 25 MB")
                     content.extend(chunk)
                 saved_path = stage_knowledge_input(
                     bytes(content), original_name, context, suffixes=self._extensions
                 )
             except (OSError, ValueError):
                 self._logger.warning("Knowledge upload staging failed", exc_info=True)
-                return JSONResponse(
-                    {"success": False, "message": "资料文件暂存或校验失败"}, status_code=400
-                )
+                return route_failure(400, message="资料文件暂存或校验失败")
             try:
                 await file.close()
             finally:

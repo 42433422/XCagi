@@ -97,6 +97,17 @@ def test_start_reserves_capacity_without_blocking_ready_sessions(startup):
         assert startup.created == ["new"]
 
 
+@pytest.mark.parametrize(("count", "clean"), [(28, False), (252, True)])
+def test_other_servers_count_toward_global_worker_limits(startup, count, clean):
+    startup.entries.update({("other", str(i)): SimpleNamespace(clean=clean) for i in range(count)})
+    startup.release.set()
+    assert startup.invoke("new")["error_code"] == "mcp_session_limit"
+    assert startup.invoke("0") == {"success": True}
+    assert startup.created == []
+    del startup.entries[("other", "0")]
+    assert startup.invoke("new") == {"success": True}
+
+
 def test_start_failure_releases_only_confirmed_capacity(startup):
     startup.executor.reject_start = True
     startup.release.set()

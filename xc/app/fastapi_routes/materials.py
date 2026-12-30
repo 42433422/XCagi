@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.application import get_material_application_service
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.tools_execute import run_tools_execute_agent
 from app.infrastructure.auth.business_scope_gate import require_scoped_business_permission
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -45,16 +46,12 @@ def _run_materials_agent(
 def add_material(request: Request, data: dict[str, Any] = Body(default_factory=dict)):
     try:
         if "name" not in data:
-            return JSONResponse(
-                {"success": False, "message": "原材料名称不能为空"}, status_code=400
-            )
+            return route_failure(400, message="原材料名称不能为空")
 
         name = data.get("name")
         if isinstance(name, str):
             if name == "":
-                return JSONResponse(
-                    {"success": False, "message": "原材料名称不能为空"}, status_code=400
-                )
+                return route_failure(400, message="原材料名称不能为空")
             name_str = name
         else:
             name_str = str(name)
@@ -80,7 +77,7 @@ def add_material(request: Request, data: dict[str, Any] = Body(default_factory=d
         return JSONResponse(jsonable_encoder(result), status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("添加原材料失败")
-        return JSONResponse({"success": False, "message": "原材料服务暂时不可用"}, status_code=500)
+        return route_failure(500, message="原材料服务暂时不可用")
 
 
 @router.get("/api/materials")
@@ -104,7 +101,7 @@ def get_materials(
         return JSONResponse(jsonable_encoder(result), status_code=200)
     except RECOVERABLE_ERRORS:
         logger.exception("获取原材料列表失败")
-        return JSONResponse({"success": False, "message": "原材料服务暂时不可用"}, status_code=500)
+        return route_failure(500, message="原材料服务暂时不可用")
 
 
 @router.put("/api/materials/{material_id}")
@@ -137,7 +134,7 @@ def update_material(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("更新原材料失败")
-        return JSONResponse({"success": False, "message": "原材料服务暂时不可用"}, status_code=500)
+        return route_failure(500, message="原材料服务暂时不可用")
 
 
 @router.delete("/api/materials/{material_id}")
@@ -155,7 +152,7 @@ def delete_material(request: Request, material_id: int):
         return JSONResponse(jsonable_encoder(result), status_code=200)
     except RECOVERABLE_ERRORS:
         logger.exception("删除原材料失败")
-        return JSONResponse({"success": False, "message": "原材料服务暂时不可用"}, status_code=500)
+        return route_failure(500, message="原材料服务暂时不可用")
 
 
 @router.post("/api/materials/batch-delete")
@@ -165,9 +162,7 @@ def batch_delete_materials(
 ):
     try:
         if not isinstance(data, dict):
-            return JSONResponse(
-                {"success": False, "message": "请求体必须是 JSON 对象"}, status_code=400
-            )
+            return route_failure(400, message="请求体必须是 JSON 对象")
 
         ids = data.get("material_ids")
         if ids is None:
@@ -189,7 +184,7 @@ def batch_delete_materials(
         return JSONResponse(jsonable_encoder(result), status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("批量删除原材料失败")
-        return JSONResponse({"success": False, "message": "批量删除失败"}, status_code=500)
+        return route_failure(500, message="批量删除失败")
 
 
 @router.get("/api/materials/low-stock")
@@ -199,7 +194,7 @@ def get_low_stock_materials(threshold: float | None = Query(default=None)):
         return JSONResponse(jsonable_encoder(result), status_code=200 if result.get("success") else 500)
     except RECOVERABLE_ERRORS:
         logger.exception("获取低库存原材料失败")
-        return JSONResponse({"success": False, "message": "原材料服务暂时不可用"}, status_code=500)
+        return route_failure(500, message="原材料服务暂时不可用")
 
 
 @router.get("/api/materials/export")
@@ -219,9 +214,7 @@ def export_materials(
                 filename=result.get("filename", "原材料导出.xlsx"),
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-        return JSONResponse({"success": False, "message": "导出文件不存在"}, status_code=500)
+        return route_failure(500, message="导出文件不存在")
     except RECOVERABLE_ERRORS:
         logger.exception("导出原材料失败")
-        return JSONResponse(
-            {"success": False, "message": "原材料导出服务暂时不可用"}, status_code=500
-        )
+        return route_failure(500, message="原材料导出服务暂时不可用")

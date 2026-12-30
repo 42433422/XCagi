@@ -7,9 +7,9 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import Body, HTTPException, Request
-from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy
+from app.fastapi_routes._route_helpers import route_failure
 
 
 class AccountEntitlements:
@@ -78,7 +78,7 @@ class AccountEntitlements:
             user_data = {}
         username = str(user_data.get("username") or payload.get("username") or "").strip()
         if not username:
-            return JSONResponse({"success": False, "message": "username 必填"}, status_code=422)
+            return route_failure(422, message="username 必填")
         if not isinstance(profile_data, dict):
             profile_data = {}
         tier = str(profile_data.get("tier") or user_data.get("tier") or "").strip().lower()
@@ -94,7 +94,7 @@ class AccountEntitlements:
         if not fixed_industry:
             for iid in (industry_id, *entitled_industries):
                 if error := industry_choice_error(iid, None):
-                    return JSONResponse({"success": False, "message": error}, status_code=422)
+                    return route_failure(422, message=error)
         if (
             fixed_industry
             and (
@@ -102,10 +102,7 @@ class AccountEntitlements:
                 or any(iid != fixed_industry for iid in entitled_industries)
             )
         ) or (tier == "enterprise" and "管理端" in [industry_id, *entitled_industries]):
-            return JSONResponse(
-                {"success": False, "message": "账号身份与行业授权不一致"},
-                status_code=422,
-            )
+            return route_failure(422, message="账号身份与行业授权不一致")
         if industry_id and industry_id not in entitled_industries:
             entitled_industries.append(industry_id)
         snapshot = {
@@ -142,9 +139,7 @@ class AccountEntitlements:
             "account_entitlements", str(user_id), "sync", snapshot, actor="admin"
         )
         if change_id < 0:
-            return JSONResponse(
-                {"success": False, "message": "写入账号权益同步队列失败"}, status_code=500
-            )
+            return route_failure(500, message="写入账号权益同步队列失败")
         try:
             push_result = push_outbox(
                 remote_host=self._remote_host(), remote_port=self._remote_port()
@@ -152,22 +147,12 @@ class AccountEntitlements:
             confirmed = outbox_change_was_sent(change_id)
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("entitlements queued but push failed: %s", exc)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "账号权益已写入本地队列，请检查同步对端配置和连接",
-                    "data": {"change_id": change_id},
-                },
-                status_code=502,
-            )
+            return route_failure(502, message="账号权益已写入本地队列，请检查同步对端配置和连接", data={"change_id": change_id})
         if not confirmed:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "账号权益已写入本地队列，此变更尚无企业端收件确认",
-                    "data": {"change_id": change_id, "snapshot": snapshot, "push": push_result},
-                },
-                status_code=502,
+            return route_failure(
+                502,
+                message="账号权益已写入本地队列，此变更尚无企业端收件确认",
+                data={"change_id": change_id, "snapshot": snapshot, "push": push_result},
             )
         audit_admin_action(
             request,
@@ -267,6 +252,4 @@ class AccountEntitlements:
             }
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_current_entitlements failed: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "当前账号权益同步失败"}, status_code=500
-            )
+            return route_failure(500, message="当前账号权益同步失败")

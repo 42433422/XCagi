@@ -17,6 +17,7 @@ from app.domain.ai.tools_directory import (
     get_tool_categories_payload,
     get_tools_payload,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.fastapi_routes.domains.misc import memory_v2_agent as _memory_agent
 from app.fastapi_routes.domains.misc.persona_route_helpers import resolve_persona_user_id
@@ -422,10 +423,7 @@ def butler_profile_get(
         return {"success": True, "profile": view}
     except RECOVERABLE_ERRORS:
         logger.exception("读取 butler profile 失败")
-        return JSONResponse(
-            {"success": False, "message": "读取 profile 失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="读取 profile 失败")
 
 
 @router.post("/butler/profile/infer", response_model=None)
@@ -457,10 +455,7 @@ def butler_profile_infer(
         }
     except RECOVERABLE_ERRORS:
         logger.exception("butler profile 刷新失败")
-        return JSONResponse(
-            {"success": False, "message": "刷新失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="刷新失败")
 
 
 @router.post("/butler/profile/interaction", response_model=None)
@@ -481,10 +476,7 @@ def butler_profile_record_interaction(
         return {"success": True, "source": "persona"}
     except RECOVERABLE_ERRORS:
         logger.exception("记录 butler 互动失败")
-        return JSONResponse(
-            {"success": False, "message": "记录互动失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="记录互动失败")
 
 
 # /api/market/llm-catalog 仅由 app.application.market_account 提供（见 register_all_routes 中优先挂载）。

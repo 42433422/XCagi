@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_admin_user
 from app.infrastructure.auth.tenant_context import tenant_id_for_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -140,7 +141,7 @@ def ai_config_approval_post(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("save approval config failed")
-        return JSONResponse({"success": False, "message": "保存失败"}, status_code=500)
+        return route_failure(500, message="保存失败")
 
 
 @router.post("/api/ai/approval/request")
@@ -155,9 +156,7 @@ def ai_approval_request(
         action = payload.get("action") or ""
         params = payload.get("params") or {}
         if not plan_id or not node_id:
-            return JSONResponse(
-                {"success": False, "message": "缺少 plan_id 或 node_id"}, status_code=400
-            )
+            return route_failure(400, message="缺少 plan_id 或 node_id")
         from app.application.workflow import WorkflowNode, get_approval_service
 
         approval_service = get_approval_service()
@@ -191,7 +190,7 @@ def ai_approval_request(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("approval request failed")
-        return JSONResponse({"success": False, "message": "创建审批请求失败"}, status_code=500)
+        return route_failure(500, message="创建审批请求失败")
 
 
 @router.post("/api/ai/approval/approve")
@@ -207,12 +206,10 @@ def ai_approval_approve(
 
         approval_service = get_approval_service()
         if not request_id and not plan_id:
-            return JSONResponse(
-                {"success": False, "message": "缺少 request_id 或 plan_id"}, status_code=400
-            )
+            return route_failure(400, message="缺少 request_id 或 plan_id")
         actual_request_id = _owned_request_id(approval_service, user, request_id, plan_id)
         if not actual_request_id:
-            return JSONResponse({"success": False, "message": "没有待审批的请求"}, status_code=404)
+            return route_failure(404, message="没有待审批的请求")
         workflow_data = approval_service.get_pending_workflow(actual_request_id)
         from app.application.approval_workspace_app_service import (
             _pending_snapshot,
@@ -242,7 +239,7 @@ def ai_approval_approve(
             }
         else:
             if not approval_service.approve(actual_request_id, comment):
-                return JSONResponse({"success": False, "message": "审批失败"}, status_code=400)
+                return route_failure(400, message="审批失败")
             response_data = {"status": "approved", "workflow_executed": False}
             execution_failed = False
             message = "审批已通过"
@@ -260,7 +257,7 @@ def ai_approval_approve(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("approval approve failed")
-        return JSONResponse({"success": False, "message": "审批失败"}, status_code=500)
+        return route_failure(500, message="审批失败")
 
 
 @router.post("/api/ai/approval/reject")
@@ -276,12 +273,10 @@ def ai_approval_reject(
 
         approval_service = get_approval_service()
         if not request_id and not plan_id:
-            return JSONResponse(
-                {"success": False, "message": "缺少 request_id 或 plan_id"}, status_code=400
-            )
+            return route_failure(400, message="缺少 request_id 或 plan_id")
         owned_id = _owned_request_id(approval_service, user, request_id, plan_id)
         if not owned_id:
-            return JSONResponse({"success": False, "message": "没有待审批的请求"}, status_code=404)
+            return route_failure(404, message="没有待审批的请求")
         workflow_data = approval_service.get_pending_workflow(owned_id)
         from app.application.approval_workspace_app_service import (
             _drop_pending_ai_workflow_after_rejection,
@@ -328,7 +323,7 @@ def ai_approval_reject(
                 body=payload,
                 intent="approval_decision_reject",
             )
-        return JSONResponse({"success": False, "message": "审批拒绝失败"}, status_code=400)
+        return route_failure(400, message="审批拒绝失败")
     except RECOVERABLE_ERRORS:
         logger.exception("approval reject failed")
-        return JSONResponse({"success": False, "message": "审批拒绝失败"}, status_code=500)
+        return route_failure(500, message="审批拒绝失败")

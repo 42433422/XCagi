@@ -58,6 +58,7 @@ from app.application.enterprise_cognition.service import (
 from app.domain.enterprise_cognition.contracts import CognitionRequest
 from app.domain.enterprise_cognition.goals import GoalDispatchReceiptError
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.cron_handoff import admitted_task_body
 from app.fastapi_routes.domains.agent.route_support import (
     authenticated_runtime_context,
@@ -491,18 +492,16 @@ def _read_task_envelope(
             else None
         )
         if task is None or not task_scope_matches(orchestrator, task, principal, scopes):
-            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+            return route_failure(404, message="任务不存在")
         if cron:
             from app.application.agent_orchestrator.task_execution_sql_repository import (
                 SQLAlchemyTaskExecutionRepository,
             )
 
             if len(history_before) > 96:
-                return JSONResponse({"success": False, "message": "无效的轮次"}, status_code=400)
+                return route_failure(400, message="无效的轮次")
             if not isinstance(queue, SQLAlchemyTaskExecutionRepository):
-                return JSONResponse(
-                    {"success": False, "message": "无法核对定时账本"}, status_code=409
-                )
+                return route_failure(409, message="无法核对定时账本")
             ids, next_cursor = queue.cron_run_ids(
                 task_id=task_id,
                 user_id=principal.user_id,
@@ -515,9 +514,7 @@ def _read_task_envelope(
                 or saved[key].run_id != key
                 for key in [*ids, task.active_run_id]
             ):
-                return JSONResponse(
-                    {"success": False, "message": "无法核对原轮次"}, status_code=404
-                )
+                return route_failure(404, message="无法核对原轮次")
             page = [saved[key] for key in ids]
         data = _task_envelope(
             orchestrator,
@@ -748,7 +745,7 @@ def _management_task_response(
 
     ids = candidate_pack_ids(requested_employee(params))
     if any(is_retired_duty_employee_id(item) for item in ids):
-        return JSONResponse({"success": False, "error_code": "employee_retired"}, status_code=410)
+        return route_failure(410, error_code="employee_retired")
     target = next((item for item in ids if management_dispatch_target(item)), None)
     if target is None or (
         target == "user-customer-service-officer"
@@ -804,10 +801,7 @@ def _create_admitted_task(body: dict[str, Any], principal: AgentPrincipal) -> JS
     params = data.get("params") or {}
     runtime_context_raw = data.get("runtime_context") or {}
     if not isinstance(params, dict) or not isinstance(runtime_context_raw, dict):
-        return JSONResponse(
-            {"success": False, "message": "params 与 runtime_context 必须是对象"},
-            status_code=400,
-        )
+        return route_failure(400, message="params 与 runtime_context 必须是对象")
     runtime_context = authenticated_runtime_context(runtime_context_raw, principal)
     try:
         if (
@@ -824,23 +818,10 @@ def _create_admitted_task(body: dict[str, Any], principal: AgentPrincipal) -> JS
                 runtime_context,
             )
             if denial:
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "message": denial["error"],
-                        "error_code": denial["error_code"],
-                    },
-                    status_code=403,
-                )
+                return route_failure(403, message=denial["error"], error_code=denial["error_code"])
         task_id = str(data.get("task_id") or "").strip()
         if not task_id or len(task_id) > 160 or "/" in task_id:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "task_id 不能为空、不能含 /，且长度不能超过 160",
-                },
-                status_code=400,
-            )
+            return route_failure(400, message="task_id 不能为空、不能含 /，且长度不能超过 160")
         message = str(data.get("message") or data.get("title") or "")
         with run_operation_lock(f"task:{principal.user_id}:{task_id}"):
             if (data.get("tool_id"), data.get("action")) == ("employee", "execute"):
@@ -870,17 +851,14 @@ def _create_admitted_task(body: dict[str, Any], principal: AgentPrincipal) -> JS
                 and projected.status == "queued"
                 and get_task_execution_repository().get(projected.run_id) is None
             ):
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "error_code": "task_execution_receipt_missing",
-                        "message": "原任务缺少执行队列回执，请核对原任务",
-                        "run_id": projected.run_id,
-                        "task_id": task_id,
-                        "deduplicated": True,
-                        "reconciliation_required": True,
-                    },
-                    status_code=409,
+                return route_failure(
+                    409,
+                    error_code="task_execution_receipt_missing",
+                    message="原任务缺少执行队列回执，请核对原任务",
+                    run_id=projected.run_id,
+                    task_id=task_id,
+                    deduplicated=True,
+                    reconciliation_required=True,
                 )
             result = type(result)(run=projected, deduplicated=result.deduplicated)
         response = run_response(result.run, principal=principal)
@@ -888,11 +866,9 @@ def _create_admitted_task(body: dict[str, Any], principal: AgentPrincipal) -> JS
         accepted = {"queued", "waiting_user", "waiting_approval"}
         return JSONResponse(response, status_code=202 if result.run.status in accepted else 200)
     except UnifiedTaskConflictError:
-        return JSONResponse({"success": False, "message": "任务状态冲突"}, status_code=409)
+        return route_failure(409, message="任务状态冲突")
     except UnifiedTaskError as exc:
-        return JSONResponse(
-            {"success": False, "message": str(exc) or "任务参数无效"}, status_code=400
-        )
+        return route_failure(400, message=str(exc) or "任务参数无效")
     except RuntimeError:
         error_response = internal_error_response("create agent task")
         error_response.status_code = 503
@@ -999,7 +975,7 @@ def get_agent_task(
             tenant_id=principal.tenant_id,
         )
         if task is None or not task_scope_matches(orchestrator, task, principal):
-            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+            return route_failure(404, message="任务不存在")
         active = orchestrator.get_run(str(task.active_run_id or ""))
         if active is not None and matches_current_task_run(task, active, principal):
             from app.application.agent_orchestrator.cross_module_chain import (
@@ -1032,7 +1008,7 @@ def mark_agent_task_read(
             tenant_id=principal.tenant_id,
         )
         if task is None or not task_scope_matches(orchestrator, task, principal):
-            return JSONResponse({"success": False, "message": "工作区不存在"}, status_code=404)
+            return route_failure(404, message="工作区不存在")
         task = project_task_dimensions(task, orchestrator.get_run, principal)
         observed = body.observed_version if body else ""
         current = task.result_read_version()
@@ -1079,13 +1055,10 @@ def _task_delivery(
             user_id=principal.user_id, task_id=task_id, tenant_id=principal.tenant_id
         )
         if task is None or not task_scope_matches(orchestrator, task, principal):
-            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+            return route_failure(404, message="任务不存在")
         run = orchestrator.get_run(str(task.active_run_id or ""))
         if run is None or not matches_current_task_run(task, run, principal):
-            return JSONResponse(
-                {"success": False, "code": "delivery_changed", "message": "任务成果版本已变化"},
-                status_code=409,
-            )
+            return route_failure(409, code="delivery_changed", message="任务成果版本已变化")
         repository = get_agent_run_repository()
         data = (
             delivery_acceptance(repository, run)
@@ -1112,10 +1085,7 @@ def _task_delivery(
             status_code=403 if exc.code == "owner_changed" else 409,
         )
     except AgentModAuthorizationError:
-        return JSONResponse(
-            {"success": False, "code": "owner_changed", "message": "原任务权限已失效"},
-            status_code=403,
-        )
+        return route_failure(403, code="owner_changed", message="原任务权限已失效")
     except RECOVERABLE_ERRORS:
         return internal_error_response("agent task delivery")
 
@@ -1149,12 +1119,9 @@ def archive_agent_task(
             tenant_id=principal.tenant_id,
         )
         if owned is None or not task_scope_matches(orchestrator, owned, principal):
-            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+            return route_failure(404, message="任务不存在")
         if owned.status not in AGENT_TERMINAL_STATES:
-            return JSONResponse(
-                {"success": False, "message": "只有终态任务可以归档"},
-                status_code=409,
-            )
+            return route_failure(409, message="只有终态任务可以归档")
         archived = orchestrator.archive_task(
             user_id=principal.user_id,
             task_id=task_id,
@@ -1162,9 +1129,7 @@ def archive_agent_task(
             expected_task=owned,
         )
         if archived is None:
-            return JSONResponse(
-                {"success": False, "message": "任务状态已变化，请重新核对后归档"}, status_code=409
-            )
+            return route_failure(409, message="任务状态已变化，请重新核对后归档")
         task = project_task_dimensions(archived, orchestrator.get_run, principal)
         return success(task.to_dict())
     except RECOVERABLE_ERRORS:

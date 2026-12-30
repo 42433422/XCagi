@@ -6,6 +6,8 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
+
 
 def ok(data: Any = None, **extra: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {"success": True}
@@ -16,9 +18,7 @@ def ok(data: Any = None, **extra: Any) -> dict[str, Any]:
 
 
 def fail(message: str, status: int = 400, **extra: Any) -> JSONResponse:
-    payload: dict[str, Any] = {"success": False, "message": message}
-    payload.update(extra)
-    return JSONResponse(payload, status_code=status)
+    return route_failure(status, message=message, **extra)
 
 
 def shipment_failure(result: dict[str, Any]) -> tuple[dict[str, Any], int]:

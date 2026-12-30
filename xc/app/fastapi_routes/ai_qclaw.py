@@ -21,11 +21,11 @@ import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Header, Request
-from fastapi.responses import JSONResponse
 from starlette.testclient import TestClient
 
 from app.application.agent_orchestrator.chat_trace import create_chat_trace_run
 from app.application.aiopen.service import AIOPEN_STATE
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.aiopen_route_support import retired_openclaw_chat_response
 from app.infrastructure.auth.dependencies import require_admin_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -140,7 +140,7 @@ def ai_qclaw_openclaw_config(
 ):
     base_url = str(body.get("base_url") or "").strip().rstrip("/")
     if not base_url:
-        return JSONResponse({"success": False, "message": "base_url 不能为空"}, status_code=400)
+        return route_failure(400, message="base_url 不能为空")
     _QCLOW_RUNTIME_STATE["openclaw_base"] = base_url
     return _trace_qclaw_control_result(
         {"success": True, "openclaw_base": base_url},
@@ -159,7 +159,7 @@ def ai_qclaw_whitelist(
     path = str(body.get("path") or "").strip()
     enabled = bool(body.get("enabled", False))
     if not path:
-        return JSONResponse({"success": False, "message": "path 不能为空"}, status_code=400)
+        return route_failure(400, message="path 不能为空")
     whitelist = _QCLOW_RUNTIME_STATE.setdefault("whitelist", {})
     whitelist[path] = enabled
     return _trace_qclaw_control_result(
@@ -180,10 +180,10 @@ def ai_qclaw_test_route(
     path = str(body.get("path") or "").strip()
     method = str(body.get("method") or "GET").upper()
     if not path:
-        return JSONResponse({"success": False, "message": "path 不能为空"}, status_code=400)
+        return route_failure(400, message="path 不能为空")
     whitelist = _QCLOW_RUNTIME_STATE.get("whitelist", {})
     if not bool(whitelist.get(path, False)):
-        return JSONResponse({"success": False, "message": "该路由未在白名单启用"}, status_code=403)
+        return route_failure(403, message="该路由未在白名单启用")
     try:
         client = TestClient(request.app)
         if method == "POST":
@@ -207,10 +207,7 @@ def ai_qclaw_test_route(
             intent="qclaw_route_smoke",
         )
     except RECOVERABLE_ERRORS:
-        return JSONResponse(
-            {"success": False, "path": path, "method": method, "message": "请求执行失败"},
-            status_code=500,
-        )
+        return route_failure(500, path=path, method=method, message="请求执行失败")
 
 
 @router.post("/api/ai/qclaw/openclaw/chat")

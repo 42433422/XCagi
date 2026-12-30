@@ -34,7 +34,7 @@ from app.application.mobile_extensions.protocols import (
     TraeSuperEmployeeServiceFactory,
     UserDependency,
 )
-from app.fastapi_routes._route_helpers import require_execution_host
+from app.fastapi_routes._route_helpers import require_execution_host, route_failure
 from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     ClaudeSuperEmployeeMobileMessageBody,
@@ -212,15 +212,12 @@ def _unknown_turn() -> dict[str, Any]:
 
 
 def _turn_conflict(turn: dict[str, Any]) -> JSONResponse:
-    return JSONResponse(
-        {
-            "success": False,
-            "error_code": "CHAT_RECEIPT_PENDING",
-            "execution_state": "blocked",
-            "turn_id": turn["turn_id"],
-            "message": "这个编号已属于另一执行意图，请核对原任务，未覆盖或重新派发。",
-        },
-        status_code=409,
+    return route_failure(
+        409,
+        error_code="CHAT_RECEIPT_PENDING",
+        execution_state="blocked",
+        turn_id=turn["turn_id"],
+        message="这个编号已属于另一执行意图，请核对原任务，未覆盖或重新派发。",
     )
 
 

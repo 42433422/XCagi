@@ -1,5 +1,5 @@
 {
-  "lines": 3172072,
+  "lines": 3171545,
   "updated": "2026-12-31",
-  "note": "Consolidate mobile responses and move knowledge, timing and receipt rules into XCAGI Rust"
+  "note": "Consolidate route failures and share Rust gateway and child budget accounting"
 }

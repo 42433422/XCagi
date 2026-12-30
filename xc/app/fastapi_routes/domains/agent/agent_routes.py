@@ -38,6 +38,7 @@ from app.application.agent_orchestrator.worker_repository import task_state_snap
 from app.application.dataset_rag.store_identity import StoreIdentityError
 from app.domain.shared_services.conversation_service import ConversationRevisionError
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.artifact_routes import (
     download_agent_artifact as download_agent_artifact,
 )
@@ -90,15 +91,12 @@ router = task_router
 
 # Owned catalog edits share the authenticated agent run router; no ERP fallback.
 def _catalog_unavailable():
-    return JSONResponse(
-        {
-            "success": False,
-            "outcome": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-            "message": "原目录、价格或操作不可核验；未重放修改，请核对原操作",
-        },
-        status_code=409,
+    return route_failure(
+        409,
+        outcome="unknown",
+        retryable=False,
+        reconciliation_required=True,
+        message="原目录、价格或操作不可核验；未重放修改，请核对原操作",
     )
 
 
@@ -195,17 +193,11 @@ def create_agent_run(
     data = body or {}
     message = str(data.get("message") or "").strip()
     if not message:
-        return JSONResponse(
-            {"success": False, "message": "message 不能为空"},
-            status_code=400,
-        )
+        return route_failure(400, message="message 不能为空")
 
     runtime_context_raw = data.get("runtime_context", {})
     if not isinstance(runtime_context_raw, dict):
-        return JSONResponse(
-            {"success": False, "message": "runtime_context 必须是对象"},
-            status_code=400,
-        )
+        return route_failure(400, message="runtime_context 必须是对象")
     auto_execute = data.get("auto_execute", True)
     request_id = data.get("request_id", runtime_context_raw.get("turn_id"))
     if request_id is None:
@@ -216,10 +208,7 @@ def create_agent_run(
         or not request_id.strip()
         or len(request_id) > 160
     ):
-        return JSONResponse(
-            {"success": False, "message": "auto_execute 或 request_id 格式无效"},
-            status_code=400,
-        )
+        return route_failure(400, message="auto_execute 或 request_id 格式无效")
     runtime_context = authenticated_runtime_context(runtime_context_raw, principal)
     runtime_context["turn_id"] = request_id
 
@@ -259,14 +248,11 @@ def create_agent_run(
         run_id = str(result.get("run_id") or "")
         run = get_agent_run_repository().get(run_id) if run_id else None
         if run is None:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": result.get("error") or "任务未能创建",
-                    "error_code": result.get("error_code") or result.get("exit_status"),
-                    "runtime_result": result,
-                },
-                status_code=409,
+            return route_failure(
+                409,
+                message=result.get("error") or "任务未能创建",
+                error_code=result.get("error_code") or result.get("exit_status"),
+                runtime_result=result,
             )
         # Read the same durable parent through the normal public ownership and
         # redaction boundary. Explicit tool tasks keep their existing graph lane.
@@ -285,11 +271,9 @@ def create_agent_run(
         )
         return JSONResponse(response, status_code=status_code)
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except ConversationRevisionError:
-        return JSONResponse(
-            {"success": False, "message": "会话已变更或删除，请重新打开会话后提交"}, status_code=409
-        )
+        return route_failure(409, message="会话已变更或删除，请重新打开会话后提交")
     except RECOVERABLE_ERRORS:
         return _internal_error_response("create agent run")
 
@@ -346,15 +330,9 @@ def record_observed_tool_run(
     output = data.get("output") or {}
     runtime_context_raw = data.get("runtime_context") or {}
     if not message or not isinstance(params, dict) or not isinstance(output, dict):
-        return JSONResponse(
-            {"success": False, "message": "message、params 与 output 格式无效"},
-            status_code=400,
-        )
+        return route_failure(400, message="message、params 与 output 格式无效")
     if not isinstance(runtime_context_raw, dict):
-        return JSONResponse(
-            {"success": False, "message": "runtime_context 必须是对象"},
-            status_code=400,
-        )
+        return route_failure(400, message="runtime_context 必须是对象")
     runtime_context = authenticated_runtime_context(runtime_context_raw, principal)
 
     from app.application.agent_orchestrator.observed_tool_trace import (
@@ -365,10 +343,7 @@ def record_observed_tool_run(
     validation = validate_tool_call(tool_id, action, params)
     spec = validation.spec
     if not validation.ok or spec is None or spec.risk != "low" or not spec.idempotent:
-        return JSONResponse(
-            {"success": False, "message": "只允许记录已注册的低风险幂等工具"},
-            status_code=400,
-        )
+        return route_failure(400, message="只允许记录已注册的低风险幂等工具")
 
     try:
         run = create_observed_tool_trace_run(
@@ -447,9 +422,7 @@ def verify_agent_run(
                 runtime_context=authenticated_runtime_context({}, principal),
             )
             if run is None:
-                return JSONResponse(
-                    {"success": False, "message": "原任务已不存在"}, status_code=404
-                )
+                return route_failure(404, message="原任务已不存在")
             report = verification_report(run)
             if verification_can_finalize(run):
                 # All original actions already have receipts. The normal queue
@@ -466,21 +439,13 @@ def verify_agent_run(
                 if run is not None and run.status == "queued":
                     notify_agent_task_dispatcher()
             if run is None:
-                return JSONResponse(
-                    {"success": False, "message": "原任务已不存在"}, status_code=404
-                )
+                return route_failure(404, message="原任务已不存在")
             response = _run_response(run, principal=principal)
             response["verification"] = report
             return response
         except (ApprovalGrantError, ValueError):
             logger.warning("agent verification recovery rejected", exc_info=True)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "任务或授权状态已变化，核验未触发业务重做；请刷新后核对原任务",
-                },
-                status_code=409,
-            )
+            return route_failure(409, message="任务或授权状态已变化，核验未触发业务重做；请刷新后核对原任务")
         except RECOVERABLE_ERRORS:
             return _internal_error_response("recheck agent verification")
 
@@ -499,7 +464,7 @@ def offer_owner_notification(
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
     if body:
-        return JSONResponse({"success": False, "message": "通知只接受原事件编号"}, status_code=400)
+        return route_failure(400, message="通知只接受原事件编号")
     try:
         with run_operation_lock(run_id):
             runs = get_agent_run_repository()
@@ -515,9 +480,9 @@ def offer_owner_notification(
     except binding.KellaiAuthorizationError as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=exc.status_code)
     except (AgentModAuthorizationError, PermissionError):
-        return JSONResponse({"success": False, "message": "原通知授权无效"}, status_code=403)
+        return route_failure(403, message="原通知授权无效")
     except ValueError as exc:
-        return JSONResponse({"success": False, "message": str(exc)}, status_code=409)
+        return route_failure(409, message=str(exc))
     except RECOVERABLE_ERRORS:
         return _internal_error_response("prepare owner notification")
 
@@ -556,9 +521,7 @@ def answer_agent_clarification(
         ))
         or not (prepare or external or isinstance(parameters, dict))
     ):
-        return JSONResponse(
-            {"success": False, "message": "请提供 step_id 和参数对象"}, status_code=400
-        )
+        return route_failure(400, message="请提供 step_id 和参数对象")
     try:
         with run_operation_lock(run_id):
             runs = get_agent_run_repository()
@@ -578,9 +541,7 @@ def answer_agent_clarification(
             queue = get_task_execution_repository()
             durable = isinstance(runs, SQLAlchemyAgentRunRepository)
             if durable != isinstance(queue, SQLAlchemyTaskExecutionRepository):
-                return JSONResponse(
-                    {"success": False, "message": "任务与执行队列存储不匹配"}, status_code=503
-                )
+                return route_failure(503, message="任务与执行队列存储不匹配")
             if external:
                 run = resume_owner_reply(
                     current,
@@ -602,19 +563,17 @@ def answer_agent_clarification(
                     file_upload_id=body.get("file_upload_id"),
                 )
             if run is None:
-                return JSONResponse(
-                    {"success": False, "message": "任务状态已变化，请刷新原任务"}, status_code=409
-                )
+                return route_failure(409, message="任务状态已变化，请刷新原任务")
         notify_agent_task_dispatcher()
         return JSONResponse(_run_response(run, principal=principal), status_code=202)
     except binding.KellaiAuthorizationError as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=exc.status_code)
     except AgentModAuthorizationError:
-        return JSONResponse({"success": False, "message": "主人授权无效"}, status_code=403)
+        return route_failure(403, message="主人授权无效")
     except KellaiRequestError:
-        return JSONResponse({"success": False, "message": "渠道回读不可用"}, status_code=502)
+        return route_failure(502, message="渠道回读不可用")
     except ClarificationAnswerError as exc:
-        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+        return route_failure(400, message=str(exc))
     except RECOVERABLE_ERRORS:
         return _internal_error_response("answer agent clarification")
 
@@ -628,10 +587,7 @@ def continue_agent_run(
     data = body or {}
     runtime_context = data.get("runtime_context") or {}
     if not isinstance(runtime_context, dict):
-        return JSONResponse(
-            {"success": False, "message": "runtime_context 必须是对象"},
-            status_code=400,
-        )
+        return route_failure(400, message="runtime_context 必须是对象")
     try:
         with run_operation_lock(run_id):
             orchestrator = AgentOrchestrator()
@@ -644,17 +600,12 @@ def continue_agent_run(
             if "tenant_id" in runtime_context and str(runtime_context["tenant_id"] or "") != str(
                 original_context.get("tenant_id") or ""
             ):
-                return JSONResponse(
-                    {"success": False, "message": "不能更改任务的租户范围"}, status_code=400
-                )
+                return route_failure(400, message="不能更改任务的租户范围")
             runs = get_agent_run_repository()
             queue = get_task_execution_repository()
             execution = queue.get(run_id)
             if execution is not None and execution.state in AGENT_TERMINAL_STATES:
-                return JSONResponse(
-                    {"success": False, "message": "任务已结束，不能审批通过后执行"},
-                    status_code=409,
-                )
+                return route_failure(409, message="任务已结束，不能审批通过后执行")
             run = approve_and_enqueue(
                 runs,
                 queue,
@@ -668,21 +619,13 @@ def continue_agent_run(
         notify_agent_task_dispatcher()
         return JSONResponse(_run_response(run, principal=principal), status_code=202)
     except ManualApprovalRequired as exc:
-        return JSONResponse(
-            {"success": False, "error_code": "manual_approval_required", "message": str(exc)},
-            status_code=409,
-        )
+        return route_failure(409, error_code="manual_approval_required", message=str(exc))
     except ApprovalGrantStorageError:
-        return JSONResponse(
-            {"success": False, "message": "审批存储暂时不可用，请稍后重试"}, status_code=503
-        )
+        return route_failure(503, message="审批存储暂时不可用，请稍后重试")
     except ApprovalGrantError as exc:
         # 对外仍是统一的 403 文案；内部原因写日志，便于排查“点了没反应”（#2289）。
         logger.warning("agent run %s approval refused: %s", run_id, exc)
-        return JSONResponse(
-            {"success": False, "message": _PUBLIC_APPROVAL_ERROR},
-            status_code=403,
-        )
+        return route_failure(403, message=_PUBLIC_APPROVAL_ERROR)
     except RECOVERABLE_ERRORS:
         return _internal_error_response("continue agent run")
 
@@ -713,10 +656,7 @@ def _control_agent_run(
                 body=control_input or {"runtime_context": runtime_context or {}},
             )
         if runtime_context and {"queued_feedback_for_turn", "artifact_version"} & runtime_context.keys():
-            return JSONResponse(
-                {"success": False, "error_code": "binding_conflict", "message": "任务不支持排队反馈"},
-                status_code=409,
-            )
+            return route_failure(409, error_code="binding_conflict", message="任务不支持排队反馈")
         if action == "resume":
             from app.fastapi_routes.domains.agent.route_support import guard_xiaox_child_control
 
@@ -730,10 +670,7 @@ def _control_agent_run(
             if denied is not None:
                 return denied
         if action == "resume" and requires_retry_reconciliation(current):
-            return JSONResponse(
-                {"success": False, "message": "任务执行结果需要人工核对，暂不能恢复"},
-                status_code=409,
-            )
+            return route_failure(409, message="任务执行结果需要人工核对，暂不能恢复")
         if action == "pause":
             run = orchestrator.pause_run(run_id, requested_by=principal.user_id)
         elif action == "cancel":
@@ -748,10 +685,7 @@ def _control_agent_run(
                 authenticated_actor_binding=principal.actor_authorization,
             )
         if run is None:
-            return JSONResponse(
-                {"success": False, "message": "agent run 不存在"},
-                status_code=404,
-            )
+            return route_failure(404, message="agent run 不存在")
         if run.status == "queued" and action == "resume":
             notify_agent_task_dispatcher()
         response = _run_response(run, principal=principal)
@@ -765,10 +699,7 @@ def _control_agent_run(
         with run_operation_lock(run_id):
             return apply_control()
     except ExecutionControlConflict as exc:
-        return JSONResponse(
-            {"success": False, "message": str(exc), "reconciliation_required": True},
-            status_code=409,
-        )
+        return route_failure(409, message=str(exc), reconciliation_required=True)
 
 
 @router.post("/api/agent/runs/{run_id}/pause", response_model=None)
@@ -795,9 +726,7 @@ def resume_agent_run(
 ) -> dict[str, Any] | JSONResponse:
     runtime_context = (body or {}).get("runtime_context") or {}
     if not isinstance(runtime_context, dict):
-        return JSONResponse(
-            {"success": False, "message": "runtime_context 必须是对象"}, status_code=400
-        )
+        return route_failure(400, message="runtime_context 必须是对象")
     try:
         return _control_agent_run(
             run_id,
@@ -807,13 +736,9 @@ def resume_agent_run(
             control_input=body,
         )
     except RuntimeContextOwnershipError:
-        return JSONResponse(
-            {"success": False, "message": "不能更改任务的租户范围"}, status_code=400
-        )
+        return route_failure(400, message="不能更改任务的租户范围")
     except ApprovalGrantError:
-        return JSONResponse(
-            {"success": False, "message": "任务授权或状态已变化，请先核对"}, status_code=403
-        )
+        return route_failure(403, message="任务授权或状态已变化，请先核对")
     except RECOVERABLE_ERRORS:
         return _internal_error_response("resume agent run")
 
@@ -865,28 +790,19 @@ def retry_agent_run(
                         return _run_reference_response(replay)
             except RECOVERABLE_ERRORS:
                 return _internal_error_response("read original retry")
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "原任务缺少匹配的续跑回执，请核对原任务",
-                    "run_id": run_id,
-                    "reconciliation_required": True,
-                },
-                status_code=409,
+            return route_failure(
+                409,
+                message="原任务缺少匹配的续跑回执，请核对原任务",
+                run_id=run_id,
+                reconciliation_required=True,
             )
         if run.status not in {"failed", "blocked"}:
-            return JSONResponse(
-                {"success": False, "message": "只有失败或阻塞任务可续跑；重新执行业务请提交新任务"},
-                status_code=409,
-            )
+            return route_failure(409, message="只有失败或阻塞任务可续跑；重新执行业务请提交新任务")
         if requires_retry_reconciliation(run):
             message = "任务执行结果需要人工核对，暂不能重试"
             if run.metadata.get("trace_mode") == "desktop_observed_tool":
                 message = "该观察记录不能作为执行任务重试"
-            return JSONResponse(
-                {"success": False, "message": message},
-                status_code=409,
-            )
+            return route_failure(409, message=message)
         try:
             retried = orchestrator.retry_run(
                 run_id,
@@ -901,12 +817,6 @@ def retry_agent_run(
             return _run_reference_response(retried)
         except (ApprovalGrantError, ValueError):
             logger.warning("agent retry rejected", exc_info=True)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "任务当前状态不允许续跑，请刷新后核对原任务及审批状态",
-                },
-                status_code=409,
-            )
+            return route_failure(409, message="任务当前状态不允许续跑，请刷新后核对原任务及审批状态")
         except RECOVERABLE_ERRORS:
             return _internal_error_response("retry agent run")

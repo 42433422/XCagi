@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import Body, Request
-from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, RefreshEntitlements
+from app.fastapi_routes._route_helpers import route_failure
 
 
 class Impersonation:
@@ -40,15 +40,11 @@ class Impersonation:
         target_name = str(body.get("username") or "").strip()
         target_company = str(body.get("company") or body.get("company_brand") or "").strip()
         if target_id is None:
-            return JSONResponse(
-                {"success": False, "message": "market_user_id 必填"}, status_code=400
-            )
+            return route_failure(400, message="market_user_id 必填")
         try:
             target_id = int(target_id)
         except (TypeError, ValueError):
-            return JSONResponse(
-                {"success": False, "message": "market_user_id 无效"}, status_code=400
-            )
+            return route_failure(400, message="market_user_id 无效")
         meta = load_session_account_meta(sid) or {}
         persist_session_account_meta(
             sid,
@@ -84,12 +80,10 @@ class Impersonation:
 
         token = str(body.get("bridge_token") or body.get("token") or "").strip()
         if not token:
-            return JSONResponse({"success": False, "message": "bridge_token 必填"}, status_code=400)
+            return route_failure(400, message="bridge_token 必填")
         admin_sid = consume_impersonation_bridge_token(token)
         if not admin_sid:
-            return JSONResponse(
-                {"success": False, "message": "bridge_token 无效或已过期"}, status_code=400
-            )
+            return route_failure(400, message="bridge_token 无效或已过期")
         enterprise_sid = str(
             body.get("enterprise_session_id")
             or request.cookies.get(getattr(Config, "SESSION_COOKIE_NAME", "session_id"))
@@ -105,7 +99,7 @@ class Impersonation:
                 "admin session 不存在": "admin session 不存在",
                 "admin session 未处于代管态": "admin session 未处于代管态",
             }.get(str(exc), "代管会话无法激活，请核对登录状态")
-            return JSONResponse({"success": False, "message": message}, status_code=400)
+            return route_failure(400, message=message)
         return {"success": True, "session_id": sid}
 
     async def admin_end_impersonate(self, request: Request):

@@ -106,6 +106,8 @@ def test_wallet_reserved_before_io_and_actual_usage_settles_once(gateway, stream
     assert len(calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 98
     assert store.run.llm_calls[0].total_tokens == 2000
+    assert store.run.metadata["reserved_cost_units"] == 0
+    assert store.run.metadata["ai_cost_units_total"] == 2
     row = _first_attempt(store)
     settle_model_usage(row["usage_key"], row["usage"])
     assert ledger.get_model_wallet("71")["balance_units"] == 98

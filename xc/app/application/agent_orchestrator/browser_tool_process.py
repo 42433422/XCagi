@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Any
 
 import psutil
-from xcagi_core import worker_session_id, worker_wait
+from xcagi_core import (
+    worker_session_admit,
+    worker_session_id,
+    worker_session_publish,
+    worker_session_ready,
+    worker_wait,
+)
 
 from app.application.agent_orchestrator import tool_process as boundary
 from app.application.agent_orchestrator.worker_process_lifecycle import _close_all
@@ -347,61 +353,42 @@ def execute_browser_isolated(
     if original_session is None:
         return _failure("mcp_session_lost")
     key = (config.name, scope)
-    retire = False
-    reservation = None
+    worker: _BrowserWorker | _StartingWorker
     with _LOCK:
-        worker = _WORKERS.get(key)
-        if worker is None:
-            if original_session:
-                return _failure("mcp_session_lost", session_id=original_session)
-            if step.action not in config.session_start_tools:
-                return _failure("mcp_session_not_started", unknown=False)
-            active = [server for (server, _), row in _WORKERS.items() if row.clean is not True]
-            if active.count(config.name) >= config.max_sessions or len(active) >= 32 or len(_WORKERS) >= 256:
-                return _failure("mcp_session_limit", unknown=False)
+        decision = worker_session_admit(_WORKERS, key, config, step, fingerprint, original_session)
+        if decision == "start":
             if time.monotonic() >= deadline:
                 return _failure("mcp_session_busy", unknown=False)
-            reservation = _StartingWorker(fingerprint, float(config.timeout_seconds))
-            _WORKERS[key] = worker = reservation
-        elif worker.fingerprint != fingerprint:
-            # Invalidate before releasing the directory lock. Keep the entry
-            # (and its capacity) until the existing cleanup protocol completes.
-            worker.lost = True
-            retire = True
-    if retire:
+            worker = _StartingWorker(fingerprint, float(config.timeout_seconds))
+            _WORKERS[key] = worker
+        elif decision in ("reuse", "retire"):
+            worker = _WORKERS[key]
+        else:
+            return _failure(decision, unknown=decision == "mcp_session_lost", session_id=original_session)
+    if decision == "retire":
         clean = worker.close()
         return _failure(
             "mcp_session_lost" if clean else "tool_cleanup_unresolved",
             session_id=original_session,
         )
-    if reservation is not None:
+    if decision == "start":
         created = None
         try:
             created = _BrowserWorker(executor, config, scope, step.tool_id, fingerprint)
         except BOUNDARY_ERRORS:
-            reservation.clean = not getattr(executor, "_tool_cleanup_failed", False)
+            worker.clean = not getattr(executor, "_tool_cleanup_failed", False)
         finally:
             with _LOCK:
-                if created is not None:
-                    if reservation.lost:
-                        created.lost = True
-                    reservation.worker = created
-                    _WORKERS[key] = created
-                elif reservation.clean is True:
-                    _WORKERS.pop(key)
-                reservation.ready.set()
+                worker_session_publish(_WORKERS, key, worker, created)
     if isinstance(worker, _StartingWorker):
-        if original_session:
-            return _failure("mcp_session_lost", session_id=original_session)
-        if not worker_wait(worker.ready.wait, deadline, time.monotonic):
-            return _failure("mcp_session_busy", unknown=False)
-        if worker.worker is None:
-            if worker.clean is not True:
-                return _failure("tool_cleanup_unresolved")
-            return _failure("tool_worker_not_started", unknown=False)
+        error = worker_session_ready(worker, original_session, deadline, time.monotonic)
+        if error:
+            return _failure(
+                error, unknown=error in {"mcp_session_lost", "tool_cleanup_unresolved"},
+                session_id=original_session,
+            )
+        assert worker.worker is not None  # confirmed by worker_session_ready
         worker = worker.worker
-        if time.monotonic() >= deadline and not worker.lost:
-            return _failure("mcp_session_busy", unknown=False)
     result = worker.call(step, context, deadline, business_url)
     if result.get("error_code") == "mcp_session_lost" and original_session:
         result.setdefault("session_id", original_session)

@@ -18,6 +18,7 @@ from app.application.admin_control.protocols import (
     MarketProxy,
     MarketTransport,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
 
 from .backends import bound_market_authorization
@@ -131,7 +132,7 @@ class MarketGateway:
             if method != "GET" or (
                 source.startswith(prefix) and path.partition("?")[0] != "/api/" + source.removeprefix(prefix)
             ):
-                return JSONResponse({"success": False, "message": "查询与授权目标不一致"}, status_code=403)
+                return route_failure(403, message="查询与授权目标不一致")
         local_level = False
         if path == "/api/agent/butler/life/intelligence" and method in {"GET", "PUT"}:
             from app.infrastructure.auth.dependencies import session_id_from_request
@@ -180,28 +181,21 @@ class MarketGateway:
                     self._errors.logger.warning(
                         "local yuangon onboarding failed path=%s: %s", path, exc
                     )
-                    return JSONResponse(
-                        {"success": False, "message": "本地元工登记服务不可用"},
-                        status_code=502,
-                    )
+                    return route_failure(502, message="本地元工登记服务不可用")
         try:
             transport = self._transport()
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("market account proxy unavailable: %s", exc)
             if sensitive:
                 return _platform_config_response(None, 503)
-            return JSONResponse(
-                {"success": False, "message": "市场账号代理不可用"}, status_code=500
-            )
+            return route_failure(500, message="市场账号代理不可用")
         if session_bound:
             try:
                 authorization = await bound_market_authorization(request)
             except self._errors.recoverable():
                 if sensitive:
                     return _platform_config_response(None, 503)
-                return JSONResponse(
-                    {"success": False, "message": "市场会话暂时不可用"}, status_code=503
-                )
+                return route_failure(503, message="市场会话暂时不可用")
         else:
             body_for_auth = json_body if isinstance(json_body, dict) else {}
             authorization = transport.authorization_header(authorization_override)
@@ -218,13 +212,10 @@ class MarketGateway:
         if not authorization and (local_read or not monitor_read):
             if sensitive:
                 return _platform_config_response(None, 401)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "管理端登录有效，但尚未连接远端运营服务；请检查市场账号绑定。",
-                    "code": "upstream_auth_unavailable",
-                },
-                status_code=409 if require_admin_session else 401,
+            return route_failure(
+                409 if require_admin_session else 401,
+                message="管理端登录有效，但尚未连接远端运营服务；请检查市场账号绑定。",
+                code="upstream_auth_unavailable",
             )
         if sensitive:
             try:
@@ -267,25 +258,19 @@ class MarketGateway:
         )
         if isinstance(payload, JSONResponse):
             if require_admin_session and payload.status_code == 401:
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "code": "upstream_auth_unavailable",
-                        "message": "远端运营服务认证失败，当前管理端登录仍然有效。",
-                    },
-                    status_code=502,
+                return route_failure(
+                    502,
+                    code="upstream_auth_unavailable",
+                    message="远端运营服务认证失败，当前管理端登录仍然有效。",
                 )
             return payload
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 502)
             if require_admin_session and status_code == 401:
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "code": "upstream_auth_unavailable",
-                        "message": "远端运营服务认证失败，当前管理端登录仍然有效。",
-                    },
-                    status_code=502,
+                return route_failure(
+                    502,
+                    code="upstream_auth_unavailable",
+                    message="远端运营服务认证失败，当前管理端登录仍然有效。",
                 )
             raw_error = payload.get("payload")
             return JSONResponse(
@@ -336,10 +321,7 @@ class MarketGateway:
                 async with asyncio.timeout(_AUTONOMY_READ_SECONDS):
                     return await self._proxy(request, method, api_path, json_body=None)
             except TimeoutError:
-                return JSONResponse(
-                    {"success": False, "message": "员工自治服务读取超时，请重试"},
-                    status_code=504,
-                )
+                return route_failure(504, message="员工自治服务读取超时，请重试")
         if method == "GET" and api_path == "/api/customer-service/custom-deliveries" and "limit" in request.query_params:
             api_path += "?" + urlencode({"limit": request.query_params["limit"]})
         elif request.url.query and (

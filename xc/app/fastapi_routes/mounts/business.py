@@ -6,9 +6,8 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
 
-from app.fastapi_routes._route_helpers import import_and_mount, is_ci_strict
+from app.fastapi_routes._route_helpers import import_and_mount, is_ci_strict, route_failure
 from app.fastapi_routes.registry import RouteRegistry
 from app.http.route_inventory import iter_effective_routes
 from app.runtime_integrity import record_runtime_component
@@ -408,14 +407,7 @@ def _ensure_auth_session_validate_route(app: FastAPI) -> None:
 
     @app.get("/api/auth/session/validate")
     async def auth_session_validate_essential(_request: Request):
-        return JSONResponse(
-            {
-                "success": False,
-                "valid": False,
-                "error": {"code": "NO_SESSION", "message": "无会话信息"},
-            },
-            status_code=200,
-        )
+        return route_failure(200, valid=False, error={"code": "NO_SESSION", "message": "无会话信息"})
 
     logger.info("Registered auth_session_validate fallback (essential compat)")
 

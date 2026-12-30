@@ -6,9 +6,9 @@ import asyncio
 from typing import Any
 
 from fastapi import Body, Query, Request
-from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy
+from app.fastapi_routes._route_helpers import route_failure
 
 
 def _request_owner(request: Request) -> tuple[int | None, ...] | None:
@@ -72,24 +72,17 @@ class Deployment:
                 key = payload["request_id"]
                 header = request.headers.get("Idempotency-Key")
                 if not valid_deploy_request_id(key) or (header is not None and header != key):
-                    return JSONResponse(
-                        {"success": False, "message": "发布请求标识无效"}, status_code=400
-                    )
+                    return route_failure(400, message="发布请求标识无效")
                 owner = _request_owner(request)
                 if not owner:
-                    return JSONResponse(
-                        {"success": False, "message": "无法确认发布账号"}, status_code=403
-                    )
+                    return route_failure(403, message="无法确认发布账号")
                 job = await start_deploy_push(options, request_id=key, owner=owner)
             else:
                 job = await start_deploy_push(options)
             return {"success": True, "data": job.to_dict()}
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("admin deploy push failed to start: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "部署任务暂时无法启动，请核对当前发布状态"},
-                status_code=409,
-            )
+            return route_failure(409, message="部署任务暂时无法启动，请核对当前发布状态")
 
     async def admin_deploy_job(self, request: Request, job_id: str):
         """查询管理端更新包推送任务。"""
@@ -100,7 +93,7 @@ class Deployment:
             :128
         ]
         if not normalized_job_id or normalized_job_id != job_id:
-            return JSONResponse({"success": False, "message": "job_id 无效"}, status_code=400)
+            return route_failure(400, message="job_id 无效")
         from app.domain.app_pure.admin_deploy_push import get_deploy_job
 
         if len(normalized_job_id) == 32:
@@ -108,5 +101,5 @@ class Deployment:
         else:
             job = get_deploy_job(normalized_job_id)
         if job is None:
-            return JSONResponse({"success": False, "message": "推送任务不存在"}, status_code=404)
+            return route_failure(404, message="推送任务不存在")
         return {"success": True, "data": job.to_dict()}

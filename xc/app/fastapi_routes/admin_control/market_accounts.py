@@ -8,6 +8,7 @@ from fastapi import Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, MarketProxy
+from app.fastapi_routes._route_helpers import route_failure
 
 
 class MarketAccounts:
@@ -55,25 +56,14 @@ class MarketAccounts:
             payload.get("verification_code") or payload.get("code") or ""
         ).strip()
         if not username or not password:
-            return JSONResponse(
-                {"success": False, "message": "username、password 必填"}, status_code=422
-            )
+            return route_failure(422, message="username、password 必填")
         if len(password) < 6:
-            return JSONResponse(
-                {"success": False, "message": "password 至少 6 位"}, status_code=422
-            )
+            return route_failure(422, message="password 至少 6 位")
         if not email:
             email = f"{username.lower()}@xcagi.local"
         result = await register_market_user(username, password, email, verification_code)
         if not result.get("success"):
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": result.get("message") or "创建账号失败",
-                    "data": result.get("raw"),
-                },
-                status_code=400,
-            )
+            return route_failure(400, message=result.get("message") or "创建账号失败", data=result.get("raw"))
         audit_admin_action(
             request,
             "create_market_user",
@@ -144,7 +134,7 @@ class MarketAccounts:
 
         normalized = action.strip().lower()
         if normalized not in {"cancel", "reprice", "refund-request"}:
-            return JSONResponse({"success": False, "message": "订单操作不支持"}, status_code=404)
+            return route_failure(404, message="订单操作不支持")
         out = await self._proxy(
             request,
             "POST",
@@ -258,9 +248,7 @@ class MarketAccounts:
         except (TypeError, ValueError):
             amount = 0
         if amount <= 0:
-            return JSONResponse(
-                {"success": False, "message": "加款金额必须大于 0"}, status_code=422
-            )
+            return route_failure(422, message="加款金额必须大于 0")
         description = str(payload.get("description") or "").strip() or "后台加款"
         out = await self._proxy(
             request,

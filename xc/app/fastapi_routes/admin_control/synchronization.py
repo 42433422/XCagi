@@ -9,9 +9,9 @@ from collections.abc import AsyncIterator, Callable
 
 from anyio import Event, move_on_after
 from fastapi import Body, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, SyncStore
+from app.fastapi_routes._route_helpers import route_failure
 from app.http.resumable_sse import ResumableEventStream
 
 
@@ -158,13 +158,13 @@ class Synchronization:
                 )
                 or result["sent"] + result["failed"] > result["total_pending"]
             ):
-                return JSONResponse({"success": False, "message": "同步推送回执无效"}, status_code=502)
+                return route_failure(502, message="同步推送回执无效")
             if result["failed"] or result["sent"] != result["total_pending"]:
                 return {"success": False, "message": "本批同步推送未完成", "data": result}
             return {"success": True, "data": result}
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_push failed: %s", exc)
-            return JSONResponse({"success": False, "message": "同步推送失败"}, status_code=500)
+            return route_failure(500, message="同步推送失败")
 
     async def sync_changes(
         self, since_cursor: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=1000)
@@ -176,9 +176,7 @@ class Synchronization:
             return {"success": True, "data": rows, "count": len(rows)}
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_changes read failed: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "同步变更暂时无法读取"}, status_code=503
-            )
+            return route_failure(503, message="同步变更暂时无法读取")
 
     async def sync_receive(self, body: dict | list = Body(default=None)):
         """接收远端推来的变更，写入 inbox，立即尝试应用，并记录审计日志。
@@ -187,7 +185,7 @@ class Synchronization:
         from app.db.xcmax_sync import DeliveryConflict, InvalidDeliveryId, InvalidDeliveryPayload
 
         if body is None:
-            return JSONResponse({"success": False, "message": "missing body"}, status_code=400)
+            return route_failure(400, message="missing body")
         try:
             db = self._store()
             items = body if isinstance(body, list) else [body]
@@ -215,12 +213,12 @@ class Synchronization:
                 receipt["delivery_ids"] = delivery_ids
             return receipt
         except DeliveryConflict as exc:
-            return JSONResponse({"success": False, "message": str(exc)}, status_code=409)
+            return route_failure(409, message=str(exc))
         except (InvalidDeliveryId, InvalidDeliveryPayload) as exc:
-            return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+            return route_failure(400, message=str(exc))
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_receive failed: %s", exc)
-            return JSONResponse({"success": False, "message": "同步接收失败"}, status_code=500)
+            return route_failure(500, message="同步接收失败")
 
     async def sync_pull(self):
         """主动从远端拉取增量变更并应用到本地。"""
@@ -233,13 +231,10 @@ class Synchronization:
             if "error" in pull_result:
                 # Keep previously staged inbox entries for a later authorized retry.
                 # Do not expose peer or database exception details to the client.
-                return JSONResponse(
-                    {"success": False, "message": "远端同步拉取未确认，请稍后核对并重试"},
-                    status_code=502,
-                )
+                return route_failure(502, message="远端同步拉取未确认，请稍后核对并重试")
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_pull failed: %s", exc)
-            return JSONResponse({"success": False, "message": "同步拉取失败"}, status_code=500)
+            return route_failure(500, message="同步拉取失败")
 
         try:
             apply_result = await asyncio.to_thread(apply_inbox)
@@ -262,9 +257,7 @@ class Synchronization:
             return {"success": True, "data": data, "count": len(data)}
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync conflicts read failed: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "同步冲突暂时无法读取"}, status_code=503
-            )
+            return route_failure(503, message="同步冲突暂时无法读取")
 
     async def resolve_conflict(self, request: Request, inbox_id: int, body: dict):
         """手动解决指定冲突（action: 'apply' | 'skip'）。"""
@@ -273,31 +266,23 @@ class Synchronization:
             return denial
         action = body.get("action")
         if action not in ("apply", "skip"):
-            return JSONResponse({"success": False, "message": "请选择处理动作"}, status_code=422)
+            return route_failure(422, message="请选择处理动作")
         try:
             db = self._store()
             row = db.get_conflict(inbox_id)
             if row is None:
-                return JSONResponse(
-                    {"success": False, "message": "未找到待处理冲突"}, status_code=404
-                )
+                return route_failure(404, message="未找到待处理冲突")
             if action == "apply":
                 from app.domain.shared_services.xcmax_sync_service import confirmed_local_receipt
 
                 if not confirmed_local_receipt(db, row):
-                    return JSONResponse(
-                        {"success": False, "message": "缺少原业务回执，已保留冲突"}, status_code=409
-                    )
+                    return route_failure(409, message="缺少原业务回执，已保留冲突")
             if not db.resolve_conflict(inbox_id, applied=action == "apply"):
-                return JSONResponse(
-                    {"success": False, "message": "冲突状态已变更"}, status_code=409
-                )
+                return route_failure(409, message="冲突状态已变更")
             return {"success": True, "inbox_id": inbox_id, "action": action}
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync conflict resolution failed: %s", exc)
-            return JSONResponse(
-                {"success": False, "message": "同步冲突处理失败，请核对原记录状态"}, status_code=500
-            )
+            return route_failure(500, message="同步冲突处理失败，请核对原记录状态")
 
     async def sync_stream(self, request: Request, since_cursor: int = Query(0, ge=0)):
         try:

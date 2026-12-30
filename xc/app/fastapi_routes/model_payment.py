@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.errors import ErrorCode, PaymentError
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.model_payment_authorization import (
     owned_payment_order,
     require_local_payment_backend,
@@ -84,10 +85,7 @@ def wechat_redirect(plan_id: str, market_user_id: int = 0):
 
     url = wechat_checkout_redirect_url(plan_id, market_user_id=market_user_id)
     if not url:
-        return JSONResponse(
-            {"success": False, "message": "请配置 XCAGI_MARKET_BASE_URL"},
-            status_code=503,
-        )
+        return route_failure(503, message="请配置 XCAGI_MARKET_BASE_URL")
     from fastapi.responses import RedirectResponse
 
     return RedirectResponse(url=url, status_code=302)
@@ -161,10 +159,7 @@ def checkout(
             )
     legacy_channel = str(body.get("channel") or "").strip().lower()
     if legacy_channel and legacy_channel != "alipay":
-        return JSONResponse(
-            {"success": False, "message": "仅支持支付宝；请移除 channel 或传 channel=alipay"},
-            status_code=400,
-        )
+        return route_failure(400, message="仅支持支付宝；请移除 channel 或传 channel=alipay")
     plan = _plan_by_id(plan_id)
     if not plan:
         raise PaymentError(
@@ -178,10 +173,7 @@ def checkout(
         current = subscription_status_for_user(local_user_id)
         existing = plan_by_id(str(current.get("plan_id") or "")) or {}
         if existing.get("license_type") == "permanent":
-            return JSONResponse(
-                {"success": False, "message": "已拥有软件永久授权，无需重复购买"},
-                status_code=409,
-            )
+            return route_failure(409, message="已拥有软件永久授权，无需重复购买")
 
     order_id = f"mp-{uuid.uuid4().hex[:18]}"
     channel = "alipay"
@@ -235,12 +227,7 @@ def checkout(
             pay_res.get("message"),
             pay_res.get("raw"),
         )
-        return JSONResponse(
-            {
-                "success": False,
-                "message": pay_res.get("message") or "支付宝下单失败",
-            }
-        )
+        return route_failure(200, message=pay_res.get("message") or "支付宝下单失败")
 
     logger.info(
         "[model-payment] pay_order ok order_id=%s type=%s",
@@ -258,10 +245,7 @@ def checkout(
         )
     except (OSError, ValueError) as e:
         logger.exception("[model-payment] 写入本地订单失败（notify 将无法幂等关联）: %s", e)
-        return JSONResponse(
-            {"success": False, "message": "订单记录失败，尚未提供付款入口，请稍后重试"},
-            status_code=503,
-        )
+        return route_failure(503, message="订单记录失败，尚未提供付款入口，请稍后重试")
 
     return JSONResponse(
         {
@@ -378,14 +362,7 @@ def diagnostics():
 def entitlements(request: Request):
     """已购权益列表（按 last_paid_at 倒序）。"""
     if is_modstore_payment_sot():
-        return JSONResponse(
-            {
-                "success": False,
-                "message": modstore_payment_hint(),
-                "data": {"entitlements": []},
-            },
-            status_code=409,
-        )
+        return route_failure(409, message=modstore_payment_hint(), data={"entitlements": []})
     require_local_payment_backend()
     from app.infrastructure.auth.dependencies import get_logged_in_user
 
@@ -500,13 +477,7 @@ def query_trade(request: Request, out_trade_no: str):
     local = owned_payment_order(request, out_trade_no)
     res = mp_ali.query_order(out_trade_no=out_trade_no)
     if not res["success"]:
-        return JSONResponse(
-            {
-                "success": False,
-                "message": res.get("message") or "查询失败",
-                "data": {"local": local},
-            }
-        )
+        return route_failure(200, message=res.get("message") or "查询失败", data={"local": local})
     trade = res.get("raw")
     verified = False
     if isinstance(trade, dict):
@@ -538,14 +509,11 @@ def query_trade(request: Request, out_trade_no: str):
             and not _same_amount_in_cents(trade["total_amount"], local["amount_cents"])
         )
     ):
-        return JSONResponse(
-            {
-                "success": False,
-                "requires_reconciliation": True,
-                "message": "支付渠道回查与原订单身份或金额冲突，禁止自动结算",
-                "data": {"local": local},
-            },
-            status_code=409,
+        return route_failure(
+            409,
+            requires_reconciliation=True,
+            message="支付渠道回查与原订单身份或金额冲突，禁止自动结算",
+            data={"local": local},
         )
     return JSONResponse(
         {
@@ -569,20 +537,14 @@ def refund_trade(request: Request, body: dict[str, Any] = Body(default_factory=d
     refund_id = str(body.get("out_request_no") or "").strip() or out_trade_no
     refund_reason = str(body.get("refund_reason") or "").strip() or None
     if not out_trade_no or not refund_amount:
-        return JSONResponse(
-            {"success": False, "message": "out_trade_no 和 refund_amount 均为必填项"},
-            status_code=400,
-        )
+        return route_failure(400, message="out_trade_no 和 refund_amount 均为必填项")
     try:
         amount = Decimal(refund_amount)
         if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
             raise ValueError("refund precision or range invalid")
         cents = int(amount * 100)
     except (InvalidOperation, ValueError):
-        return JSONResponse(
-            {"success": False, "message": "退款金额必须为正数且最多两位小数"},
-            status_code=400,
-        )
+        return route_failure(400, message="退款金额必须为正数且最多两位小数")
     # Resolve real owner and live refund privilege before writing the original
     # order record or dispatching anything to the payment provider.
     owned_payment_order(request, out_trade_no, permission="model_payment.refund")
@@ -594,10 +556,7 @@ def refund_trade(request: Request, body: dict[str, Any] = Body(default_factory=d
         )
     except (OSError, ValueError):
         logger.exception("[model-payment] refund claim persistence failed")
-        return JSONResponse(
-            {"success": False, "requires_reconciliation": True},
-            status_code=503,
-        )
+        return route_failure(503, requires_reconciliation=True)
     if reason != "refund_reserved":
         return JSONResponse(
             {
@@ -636,14 +595,7 @@ def refund_trade(request: Request, body: dict[str, Any] = Body(default_factory=d
         persisted = False
         logger.exception("[model-payment] refund provider response persistence failed")
     if not persisted:
-        return JSONResponse(
-            {
-                "success": False,
-                "requires_reconciliation": True,
-                "message": "渠道已调用但原退款回执无法持久核验，禁止重复提交",
-            },
-            status_code=503,
-        )
+        return route_failure(503, requires_reconciliation=True, message="渠道已调用但原退款回执无法持久核验，禁止重复提交")
     return JSONResponse(
         {
             "success": False,
@@ -666,17 +618,14 @@ def close_trade(request: Request, body: dict[str, Any] = Body(default_factory=di
     out_trade_no = str(body.get("out_trade_no") or "").strip() or None
     trade_no = str(body.get("trade_no") or "").strip() or None
     if not out_trade_no:
-        return JSONResponse(
-            {"success": False, "message": "out_trade_no 必填，不能仅按支付商交易号关闭"},
-            status_code=400,
-        )
+        return route_failure(400, message="out_trade_no 必填，不能仅按支付商交易号关闭")
 
     local = owned_payment_order(request, out_trade_no)
     if trade_no and trade_no != local.get("trade_no"):
         raise HTTPException(status_code=404, detail="订单不存在")
     res = mp_ali.close_order(out_trade_no=out_trade_no, trade_no=None)
     if not res["success"]:
-        return JSONResponse({"success": False, "message": res.get("message") or "关闭交易失败"})
+        return route_failure(200, message=res.get("message") or "关闭交易失败")
 
     try:
         closed = mp_orders.update_order_status(out_trade_no=out_trade_no, status="closed")
@@ -684,14 +633,7 @@ def close_trade(request: Request, body: dict[str, Any] = Body(default_factory=di
         closed = None
         logger.exception("[model-payment] 渠道关闭成功但本地回执丢失")
     if not isinstance(closed, dict) or closed.get("status") != "closed":
-        return JSONResponse(
-            {
-                "success": False,
-                "requires_reconciliation": True,
-                "message": "渠道可能已关闭原交易但本地回执尚未持久核对，禁止重复关闭",
-            },
-            status_code=503,
-        )
+        return route_failure(503, requires_reconciliation=True, message="渠道可能已关闭原交易但本地回执尚未持久核对，禁止重复关闭")
     logger.info("[model-payment] close verified locally out_trade_no=%s", out_trade_no)
     return JSONResponse({"success": True, "data": res.get("raw")})
 
@@ -700,20 +642,13 @@ def close_trade(request: Request, body: dict[str, Any] = Body(default_factory=di
 def refund_query(request: Request, out_trade_no: str, out_request_no: str | None = None):
     """Read the original gateway refund and settle only exact confirmed identity."""
     if not out_trade_no:
-        return JSONResponse({"success": False, "message": "out_trade_no 必填"}, status_code=400)
+        return route_failure(400, message="out_trade_no 必填")
     local = owned_payment_order(request, out_trade_no, permission="model_payment.refund")
     request_no = (out_request_no or "").strip() or out_trade_no
     provider = mp_ali.query_refund(out_trade_no=out_trade_no, out_request_no=request_no)
     raw = provider.get("raw") if isinstance(provider, dict) else None
     if not isinstance(raw, dict) or not provider.get("success"):
-        return JSONResponse(
-            {
-                "success": False,
-                "requires_reconciliation": True,
-                "message": "退款渠道核对暂不可用，原订单仍待核验",
-            },
-            status_code=503,
-        )
+        return route_failure(503, requires_reconciliation=True, message="退款渠道核对暂不可用，原订单仍待核验")
     # Never treat an API HTTP 200 or provider code=10000 alone as a refund.
     merchant_order = raw.get("out_trade_no")
     provider_trade = raw.get("trade_no")
@@ -727,10 +662,7 @@ def refund_query(request: Request, out_trade_no: str, out_request_no: str | None
         or (provider_trade and bound_trade and provider_trade != bound_trade)
         or raw.get("out_request_no") != request_no
     ):
-        return JSONResponse(
-            {"success": False, "requires_reconciliation": True, "message": "渠道尚未确认原退款"},
-            status_code=409,
-        )
+        return route_failure(409, requires_reconciliation=True, message="渠道尚未确认原退款")
     try:
         paid_back = Decimal(str(raw.get("refund_amount")))
         if (
@@ -747,19 +679,13 @@ def refund_query(request: Request, out_trade_no: str, out_request_no: str | None
         )
     except (OSError, InvalidOperation, ValueError, TypeError):
         logger.exception("[model-payment] refund provider confirmation persistence failed")
-        return JSONResponse(
-            {"success": False, "requires_reconciliation": True},
-            status_code=503,
-        )
+        return route_failure(503, requires_reconciliation=True)
     if reason not in {"refund_confirmed", "already_confirmed"}:
-        return JSONResponse(
-            {
-                "success": False,
-                "reason_code": reason,
-                "requires_reconciliation": True,
-                "message": "渠道退款金额与原有请求不一致，禁止自动入账",
-            },
-            status_code=409,
+        return route_failure(
+            409,
+            reason_code=reason,
+            requires_reconciliation=True,
+            message="渠道退款金额与原有请求不一致，禁止自动入账",
         )
     return JSONResponse(
         {

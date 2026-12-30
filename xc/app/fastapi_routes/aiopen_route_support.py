@@ -26,6 +26,7 @@ from app.application.employee_runtime.result_verifier import (
     execution_result_requires_reconciliation,
 )
 from app.domain.aiopen.principal import ScreenPrincipal
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _TRACE_FLAGS = (
@@ -70,16 +71,13 @@ def retired_openclaw_chat_response(key: str | None, body: dict) -> JSONResponse:
     if not decision.get("ok"):
         return denied_response(decision)
     if not str(body.get("message") or "").strip():
-        return JSONResponse({"success": False, "message": "message 不能为空"}, status_code=400)
-    return JSONResponse(
-        {
-            "success": False,
-            "error_code": "openclaw_legacy_route_retired",
-            "execution_state": "not_started",
-            "retryable": False,
-            "message": "旧网关直连入口已停用，请通过统一任务入口申请执行。",
-        },
-        status_code=410,
+        return route_failure(400, message="message 不能为空")
+    return route_failure(
+        410,
+        error_code="openclaw_legacy_route_retired",
+        execution_state="not_started",
+        retryable=False,
+        message="旧网关直连入口已停用，请通过统一任务入口申请执行。",
     )
 
 

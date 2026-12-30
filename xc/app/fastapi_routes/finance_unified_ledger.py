@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import DBAPIError
 
 from app.domain.context.current_request import TenantScopeError
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -62,16 +63,10 @@ def finance_unified_ledger(
             "count": len(items),
         }
     except TenantScopeError:
-        return JSONResponse(
-            {"success": False, "message": "财务台账需要已验证的企业范围", "items": [], "count": 0},
-            status_code=403,
-        )
+        return route_failure(403, message="财务台账需要已验证的企业范围", items=[], count=0)
     except (DBAPIError, *RECOVERABLE_ERRORS):
         logger.exception("unified-ledger list failed")
-        return JSONResponse(
-            {"success": False, "message": "财务台账服务暂时不可用", "items": [], "count": 0},
-            status_code=500,
-        )
+        return route_failure(500, message="财务台账服务暂时不可用", items=[], count=0)
 
 
 @router.get("/unified-ledger/summary")
@@ -92,16 +87,10 @@ def finance_unified_ledger_summary(
             "finance_self_hosted": True,
         }
     except TenantScopeError:
-        return JSONResponse(
-            {"success": False, "message": "财务汇总需要已验证的企业范围", "summary": None},
-            status_code=403,
-        )
+        return route_failure(403, message="财务汇总需要已验证的企业范围", summary=None)
     except (DBAPIError, *RECOVERABLE_ERRORS):
         logger.exception("unified-ledger summary failed")
-        return JSONResponse(
-            {"success": False, "message": "财务台账服务暂时不可用", "summary": None},
-            status_code=500,
-        )
+        return route_failure(500, message="财务台账服务暂时不可用", summary=None)
 
 
 @router.post("/unified-ledger/rebuild")
@@ -119,7 +108,4 @@ def finance_unified_ledger_rebuild(body: FinanceLedgerRebuildBody):
         return {"success": True, **result}
     except RECOVERABLE_ERRORS:
         logger.exception("unified-ledger rebuild failed")
-        return JSONResponse(
-            {"success": False, "message": "财务台账服务暂时不可用"},
-            status_code=500,
-        )
+        return route_failure(500, message="财务台账服务暂时不可用")

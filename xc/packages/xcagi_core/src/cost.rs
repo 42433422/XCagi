@@ -569,13 +569,21 @@ mod python {
         }
         call.set_item("reservation_units", reserve.sub(release)?)?;
         call.set_item("accounted_cost_units", accounted.add(&delta)?)?;
+        release_hold(meta, release)?;
+        post_charge(meta, &delta)?;
+        Ok(true)
+    }
+
+    fn release_hold<'p>(meta: &Row<'p>, release: &Obj<'p>) -> PyResult<()> {
         meta.set_item(
             "reserved_cost_units",
             remaining(&posted(meta, "reserved_cost_units")?, release)?,
-        )?;
+        )
+    }
+
+    fn post_charge<'p>(meta: &Row<'p>, delta: &Obj<'p>) -> PyResult<()> {
         meta.set_item(USED, posted(meta, USED)?.add(delta)?)?;
-        commit_budget(meta, None)?;
-        Ok(true)
+        commit_budget(meta, None)
     }
 
     #[pyfunction]
@@ -638,7 +646,7 @@ mod python {
             parse_cost_units, extract_ai_cost_budget_units, assess_budget, commit_budget,
             child_cost_units, refresh_ai_cost, refresh_llm_totals, merge_llm_call,
             preserve_llm_receipts, recorded_llm_usage, settle_child_cost, parent_headroom,
-            review_reserve, preserve_model_requests,
+            review_reserve, preserve_model_requests, release_gateway_reservation, post_gateway_usage,
         )
     }
 }

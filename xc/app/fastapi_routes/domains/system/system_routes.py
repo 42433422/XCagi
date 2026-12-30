@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.system.admin_llm_handlers import reload_llm_registry_payload
 from app.fastapi_routes.domains.system.agent_handlers import (
     run_document_template_agent as _run_document_template_agent,
@@ -184,10 +185,7 @@ def performance_status():
 
         optimizer = get_performance_optimizer()
         if not optimizer._initialized:
-            return JSONResponse(
-                {"success": False, "message": "性能优化系统未初始化", "data": None},
-                status_code=503,
-            )
+            return route_failure(503, message="性能优化系统未初始化", data=None)
         return {"success": True, "data": optimizer.get_status(), "timestamp": _time.time()}
     except RECOVERABLE_ERRORS:
         logger.exception("performance status unavailable")
@@ -232,10 +230,7 @@ def performance_metrics_summary(minutes: int = Query(default=5)):
 
         optimizer = get_performance_optimizer()
         if not optimizer.performance_monitor:
-            return JSONResponse(
-                {"success": False, "message": "性能监控未启用", "data": None},
-                status_code=503,
-            )
+            return route_failure(503, message="性能监控未启用", data=None)
         summary = optimizer.performance_monitor.get_metrics_summary(minutes=minutes)
         return {"success": True, "data": summary}
     except RECOVERABLE_ERRORS:
@@ -267,10 +262,7 @@ def performance_cache_stats():
 
         optimizer = get_performance_optimizer()
         if not optimizer.redis_cache:
-            return JSONResponse(
-                {"success": False, "message": "Redis 缓存未初始化", "data": None},
-                status_code=503,
-            )
+            return route_failure(503, message="Redis 缓存未初始化", data=None)
         return {"success": True, "data": optimizer.redis_cache.stats}
     except RECOVERABLE_ERRORS:
         logger.exception("performance cache stats unavailable")
@@ -311,10 +303,7 @@ def performance_alerts(level: str | None = Query(default=None), limit: int = Que
 
         optimizer = get_performance_optimizer()
         if not optimizer.performance_monitor:
-            return JSONResponse(
-                {"success": False, "message": "性能监控未启用", "data": []},
-                status_code=503,
-            )
+            return route_failure(503, message="性能监控未启用", data=[])
         alerts = optimizer.performance_monitor.get_alerts(level=level, limit=limit)
         return {"success": True, "data": alerts, "count": len(alerts)}
     except RECOVERABLE_ERRORS:
@@ -329,10 +318,7 @@ def performance_slow_queries(limit: int = Query(default=20)):
 
         optimizer = get_performance_optimizer()
         if not optimizer.query_optimizer:
-            return JSONResponse(
-                {"success": False, "message": "查询优化器未启用", "data": []},
-                status_code=503,
-            )
+            return route_failure(503, message="查询优化器未启用", data=[])
         slow = optimizer.query_optimizer.get_slow_queries(limit=limit)
         return {"success": True, "data": slow, "count": len(slow)}
     except RECOVERABLE_ERRORS:
@@ -362,14 +348,7 @@ def templates_delete(request: Request, body: dict = Body(default_factory=dict)):
     if not data.get("id") and request.query_params.get("id"):
         data["id"] = request.query_params.get("id")
     if not str(data.get("id") or "").strip():
-        return JSONResponse(
-            {
-                "success": False,
-                "error_code": "schema_validation_failed",
-                "message": "模板 ID 不能为空",
-            },
-            status_code=400,
-        )
+        return route_failure(400, error_code="schema_validation_failed", message="模板 ID 不能为空")
     payload, code = _run_document_template_agent(
         request=request,
         body=data,
@@ -492,7 +471,7 @@ def skills_info(skill_id: str):
                     "category": skill_info.get("category", "general"),
                 },
             }
-        return JSONResponse({"success": False, "message": "技能不存在"}, status_code=404)
+        return route_failure(404, message="技能不存在")
     except RECOVERABLE_ERRORS:
         logger.exception("skill info unavailable")
         return _system_failure()

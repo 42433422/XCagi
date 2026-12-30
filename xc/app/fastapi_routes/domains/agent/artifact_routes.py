@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from fastapi import Depends
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 
 from app.application.agent_orchestrator import AgentOrchestrator
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.route_support import owned_run as _owned_run
 from app.fastapi_routes.domains.agent.task_routes import router
 from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agent_principal
@@ -31,7 +32,7 @@ def download_agent_artifact(
         else None
     )
     if run is None or artifact is None or artifact.artifact_type not in {"file", "office_document"}:
-        return JSONResponse({"success": False, "message": "文件不存在"}, status_code=404)
+        return route_failure(404, message="文件不存在")
     from app.domain.office_draft import DRAFT, OFFICE_ACTION
 
     if DRAFT in artifact.metadata or any(
@@ -69,13 +70,11 @@ def download_agent_artifact(
                 None,
             )
         ):
-            return JSONResponse({"success": False, "message": "草稿版本不可用"}, status_code=403)
+            return route_failure(403, message="草稿版本不可用")
     try:
         content = read_owned_run_file(run, artifact)
     except (OSError, ValueError, KeyError):
-        return JSONResponse(
-            {"success": False, "message": "文件不可用，请重新导出"}, status_code=410
-        )
+        return route_failure(410, message="文件不可用，请重新导出")
     return Response(
         content=content,
         media_type=artifact.mime_type,

@@ -17,6 +17,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -99,19 +100,13 @@ async def employee_im_send(request: Request, payload: EmployeeImSendRequest = Bo
         db = SessionLocal()
     except ImportError:
         logger.exception("employee_im_send 缺少依赖")
-        return JSONResponse({"success": False, "message": "server misconfigured"}, status_code=500)
+        return route_failure(500, message="server misconfigured")
 
     try:
         svc = ImApplicationService(db)
         boss_uid = _resolve_boss_uid(svc, payload)
         if boss_uid <= 0:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": "boss_user_id 未配：payload/owner 表/env FHD_BOSS_USER_ID 都为空",
-                },
-                status_code=400,
-            )
+            return route_failure(400, message="boss_user_id 未配：payload/owner 表/env FHD_BOSS_USER_ID 都为空")
         result: dict[str, Any] = svc.send_employee_message(
             boss_uid=boss_uid,
             employee_id=str(payload.employee_id).strip(),
@@ -150,13 +145,10 @@ async def employee_im_send(request: Request, payload: EmployeeImSendRequest = Bo
         logger.info("employee_im_send ok: conv=%s", result.get("conversation_id"))
         return JSONResponse({"success": True, "data": result, "boss_user_id": boss_uid})
     except ValueError:
-        return JSONResponse({"success": False, "message": "员工消息参数无效"}, status_code=400)
+        return route_failure(400, message="员工消息参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("employee_im_send failed")
-        return JSONResponse(
-            {"success": False, "message": "员工消息推送服务暂时不可用，请稍后重试"},
-            status_code=500,
-        )
+        return route_failure(500, message="员工消息推送服务暂时不可用，请稍后重试")
     finally:
         try:
             db.close()
@@ -183,9 +175,7 @@ def employee_im_set_owner(request: Request, payload: EmployeeImSetOwnerRequest =
 
         db = SessionLocal()
     except ImportError:
-        return JSONResponse(
-            {"success": False, "message": "员工消息服务配置不完整"}, status_code=500
-        )
+        return route_failure(500, message="员工消息服务配置不完整")
     try:
         svc = ImApplicationService(db)
         ok = svc.set_employee_owner(
@@ -193,19 +183,13 @@ def employee_im_set_owner(request: Request, payload: EmployeeImSetOwnerRequest =
             int(payload.owner_user_id),
         )
         if not ok:
-            return JSONResponse(
-                {"success": False, "message": "员工档案不存在或 owner 无效"},
-                status_code=404,
-            )
+            return route_failure(404, message="员工档案不存在或 owner 无效")
         return JSONResponse({"success": True})
     except ValueError:
-        return JSONResponse({"success": False, "message": "员工归属参数无效"}, status_code=400)
+        return route_failure(400, message="员工归属参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("employee_im_set_owner failed")
-        return JSONResponse(
-            {"success": False, "message": "员工归属设置服务暂时不可用，请稍后重试"},
-            status_code=500,
-        )
+        return route_failure(500, message="员工归属设置服务暂时不可用，请稍后重试")
     finally:
         try:
             db.close()

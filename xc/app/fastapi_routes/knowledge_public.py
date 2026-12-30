@@ -13,6 +13,8 @@ from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.fastapi_routes._route_helpers import route_failure
+
 
 class PublicKnowledgeQueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
@@ -40,14 +42,11 @@ def public_query(
 ) -> Any:
     key = x_kb_key.strip()
     if not key:
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "error_code": "knowledge_api_key_required",
-                "message": "X-KB-Key header is required",
-                "chunks": [],
-            },
+        return route_failure(
+            401,
+            error_code="knowledge_api_key_required",
+            message="X-KB-Key header is required",
+            chunks=[],
         )
     result = _service().public_query(
         api_key=key,

@@ -182,9 +182,9 @@ async def test_sse_resumes_from_last_delivered_cursor_after_store_failure(
     monkeypatch.setattr(
         "app.domain.shared_services.xcmax_sync_service.mobile_im_events", scoped_changes
     )
-    sleep = AsyncMock()
-    monkeypatch.setattr(xcmax_admin.asyncio, "sleep", sleep)
     request = sync_stream_request()
+    shutdown = request.state.sync_shutdown = asyncio.Event()
+    monkeypatch.setattr(shutdown, "wait", AsyncMock())
     request.is_disconnected.side_effect = [False, False, False, True]
     events = [item async for item in xcmax_admin._sync_sse_generator(request, 12)]
     assert len(events) == 4
@@ -195,7 +195,7 @@ async def test_sse_resumes_from_last_delivered_cursor_after_store_failure(
     assert "temporary read failure" not in "".join(events)
     assert payloads[3]["cursor"] == 19
     assert calls == [(12, 7, 11), (17, 7, 11), (17, 7, 11)]
-    assert sleep.await_count == 3
+    assert shutdown.wait.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -220,12 +220,14 @@ async def test_sse_closes_sqlite_connections_before_yield_and_cancellation(
     sleeping = asyncio.Event()
     release = asyncio.Event()
 
-    async def pause(_interval):
+    async def pause():
         sleeping.set()
         await release.wait()
 
-    monkeypatch.setattr(xcmax_admin.asyncio, "sleep", pause)
     request = sync_stream_request(status_only=True)
+    request.state.sync_shutdown = asyncio.Event()
+    monkeypatch.setattr(xcmax_admin, "SYNC_POLL_INTERVAL_S", 10)
+    monkeypatch.setattr(request.state.sync_shutdown, "wait", pause)
     request.is_disconnected.return_value = False
     stream = xcmax_admin._sync_sse_generator(request, 0)
     assert '"connected"' in await anext(stream)

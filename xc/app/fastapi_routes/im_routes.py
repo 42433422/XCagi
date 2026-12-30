@@ -35,6 +35,7 @@ from app.application.trae_super_employee_service import (
 from app.application.workspaces import get_workspace_registry as get_workspace_registry
 from app.db import HostSessionLocal, get_host_engine
 from app.domain.app_pure.execution_scope import factory_context as factory_context
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.im_cs_admin_routes import _is_admin_customer_service_session
 from app.fastapi_routes.im_cs_admin_routes import router as im_cs_admin_router
 from app.fastapi_routes.im_cs_client_routes import router as im_cs_client_router
@@ -103,9 +104,7 @@ def _require_admin_customer_service_session(request: Request, db) -> JSONRespons
         return JSONResponse(forbidden_payload(), status_code=403)
     if _is_admin_customer_service_session(request, db):
         return None
-    return JSONResponse(
-        {"success": False, "message": "仅管理端可调用 Codex 超级员工"}, status_code=403
-    )
+    return route_failure(403, message="仅管理端可调用 Codex 超级员工")
 
 
 def _resolve_ws_user(ws: WebSocket):
@@ -190,10 +189,10 @@ def im_list_conversations(
             )
         return {"success": True, "user_id": uid, "conversations": items, "next_cursor": next_cursor}
     except ValueError:
-        return JSONResponse({"success": False, "message": "会话分页参数无效"}, status_code=400)
+        return route_failure(400, message="会话分页参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_conversations")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -223,7 +222,7 @@ def im_list_contacts(
         return {"success": True, "contacts": contacts}
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_contacts")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -240,10 +239,10 @@ def im_user_avatar(
     )
 
     if int(user_id) <= 0:
-        return JSONResponse({"success": False, "message": "user_id 无效"}, status_code=400)
+        return route_failure(400, message="user_id 无效")
     path = avatar_file_for_user(int(user_id))
     if path is None:
-        return JSONResponse({"success": False, "message": "未设置头像"}, status_code=404)
+        return route_failure(404, message="未设置头像")
     return FileResponse(path, media_type=media_type_for_path(path))
 
 
@@ -264,7 +263,7 @@ def im_unread_total(
         return {"success": True, "unread_total": total}
     except RECOVERABLE_ERRORS:
         logger.exception("im_unread_total")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -278,16 +277,16 @@ def im_create_direct(
     uid = _uid(user)
     peer = int(body.get("peer_user_id") or 0)
     if peer <= 0:
-        return JSONResponse({"success": False, "message": "peer_user_id 无效"}, status_code=400)
+        return route_failure(400, message="peer_user_id 无效")
     db = HostSessionLocal()
     try:
         conv = ImApplicationService(db).get_or_create_direct(uid, peer)
         return {"success": True, "conversation": conv}
     except ValueError:
-        return JSONResponse({"success": False, "message": "会话参数无效"}, status_code=400)
+        return route_failure(400, message="会话参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_create_direct")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -329,10 +328,10 @@ def im_list_messages(
                 logger.debug("im_list_messages auto mark_read skipped", exc_info=True)
         return {"success": True, "messages": messages}
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_messages")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -403,12 +402,12 @@ async def im_send_message(
             )
         return {"success": True, **result}
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except ValueError:
-        return JSONResponse({"success": False, "message": "消息参数无效"}, status_code=400)
+        return route_failure(400, message="消息参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_send_message")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -449,13 +448,10 @@ async def im_mark_read(
                 await im_ws_hub.send_to_user(int(member_id), read_payload)
         return {"success": True, **result}
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权执行该操作"}, status_code=403)
+        return route_failure(403, message="无权执行该操作")
     except RECOVERABLE_ERRORS:
         logger.exception("im_mark_read")
-        return JSONResponse(
-            {"success": False, "message": "消息服务暂时不可用，请稍后重试"},
-            status_code=500,
-        )
+        return route_failure(500, message="消息服务暂时不可用，请稍后重试")
     finally:
         db.close()
 

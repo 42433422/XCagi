@@ -22,6 +22,7 @@ from app.domain.shared_services.tts_service import (
     TtsUpstreamResponseError,
     edge_cooldown_remaining_seconds,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.modstore_transport import httpx_sync_client
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -40,14 +41,10 @@ def compat_tts_translate(payload: dict[str, Any] = Body(default_factory=dict)):
     """Translate a short Chinese subtitle to English for speech."""
     text = str(payload.get("text") or "").strip()
     if not text:
-        return JSONResponse(
-            {"success": False, "message": "text 不能为空", "data": {}}, status_code=400
-        )
+        return route_failure(400, message="text 不能为空", data={})
     target = str(payload.get("target") or "en").strip().lower()
     if target != "en":
-        return JSONResponse(
-            {"success": False, "message": "仅支持 target=en", "data": {}}, status_code=400
-        )
+        return route_failure(400, message="仅支持 target=en", data={})
     try:
         from app.application.tts_translate_app_service import translate_zh_to_en
 
@@ -83,9 +80,7 @@ def compat_tts_translate(payload: dict[str, Any] = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS + (TtsUpstreamResponseError,) as error:
         logger.warning("TTS translate unavailable: %s", error)
-        return JSONResponse(
-            {"success": False, "message": "翻译暂不可用", "data": {}}, status_code=503
-        )
+        return route_failure(503, message="翻译暂不可用", data={})
 
 
 def _session_market_token(request: Request) -> str:
@@ -218,17 +213,11 @@ def compat_tts_audio(
     """
     clean = text.strip()
     if not clean or len(clean) > 400:
-        return JSONResponse(
-            {"success": False, "message": "TTS 请求参数无效", "data": {}}, status_code=422
-        )
+        return route_failure(422, message="TTS 请求参数无效", data={})
     if len(voice) > 120 or len(rate) > 120:
-        return JSONResponse(
-            {"success": False, "message": "TTS 请求参数无效", "data": {}}, status_code=422
-        )
+        return route_failure(422, message="TTS 请求参数无效", data={})
     if rate and not re.fullmatch(r"[+-][0-9]{1,3}%", rate):
-        return JSONResponse(
-            {"success": False, "message": "TTS 请求参数无效", "data": {}}, status_code=422
-        )
+        return route_failure(422, message="TTS 请求参数无效", data={})
 
     platform = _platform_mimo_audio(request, clean, voice or None, rate or None)
     if platform is not None:
@@ -237,9 +226,7 @@ def compat_tts_audio(
         )
 
     if os.environ.get("XCAGI_TTS_PLATFORM_ONLY", "1").lower() not in {"0", "false"}:
-        return JSONResponse(
-            {"success": False, "message": "平台 MiMo 语音合成暂不可用", "data": {}}, status_code=503
-        )
+        return route_failure(503, message="平台 MiMo 语音合成暂不可用", data={})
     try:
         from app.application.facades.tts_facade import (
             synthesize_to_data_uri,
@@ -261,9 +248,7 @@ def compat_tts_audio(
         return _audio_response(audio, mime, str(result.get("provider") or "edge"))
     except RECOVERABLE_ERRORS as error:
         logger.warning("TTS audio unavailable: %s", type(error).__name__)
-        return JSONResponse(
-            {"success": False, "message": "TTS 服务暂不可用", "data": {}}, status_code=503
-        )
+        return route_failure(503, message="TTS 服务暂不可用", data={})
 
 
 @router.post("/api/tts")
@@ -286,9 +271,7 @@ def compat_tts(request: Request, payload: dict[str, Any] = Body(default_factory=
             ):
                 valid = False
     if not valid or not isinstance(text, str):
-        return JSONResponse(
-            {"success": False, "message": "TTS 请求参数无效", "data": {}}, status_code=422
-        )
+        return route_failure(422, message="TTS 请求参数无效", data={})
     text = text.strip()
     speaker_id = payload.get("speakerId")
     lang = (payload.get("lang") or "zh").strip().lower()
@@ -301,9 +284,7 @@ def compat_tts(request: Request, payload: dict[str, Any] = Body(default_factory=
 
         if platform is None:
             if os.environ.get("XCAGI_TTS_PLATFORM_ONLY", "1").lower() not in {"0", "false"}:
-                return JSONResponse(
-                    {"success": False, "message": "平台 MiMo 语音合成暂不可用"}, status_code=503
-                )
+                return route_failure(503, message="平台 MiMo 语音合成暂不可用")
             trigger_common_tts_warmup()
             result = synthesize_to_data_uri(
                 text=text,

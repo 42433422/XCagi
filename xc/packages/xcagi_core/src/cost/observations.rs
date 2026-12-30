@@ -14,6 +14,101 @@ fn metadata<'p>(item: &Obj<'p>) -> PyResult<Row<'p>> {
     Ok(item.getattr(intern!(item.py(), "metadata"))?.cast_into()?)
 }
 
+#[pyfunction]
+pub(super) fn release_gateway_reservation<'p>(run: &Obj<'p>, call: &Row<'p>) -> PyResult<()> {
+    release_hold(&metadata(run)?, &call.as_any().get_item("reserved_units")?)
+}
+
+/// Codex rollout_budget::record_usage posts measured usage before checking
+/// headroom. The gateway CAS supplies the first ledger receipt only; notify
+/// the host after commit. Retain XCAGI's unbounded integer wallet units.
+#[expect(clippy::too_many_arguments, reason = "Original gateway CAS inputs")]
+#[pyfunction]
+pub(super) fn post_gateway_usage<'p>(
+    run: &Obj<'p>,
+    run_id: &Obj<'p>,
+    request_id: &Obj<'p>,
+    call: &Row<'p>,
+    state: &str,
+    usage_key: &Obj<'p>,
+    settled: &Row<'p>,
+    usage: &Row<'p>,
+    llm_call: &Obj<'p>,
+) -> PyResult<Option<Row<'p>>> {
+    use crate::verification::flag;
+    let py = run.py();
+    macro_rules! record {
+        ($($key:literal => $value:expr),+ $(,)?) => {{
+            let fields = PyDict::new(py);
+            $(fields.set_item(intern!(py, $key), $value)?;)+
+            fields
+        }};
+    }
+    let success = state == "completed";
+    let status = if success { "completed" } else { "failed" };
+    let event = record!("request_id" => request_id, "purpose" => dict_field!(call, "purpose"));
+    run.call_method(
+        "add_event",
+        (format!("runtime.model.{status}"),),
+        Some(&record!("data" => event)),
+    )?;
+    let meta = metadata(run)?;
+    if success {
+        for field in [
+            "runtime_failure_kind",
+            "runtime_failure_reason",
+            "runtime_failure_stage",
+        ] {
+            meta.call_method1("pop", (field, py.None()))?;
+        }
+    }
+    release_hold(&meta, &call.as_any().get_item("reserved_units")?)?;
+    let verified = flag(call, "model_identity_verified", true)?;
+    let provider = call.as_any().get_item("provider_id")?;
+    let observed = dict_field!(call, "observed_model");
+    let requested = call.as_any().get_item("model")?;
+    let model = if observed.is_truthy()? {
+        &observed
+    } else {
+        &requested
+    };
+    let cost = settled.as_any().get_item("cost_units")?;
+    let fields = record!(
+        "call_id" => request_id, "provider_id" => &provider, "model" => model,
+        "prompt_tokens" => usage.as_any().get_item("prompt_tokens")?,
+        "completion_tokens" => usage.as_any().get_item("completion_tokens")?,
+        "total_tokens" => usage.as_any().get_item("total_tokens")?,
+        "cost_units" => &cost,
+        "billing_status" => settled.call_method1("get", ("billing_status", ""))?,
+        "status" => status,
+        "metadata" => record!(
+            "usage_key" => usage_key, "source" => "xiaox.model_gateway",
+            "requested_model" => requested, "observed_model" => observed,
+            "model_identity_verified" => verified,
+            "gateway_attempts_verified" => flag(call, "gateway_attempts_verified", true)?,
+        ),
+    );
+    let calls = run.getattr("llm_calls")?;
+    calls.call_method1("append", (llm_call.call((), Some(&fields))?,))?;
+    post_charge(&meta, &cost)?;
+    if !success
+        || !verified
+        || call
+            .call_method1("get", ("purpose", "execution"))?
+            .ne("execution")?
+    {
+        return Ok(None);
+    }
+    let observation = dict_field!(call, "observation");
+    Ok(Some(record!(
+        "request_id" => request_id, "run_id" => run_id,
+        "model" => call.as_any().get_item("observed_model")?,
+        "provider_id" => provider, "user_id" => run.getattr("user_id")?,
+        "latency_ms" => if observation.is_truthy()? { observation.call_method1("get", ("duration_ms",))? } else { py.None().into_bound(py) },
+        "token_count" => usage.as_any().get_item("total_tokens")?,
+    )))
+}
+
 fn recorded<'p>(meta: &Row<'p>) -> PyResult<Option<Row<'p>>> {
     let Some(row) = child(meta, "usage_ledger")? else {
         return Ok(None);

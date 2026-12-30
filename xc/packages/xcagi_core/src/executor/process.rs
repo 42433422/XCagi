@@ -2,7 +2,10 @@
 //! settling a worker. Here an explicit end frame also carries persistence failure.
 use crate::context::View;
 #[cfg(feature = "python")]
-use pyo3::{prelude::*, types::PyBool};
+use pyo3::{
+    prelude::*,
+    types::{PyBool, PyDict},
+};
 
 pub fn stream_frame<V: View>(
     frame: &V,
@@ -199,5 +202,104 @@ fn worker_acknowledged(
     }
 }
 
+// As in Codex unified_exec/process_manager, reserve capacity under the
+// directory lock. A stale browser generation stays charged until cleanup.
+// No process startup, shutdown or waiting occurs inside this section.
 #[cfg(feature = "python")]
-native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_stream_drain, worker_acknowledged, worker_wait);
+#[pyfunction]
+fn worker_session_admit<'py>(
+    workers: &Bound<'py, PyDict>,
+    key: &Bound<'py, PyAny>,
+    config: &Bound<'py, PyAny>,
+    step: &Bound<'py, PyAny>,
+    fingerprint: &Bound<'py, PyAny>,
+    original: &Bound<'py, PyAny>,
+) -> PyResult<&'static str> {
+    if let Some(worker) = workers.get_item(key)? {
+        if worker
+            .getattr(pyo3::intern!(workers.py(), "fingerprint"))?
+            .ne(fingerprint)?
+        {
+            worker.setattr("lost", true)?;
+            return Ok("retire");
+        }
+        return Ok("reuse");
+    }
+    if original.is_truthy()? {
+        return Ok("mcp_session_lost");
+    }
+    if !config
+        .getattr("session_start_tools")?
+        .contains(step.getattr("action")?)?
+    {
+        return Ok("mcp_session_not_started");
+    }
+    let server = config.getattr("name")?;
+    let clean = pyo3::intern!(workers.py(), "clean");
+    let (mut local, mut active) = (0usize, 0usize);
+    for (entry, row) in workers.iter() {
+        if !row.getattr(clean)?.is_true() {
+            local += usize::from(entry.get_item(0)?.eq(&server)?);
+            active += 1;
+        }
+    }
+    if config.getattr("max_sessions")?.le(local)? || active >= 32 || workers.len() >= 256 {
+        return Ok("mcp_session_limit");
+    }
+    Ok("start")
+}
+
+// Publish under the same lock, forwarding cancellation that raced startup.
+// Failed cleanup leaves a tombstone so waiters cannot start a replacement.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn worker_session_publish<'py>(
+    workers: &Bound<'py, PyDict>,
+    key: &Bound<'py, PyAny>,
+    reservation: &Bound<'py, PyAny>,
+    created: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    if !created.is_none() {
+        if reservation.getattr("lost")?.is_truthy()? {
+            created.setattr("lost", true)?;
+        }
+        reservation.setattr("worker", created)?;
+        workers.set_item(key, created)?;
+    } else if reservation.getattr("clean")?.is_true() {
+        workers.del_item(key)?;
+    }
+    reservation.getattr("ready")?.call_method0("set")?;
+    Ok(())
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn worker_session_ready(
+    reservation: &Bound<'_, PyAny>,
+    original: &Bound<'_, PyAny>,
+    deadline: f64,
+    clock: &Bound<'_, PyAny>,
+) -> PyResult<&'static str> {
+    if original.is_truthy()? {
+        return Ok("mcp_session_lost");
+    }
+    let wait = reservation.getattr("ready")?.getattr("wait")?;
+    if !worker_wait(&wait, deadline, clock, None, None)? {
+        return Ok("mcp_session_busy");
+    }
+    let worker = reservation.getattr("worker")?;
+    if worker.is_none() {
+        return Ok(if reservation.getattr("clean")?.is_true() {
+            "tool_worker_not_started"
+        } else {
+            "tool_cleanup_unresolved"
+        });
+    }
+    if clock.call0()?.extract::<f64>()? >= deadline && !worker.getattr("lost")?.is_truthy()? {
+        return Ok("mcp_session_busy");
+    }
+    Ok("")
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub(super) register; worker_stream_frame, worker_session_id, worker_session_admit, worker_session_publish, worker_session_ready, worker_stream_drain, worker_acknowledged, worker_wait);

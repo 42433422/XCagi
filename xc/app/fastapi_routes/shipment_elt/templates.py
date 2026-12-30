@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app.application.shipment_elt.protocols import InputPath, OutputPath, ShipmentApplication
 from app.application.shipment_excel_elt_security import ShipmentEltPathError
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.shipment_elt.responses import EltResponses
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -40,10 +41,7 @@ class TemplateOutputs:
             try:
                 out = str(self._output_path(out))
             except ShipmentEltPathError:
-                return JSONResponse(
-                    {"success": False, "message": "非法输出路径", "error_code": "unsafe_path"},
-                    status_code=400,
-                )
+                return route_failure(400, message="非法输出路径", error_code="unsafe_path")
             if str(kind or "delivery").strip().lower() in {"ledger", "shipment_ledger", "出货流水"}:
                 result = service.write_ledger_template(
                     [], out, unit_name=str(unit_name or "流水测试客户")
@@ -88,26 +86,18 @@ class TemplateOutputs:
         try:
             src = str(file_path or "").strip()
             if not src:
-                return JSONResponse(
-                    {"success": False, "message": "缺少 file_path"}, status_code=400
-                )
+                return route_failure(400, message="缺少 file_path")
             try:
                 src = str(self._input_path(src, workspace_root=workspace_root, must_exist=True))
             except ShipmentEltPathError:
-                return JSONResponse(
-                    {"success": False, "message": "非法文件路径", "error_code": "unsafe_path"},
-                    status_code=400,
-                )
+                return route_failure(400, message="非法文件路径", error_code="unsafe_path")
             out = str(output_path or "").strip() or os.path.join(
                 self._directory(), f"elt_regen_{self._now().strftime('%Y%m%d%H%M%S')}.xlsx"
             )
             try:
                 out = str(self._output_path(out, workspace_root=workspace_root))
             except ShipmentEltPathError:
-                return JSONResponse(
-                    {"success": False, "message": "非法输出路径", "error_code": "unsafe_path"},
-                    status_code=400,
-                )
+                return route_failure(400, message="非法输出路径", error_code="unsafe_path")
             result = self._service().regenerate(src, out, include_ledger=include_ledger)
             return self._responses.result(result, "单据重新生成失败")
         except RECOVERABLE_ERRORS:

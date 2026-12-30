@@ -9,9 +9,9 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
 
 import app.fastapi_routes.xcmax_admin as admin_routes
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -181,9 +181,9 @@ async def ops_strategic_plan(request: Request):
     try:
         body = await request.json()
     except RECOVERABLE_ERRORS:
-        return JSONResponse({"success": False, "message": "invalid JSON"}, status_code=400)
+        return route_failure(400, message="invalid JSON")
     if not isinstance(body, dict):
-        return JSONResponse({"success": False, "message": "JSON object required"}, status_code=400)
+        return route_failure(400, message="JSON object required")
     arguments = {
         "goal": body.get("goal"),
         "critique": body.get("critique"),
@@ -194,7 +194,7 @@ async def ops_strategic_plan(request: Request):
     try:
         validate_plan_request(**arguments)
     except ValueError as exc:
-        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
+        return route_failure(400, message=str(exc))
     plan = await build_quarterly_plan(**arguments)
     return {"success": True, "data": plan}
 
@@ -221,29 +221,20 @@ async def ops_founder_autonomy_refresh_internal(request: Request):
     ).strip()
     supplied = str(request.headers.get("X-Autonomy-Token") or "").strip()
     if not expected or not supplied or not hmac.compare_digest(expected, supplied):
-        return JSONResponse(
-            {"success": False, "message": "invalid autonomy webhook token"},
-            status_code=401,
-        )
+        return route_failure(401, message="invalid autonomy webhook token")
     authorization = str(request.headers.get("Authorization") or "").strip()
     if not authorization.lower().startswith("bearer "):
-        return JSONResponse(
-            {"success": False, "message": "market admin bearer is required"},
-            status_code=401,
-        )
+        return route_failure(401, message="market admin bearer is required")
 
     snapshot, publication = await _build_and_publish_founder_autonomy(
         request,
         require_admin_session=False,
     )
     if not publication.get("ok"):
-        return JSONResponse(
-            {
-                "success": False,
-                "message": "founder autonomy projection was not fully published",
-                "data": snapshot,
-                "publication": publication,
-            },
-            status_code=503,
+        return route_failure(
+            503,
+            message="founder autonomy projection was not fully published",
+            data=snapshot,
+            publication=publication,
         )
     return {"success": True, "data": snapshot, "publication": publication}

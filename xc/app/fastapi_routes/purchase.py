@@ -21,6 +21,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.tools_execute import run_tools_execute_agent
 
 logger = logging.getLogger(__name__)
@@ -223,10 +224,7 @@ def purchase_inbound_supplier_return(
 ):
     """Only the original approved return may be posted via the canonical runtime."""
     if inbound_id <= 0 or "inbound_id" in body or "tenant_id" in body or "user_id" in body:
-        return JSONResponse(
-            {"success": False, "message": "退货来源身份不允许覆盖"},
-            status_code=400,
-        )
+        return route_failure(400, message="退货来源身份不允许覆盖")
     return _run_purchase_agent(
         request=request,
         action="post_return",

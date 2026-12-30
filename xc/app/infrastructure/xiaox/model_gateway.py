@@ -19,7 +19,7 @@ from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -37,11 +37,13 @@ from xcagi_core import (
     model_requests_unsettled,
     model_wait_seconds,
     original_request,
+    post_gateway_usage,
     prepare_provider_request,
     provider_failure,
     provider_identity,
     provider_rejection,
     reconcile_provider_receipt,
+    release_gateway_reservation,
     remediation_budget,
     reserve_sample,
     response_usage,
@@ -419,11 +421,6 @@ def _claim(
         return binding, reserve
 
 
-def _release_reservation(run: Any, call: dict) -> None:
-    held = int(run.metadata.get("reserved_cost_units") or 0)
-    run.metadata["reserved_cost_units"] = max(0, held - call["reserved_units"])
-
-
 def _finish(
     store: Any,
     run_id: str,
@@ -443,7 +440,6 @@ def _finish(
     inventory_response: dict[str, Any] | None = None,
 ) -> None:
     from app.application.agent_orchestrator.run_models import LLMCall
-    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing.model_reservation import settle_model_usage
 
     completed_observation: dict[str, Any] | None = None
@@ -512,49 +508,9 @@ def _finish(
             from app.infrastructure.xiaox.model_checkpoint import record_checkpoint_rejection
 
             record_checkpoint_rejection(run, request_id, call)
-        status: Literal["completed", "failed"] = "completed" if state == "completed" else "failed"
-        run.add_event(
-            f"runtime.model.{status}",
-            data={"request_id": request_id, "purpose": call.get("purpose")},
+        completed_observation = post_gateway_usage(
+            run, run_id, request_id, call, state, usage_key, settled, usage, LLMCall,
         )
-        if state == "completed":
-            for key in ("runtime_failure_kind", "runtime_failure_reason", "runtime_failure_stage"):
-                run.metadata.pop(key, None)
-        _release_reservation(run, call)
-        verified = call.get("model_identity_verified") is True
-        run.llm_calls.append(
-            LLMCall(
-                call_id=request_id,
-                provider_id=call["provider_id"],
-                model=call.get("observed_model") or call["model"],
-                prompt_tokens=usage["prompt_tokens"],
-                completion_tokens=usage["completion_tokens"],
-                total_tokens=usage["total_tokens"],
-                cost_units=cost,
-                billing_status=settled.get("billing_status", ""),
-                status=status,
-                metadata={
-                    "usage_key": usage_key,
-                    "source": "xiaox.model_gateway",
-                    "requested_model": call["model"],
-                    "observed_model": call.get("observed_model"),
-                    "model_identity_verified": verified,
-                    "gateway_attempts_verified": call.get("gateway_attempts_verified") is True,
-                },
-            )
-        )
-        run.metadata["ai_cost_units_total"] = int(run.metadata.get("ai_cost_units_total") or 0) + cost
-        refresh_ai_budget_metadata(run)
-        if state == "completed" and verified and call.get("purpose", "execution") == "execution":
-            completed_observation = {
-                "request_id": request_id,
-                "run_id": run_id,
-                "model": call["observed_model"],
-                "provider_id": call["provider_id"],
-                "user_id": run.user_id,
-                "latency_ms": (call.get("observation") or {}).get("duration_ms"),
-                "token_count": usage["total_tokens"],
-            }
 
     with _settlement_storage("run_projection"):
         store.update(run_id, finish)
@@ -1323,7 +1279,7 @@ async def forward_responses(request: Request):
             def rejected(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
                 if call["state"] == "reserved":
-                    _release_reservation(run, call)
+                    release_gateway_reservation(run, call)
                     call.update(
                         state="failed",
                         error_code="tenant_budget_exceeded" if tenant_denied else "insufficient_balance",

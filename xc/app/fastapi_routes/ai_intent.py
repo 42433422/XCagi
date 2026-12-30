@@ -26,7 +26,7 @@ from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
 from app.domain.task_lifecycle.agent_runtime_result_base import QUEUE_NOTICE
-from app.fastapi_routes._route_helpers import require_execution_host
+from app.fastapi_routes._route_helpers import require_execution_host, route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -271,7 +271,7 @@ def ai_chat_unified_alias(request: Request, body: dict = Body(default_factory=di
     body = _authenticated_chat_body(request, body or {})
     message = (body.get("message", "") or "").strip()
     if not message:
-        return JSONResponse({"success": False, "message": "消息内容不能为空"}, status_code=400)
+        return route_failure(400, message="消息内容不能为空")
     payload, status = _dispatch_unified_alias(request, body, message)
     return JSONResponse(payload, status_code=status)
 
@@ -283,9 +283,9 @@ def ai_chat_unified_batch_alias(request: Request, body: dict = Body(default_fact
 
     messages = normalize_batch_messages_payload(body)
     if not messages:
-        return JSONResponse({"success": False, "message": "messages 不能为空"}, status_code=400)
+        return route_failure(400, message="messages 不能为空")
     if len(messages) > 20:
-        return JSONResponse({"success": False, "message": "单次批量最多 20 条"}, status_code=400)
+        return route_failure(400, message="单次批量最多 20 条")
     results: list = []
     shared_context = body.get("context") or {}
     shared_context = shared_context if isinstance(shared_context, dict) else {}
@@ -315,15 +315,13 @@ def ai_intent_test(request: Request, body: dict = Body(default_factory=dict)):
 
     message = body.get("message", "")
     if not message:
-        return JSONResponse({"success": False, "message": "消息内容不能为空"}, status_code=400)
+        return route_failure(400, message="消息内容不能为空")
     actor_context = _runtime_context_with_authenticated_actor(request, None)
     try:
         payload = {"success": True, "data": recognize_intents(message)}
         return _trace_intent_test_run(payload, message=message, actor_context=actor_context)
     except RECOVERABLE_ERRORS:
-        return JSONResponse(
-            {"success": False, "message": "意图识别失败，请稍后重试"}, status_code=500
-        )
+        return route_failure(500, message="意图识别失败，请稍后重试")
 
 
 @router.get("/api/intent/health")
@@ -355,9 +353,7 @@ def intent_packages_post(body: dict = Body(default_factory=dict)):
 @router.put("/api/intent-packages/{package_id}")
 def intent_packages_put(package_id: str, body: dict = Body(default_factory=dict)):
     if package_id not in _INTENT_PACKAGES_STATE:
-        return JSONResponse(
-            {"success": False, "error": f"未知的意图包: {package_id}"}, status_code=404
-        )
+        return route_failure(404, error=f"未知的意图包: {package_id}")
     data = body or {}
     enabled = data.get("enabled")
     if enabled is not None:

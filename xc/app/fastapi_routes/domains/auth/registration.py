@@ -25,6 +25,7 @@ from app.domain.auth.ports import (
     RouteResult,
     UserDirectory,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.http.error_codes import (
     CREATE_FAILED,
     INVALID_INPUT,
@@ -125,10 +126,7 @@ class Registration:
         from app.db.bootstrap.guarded import enabled
 
         if enabled():
-            return JSONResponse(
-                {"success": False, "message": "Guarded serving does not provision accounts"},
-                status_code=409,
-            )
+            return route_failure(409, message="Guarded serving does not provision accounts")
         username = (body.get("username") or "").strip()
         password = body.get("password", "")
         email = (body.get("email") or "").strip()

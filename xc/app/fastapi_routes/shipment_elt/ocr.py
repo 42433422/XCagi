@@ -8,6 +8,7 @@ from fastapi import UploadFile
 from fastapi.responses import JSONResponse
 
 from app.application.shipment_elt.protocols import DocumentPreview
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.shipment_elt.responses import EltResponses
 from app.fastapi_routes.shipment_elt.uploads import OCR_SUFFIXES, SPREADSHEET_SUFFIXES, UploadStager
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -38,10 +39,7 @@ class OcrPreview:
                 file, file_path, prefix="elt_ocr", suffixes=OCR_SUFFIXES
             ) as staged:
                 if not staged.path:
-                    return JSONResponse(
-                        {"success": False, "message": "请上传扫描件或提供 file_path"},
-                        status_code=400,
-                    )
+                    return route_failure(400, message="请上传扫描件或提供 file_path")
                 if Path(staged.path).suffix.lower() in SPREADSHEET_SUFFIXES:
                     result = self._preview(
                         staged.path, include_ledger=include_ledger, workspace_root=workspace_root

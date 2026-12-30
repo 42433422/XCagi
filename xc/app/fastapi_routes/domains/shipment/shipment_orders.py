@@ -25,6 +25,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.bootstrap import get_shipment_application_service_core
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.shipment import shipment_agent_runtime as _shipment_agent_runtime
 from app.infrastructure.auth.business_scope_gate import require_scoped_business_permission
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -144,10 +145,7 @@ def shipment_generate(request: Request, payload: dict[str, Any] = Body(default_f
         return JSONResponse(receipt, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("shipment generate failed")
-        return JSONResponse(
-            {"success": False, "message": "发货单生成服务暂时不可用"},
-            status_code=500,
-        )
+        return route_failure(500, message="发货单生成服务暂时不可用")
 
 
 @router.post("/api/shipment/print")
@@ -159,10 +157,7 @@ def shipment_print(request: Request, payload: dict[str, Any] = Body(default_fact
         raise HTTPException(status_code=400, detail="文件路径不能为空")
     resolved_file = _resolve_shipment_output_path(file_path)
     if resolved_file is None:
-        return JSONResponse(
-            {"success": False, "message": "文件不存在"},
-            status_code=404,
-        )
+        return route_failure(404, message="文件不存在")
     try:
         if order_id:
             try:
@@ -183,23 +178,20 @@ def shipment_print(request: Request, payload: dict[str, Any] = Body(default_fact
         raise
     except RECOVERABLE_ERRORS:
         logger.exception("shipment print failed")
-        return JSONResponse(
-            {"success": False, "message": "发货单打印服务暂时不可用"},
-            status_code=500,
-        )
+        return route_failure(500, message="发货单打印服务暂时不可用")
 
 
 @router.get("/api/shipment/download/{filename:path}")
 def shipment_download(filename: str, request: Request):
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
-        return JSONResponse({"success": False, "message": "文件名无效"}, status_code=400)
+        return route_failure(400, message="文件名无效")
     from app.infrastructure.auth.dependencies import resolve_session_user
 
     user = resolve_session_user(request)
     tenant_id = getattr(user, "tenant_id", None) if user is not None else None
     file_path = _resolve_shipment_output_path(filename, tenant_id=tenant_id)
     if file_path is None:
-        return JSONResponse({"success": False, "message": "文件不存在"}, status_code=404)
+        return route_failure(404, message="文件不存在")
     return FileResponse(file_path, filename=filename, media_type="application/octet-stream")
 
 
@@ -439,9 +431,7 @@ def _shipment_export_response(
         return JSONResponse(result, status_code=failure_status)
     file_path = _safe_shipment_export_path(result)
     if not file_path:
-        return JSONResponse(
-            {"success": False, "message": "未找到可下载的出货记录文件"}, status_code=500
-        )
+        return route_failure(500, message="未找到可下载的出货记录文件")
     return FileResponse(
         file_path,
         filename=os.path.basename(file_path),

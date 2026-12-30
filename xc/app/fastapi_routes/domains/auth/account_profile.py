@@ -21,6 +21,7 @@ from app.domain.auth.ports import (
     RouteResult,
     UserDirectory,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.http.error_codes import (
     INVALID_FILE,
     INVALID_INPUT,
@@ -106,9 +107,7 @@ class AccountProfile:
         """返回当前登录用户的头像文件（依赖会话 Cookie 或 Bearer）。"""
         path = self.avatar_file(user.id)
         if path is None:
-            return JSONResponse(
-                status_code=404, content={"success": False, "message": "未设置头像"}
-            )
+            return route_failure(404, message="未设置头像")
         return FileResponse(str(path), media_type=self.avatar_media_type(path))
 
     async def update_company_brand(

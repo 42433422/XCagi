@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from app.application.rbac_app_service import get_rbac_app_service
 from app.errors import AppError
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import get_logged_in_user, session_id_from_request
 from app.infrastructure.auth.tenant_context import is_platform_admin
 from app.schemas.rbac_schema import PermissionCreate, RoleCreate, RoleUpdate, UserRoleAssign
@@ -169,9 +170,7 @@ def rbac_permission_create(
     """创建新权限定义（扩展系统权限集）。"""
     try:
         if _tenant_scope(request, _user) is not None:
-            return JSONResponse(
-                {"success": False, "message": "只有平台管理端可以扩展全局权限"}, status_code=403
-            )
+            return route_failure(403, message="只有平台管理端可以扩展全局权限")
         data = get_rbac_app_service().create_permission(
             body.code, body.name, body.description, body.module
         )
@@ -185,9 +184,7 @@ def rbac_permission_delete(perm_id: int, request: Request, _user=Depends(_requir
     """删除权限（同时从所有角色中解除绑定）。"""
     try:
         if _tenant_scope(request, _user) is not None:
-            return JSONResponse(
-                {"success": False, "message": "只有平台管理端可以删除全局权限"}, status_code=403
-            )
+            return route_failure(403, message="只有平台管理端可以删除全局权限")
         get_rbac_app_service().delete_permission(perm_id)
         return {"success": True, "message": "权限已删除"}
     except AppError as exc:
@@ -240,9 +237,7 @@ def rbac_user_assign_role(
 def rbac_seed_permissions(request: Request, _user=Depends(_require_platform_admin)):
     """补全缺失的系统权限定义（幂等；仅新增不覆盖）。"""
     if _tenant_scope(request, _user) is not None:
-        return JSONResponse(
-            {"success": False, "message": "只有平台管理端可以补全全局权限"}, status_code=403
-        )
+        return route_failure(403, message="只有平台管理端可以补全全局权限")
     added = get_rbac_app_service().seed_missing_permissions()
     return {"success": True, "added": added, "message": f"新增 {len(added)} 条权限定义"}
 
@@ -275,7 +270,7 @@ def rbac_invite_member(
             "只有已验证的企业所有者可以邀请成员": "只有已验证的企业所有者可以邀请成员",
             "不能邀请自己": "不能邀请自己",
         }.get(str(exc), "企业邀请无法完成，请核对账号权限")
-        return JSONResponse({"success": False, "message": message}, status_code=403)
+        return route_failure(403, message=message)
 
 
 @router.delete("/invitations/{invitation_id}")
@@ -298,11 +293,9 @@ def rbac_revoke_invitation(
             inviter_user_id=int(_user.id), tenant_id=tenant_id, invitation_id=invitation_id
         )
     except TenantInvitationMissing:
-        return JSONResponse({"success": False, "message": "未找到本企业的邀请"}, status_code=404)
+        return route_failure(404, message="未找到本企业的邀请")
     except TenantInvitationFinished:
-        return JSONResponse({"success": False, "message": "邀请已使用或已过期"}, status_code=409)
+        return route_failure(409, message="邀请已使用或已过期")
     except TenantIdentityError:
-        return JSONResponse(
-            {"success": False, "message": "只有已验证的企业所有者可以撤销邀请"}, status_code=403
-        )
+        return route_failure(403, message="只有已验证的企业所有者可以撤销邀请")
     return {"success": True, "data": data}

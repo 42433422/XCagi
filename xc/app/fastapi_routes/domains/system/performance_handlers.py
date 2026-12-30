@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi.responses import JSONResponse
-
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -17,17 +16,11 @@ def performance_tasks_status_payload(task_id: str | None = None):
 
         optimizer = get_performance_optimizer()
         if not optimizer.async_task_manager:
-            return JSONResponse(
-                {"success": False, "message": "异步任务管理未启用", "data": None},
-                status_code=503,
-            )
+            return route_failure(503, message="异步任务管理未启用", data=None)
         if task_id:
             result = optimizer.async_task_manager.get_status(task_id)
             if result is None:
-                return JSONResponse(
-                    {"success": False, "message": "任务不存在", "data": None},
-                    status_code=404,
-                )
+                return route_failure(404, message="任务不存在", data=None)
             return {
                 "success": True,
                 "data": {
@@ -61,7 +54,4 @@ def performance_tasks_status_payload(task_id: str | None = None):
         }
     except RECOVERABLE_ERRORS:
         logger.exception("performance stats query failed")
-        return JSONResponse(
-            {"success": False, "message": "性能监控服务暂时不可用，请稍后重试", "data": None},
-            status_code=500,
-        )
+        return route_failure(500, message="性能监控服务暂时不可用，请稍后重试", data=None)
