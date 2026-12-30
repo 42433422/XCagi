@@ -557,3 +557,22 @@
 .aiopen-usage { margin: 6px 0; padding: 6px 8px; background: #f8fafc; border-radius: 6px; }
 .aiopen-usage-title { margin: 0; font-size: 12px; color: #334155; }
 .aiopen-usage-recent { margin: 2px 0 0; font-size: 11px; color: #94a3b8; }
+
+.aiopen-direction-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.aiopen-direction-tabs button {
+  flex: 1;
+  padding: 10px;
+  border: 1px solid var(--xc-color-border, #aaa);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.aiopen-direction-tabs button[aria-pressed="true"] {
+  border-color: var(--xc-color-primary, #5279d5);
+  font-weight: 700;
+}

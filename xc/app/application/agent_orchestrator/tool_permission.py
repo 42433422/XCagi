@@ -173,6 +173,15 @@ def actor_tool_denial(
             action=str(operation or "") if normalize else operation,
         )
 
+    # Managed AIOPEN input is never a shared operator capability.
+    from app.application.tools.mcp.input_grants import TOOL_ID as MANAGED_INPUT_TOOL
+
+    if tool_id == MANAGED_INPUT_TOOL:
+        from app.application.tools.mcp.input_grants import live_input_allowed
+
+        if not live_input_allowed(ctx, tool_id, action):
+            return deny("mcp_input_scope_denied", "MCP 输入未获得当前账号及员工的授权")
+
     if refusal := review_duty_denial(ctx, tool_id, action, params):
         return deny(*refusal)
     if (tool_id, action) == ("employee", "execute") and (
