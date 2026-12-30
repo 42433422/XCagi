@@ -283,11 +283,43 @@ def download_studio_asset(
         rel = row.storage_relpath
         mime = row.mime_type or "application/octet-stream"
         fn = row.filename or "download"
+        recording_record = None
+        if row.kind == "video":
+            from modstore_server.customer_service_delivery_models import custom_delivery_evidence
+
+            try:
+                recording_ticket_id = json.loads(row.metadata_json or "{}")["recording_ticket_id"]
+            except (ValueError, KeyError, TypeError):
+                raise HTTPException(404, "录像授权材料不存在")
+            if type(recording_ticket_id) is not int:
+                raise HTTPException(404, "录像授权材料不存在")
+            ticket = _recording_ticket(session, int(user.id), recording_ticket_id)
+            recording_record = next(
+                (
+                    r
+                    for r in custom_delivery_evidence(ticket).get("recording_materials", [])
+                    if isinstance(r, dict)
+                    and r.get("asset_id") == asset_id
+                    and r.get("owner_id") == int(user.id)
+                    and r.get("ticket_id") == recording_ticket_id
+                ),
+                None,
+            )
+            if recording_record is None:
+                raise HTTPException(404, "录像授权材料不存在")
     root = _data_root()
     path = _resolved_file_path(root, rel)
     if not path.is_file():
         raise HTTPException(404, "文件已丢失")
-    return FileResponse(path, filename=fn, media_type=mime)
+    if recording_record is not None:
+        if path.stat().st_size != recording_record.get("size_bytes") or _recording_file_hash(
+            path
+        ) != recording_record.get("sha256"):
+            raise HTTPException(409, "录像原件完整性校验失败")
+    # Authorized work recordings remain private even behind an intermediary.
+    # Ordinary studio assets retain their previous response headers.
+    headers = {"Cache-Control": "private, no-store"} if recording_record is not None else None
+    return FileResponse(path, filename=fn, media_type=mime, headers=headers)
 
 
 @router.delete("/{asset_id}")
@@ -336,6 +368,8 @@ def patch_studio_asset_metadata(
         )
         if not row:
             raise HTTPException(404, "素材不存在")
+        if row.kind == "video":
+            raise HTTPException(409, "录像工单绑定不能通过素材元数据修改")
         row.metadata_json = json.dumps(body.metadata or {}, ensure_ascii=False)
         row.updated_at = datetime.now(UTC)
         session.commit()
@@ -343,4 +377,258 @@ def patch_studio_asset_metadata(
             "id": row.id,
             "metadata": body.metadata or {},
             "updated_at": _now_ts(row.updated_at),
+        }
+
+
+# Customer-authorized workflow recordings use the existing owner-private asset
+# store and original custom ticket. No public media route or model dispatch.
+_RECORDING_SEGMENT_LIMIT = 30 * 1024 * 1024
+_RECORDING_DAY_MS = 24 * 60 * 60 * 1000
+_RECORDING_MAX_SEGMENTS = 500
+_RECORDING_MAX_TICKET_BYTES = 1024 * 1024 * 1024
+
+
+def _recording_file_hash(path: Path) -> str:
+    import hashlib
+
+    with path.open("rb") as inp:
+        return hashlib.file_digest(inp, "sha256").hexdigest()
+
+
+def _private_recording_duration(payload: bytes) -> int:
+    import io
+
+    try:
+        import av
+    except ImportError as exc:
+        raise HTTPException(503, "视频检查组件未安装") from exc
+    try:
+        with av.open(
+            io.BytesIO(payload), format="mov", options={"protocol_whitelist": "pipe"}
+        ) as clip:
+            if not clip.streams.video:
+                raise ValueError("no video")
+            stream = clip.streams.video[0]
+            if not 0 < stream.width * stream.height <= 16_777_216 or not stream.time_base:
+                raise ValueError("invalid video")
+            stream.thread_count = 2
+            duration = int((stream.duration or 0) * stream.time_base * 1000)
+            if not duration:
+                duration = int((clip.duration or 0) / 1000)
+            if (
+                not 0 < duration <= _RECORDING_DAY_MS
+                or next(iter(clip.decode(stream)), None) is None
+            ):
+                raise ValueError("invalid duration/frames")
+            return duration
+    except (ValueError, OSError, av.error.FFmpegError) as exc:
+        raise HTTPException(400, "无效的 MP4 录像片段") from exc
+
+
+def _recording_ticket(session, owner_id: int, ticket_id: int):
+    from modstore_server.models_cs import CustomerServiceTicket
+
+    ticket = (
+        session.query(CustomerServiceTicket)
+        .filter_by(id=ticket_id, user_id=owner_id, intent="custom_delivery")
+        .first()
+    )
+    if ticket is None:
+        raise HTTPException(404, "定制工单不存在")
+    return ticket
+
+
+@router.post("/custom-delivery/{ticket_id}/recordings")
+async def upload_custom_delivery_recording(
+    ticket_id: int,
+    file: UploadFile = File(...),
+    owner_confirmed: bool = Form(False),
+    segment_index: int = Form(...),
+    source_start_ms: int = Form(...),
+    user: User = Depends(_get_current_user),
+):
+    import hashlib
+
+    if owner_confirmed is not True:
+        await file.close()
+        raise HTTPException(400, "请确认本人有权上传并已裁去敏感内容")
+    owner = int(user.id)
+    if not 0 <= segment_index < 10000 or not 0 <= source_start_ms < _RECORDING_DAY_MS:
+        await file.close()
+        raise HTTPException(400, "录像片段时间轴无效")
+    filename = _safe_basename(file.filename or "")
+    try:
+        if (
+            Path(filename).suffix.lower() != ".mp4"
+            or (file.content_type or "").lower() != "video/mp4"
+        ):
+            raise HTTPException(400, "仅接收 MP4 录像片段")
+        # Check original ownership before consuming or writing media.
+        sf = get_session_factory()
+        with sf() as check_session:
+            ticket = _recording_ticket(check_session, owner, ticket_id)
+            if ticket.status not in {
+                "open",
+                "pending",
+                "queued",
+                "processing",
+                "awaiting_customer",
+            }:
+                raise HTTPException(409, "原工单不接受新材料")
+        cap = min(_max_bytes(), _RECORDING_SEGMENT_LIMIT)
+        payload = bytearray()
+        while True:
+            chunk = await file.read(min(1024 * 1024, cap + 1 - len(payload)))
+            if not chunk:
+                break
+            payload.extend(chunk)
+            if len(payload) > cap:
+                raise HTTPException(413, "录像片段过大，请分段上传")
+        payload = bytes(payload)
+    finally:
+        await file.close()
+    duration = _private_recording_duration(payload)
+    end = source_start_ms + duration
+    if end > _RECORDING_DAY_MS:
+        raise HTTPException(400, "录像片段超出原时间轴")
+    digest = hashlib.sha256(payload).hexdigest()
+    from modstore_server.customer_service_delivery_models import custom_delivery_evidence
+    from modstore_server.models_cs import CustomerServiceTicket
+
+    with sf() as session:
+        ticket = _recording_ticket(session, owner, ticket_id)
+        if ticket.status not in {"open", "pending", "queued", "processing", "awaiting_customer"}:
+            raise HTTPException(409, "原工单不接受新材料")
+        evidence = custom_delivery_evidence(ticket)
+        rows = evidence.get("recording_materials", [])
+        if not isinstance(rows, list) or len(rows) >= _RECORDING_MAX_SEGMENTS:
+            raise HTTPException(409, "录像材料记录不可用")
+        total_bytes = 0
+        for old in rows:
+            if (
+                not isinstance(old, dict)
+                or type(old.get("source_start_ms")) is not int
+                or type(old.get("source_end_ms")) is not int
+                or type(old.get("size_bytes")) is not int
+                or old["size_bytes"] < 0
+            ):
+                raise HTTPException(409, "录像材料记录不可用")
+            total_bytes += old["size_bytes"]
+            if old.get("segment_index") == segment_index or not (
+                end <= old["source_start_ms"] or source_start_ms >= old["source_end_ms"]
+            ):
+                raise HTTPException(409, "原录像片段已存在或时间轴重叠")
+        if total_bytes + len(payload) > _RECORDING_MAX_TICKET_BYTES:
+            raise HTTPException(413, "原工单录像材料超出上限，请精简视频")
+        revision = ticket.lock_version
+        previous = ticket.evidence_json
+        asset = UserStudioAsset(
+            user_id=owner,
+            kind="video",
+            filename=filename,
+            mime_type="video/mp4",
+            size_bytes=len(payload),
+            storage_relpath="",
+            metadata_json=json.dumps({"recording_ticket_id": ticket_id}),
+        )
+        session.add(asset)
+        session.flush()
+        aid = int(asset.id)
+        rel = f"user_studio_assets/{owner}/{aid}/{filename}"
+        dest = _resolved_file_path(_data_root(), rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with dest.open("xb") as out:
+                created = True
+                out.write(payload)
+            asset.storage_relpath = rel
+            record = {
+                "asset_id": aid,
+                "owner_id": owner,
+                "ticket_id": ticket_id,
+                "segment_index": segment_index,
+                "source_start_ms": source_start_ms,
+                "source_end_ms": end,
+                "duration_ms": duration,
+                "size_bytes": len(payload),
+                "sha256": digest,
+                "mime_type": "video/mp4",
+                "authorized_by_owner": True,
+                "privacy_reviewed": False,
+                "state": "awaiting_privacy_review",
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+            evidence["recording_materials"] = [*rows, record]
+            changed = (
+                session.query(CustomerServiceTicket)
+                .filter_by(
+                    id=ticket_id,
+                    user_id=owner,
+                    intent="custom_delivery",
+                    lock_version=revision,
+                    evidence_json=previous,
+                    status=ticket.status,
+                )
+                .update(
+                    {
+                        "evidence_json": json.dumps(evidence, ensure_ascii=False),
+                        "lock_version": int(revision or 0) + 1,
+                        "updated_at": datetime.now(UTC),
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if changed != 1:
+                raise HTTPException(409, "原工单已变化，请重新确认")
+            session.commit()
+        except Exception:
+            session.rollback()
+            if created:
+                dest.unlink(missing_ok=True)
+            raise
+        return record
+
+
+@router.get("/custom-delivery/{ticket_id}/recordings")
+def list_custom_delivery_recordings(
+    ticket_id: int, offset: int = 0, limit: int = 50, user: User = Depends(_get_current_user)
+):
+    offset = max(0, offset)
+    limit = max(1, min(100, limit))
+    from modstore_server.customer_service_delivery_models import custom_delivery_evidence
+
+    owner = int(user.id)
+    with get_session_factory()() as session:
+        ticket = _recording_ticket(session, owner, ticket_id)
+        materials = custom_delivery_evidence(ticket).get("recording_materials", [])
+        result = []
+        for raw in materials[offset : offset + limit] if isinstance(materials, list) else []:
+            if (
+                not isinstance(raw, dict)
+                or raw.get("owner_id") != owner
+                or raw.get("ticket_id") != ticket_id
+            ):
+                continue
+            asset = (
+                session.query(UserStudioAsset)
+                .filter_by(id=raw.get("asset_id"), user_id=owner, kind="video")
+                .first()
+            )
+            valid = False
+            if asset and asset.storage_relpath:
+                path = _resolved_file_path(_data_root(), asset.storage_relpath)
+                if (
+                    path.is_file()
+                    and path.stat().st_size == raw.get("size_bytes")
+                    and asset.size_bytes == raw.get("size_bytes")
+                ):
+                    valid = _recording_file_hash(path) == raw.get("sha256")
+            result.append({**raw, "integrity_ok": valid})
+        return {
+            "ticket_id": ticket_id,
+            "recordings": result,
+            "offset": offset,
+            "limit": limit,
+            "total": len(materials) if isinstance(materials, list) else 0,
         }

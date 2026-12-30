@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import Response
 
 from app.application.mod_store.schemas import ModStoreSimpleResponse
 from app.application.mod_update_discovery import private_release_digest
@@ -96,19 +97,27 @@ async def mod_store_private_delivery(request: Request) -> ModStoreSimpleResponse
 
         if is_desktop_runtime():
             try:
-                plans = await enterprise_solution_plans(get_logged_in_user(request).id, session_id_from_request(request))
+                plans = await enterprise_solution_plans(
+                    get_logged_in_user(request).id, session_id_from_request(request)
+                )
                 for plan in plans:
                     steps = (plan.get("manifest") or {}).get("steps", [])
-                    missing = [item["name"] for step in steps for item in step["items"]
-                               if item["status"] == "pending_custom"]
+                    missing = [
+                        item["name"]
+                        for step in steps
+                        for item in step["items"]
+                        if item["status"] == "pending_custom"
+                    ]
                     if missing:
-                        pending.append({
-                            "landing_contact_id": plan["landing_contact_id"],
-                            "order": plan["work_order_no"],
-                            "items": list(dict.fromkeys(missing)),
-                            "acceptance": plan.get("acceptance_criteria", ""),
-                            "scope": plan["delivery_scope"],
-                        })
+                        pending.append(
+                            {
+                                "landing_contact_id": plan["landing_contact_id"],
+                                "order": plan["work_order_no"],
+                                "items": list(dict.fromkeys(missing)),
+                                "acceptance": plan.get("acceptance_criteria", ""),
+                                "scope": plan["delivery_scope"],
+                            }
+                        )
             except (HTTPException, *RECOVERABLE_ERRORS):
                 plan_error = "原方案定制清单暂时无法读取，请刷新核对。"
     remote_by_id = {
@@ -229,7 +238,11 @@ async def mod_store_create_private_delivery_request(
             "/api/customer-service/custom-deliveries",
             method="POST",
             payload={
-                **({"landing_contact_id": payload["landing_contact_id"]} if "landing_contact_id" in payload else {}),
+                **(
+                    {"landing_contact_id": payload["landing_contact_id"]}
+                    if "landing_contact_id" in payload
+                    else {}
+                ),
                 "kind": kind,
                 "title": title,
                 "requirements": requirements,
@@ -332,3 +345,253 @@ async def mod_store_install_private_delivery_request(
         message=str(data.get("message") or "定制产物已安装"),
         data=data,
     )
+
+
+_RECORDING_LIMIT = 30 * 1024 * 1024
+
+
+async def _recording_market_identity(request):
+    from app.application.market_account import resolve_valid_market_access_token
+    from app.application.private_delivery_sync import _identity
+    from app.infrastructure.auth.dependencies import session_id_from_request
+
+    owner, market = _identity(request)
+    token = await resolve_valid_market_access_token(
+        session_id_from_request(request), allow_latest=False
+    )
+    if not token:
+        raise HTTPException(401, "请先登录本人市场账号")
+    return owner, market, token
+
+
+async def _recording_market_request(request, path, *, identity, method="GET", **kwargs):
+    import httpx
+
+    from app.application.market_account import _market_api_base_url
+    from app.application.private_mod_delivery_artifacts import _auth_header
+
+    owner, market, token = identity
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(90, connect=8), follow_redirects=False
+        ) as client:
+            response = await client.request(
+                method,
+                f"{_market_api_base_url()}/{path.lstrip('/')}",
+                headers={"Authorization": _auth_header(token)},
+                **kwargs,
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(502, "私有录像服务暂不可用") from exc
+    if response.status_code not in {200, 201}:
+        detail = "私有录像请求失败"
+        try:
+            body = response.json()
+            if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                detail = body["detail"][:240]
+        except ValueError:
+            pass
+        raise HTTPException(
+            response.status_code
+            if response.status_code in {400, 401, 403, 404, 409, 413, 422, 503}
+            else 502,
+            detail,
+        )
+    from app.application.private_delivery_sync import _identity
+
+    if _identity(request) != (owner, market):
+        raise HTTPException(409, "当前账号已变更")
+    return response
+
+
+def _recording_market_path(ticket_id):
+    if ticket_id <= 0:
+        raise HTTPException(400, "无效的定制工单")
+    return f"/api/workbench/studio-assets/custom-delivery/{ticket_id}/recordings"
+
+
+@router.get("/private-delivery/requests/{ticket_id}/recordings")
+async def private_delivery_recordings(
+    ticket_id: int, request: Request, offset: int = 0, limit: int = 50
+):
+    identity = await _recording_market_identity(request)
+    response = await _recording_market_request(
+        request,
+        _recording_market_path(ticket_id),
+        identity=identity,
+        params={"offset": max(0, offset), "limit": max(1, min(100, limit))},
+    )
+    body = response.json()
+    if body.get("ticket_id") != ticket_id or any(
+        r.get("owner_id") != identity[1] or r.get("ticket_id") != ticket_id
+        for r in body.get("recordings", [])
+    ):
+        raise HTTPException(409, "私有录像账号或工单身份不一致")
+    return body
+
+
+@router.post("/private-delivery/requests/{ticket_id}/recordings")
+async def upload_private_delivery_recording(
+    ticket_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    owner_confirmed: bool = Form(False),
+    segment_index: int = Form(...),
+    source_start_ms: int = Form(...),
+):
+    try:
+        if owner_confirmed is not True or not (
+            0 <= segment_index < 10000 and 0 <= source_start_ms < 86400000
+        ):
+            raise HTTPException(400, "请确认录像授权及有效分段时间")
+        if (file.content_type or "").lower() != "video/mp4" or not (
+            file.filename or ""
+        ).lower().endswith(".mp4"):
+            raise HTTPException(400, "请选择 MP4 录像片段")
+        identity = await _recording_market_identity(request)
+        payload = bytearray()
+        while True:
+            chunk = await file.read(min(1024 * 1024, _RECORDING_LIMIT + 1 - len(payload)))
+            if not chunk:
+                break
+            payload.extend(chunk)
+            if len(payload) > _RECORDING_LIMIT:
+                raise HTTPException(413, "片段超过30 MiB，请分段")
+        if not payload:
+            raise HTTPException(400, "录像片段为空")
+        response = await _recording_market_request(
+            request,
+            _recording_market_path(ticket_id),
+            identity=identity,
+            method="POST",
+            files={"file": (file.filename, bytes(payload), "video/mp4")},
+            data={
+                "owner_confirmed": "true",
+                "segment_index": str(segment_index),
+                "source_start_ms": str(source_start_ms),
+            },
+        )
+        body = response.json()
+        if body.get("ticket_id") != ticket_id or body.get("owner_id") != identity[1]:
+            raise HTTPException(409, "私有录像账号或工单身份不一致")
+        return body
+    finally:
+        await file.close()
+
+
+@router.get("/private-delivery/requests/{ticket_id}/recordings/{asset_id}/file")
+async def download_private_delivery_recording(ticket_id: int, asset_id: int, request: Request):
+    import hashlib
+
+    if asset_id <= 0:
+        raise HTTPException(404, "录像材料不存在")
+    identity = await _recording_market_identity(request)
+    path = _recording_market_path(ticket_id)
+    record = None
+    for offset in range(0, 500, 100):
+        listing = (
+            await _recording_market_request(
+                request, path, identity=identity, params={"offset": offset, "limit": 100}
+            )
+        ).json()
+        records = listing.get("recordings", [])
+        record = next(
+            (
+                r
+                for r in records
+                if r.get("asset_id") == asset_id
+                and r.get("ticket_id") == ticket_id
+                and r.get("owner_id") == identity[1]
+            ),
+            None,
+        )
+        if record or len(records) < 100:
+            break
+    if not record:
+        raise HTTPException(404, "原工单没有此录像材料")
+    if record.get("integrity_ok") is not True:
+        raise HTTPException(409, "录像原件完整性校验失败")
+    raw = await _recording_market_request(
+        request, f"/api/workbench/studio-assets/{asset_id}/file", identity=identity
+    )
+    if (
+        len(raw.content) > _RECORDING_LIMIT
+        or len(raw.content) != record.get("size_bytes")
+        or hashlib.sha256(raw.content).hexdigest() != record.get("sha256")
+    ):
+        raise HTTPException(409, "录像原件完整性校验失败")
+    return Response(
+        raw.content,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="recording-{asset_id}.mp4"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post(
+    "/private-delivery/requests/{ticket_id}/quote-decision",
+    response_model=ModStoreSimpleResponse,
+)
+async def private_delivery_quote_decision(
+    ticket_id: int, request: Request
+) -> ModStoreSimpleResponse:
+    """Relay the customer's explicit version decision through their exact session."""
+    import re
+
+    from app.application.market_account import resolve_valid_market_access_token
+    from app.application.private_delivery_sync import _identity
+    from app.application.private_mod_delivery_app import custom_delivery_remote_json
+    from app.infrastructure.auth.dependencies import session_id_from_request
+
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(422, "报价版本或客户决定无效") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "报价版本或客户决定无效")
+    action = payload.get("action")
+    revision = payload.get("revision")
+    digest = payload.get("terms_sha256")
+    if (
+        ticket_id <= 0
+        or set(payload) - {"revision", "terms_sha256", "action", "counter_amount"}
+        or type(revision) is not int
+        or revision <= 0
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        or action not in {"accept", "counter", "reject"}
+        or (action == "counter" and not isinstance(payload.get("counter_amount"), str))
+        or (action != "counter" and "counter_amount" in payload)
+    ):
+        raise HTTPException(422, "报价版本或客户决定无效")
+    owner_identity = _identity(request)
+    token = await resolve_valid_market_access_token(
+        session_id_from_request(request), allow_latest=False
+    )
+    if not token:
+        raise HTTPException(401, "请登录当前绑定的市场账号")
+    try:
+        data = await custom_delivery_remote_json(
+            token,
+            f"/api/customer-service/custom-deliveries/{ticket_id}/quote-decision",
+            method="POST",
+            payload=payload,
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, "当前市场账号凭证无效") from exc
+    except (DeliveryRemoteError, ConnectionError, RuntimeError) as exc:
+        raise HTTPException(409, "报价决定待核对，请刷新原工单，不要重复提交") from exc
+    if _identity(request) != owner_identity:
+        raise HTTPException(409, "当前账号已变更，请刷新原工单")
+    quote = ((data.get("custom_delivery") or {}).get("crm") or {}).get("quote") or {}
+    if (
+        data.get("id") != ticket_id
+        or data.get("user_id") != owner_identity[1]
+        or quote.get("revision") != revision
+        or quote.get("terms_sha256") != digest
+        or quote.get("customer_decision") != action
+    ):
+        raise HTTPException(409, "报价决定回执待核对，请刷新原工单，不要重复提交")
+    return ModStoreSimpleResponse(success=True, message="已记录本次报价决定", data=data)
