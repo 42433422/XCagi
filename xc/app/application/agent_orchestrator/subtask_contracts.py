@@ -16,6 +16,7 @@ from app.domain.task_lifecycle.subtask_contract import (
     SubtaskContract,
     SubtaskContractError,
     freeze_contract,
+    schema_check_scope,
     validate_contract,
     validate_contract_input,
 )
@@ -206,6 +207,7 @@ def _child_calls(parent: Any) -> Any:
     return (runtime.get("calls") or {}).values()
 
 
+@schema_check_scope()
 def unaccounted_child_budget(parent: Any, read_run: Callable[[str], Any]) -> int:
     """Count unsettled child commitments once, excluding aliases debited in the parent ledger."""
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation

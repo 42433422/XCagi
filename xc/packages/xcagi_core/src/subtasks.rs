@@ -694,6 +694,68 @@ mod python {
         )
     }
 
+    // Check the child against its declared parent before linking revisions.
+    // As in Codex agent/control/resume, identity validation grants no authority.
+    #[pyfunction]
+    fn coherent_subtask<'p>(contract: &Value<'p>) -> PyResult<()> {
+        use pyo3::{exceptions::PyValueError, types::PySet};
+        let invalid = |reason: &'static str| Err(PyValueError::new_err(reason));
+        let task = contract.getattr("task_id")?;
+        let relation = contract.getattr("relation")?;
+        let same_task = task.eq(contract.getattr("parent_task_id")?)?;
+        if contract
+            .getattr("run_id")?
+            .eq(contract.getattr("parent_run_id")?)?
+            || (same_task && relation.eq("subtask")?)
+            || (!same_task && relation.eq("continuation")?)
+        {
+            return invalid("child identity must differ from its parent");
+        }
+        let tenant = contract.getattr("tenant_id")?;
+        let allowed = contract.getattr("allowed_actions")?;
+        if tenant.ne(tenant.call_method0("strip")?)?
+            || (!tenant.is_truthy()?
+                && (relation.ne("subtask")?
+                    || contract.getattr("mod_id")?.is_truthy()?
+                    || allowed.len()? != 1
+                    || !matches!(
+                        allowed.get_item(0)?.string(),
+                        Some("super_employee.develop" | "employee.execute")
+                    )
+                    || contract.getattr("required_capabilities")?.ne(&allowed)?))
+        {
+            return invalid(
+                "tenantless scope requires a single reserved platform management action",
+            );
+        }
+        if contract.getattr("revision")?.eq(1)? != contract.getattr("previous_digest")?.is_none() {
+            return invalid("a revision must link its previous frozen digest");
+        }
+        let set = contract.py().get_type::<PySet>();
+        let unique = |items: &Value<'p>| {
+            let keys = set.call1((items,))?;
+            if keys.len()? != items.len()? {
+                return Err(PyValueError::new_err(
+                    "contract identity lists must be unique",
+                ));
+            }
+            Ok(keys)
+        };
+        let dependencies = unique(&contract.getattr("dependency_task_ids")?)?;
+        let permitted = unique(&allowed)?;
+        let forbidden = unique(&contract.getattr("forbidden_actions")?)?;
+        if dependencies.contains(task)? {
+            return invalid("a task cannot depend on itself");
+        }
+        if !permitted
+            .call_method1("isdisjoint", (forbidden,))?
+            .is_truthy()?
+        {
+            return invalid("an action cannot be both allowed and forbidden");
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     fn subtask_contract_link<'p>(
         prior: &Value<'p>,
@@ -1075,7 +1137,7 @@ mod python {
 
     native_functions!(pub(crate) register;
         super::authority::hierarchy_authority, subtask_input_changes, subtask_answer_valid,
-        subtask_contract_link, subtask_context_matches, independent_handoff_read,
+        coherent_subtask, subtask_contract_link, subtask_context_matches, independent_handoff_read,
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
         subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
         employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence, child_commitments,

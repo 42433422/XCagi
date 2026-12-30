@@ -34,6 +34,34 @@ from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
+def _forbid_receipt_replay(monkeypatch, message):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail(message)
+
+    monkeypatch.setattr(AgentToolExecutor, "execute", forbidden)
+    monkeypatch.setattr(
+        "app.application.agent_runtime.goal_verifier.verify_runtime_goal", forbidden
+    )
+
+
+def _native_customer(state, monkeypatch, customer_id, name):
+    from tests.test_application.test_subtask_contract_planning import _seed_customer
+
+    _seed_customer(state.actor, monkeypatch, customer_id, name)
+    state.review = lambda prompt: cite_review_sources(
+        fixture_goal_review(prompt, kind="read"), prompt["source_batch"]
+    )
+
+
+def _customer_read(name, call_id):
+    return {
+        "tool_id": "business_db",
+        "action": "read",
+        "params": {"entity": "customers", "keyword": name},
+        "call_id": call_id,
+    }
+
+
 @pytest.fixture
 def completed_native_child(dynamic_chat_runtime, local_tools, monkeypatch, request, pre_receipt):
     state = dynamic_chat_runtime
@@ -42,14 +70,7 @@ def completed_native_child(dynamic_chat_runtime, local_tools, monkeypatch, reque
     task = f"创建{name}的新客户记录" if options.get("await_approval") else f"查询{name}的原业务记录"
     if options.get("reply_mode"):
         task = "小规模纳税人增值税征收率优惠一般是多少？请一句话简明回答"
-    with state.actor.factory.begin() as db:
-        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
-        db.add(
-            PurchaseUnit(id=410, unit_name=name, tenant_id=state.actor.tenant_id, is_active=True)
-        )
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", state.actor.factory
-    )
+    _native_customer(state, monkeypatch, 410, name)
     root = AgentRun(
         user_id=str(state.actor.user_id),
         message=task if options.get("await_approval") else "独立查询原合同客户并交付原始记录",
@@ -108,14 +129,7 @@ def completed_native_child(dynamic_chat_runtime, local_tools, monkeypatch, reque
             root, step, call, get_tool_action_spec("employee", "execute"), state.parent_context
         )
     state.repository.save(root)
-    state.actions = [
-        {
-            "tool_id": "business_db",
-            "action": "read",
-            "params": {"entity": "customers", "keyword": name},
-            "call_id": "original-customer-read",
-        }
-    ]
+    state.actions = [_customer_read(name, "original-customer-read")]
     if options.get("await_approval"):
         state.actions = [
             {
@@ -130,9 +144,6 @@ def completed_native_child(dynamic_chat_runtime, local_tools, monkeypatch, reque
             }
         ]
     state.reply = f"已读取{name}的原业务记录，客户编号为410。"
-    state.review = lambda prompt: cite_review_sources(
-        fixture_goal_review(prompt, kind="read"), prompt["source_batch"]
-    )
     arguments = {
         "task": task,
         "system_prompt": "通过原工具读取客户，然后用独立证据核验结果。",
@@ -260,13 +271,7 @@ def completed_native_child(dynamic_chat_runtime, local_tools, monkeypatch, reque
         observed = operation.tool_calls[0].output["data"]
         assert any(row["id"] == 410 and row["customer_name"] == name for row in observed), observed
 
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("native receipt verification replayed a tool or model review")
-
-    monkeypatch.setattr(AgentToolExecutor, "execute", forbidden)
-    monkeypatch.setattr(
-        "app.application.agent_runtime.goal_verifier.verify_runtime_goal", forbidden
-    )
+    _forbid_receipt_replay(monkeypatch, "native receipt verification replayed a tool or model review")
     state.root, state.child, state.operation = root, child, operation
     return state
 

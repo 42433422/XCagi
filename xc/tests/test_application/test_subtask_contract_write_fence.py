@@ -47,7 +47,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-@pytest.fixture
+@pytest.fixture(name="env")
 def write_fence_env(trusted_actor, monkeypatch):
     actor = trusted_actor(user_id=73, tenant_id=7, permissions=["tool.inventory.stock_in"])
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -128,6 +128,12 @@ def write_fence_env(trusted_actor, monkeypatch):
         set_agent_run_repository_for_tests(None)
 
 
+@pytest.fixture
+def storage():
+    return "same"
+
+
+@pytest.fixture(name="factory")
 def _business_store(env, monkeypatch, tmp_path, storage):
     engine = (
         env.actor.factory.kw["bind"]
@@ -162,7 +168,34 @@ def _business_store(env, monkeypatch, tmp_path, storage):
                     db.rollback()
 
     monkeypatch.setattr("app.domain.shared_services.inventory_service.get_db", business_session)
-    return factory
+    try:
+        yield factory
+    finally:
+        if engine is not env.actor.factory.kw["bind"]:
+            engine.dispose()
+
+
+@contextmanager
+def _child_write(env):
+    with (
+        worker_claim_scope(env.repository, env.claim, "native-root-worker"),
+        subtask_write_scope(env.repository, env.child, step=env.child.steps[0]),
+    ):
+        yield
+
+
+def _stock_in(step, **kwargs):
+    return InventoryService().inventory_in(
+        product_id=None, warehouse_id=None, **step.params, **kwargs
+    )
+
+
+def _assert_inventory(env, factory, allowed):
+    with tenant_scope(env.actor.tenant_id), factory() as db:
+        assert db.query(InventoryTransaction).count() == int(allowed)
+        assert [float(row.quantity) for row in db.query(InventoryLedger)] == (
+            [5.0] if allowed else []
+        )
 
 
 def _fault(env, kind):
@@ -192,64 +225,42 @@ def _fault(env, kind):
 @pytest.mark.parametrize(
     "fault", ["none", "child_cancel", "ancestor_pause", "goal", "permission", "step", "lease"]
 )
-def test_native_root_claim_rechecks_actual_child_at_inventory_commit(
-    write_fence_env, monkeypatch, tmp_path, storage, fault
-):
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, storage)
-    try:
-        with (
-            tenant_scope(env.actor.tenant_id),
-            worker_claim_scope(env.repository, env.claim, "native-root-worker"),
-            subtask_write_scope(env.repository, env.child, step=env.child.steps[0]),
-        ):
-            _fault(env, fault)
+def test_native_root_claim_rechecks_actual_child_at_inventory_commit(env, factory, storage, fault):
+    with (
+        tenant_scope(env.actor.tenant_id),
+        _child_write(env),
+    ):
+        _fault(env, fault)
 
-            def write():
-                return InventoryService().inventory_in(
-                    product_id=None, warehouse_id=None, **env.child.steps[0].params
-                )
-
-            if fault == "none":
-                assert write()["success"] is True
+        if fault == "none":
+            assert _stock_in(env.child.steps[0])["success"] is True
+        else:
+            with pytest.raises((SubtaskContractError, WorkerLeaseLost)) as denied:
+                _stock_in(env.child.steps[0])
+            if fault == "lease":
+                assert isinstance(denied.value, WorkerLeaseLost)
             else:
-                with pytest.raises((SubtaskContractError, WorkerLeaseLost)) as denied:
-                    write()
-                if fault == "lease":
-                    assert isinstance(denied.value, WorkerLeaseLost)
-                else:
-                    assert isinstance(denied.value, SubtaskContractError)
-                    assert (
-                        denied.value.code
-                        in {
-                            "child_cancel": {"subtask_parent_stopped"},
-                            "ancestor_pause": {"subtask_parent_stopped"},
-                            "goal": {"parent_goal_changed", "subtask_binding_changed"},
-                            "permission": {"subtask_authority_revoked"},
-                            "step": {"subtask_input_changed"},
-                        }[fault]
-                    )
-        with tenant_scope(env.actor.tenant_id), factory() as db:
-            assert db.query(InventoryTransaction).count() == (1 if fault == "none" else 0)
-            assert [float(row.quantity) for row in db.query(InventoryLedger)] == (
-                [5.0] if fault == "none" else []
-            )
-        if storage == "mod":
-            with tenant_scope(env.actor.tenant_id), env.actor.factory() as db:
-                assert db.query(InventoryTransaction).count() == 0
-    finally:
-        if factory.kw["bind"] is not env.actor.factory.kw["bind"]:
-            factory.kw["bind"].dispose()
+                assert isinstance(denied.value, SubtaskContractError)
+                assert (
+                    denied.value.code
+                    in {
+                        "child_cancel": {"subtask_parent_stopped"},
+                        "ancestor_pause": {"subtask_parent_stopped"},
+                        "goal": {"parent_goal_changed", "subtask_binding_changed"},
+                        "permission": {"subtask_authority_revoked"},
+                        "step": {"subtask_input_changed"},
+                    }[fault]
+                )
+    _assert_inventory(env, factory, fault == "none")
+    if storage == "mod":
+        with tenant_scope(env.actor.tenant_id), env.actor.factory() as db:
+            assert db.query(InventoryTransaction).count() == 0
     assert capture_subtask_write_scope() is None
 
 
-def test_lease_expiry_after_inventory_flush_rolls_back_before_sql_commit(
-    write_fence_env, monkeypatch, tmp_path
-):
+def test_lease_expiry_after_inventory_flush_rolls_back_before_sql_commit(env, factory, monkeypatch):
     import app.domain.shared_services.inventory_service as inventory
 
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, "same")
     original_session = inventory.get_db
     reached = []
 
@@ -273,13 +284,10 @@ def test_lease_expiry_after_inventory_flush_rolls_back_before_sql_commit(
     monkeypatch.setattr(inventory, "get_db", expire_during_business_transaction)
     with (
         tenant_scope(env.actor.tenant_id),
-        worker_claim_scope(env.repository, env.claim, "native-root-worker"),
-        subtask_write_scope(env.repository, env.child, step=env.child.steps[0]),
+        _child_write(env),
         pytest.raises(WorkerLeaseLost),
     ):
-        InventoryService().inventory_in(
-            product_id=None, warehouse_id=None, **env.child.steps[0].params
-        )
+        _stock_in(env.child.steps[0])
     assert reached == [True]
     with tenant_scope(env.actor.tenant_id), factory() as db:
         assert db.query(InventoryTransaction).count() == 0
@@ -289,10 +297,8 @@ def test_lease_expiry_after_inventory_flush_rolls_back_before_sql_commit(
 @pytest.mark.parametrize("storage", ["same", "mod"])
 @pytest.mark.parametrize("expire_at_commit", [False, True])
 def test_outer_get_db_commit_retains_fence_and_mod_ownership_after_guard_exit(
-    write_fence_env, monkeypatch, tmp_path, storage, expire_at_commit
+    env, factory, monkeypatch, expire_at_commit
 ):
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, storage)
     competing_engine = create_engine(
         env.actor.factory.kw["bind"].url, connect_args={"timeout": 0.05}
     )
@@ -326,16 +332,10 @@ def test_outer_get_db_commit_retains_fence_and_mod_ownership_after_guard_exit(
     def write():
         with tenant_scope(env.actor.tenant_id), get_db_committing_after_guard() as db:
             with (
-                worker_claim_scope(env.repository, env.claim, "native-root-worker"),
-                subtask_write_scope(env.repository, env.child, step=env.child.steps[0]),
+                _child_write(env),
                 write_transaction_guard.get()(db),
             ):
-                assert (
-                    InventoryService().inventory_in(
-                        product_id=None, warehouse_id=None, session=db, **env.child.steps[0].params
-                    )["success"]
-                    is True
-                )
+                assert _stock_in(env.child.steps[0], session=db)["success"] is True
 
     try:
         if expire_at_commit:
@@ -349,8 +349,6 @@ def test_outer_get_db_commit_retains_fence_and_mod_ownership_after_guard_exit(
         assert env.queue.get(env.root.run_id).lease_owner == "native-root-worker"
     finally:
         competing_engine.dispose()
-        if factory.kw["bind"] is not env.actor.factory.kw["bind"]:
-            factory.kw["bind"].dispose()
 
 
 class InventoryWriteProbeExecutor(AgentToolExecutor):
@@ -358,20 +356,16 @@ class InventoryWriteProbeExecutor(AgentToolExecutor):
 
     def execute(self, step, *, runtime_context):
         with tenant_scope(int(runtime_context["tenant_id"])):
-            result = InventoryService().inventory_in(
-                product_id=None, warehouse_id=None, **step.params
-            )
+            result = _stock_in(step)
         return {**result, "pid": os.getpid(), "scope": capture_subtask_write_scope()}
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_tool_spawn_restores_host_child_scope_separately_from_untrusted_payload(
-    write_fence_env, monkeypatch, tmp_path, cancelled
+    env, factory, monkeypatch, cancelled
 ):
     from app.application.agent_orchestrator.tool_process import execute_isolated
 
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, "same")
     if cancelled:
         _fault(env, "child_cancel")
     context = {
@@ -383,10 +377,7 @@ def test_tool_spawn_restores_host_child_scope_separately_from_untrusted_payload(
         "app.application.agent_orchestrator.tool_process._caller_business_db_url",
         lambda: str(env.actor.factory.kw["bind"].url),
     )
-    with (
-        worker_claim_scope(env.repository, env.claim, "native-root-worker"),
-        subtask_write_scope(env.repository, env.child, step=env.child.steps[0]),
-    ):
+    with _child_write(env):
         reference = capture_subtask_write_scope()
         result = execute_isolated(
             InventoryWriteProbeExecutor(), env.child.steps[0], context, time.monotonic() + 25
@@ -402,11 +393,7 @@ def test_tool_spawn_restores_host_child_scope_separately_from_untrusted_payload(
         assert db.query(InventoryTransaction).count() == (0 if cancelled else 1)
 
 
-def test_real_orchestrator_binds_child_before_executor_and_commit_fault(
-    write_fence_env, monkeypatch, tmp_path
-):
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, "same")
+def test_real_orchestrator_binds_child_before_executor_and_commit_fault(env, factory, monkeypatch):
     seen = []
     business_calls = []
     original_inventory_in = InventoryService.inventory_in
@@ -458,43 +445,26 @@ def test_real_orchestrator_binds_child_before_executor_and_commit_fault(
         ("cancel", "superseded", True),
     ],
 )
-def test_root_claim_cannot_write_after_durable_stop(
-    write_fence_env, monkeypatch, tmp_path, storage, action, command_status, allowed
-):
+def test_root_claim_cannot_write_after_durable_stop(env, factory, action, command_status, allowed):
     """An active queue lease is not permission to write after a committed stop."""
-    env = write_fence_env
-    factory = _business_store(env, monkeypatch, tmp_path, storage)
-    try:
-        if action is not None:
-            command = env.repository.request_task_control(
-                env.root.run_id, action, requested_by=env.root.user_id
-            )
-            if command_status != "requested":
-                env.repository.mark_task_control(command.command_id, command_status)
-        assert env.repository.get(env.root.run_id).status == "running"
-        assert env.queue.get(env.root.run_id).lease_owner == "native-root-worker"
-        with (
-            tenant_scope(env.actor.tenant_id),
-            worker_claim_scope(env.repository, env.claim, "native-root-worker"),
-        ):
-            assert capture_subtask_write_scope() is None
+    if action is not None:
+        command = env.repository.request_task_control(
+            env.root.run_id, action, requested_by=env.root.user_id
+        )
+        if command_status != "requested":
+            env.repository.mark_task_control(command.command_id, command_status)
+    assert env.repository.get(env.root.run_id).status == "running"
+    assert env.queue.get(env.root.run_id).lease_owner == "native-root-worker"
+    with (
+        tenant_scope(env.actor.tenant_id),
+        worker_claim_scope(env.repository, env.claim, "native-root-worker"),
+    ):
+        assert capture_subtask_write_scope() is None
 
-            def write():
-                return InventoryService().inventory_in(
-                    product_id=None, warehouse_id=None, **env.child.steps[0].params
-                )
-
-            if allowed:
-                assert write()["success"] is True
-            else:
-                with pytest.raises(SubtaskContractError) as denied:
-                    write()
-                assert denied.value.code == "subtask_parent_stopped"
-        with tenant_scope(env.actor.tenant_id), factory() as db:
-            assert db.query(InventoryTransaction).count() == int(allowed)
-            assert [float(row.quantity) for row in db.query(InventoryLedger)] == (
-                [5.0] if allowed else []
-            )
-    finally:
-        if factory.kw["bind"] is not env.actor.factory.kw["bind"]:
-            factory.kw["bind"].dispose()
+        if allowed:
+            assert _stock_in(env.child.steps[0])["success"] is True
+        else:
+            with pytest.raises(SubtaskContractError) as denied:
+                _stock_in(env.child.steps[0])
+            assert denied.value.code == "subtask_parent_stopped"
+    _assert_inventory(env, factory, allowed)

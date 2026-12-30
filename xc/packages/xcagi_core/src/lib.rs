@@ -381,7 +381,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         contract_samples::default_fixture, output_schemas::output_schemas,
     )?;
     time_budget::register(m)?;
-    native_functions!(m; schema::clone_contract, schema::type_matches, schema::allows_empty_value)?;
+    native_functions!(m; schema::contract_json_shape, schema::clone_contract, schema::type_matches, schema::allows_empty_value)?;
     m.add("TASK_TERMINAL", PyFrozenSet::new(m.py(), task::TERMINAL)?)?;
     m.add("TASK_WAITING", PyFrozenSet::new(m.py(), task::WAITING)?)?;
     native_functions!(m;

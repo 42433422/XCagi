@@ -13,17 +13,18 @@ import pytest
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.result_verification import (
-    freeze_verification_contract,
     latest_step_call,
     verified_step_output,
     verify_step_result,
 )
 from app.application.agent_orchestrator.task_background import task_execution_context
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_continuity_canonical import continuity_case as continuity_case
-from tests.test_application.test_verification_readback import invocation
+from tests.test_application.test_subtask_contract_planning import (
+    _customer_input,
+    _execute_assignments,
+)
 
 
 @pytest.fixture
@@ -59,58 +60,19 @@ def write_then_read_assignment(continuity_case, monkeypatch):
             "task_id": "create-customer",
             "employee_id": "clerk",
             "objective": "Create the original contract customer",
-            "input": {
-                "continuity_action": "start",
-                "steps": [
-                    {
-                        "step_id": "write",
-                        "tool_id": "business_db",
-                        "action": "write",
-                        "params": {
-                            "entity": "customers",
-                            "operation": "create",
-                            "payload": {"customer_name": "Assignment approval customer"},
-                        },
-                    }
-                ],
-            },
+            "input": _customer_input(
+                "write", operation="create", payload={"customer_name": "Assignment approval customer"}
+            ),
         },
         {
             "task_id": "read-customer",
             "employee_id": "clerk",
             "objective": "Read the original contract customer",
             "depends_on": ["create-customer"],
-            "input": {
-                "continuity_action": "start",
-                "steps": [
-                    {
-                        "step_id": "read",
-                        "tool_id": "business_db",
-                        "action": "read",
-                        "params": {"entity": "customers"},
-                    }
-                ],
-            },
+            "input": _customer_input("read"),
         },
     ]
-    host = invocation(
-        case.actor,
-        tool="employee",
-        action="execute",
-        params={"employee_id": "clerk", "task": "Create then read", "input": {"assignments": rows}},
-    )
-    host.context.update(
-        workspace_root=str(case.workspace),
-        workspace_path=str(case.workspace),
-        node_id=host.step.node_id,
-        chat_approval_mode="auto",
-    )
-    host.run.metadata["runtime_context"] = copy.deepcopy(host.context)
-    freeze_verification_contract(
-        host.run, host.step, host.call, get_tool_action_spec("employee", "execute"), host.context
-    )
-    case.repository.save(host.run)
-    output = AgentToolExecutor().execute(host.step, runtime_context=host.context)
+    host, output = _execute_assignments(case, rows, task="Create then read")
     graph = case.repository.get(output["data"]["agent_run_id"])
     assert graph.status == "waiting_user", output
     assert not any(tool == "business_db" for tool, _, _ in case.calls)

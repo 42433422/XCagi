@@ -386,10 +386,14 @@ def test_sibling_contracts_cannot_cross_parent_goal_or_scope(field, value):
     _rejects(validate_contract_set, siblings, code="contract_scope_mismatch")
 
 
-def test_sibling_budget_is_additive_and_missing_caps_never_become_unlimited():
+def test_sibling_budget_is_additive_and_missing_caps_never_become_unlimited(monkeypatch):
     budget = {"cost_units": 10, "token_limit": 100, "time_seconds": 20.0, "concurrency": 1}
     batch = [_frozen("first", budget=budget), _frozen("second", budget=budget)]
-    validate_contract_set(batch, parent_budget={**budget, "cost_units": 20, "token_limit": 200})
+    check = _spy(monkeypatch, Draft202012Validator, "check_schema")
+    with protocol.schema_check_scope():
+        validate_contract_set(batch, parent_budget={**budget, "cost_units": 20, "token_limit": 200})
+        validate_contract(batch[0])
+        assert check.call_count == 2
     for cap in ({"cost_units": 19}, {"token_limit": 199}, {"time_seconds": 19}, {"concurrency": 0}):
         _rejects(validate_contract_set, batch, parent_budget=cap)
     cap = {"cost_units": 20}

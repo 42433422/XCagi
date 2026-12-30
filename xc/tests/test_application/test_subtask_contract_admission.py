@@ -100,6 +100,10 @@ def _three_generations(env, middle_key, leaf_key):
     return root, middle, _start(env, leaf_key, parent=middle)
 
 
+def _assert_child_digest(parent, run_id, digest):
+    assert parent.metadata["child_results"][run_id]["contract_digest"] == digest
+
+
 def _counts(env):
     with env.actor.factory() as db:
         return db.query(AgentRunRecord).count(), db.query(AgentTaskRecord).count()
@@ -346,9 +350,7 @@ def test_same_employee_has_distinct_tasks_and_original_contract_survives_reopen(
     assert set(stored_parent.metadata["child_results"]) == {first.run_id, second.run_id}
     for run_id, snapshot in snapshots.items():
         assert reopened.get(run_id).metadata[CONTRACT_KEY] == snapshot
-        assert (
-            stored_parent.metadata["child_results"][run_id]["contract_digest"] == snapshot["digest"]
-        )
+        _assert_child_digest(stored_parent, run_id, snapshot["digest"])
 
 
 def test_inherited_task_id_is_separated_and_grandchild_keeps_original_root(env):
@@ -750,7 +752,7 @@ def test_owner_clarification_revises_original_contract_before_continuing(env):
     assert revision.data["source_event_id"] == answer.event_id
     assert len(env.invocations) == 1
     parent = env.repository.get(revised.parent_run_id)
-    assert parent.metadata["child_results"][resumed.run_id]["contract_digest"] == revised.digest
+    _assert_child_digest(parent, resumed.run_id, revised.digest)
 
 
 def test_staged_owner_answer_uses_same_contract_revision_in_original_queue_transaction(env):

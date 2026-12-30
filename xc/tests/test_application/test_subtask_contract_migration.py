@@ -20,11 +20,12 @@ from app.domain.task_lifecycle.subtask_contract import SubtaskContractError, val
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_subtask_contract_admission import (
+    _assert_child_digest,
     _parent,
     _start,
 )
 from tests.test_application.test_subtask_contract_admission import (
-    admission_env as admission_env,
+    env as env,
 )
 
 
@@ -57,8 +58,19 @@ def _legacy_child(env, *, status="queued"):
     return parent, env.repository.get(child.run_id)
 
 
-def test_legacy_unexecuted_sql_child_enters_original_execution_with_same_identity(admission_env):
-    env = admission_env
+def _assert_original_events(original, current):
+    # Migration assigns the durable sequence but preserves each event's content.
+    def content(event):
+        payload = event.to_dict()
+        payload.pop("sequence", None)
+        return payload
+
+    assert [content(event) for event in current.events[: len(original.events)]] == [
+        content(event) for event in original.events
+    ]
+
+
+def test_legacy_unexecuted_sql_child_enters_original_execution_with_same_identity(env):
     parent, original = _legacy_child(env)
     original_task = original.metadata["task_context"]["task_id"]
     with tenant_scope(env.actor.tenant_id):
@@ -67,17 +79,11 @@ def test_legacy_unexecuted_sql_child_enters_original_execution_with_same_identit
     contract = validate_contract(result.metadata["subtask_contract"])
     assert contract.run_id == original.run_id and contract.task_id == original_task
     assert result.metadata["subtask_contract_migration"]["source_updated_at"] == original.updated_at
-    assert (
-        env.repository.get(parent.run_id).metadata["child_results"][result.run_id][
-            "contract_digest"
-        ]
-        == contract.digest
-    )
+    _assert_child_digest(env.repository.get(parent.run_id), result.run_id, contract.digest)
     assert len(env.invocations) == 1
 
 
-def test_ordinary_save_cannot_claim_a_legacy_contract_migration(admission_env):
-    env = admission_env
+def test_ordinary_save_cannot_claim_a_legacy_contract_migration(env):
     _parent_run, original = _legacy_child(env)
     candidate = copy.deepcopy(original)
     prepare_subtask_contract(candidate, env.repository.get)
@@ -97,10 +103,9 @@ def _store_historical_run(env, run):
 
 
 @pytest.mark.parametrize("status", ["queued", "waiting_user"])
-def test_migration_preserves_legacy_projection_and_is_idempotent(admission_env, status):
+def test_migration_preserves_legacy_projection_and_is_idempotent(env, status):
     from app.application.agent_orchestrator.run_audit_scope import attach_child_result
 
-    env = admission_env
     parent, original = _legacy_child(env, status=status)
     assert attach_child_result(parent, original)
     old_projection = copy.deepcopy(parent.metadata["child_results"][original.run_id])
@@ -112,16 +117,7 @@ def test_migration_preserves_legacy_projection_and_is_idempotent(admission_env, 
     assert migrated.run_id == original.run_id
     assert migrated.metadata["task_context"] == original.metadata["task_context"]
 
-    def _content(event):
-        # The migration commit assigns the durable event order; the legacy
-        # projection content must otherwise stay identical.
-        payload = event.to_dict()
-        payload.pop("sequence", None)
-        return payload
-
-    assert [_content(event) for event in migrated.events[: len(original.events)]] == [
-        _content(event) for event in original.events
-    ]
+    _assert_original_events(original, migrated)
     proof = migrated.metadata["subtask_contract_migration"]
     assert proof["parent_projection"] == old_projection
     assert proof["source_digest"] == canonical_digest(original.to_dict())
@@ -135,8 +131,7 @@ def test_migration_preserves_legacy_projection_and_is_idempotent(admission_env, 
     assert env.invocations == []
 
 
-def test_migration_child_cas_and_parent_registration_rollback_together(admission_env, monkeypatch):
-    env = admission_env
+def test_migration_child_cas_and_parent_registration_rollback_together(env, monkeypatch):
     parent, original = _legacy_child(env)
     before_parent = parent.to_dict()
     save_task = env.repository._save_task_record
@@ -148,9 +143,8 @@ def test_migration_child_cas_and_parent_registration_rollback_together(admission
             child = env.repository._record_to_run(db.get(AgentRunRecord, original.run_id))
             parent_row = env.repository._record_to_run(db.get(AgentRunRecord, parent.run_id))
             assert child.metadata["subtask_contract"]["run_id"] == original.run_id
-            assert (
-                parent_row.metadata["child_results"][original.run_id]["contract_digest"]
-                == child.metadata["subtask_contract"]["digest"]
+            _assert_child_digest(
+                parent_row, original.run_id, child.metadata["subtask_contract"]["digest"]
             )
             reached.append(original.run_id)
             raise ValueError("injected migration failure after both original rows")
@@ -273,8 +267,7 @@ def _historical_fault(env, parent, run, fault):
         ("authority_missing", "subtask_migration_authority"),
     ],
 )
-def test_migration_preserves_unsafe_original_sql_evidence(admission_env, fault, code):
-    env = admission_env
+def test_migration_preserves_unsafe_original_sql_evidence(env, fault, code):
     parent, original = _legacy_child(env)
     _historical_fault(env, parent, original, fault)
     before_child = env.repository.get(original.run_id).to_dict()
@@ -287,8 +280,7 @@ def test_migration_preserves_unsafe_original_sql_evidence(admission_env, fault, 
     assert env.invocations == []
 
 
-def test_original_queue_claim_freezes_pristine_legacy_child_before_first_lease(admission_env):
-    env = admission_env
+def test_original_queue_claim_freezes_pristine_legacy_child_before_first_lease(env):
     parent, original = _legacy_child(env)
     env.queue.enqueue(original)
     claimed = env.queue.claim("real-worker", lease_seconds=30, run_id=original.run_id)
@@ -296,18 +288,12 @@ def test_original_queue_claim_freezes_pristine_legacy_child_before_first_lease(a
     migrated = env.repository.get(original.run_id)
     contract = validate_contract(migrated.metadata["subtask_contract"])
     assert contract.run_id == original.run_id and contract.task_id == claimed.task_id
-    assert (
-        env.repository.get(parent.run_id).metadata["child_results"][original.run_id][
-            "contract_digest"
-        ]
-        == contract.digest
-    )
+    _assert_child_digest(env.repository.get(parent.run_id), original.run_id, contract.digest)
     assert env.invocations == []
 
 
 @pytest.mark.parametrize("fault", ["tool_call", "previous_claim"])
-def test_original_queue_does_not_claim_unsafe_legacy_child_or_erase_receipts(admission_env, fault):
-    env = admission_env
+def test_original_queue_does_not_claim_unsafe_legacy_child_or_erase_receipts(env, fault):
     parent, original = _legacy_child(env)
     _historical_fault(env, parent, original, fault)
     if env.queue.get(original.run_id) is None:
@@ -322,20 +308,12 @@ def test_original_queue_does_not_claim_unsafe_legacy_child_or_erase_receipts(adm
     assert after.tool_calls == original.tool_calls
     assert after.metadata == original.metadata
 
-    def _event_content(event):
-        payload = event.to_dict()
-        payload.pop("sequence", None)
-        return payload
-
-    assert [_event_content(event) for event in after.events[: len(original.events)]] == [
-        _event_content(event) for event in original.events
-    ]
+    _assert_original_events(original, after)
     assert "subtask_contract" not in after.metadata
     assert env.invocations == []
 
 
-def test_queue_migration_preflight_respects_original_tenant_filter(admission_env):
-    env = admission_env
+def test_queue_migration_preflight_respects_original_tenant_filter(env):
     _parent_run, original = _legacy_child(env)
     env.queue.enqueue(original)
     assert migrate_queued_subtasks(env.queue, run_id=original.run_id, tenant_id="other") == {}
@@ -343,11 +321,10 @@ def test_queue_migration_preflight_respects_original_tenant_filter(admission_env
     assert env.queue.get(original.run_id).execution_count == 0
 
 
-def test_queue_migration_preflight_reads_eight_ready_roots_in_one_select(admission_env):
+def test_queue_migration_preflight_reads_eight_ready_roots_in_one_select(env):
     """Count SQL work, not a machine-dependent wall-clock threshold."""
     from sqlalchemy import event
 
-    env = admission_env
     runs = [_start(env, f"batch-root-{index}", queue=env.queue) for index in range(8)]
     before = {run.run_id: env.repository.get(run.run_id).to_dict() for run in runs}
     with env.actor.factory() as db:

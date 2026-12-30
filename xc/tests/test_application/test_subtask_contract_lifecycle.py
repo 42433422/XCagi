@@ -141,7 +141,11 @@ def test_sibling_admission_refreshes_once_and_preserves_failure_order(admission_
         assert reads == [(first, stale.run_id)] * (2 if budget else 1)
 
 
-def test_child_cost_groups_aliases_per_task_using_independent_maxima():
+def test_child_cost_groups_aliases_per_task_using_independent_maxima(monkeypatch):
+    from unittest.mock import Mock
+
+    from jsonschema import Draft202012Validator
+
     from app.application.agent_orchestrator.subtask_contracts import unaccounted_child_budget
 
     parent = _run("parent")
@@ -158,7 +162,15 @@ def test_child_cost_groups_aliases_per_task_using_independent_maxima():
             "unrelated": {"child_task_id": [], "reservation_units": -1},
         }
     }
+    check = Mock(wraps=Draft202012Validator.check_schema)
+    monkeypatch.setattr(Draft202012Validator, "check_schema", check)
     assert unaccounted_child_budget(parent, runs.get) == 40 + 70
+    assert check.call_count == 2
+    children[-1].metadata["subtask_contract"]["budget"]["cost_units"] += 1
+    with pytest.raises(SubtaskContractError) as exc:
+        unaccounted_child_budget(parent, runs.get)
+    assert exc.value.code == "contract_changed"
+    assert check.call_count == 4
 
 
 def test_same_employee_children_and_nested_runs_cancel_in_original_sql_after_reopen(ledger):

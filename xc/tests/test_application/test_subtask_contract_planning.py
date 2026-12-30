@@ -210,16 +210,33 @@ def test_assignment_proposal_cannot_be_hidden_behind_a_continuity_operation(
     dispatch.assert_not_called()
 
 
+def _seed_customer(actor, monkeypatch, customer_id, name):
+    from app.db.models.purchase_unit import PurchaseUnit
+
+    with actor.factory.begin() as db:
+        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
+        db.add(PurchaseUnit(id=customer_id, unit_name=name, tenant_id=actor.tenant_id, is_active=True))
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+
+
+def _customer_input(action, **params):
+    step = {
+        "step_id": action,
+        "tool_id": "business_db",
+        "action": action,
+        "params": {"entity": "customers", **params},
+    }
+    return {"continuity_action": "start", "steps": [step]}
+
+
 def _customer_reads(**filters):
     rows = _assignments()
     for row in rows:
-        step = {"step_id": "read", "tool_id": "business_db", "action": "read"}
-        step["params"] = {"entity": "customers", **filters}
-        row["input"] = {"continuity_action": "start", "steps": [step]}
+        row["input"] = _customer_input("read", **filters)
     return rows
 
 
-def _execute_assignments(case, rows):
+def _execute_assignments(case, rows, *, task="Read both customer subsets"):
     from app.application.agent_orchestrator.result_verification import freeze_verification_contract
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -229,11 +246,7 @@ def _execute_assignments(case, rows):
         case.actor,
         tool="employee",
         action="execute",
-        params={
-            "employee_id": "clerk",
-            "task": "Read both customer subsets",
-            "input": {"assignments": rows},
-        },
+        params={"employee_id": "clerk", "task": task, "input": {"assignments": rows}},
     )
     host.context.update(
         workspace_root=str(case.workspace),
@@ -363,18 +376,10 @@ def test_original_pending_group_delivery_is_consumed_by_a_real_dependent_busines
     )
     from app.application.agent_orchestrator.verification_recovery import reverify_run
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-    from app.db.models.purchase_unit import PurchaseUnit
 
     case = continuity_case
     customer = "原合同交付客户"
-    with case.actor.factory.begin() as db:
-        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
-        db.add(
-            PurchaseUnit(id=419, unit_name=customer, tenant_id=case.actor.tenant_id, is_active=True)
-        )
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", case.actor.factory
-    )
+    _seed_customer(case.actor, monkeypatch, 419, customer)
     rows = _customer_reads(keyword=customer)
     reference = (
         "{{group.data.assignment_outputs.work_0.data.result_payload."
