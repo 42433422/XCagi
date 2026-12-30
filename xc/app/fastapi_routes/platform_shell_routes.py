@@ -7,6 +7,7 @@ import logging
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.mods_routes import run_mod_discovery_read
 from app.infrastructure.auth.dependencies import require_identified_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -35,7 +36,7 @@ def _read_platform_shell_capabilities():
 
     from app.mod_sdk.platform_shell import build_platform_shell_payload
 
-    return {"success": True, "data": build_platform_shell_payload(installed)}
+    return route_success(data=build_platform_shell_payload(installed))
 
 
 @router.get("/decoupling-progress")
@@ -57,7 +58,7 @@ def _read_decoupling_progress():
 
     from app.mod_sdk.decoupling_progress import build_decoupling_progress_payload
 
-    return {"success": True, "data": build_decoupling_progress_payload(installed)}
+    return route_success(data=build_decoupling_progress_payload(installed))
 
 
 @router.get("/deliverable-status")
@@ -65,7 +66,7 @@ async def platform_shell_deliverable_status(request: Request):
     """Deliverable acceptance: edition pack, mod routes, recommended next step."""
     from app.mod_sdk.deliverable_status import build_deliverable_status
 
-    return {"success": True, "data": build_deliverable_status(app=request.app)}
+    return route_success(data=build_deliverable_status(app=request.app))
 
 
 @router.get("/industry-baseline")
@@ -73,10 +74,7 @@ async def platform_shell_industry_baseline(request: Request, industry_id: str = 
     """Suggested baseline mods for an industry (chat + industry pack + account)."""
     from app.mod_sdk.industry_baseline import build_industry_baseline_plan_for_request
 
-    return {
-        "success": True,
-        "data": await build_industry_baseline_plan_for_request(request, industry_id),
-    }
+    return route_success(data=await build_industry_baseline_plan_for_request(request, industry_id))
 
 
 @router.get("/onboarding-industries")
@@ -84,7 +82,7 @@ async def platform_shell_onboarding_industries(request: Request):
     """Onboarding industry picker; enterprise filters by entitlement."""
     from app.mod_sdk.industry_baseline import build_onboarding_industry_catalog_for_request
 
-    return {"success": True, "data": await build_onboarding_industry_catalog_for_request(request)}
+    return route_success(data=await build_onboarding_industry_catalog_for_request(request))
 
 
 @router.get("/employee-planner-status")
@@ -92,7 +90,7 @@ async def platform_shell_employee_planner_status():
     """Office employee_pack install state vs Planner tool registry."""
     from app.mod_sdk.employee_tool_registry import build_employee_tools_status
 
-    return {"success": True, "data": build_employee_tools_status()}
+    return route_success(data=build_employee_tools_status())
 
 
 @router.get("/employee-tools")
@@ -100,7 +98,7 @@ async def platform_shell_employee_tools():
     """Loaded employee_pack tool summary + runtime missing warnings."""
     from app.mod_sdk.employee_tool_registry import build_employee_tools_status
 
-    return {"success": True, "data": build_employee_tools_status()}
+    return route_success(data=build_employee_tools_status())
 
 
 def _include_admin_employees(request: Request) -> bool:
@@ -121,14 +119,11 @@ async def platform_shell_employee_directory(request: Request, response: Response
     include_admin = _include_admin_employees(request)
     employees = visible_employee_directory(request, include_admin=include_admin)
     response.headers["Cache-Control"] = "private, no-store"
-    return {
-        "success": True,
-        "data": {
-            "employees": employees,
-            "count": len(employees),
-            "scope": "platform" if include_admin else "tenant",
-        },
-    }
+    return route_success(data={
+        "employees": employees,
+        "count": len(employees),
+        "scope": "platform" if include_admin else "tenant",
+    })
 
 
 @router.get("/employee-ssot", dependencies=[Depends(require_identified_user)])
@@ -142,10 +137,9 @@ async def platform_shell_employee_ssot(request: Request, response: Response):
     from app.mod_sdk.employee_directory import employee_ssot_for_request
 
     response.headers["Cache-Control"] = "private, no-store"
-    return {
-        "success": True,
-        "data": employee_ssot_for_request(request, include_admin=_include_admin_employees(request)),
-    }
+    return route_success(
+        data=employee_ssot_for_request(request, include_admin=_include_admin_employees(request)),
+    )
 
 
 
@@ -238,7 +232,7 @@ async def platform_shell_workspace_read_files(body: WorkspaceReadFilesBody):
     from app.application.office_parse_app_service import read_workspace_output_files
 
     files = read_workspace_output_files(body.workspace_root, body.file_paths or [])
-    return {"success": True, "data": {"files": files}}
+    return route_success(data={"files": files})
 
 
 @router.post(
@@ -301,21 +295,18 @@ async def platform_shell_office_confirm(body: OfficeConfirmBody, request: Reques
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
         finally:
             reset_elt_llm_owner(llm_owner_token)
-        return {"success": True, "data": result}
+        return route_success(data=result)
     if intent == "knowledge_only":
         raise HTTPException(
             status_code=410,
             detail="请通过 POST /api/knowledge/v1/datasets/office-docking/documents 提交 source 和 text",
         )
     if intent == "erp_products":
-        return {
-            "success": True,
-            "data": {
-                "intent": intent,
-                "note": "仅识别为 ERP 产品表；正式导入使用 execute_erp_capability 的 elt_import.preview 核对预演，再以原 run_id 和 preview_revision 请求 elt_import.execute 并完成审批",
-                "file_path": body.file_path,
-            },
-        }
+        return route_success(data={
+            "intent": intent,
+            "note": "仅识别为 ERP 产品表；正式导入使用 execute_erp_capability 的 elt_import.preview 核对预演，再以原 run_id 和 preview_revision 请求 elt_import.execute 并完成审批",
+            "file_path": body.file_path,
+        })
     raise HTTPException(status_code=400, detail=f"不支持的 intent: {intent}")
 
 
@@ -347,7 +338,7 @@ async def platform_shell_onboarding_seed_demo(body: OnboardingSeedBody, request:
 
         raise HTTPException(status_code=400, detail="缺少 tenant_id，无法写入演示数据")
     data = seed_onboarding_demo_data(tenant_id=int(tenant_id), industry_id=body.industry_id)
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @router.get("/auth/permission-matrix", response_model=dict[str, object])
@@ -365,10 +356,7 @@ async def platform_shell_permission_matrix(request: Request):
     sid = session_id_from_request(request)
     meta = enrich_session_meta_with_tenant(sid, user) if sid else {}
     account_kind = str(meta.get("account_kind") or getattr(user, "tier", "") or "personal")
-    return {
-        "success": True,
-        "data": resolve_permissions(user=user, account_kind=account_kind, session_meta=meta),
-    }
+    return route_success(data=resolve_permissions(user=user, account_kind=account_kind, session_meta=meta))
 
 
 @router.post("/office-sample-upload")
@@ -383,7 +371,7 @@ async def platform_shell_office_sample_upload(
     if user is None:
         raise HTTPException(status_code=401, detail="请先登录")
     data = await _save_workspace_upload(file, subdir="tutorial", user=user)
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @router.get("/workspace-root")
@@ -392,7 +380,7 @@ async def platform_shell_workspace_root():
     from pathlib import Path
 
     root = Path(os.environ.get("WORKSPACE_ROOT", os.getcwd())).resolve()
-    return {"success": True, "data": {"workspace_root": str(root)}}
+    return route_success(data={"workspace_root": str(root)})
 
 
 @router.post("/chat-office-file-upload")
@@ -425,12 +413,9 @@ async def platform_shell_chat_office_file_upload(
             receipt = register_chat_upload(user, name, file.content_type, BytesIO(raw))
         except EltError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-        return {
-            "success": True,
-            "data": {"upload_id": receipt["upload_id"], "filename": receipt["file_name"]},
-        }
+        return route_success(data={"upload_id": receipt["upload_id"], "filename": receipt["file_name"]})
     data = await _save_workspace_upload(file, subdir="chat", user=user)
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @router.post("/office-sample-cleanup")
@@ -460,4 +445,4 @@ async def platform_shell_office_sample_cleanup(
                 removed.append(rel)
             except OSError:
                 pass
-    return {"success": True, "data": {"removed": removed}}
+    return route_success(data={"removed": removed})

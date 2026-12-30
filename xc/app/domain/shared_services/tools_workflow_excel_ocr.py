@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def _read_workbook_tool(tool_name: str, payload: dict, runtime_context: dict) ->
                     or len(values) != (2 if key == "file_paths" else 1)
                     or any(not isinstance(value, str) or not value.strip() for value in values)
                 ):
-                    return {"success": False, "error_code": "spreadsheet_inputs_invalid"}
+                    return service_failure(error_code="spreadsheet_inputs_invalid")
                 if "_actor_authorization" in runtime_context:
                     from app.application.tools.workflow_spreadsheet_scope import (
                         workflow_file_snapshot,
@@ -57,24 +58,24 @@ def _read_workbook_tool(tool_name: str, payload: dict, runtime_context: dict) ->
                 arguments, runtime_context.get("workspace_root")
             )
         if not isinstance(result, dict) or result.get("success") is False or result.get("error"):
-            return {"success": False, "error_code": "spreadsheet_read_failed"}
+            return service_failure(error_code="spreadsheet_read_failed")
         if result.get("action") != payload.get("action") or not any(
             key in result for key in ("row_count", "rows_with_value_changes")
         ):
-            return {"success": False, "error_code": "spreadsheet_receipt_invalid"}
+            return service_failure(error_code="spreadsheet_receipt_invalid")
         return {"success": True, **result}
     except PermissionError as exc:
-        return {"success": False, "error_code": "spreadsheet_access_denied", "message": str(exc)}
+        return service_failure(error_code="spreadsheet_access_denied", message=str(exc))
     except RECOVERABLE_ERRORS:
         logger.exception("registered workbook operation failed: %s", tool_name)
-        return {"success": False, "error_code": "spreadsheet_read_failed"}
+        return service_failure(error_code="spreadsheet_read_failed")
 
 
 def _registered_router_excel_join_compare(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     if action not in {"join", "diff"}:
-        return {"success": False, "error_code": "unknown_tool_action"}
+        return service_failure(error_code="unknown_tool_action")
     return _read_workbook_tool("excel_join_compare", {**params, "action": action}, runtime_context)
 
 
@@ -97,14 +98,11 @@ def _read_workbook_batch(payload: dict, runtime_context: dict) -> dict:
     """
     paths = list(dict.fromkeys(_split_read_paths(payload.get("file_paths"))))
     if not paths:
-        return {"success": False, "message": "file_paths 需要非空文件列表"}
+        return service_failure(message="file_paths 需要非空文件列表")
     if len(paths) > _EXCEL_READ_BATCH_MAX_FILES:
-        return {
-            "success": False,
-            "message": f"file_paths 最多 {_EXCEL_READ_BATCH_MAX_FILES} 个文件",
-        }
+        return service_failure(message=f"file_paths 最多 {_EXCEL_READ_BATCH_MAX_FILES} 个文件")
     if payload.get("view", "table") != "table":
-        return {"success": False, "message": "批量读取仅支持 view=table；原生视图请单文件读取"}
+        return service_failure(message="批量读取仅支持 view=table；原生视图请单文件读取")
     try:
         max_rows = int(payload.get("max_rows") or _EXCEL_READ_BATCH_DEFAULT_ROWS)
     except (TypeError, ValueError):
@@ -186,7 +184,7 @@ def _registered_router_excel_analysis(
         excel_ctx = excel_analysis_from_runtime(runtime_context) or {}
         payload["file_path"] = str(excel_ctx.get("file_path") or "").strip()
     if not str(payload.get("file_path") or "").strip():
-        return {"success": False, "message": "excel_analysis 缺少 file_path 参数"}
+        return service_failure(message="excel_analysis 缺少 file_path 参数")
     if action == "query" and not payload.get("query_expression"):
         payload["question"] = str(payload.get("question") or user_message).strip()
     try:
@@ -206,7 +204,7 @@ def _registered_router_excel_analysis(
         elif (action == "read" and payload.get("view") in {"pages", "regions", "tables"}) or (
             "table_id" in payload and action in {"read", "query", "aggregate", "statistics"}
         ):
-            return {"success": False, "error_code": "document_access_denied", "status": "blocked"}
+            return service_failure(error_code="document_access_denied", status="blocked")
         elif (
             action in {"read", "structure", "query", "aggregate", "statistics"}
             and "_actor_authorization" in runtime_context
@@ -231,12 +229,12 @@ def _registered_router_excel_analysis(
                 payload, workspace_root=runtime_context.get("workspace_root")
             )
     except PermissionError as err:
-        return {"success": False, "error_code": "spreadsheet_access_denied", "message": str(err)}
+        return service_failure(error_code="spreadsheet_access_denied", message=str(err))
     except RECOVERABLE_ERRORS as err:
         logger.error("excel_analysis 执行失败: %s", err, exc_info=True)
-        return {"success": False, "message": f"Excel 分析失败：{str(err)}"}
+        return service_failure(message=f"Excel 分析失败：{str(err)}")
     if not isinstance(result, dict):
-        return {"success": False, "message": str(result)}
+        return service_failure(message=str(result))
     if (
         result.get("success")
         and action == "statistics"
@@ -313,11 +311,7 @@ def _registered_router_excel_analysis(
     ):
         # Statistics verification can add fields after the native host has
         # paged its result; that final registered envelope obeys the same cap.
-        return {
-            "success": False,
-            "error_code": "document_response_budget_exceeded",
-            "status": "blocked",
-        }
+        return service_failure(error_code="document_response_budget_exceeded", status="blocked")
     return result
 
 
@@ -325,7 +319,7 @@ def _registered_router_generate_office_document(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     if action != "execute":
-        return {"success": False, "message": f"未知 generate_office_document action: {action}"}
+        return service_failure(message=f"未知 generate_office_document action: {action}")
     payload = dict(params or {})
     payload.setdefault("user_request", user_message)
     try:
@@ -340,7 +334,7 @@ def _registered_router_generate_office_document(
         )
     except RECOVERABLE_ERRORS as err:
         logger.error("generate_office_document 执行失败: %s", err, exc_info=True)
-        return {"success": False, "message": f"文档生成失败：{str(err)}"}
+        return service_failure(message=f"文档生成失败：{str(err)}")
 
 
 def _registered_router_excel_vector_index(
@@ -365,7 +359,7 @@ def _registered_router_excel_vector_index(
     if action == "execute":
         file_path = str(params.get("file_path") or "").strip()
         if not file_path:
-            return {"success": False, "message": "缺少 file_path"}
+            return service_failure(message="缺少 file_path")
         index_name = str(params.get("index_name") or "").strip() or None
         index_id = str(params.get("index_id") or "").strip() or None
         try:
@@ -377,7 +371,7 @@ def _registered_router_excel_vector_index(
             )
         except RECOVERABLE_ERRORS as err:
             logger.error("excel_vector_index 执行失败: %s", err, exc_info=True)
-            return {"success": False, "message": str(err), "error_code": "excel_vector_exception"}
+            return service_failure(message=str(err), error_code="excel_vector_exception")
         payload = dict(result or {})
         if payload.get("success") and payload.get("index_id"):
             payload["excel_vector_index_id"] = payload.get("index_id")
@@ -387,9 +381,9 @@ def _registered_router_excel_vector_index(
         index_id = str(params.get("index_id") or "").strip()
         query_text = str(params.get("query") or params.get("query_text") or "").strip()
         if not index_id:
-            return {"success": False, "message": "缺少 index_id"}
+            return service_failure(message="缺少 index_id")
         if not query_text:
-            return {"success": False, "message": "缺少 query"}
+            return service_failure(message="缺少 query")
         try:
             top_k = int(params.get("top_k", 5))
         except (TypeError, ValueError):
@@ -406,5 +400,5 @@ def _registered_router_excel_vector_index(
             )
         except RECOVERABLE_ERRORS as err:
             logger.error("excel_vector_index query 失败: %s", err, exc_info=True)
-            return {"success": False, "message": str(err), "error_code": "excel_vector_exception"}
-    return {"success": False, "message": f"未知 excel_vector_index action: {action}"}
+            return service_failure(message=str(err), error_code="excel_vector_exception")
+    return service_failure(message=f"未知 excel_vector_index action: {action}")

@@ -20,6 +20,7 @@ from app.application.customer_service.service_request_response import (
     visible_ticket,
 )
 from app.db.session import get_db
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import (
     get_logged_in_user,
     resolve_session_user,
@@ -150,14 +151,11 @@ async def get_config():
     instance_id = _get_or_create_instance_id()
     instance_name = _get_instance_name()
     main_server_url = _get_config_value("main_server_url", "")
-    return {
-        "success": True,
-        "data": {
-            "instance_id": instance_id,
-            "instance_name": instance_name,
-            "main_server_url": main_server_url,
-        },
-    }
+    return route_success(data={
+        "instance_id": instance_id,
+        "instance_name": instance_name,
+        "main_server_url": main_server_url,
+    })
 
 
 @router.put("/config")
@@ -166,7 +164,7 @@ async def update_config(body: BridgeConfigUpdate):
         _set_config_value("main_server_url", body.main_server_url, "主软件服务器地址")
     if body.instance_name is not None:
         _set_config_value("instance_name", body.instance_name, "本实例名称")
-    return {"success": True, "message": "配置已更新"}
+    return route_success(message="配置已更新")
 
 
 @router.post("/requests")
@@ -206,7 +204,7 @@ async def receive_request(
         db.flush()
         result = req.to_dict()
     logger.info("Received service request from %s: %s", body.source_instance_name, body.title)
-    return {"success": True, "data": result}
+    return route_success(data=result)
 
 
 @router.get("/requests")
@@ -228,13 +226,7 @@ async def list_requests(
             per_page=per_page,
             owner=reader.owner if reader else None,
         )
-        return {
-            "success": True,
-            "data": items,
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-        }
+        return route_success(data=items, total=total, page=page, per_page=per_page)
 
 
 @router.get("/requests/{request_id}")
@@ -259,7 +251,7 @@ async def get_request(
         req = db.query(ServiceRequest).filter(*conditions).first()
         if not req:
             raise HTTPException(status_code=404, detail="Request not found")
-        return {"success": True, "data": req.to_dict()}
+        return route_success(data=req.to_dict())
 
 
 @router.put("/requests/{request_id}/respond")
@@ -291,7 +283,7 @@ async def respond_request(request_id: int, body: ServiceRequestRespond, reader: 
     logger.info(
         "Responded to service request %d from %s", request_id, result["source_instance_name"]
     )
-    return {"success": True, "data": result}
+    return route_success(data=result)
 
 
 @router.get("/instances")
@@ -314,18 +306,15 @@ async def list_instances(reader: WebReader = None):
         rows = query.group_by(
             ServiceRequest.source_instance_id, ServiceRequest.source_instance_name
         ).all()
-        return {
-            "success": True,
-            "data": [
-                {
-                    "instance_id": r.source_instance_id,
-                    "instance_name": r.source_instance_name,
-                    "total_requests": r.total_requests,
-                    "pending_count": int(r.pending_count or 0),
-                }
-                for r in rows
-            ],
-        }
+        return route_success(data=[
+            {
+                "instance_id": r.source_instance_id,
+                "instance_name": r.source_instance_name,
+                "total_requests": r.total_requests,
+                "pending_count": int(r.pending_count or 0),
+            }
+            for r in rows
+        ])
 
 
 @router.get("/stats")
@@ -342,15 +331,12 @@ async def get_stats(reader: WebReader = None):
         pending = counts.filter(ServiceRequest.status == "pending").scalar() or 0
         processing = counts.filter(ServiceRequest.status == "processing").scalar() or 0
         resolved = counts.filter(ServiceRequest.status == "resolved").scalar() or 0
-        return {
-            "success": True,
-            "data": {
-                "total": total,
-                "pending": pending,
-                "processing": processing,
-                "resolved": resolved,
-            },
-        }
+        return route_success(data={
+            "total": total,
+            "pending": pending,
+            "processing": processing,
+            "resolved": resolved,
+        })
 
 
 @router.post("/outbox")
@@ -388,7 +374,7 @@ async def send_outbox(
             db.add(req)
             db.flush()
             result = req.to_dict()
-        return {"success": True, "data": result}
+        return route_success(data=result)
 
     local_req = ServiceRequest(**payload, **ownership, status="pending")
     with get_db() as db:
@@ -408,7 +394,7 @@ async def send_outbox(
                 req.extra_data = json.dumps({"remote_id": remote_data.get("id"), "synced": True})
                 db.flush()
                 result = req.to_dict()
-        return {"success": True, "data": result, "remote_id": remote_data.get("id")}
+        return route_success(data=result, remote_id=remote_data.get("id"))
     except httpx.ConnectError:
         with get_db() as db:
             req = db.query(ServiceRequest).filter(ServiceRequest.id == local_id).first()
@@ -432,7 +418,7 @@ async def list_outbox(reader: WebReader = None):
         if reader and reader.owner is not None:
             query = query.filter(visible_ticket(reader.owner))
         items = query.order_by(ServiceRequest.created_at.desc()).all()
-        return {"success": True, "data": [item.to_dict() for item in items]}
+        return route_success(data=[item.to_dict() for item in items])
 
 
 @router.post("/outbox/sync")
@@ -440,7 +426,7 @@ async def sync_outbox(reader: WebReader = None):
     instance_id = _get_or_create_instance_id()
     main_server_url = (_get_config_value("main_server_url", "") or "").strip().rstrip("/")
     if not main_server_url:
-        return {"success": True, "synced_count": 0}
+        return route_success(synced_count=0)
 
     synced_count = 0
     with get_db() as db:
@@ -473,19 +459,19 @@ async def sync_outbox(reader: WebReader = None):
             except RECOVERABLE_ERRORS:
                 pass
         db.flush()
-    return {"success": True, "synced_count": synced_count}
+    return route_success(synced_count=synced_count)
 
 
 @router.get("/ping-main")
 async def ping_main_server():
     main_server_url = (_get_config_value("main_server_url", "") or "").strip().rstrip("/")
     if not main_server_url:
-        return {"success": True, "connected": True, "main_server": "(本机直写)"}
+        return route_success(connected=True, main_server="(本机直写)")
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{main_server_url}/api/ping")
             resp.raise_for_status()
-            return {"success": True, "connected": True, "main_server": main_server_url}
+            return route_success(connected=True, main_server=main_server_url)
     except RECOVERABLE_ERRORS:
         logger.exception("main server connectivity check failed")
         return {

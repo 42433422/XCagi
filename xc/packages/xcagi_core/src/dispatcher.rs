@@ -1,5 +1,6 @@
 //! Like Codex stage-one jobs, only expired leases may be reclaimed. XCAGI
 //! also binds the current worker generation and tenant before any write.
+pub mod coordinator;
 pub mod workers;
 use crate::task::task_state;
 #[cfg(feature = "python")]
@@ -359,6 +360,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_functions!(m;
         worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
         dispatch_intervals, worker_outcome, feedback_cycle, run_recovery_scan,
+        coordinator::host::run_coordinator, coordinator::host::dispatch_workers,
     )
 }
 

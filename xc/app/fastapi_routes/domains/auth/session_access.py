@@ -17,6 +17,7 @@ from app.domain.auth.ports import (
     RouteResult,
     SessionBackend,
 )
+from app.fastapi_routes._route_helpers import route_success
 from app.http.error_codes import (
     ACCOUNT_DISABLED,
     INVALID_INPUT,
@@ -84,27 +85,24 @@ class SessionAccess:
             and (session_meta.get("market_user_id") == user.market_user_id)
             and self.owner_permission(user)
         )
-        return {
-            "success": True,
-            "data": {
-                "user": self.public_user(user),
-                "permissions": permissions,
-                "tenant_is_owner": tenant_is_owner,
-                "account_kind": session_meta.get("account_kind") or "enterprise",
-                "company_brand": session_meta.get("company_brand") or "",
-                "market_is_admin": bool(session_meta.get("market_is_admin")),
-                "market_is_enterprise": bool(session_meta.get("market_is_enterprise")),
-                "market_user_id": session_meta.get("market_user_id"),
-                "local_user_id": session_meta.get("local_user_id") or getattr(user, "id", None),
-                "tenant_id": session_meta.get("tenant_id"),
-                "tenant_name": session_meta.get("tenant_name")
-                or session_meta.get("company_brand")
-                or "",
-                "impersonating_market_user_id": session_meta.get("impersonating_market_user_id"),
-                "impersonating_username": session_meta.get("impersonating_username") or "",
-                **self.profile_fields(user, session_meta),
-            },
-        }
+        return route_success(data={
+            "user": self.public_user(user),
+            "permissions": permissions,
+            "tenant_is_owner": tenant_is_owner,
+            "account_kind": session_meta.get("account_kind") or "enterprise",
+            "company_brand": session_meta.get("company_brand") or "",
+            "market_is_admin": bool(session_meta.get("market_is_admin")),
+            "market_is_enterprise": bool(session_meta.get("market_is_enterprise")),
+            "market_user_id": session_meta.get("market_user_id"),
+            "local_user_id": session_meta.get("local_user_id") or getattr(user, "id", None),
+            "tenant_id": session_meta.get("tenant_id"),
+            "tenant_name": session_meta.get("tenant_name")
+            or session_meta.get("company_brand")
+            or "",
+            "impersonating_market_user_id": session_meta.get("impersonating_market_user_id"),
+            "impersonating_username": session_meta.get("impersonating_username") or "",
+            **self.profile_fields(user, session_meta),
+        })
 
     async def _refresh_entitlements(self, session_id: str) -> None:
         """Expose an async task even when the injected port is a late-bound callable."""
@@ -200,7 +198,7 @@ class SessionAccess:
         if getattr(user, "is_active", True) is False:
             return JSONResponse(error_envelope(ACCOUNT_DISABLED, "账户已被禁用"), status_code=403)
         status = self.subscription(int(user.id))
-        return {"success": True, "data": status}
+        return route_success(data=status)
 
     def refresh(self, body: JsonObject) -> RouteResult:
         """无状态 JWT：用 refresh token 轮转出新的 access/refresh（一次性使用）。"""
@@ -210,7 +208,7 @@ class SessionAccess:
             return JSONResponse(
                 error_envelope(INVALID_INPUT, "refresh token 无效或已使用"), status_code=401
             )
-        return {"success": True, "data": tokens}
+        return route_success(data=tokens)
 
     def logout(self, request: Request) -> RouteResult:
         sid = self.session_id(request)
@@ -228,10 +226,7 @@ class SessionAccess:
 
     def runtime_sku(self) -> RouteResult:
         sku = self.product_sku()
-        return {
-            "success": True,
-            "data": {"sku": sku or "generic", "is_enterprise_edition": sku == "enterprise"},
-        }
+        return route_success(data={"sku": sku or "generic", "is_enterprise_edition": sku == "enterprise"})
 
 
 def account_profile_fields(user: User | None, session_meta: dict[str, Any]) -> JsonObject:

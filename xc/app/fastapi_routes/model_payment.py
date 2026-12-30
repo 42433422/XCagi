@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.errors import ErrorCode, PaymentError
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.model_payment_authorization import (
     owned_payment_order,
     require_local_payment_backend,
@@ -65,17 +65,12 @@ def _plan_by_id(plan_id: str) -> dict[str, Any] | None:
 def get_plans(budget_range: str = ""):
     budget = (budget_range or "").strip()
     saas_plans = pricing_plans_for_budget(budget if budget else None)
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "plans": (list(_DEMO_PLANS) if _demo_payment_enabled() else []) + saas_plans,
-                "integration": _integration_flags(),
-                "budget_range": budget or None,
-                "commercial_terms": load_saas_plans_config().get("commercial_terms", {}),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "plans": (list(_DEMO_PLANS) if _demo_payment_enabled() else []) + saas_plans,
+        "integration": _integration_flags(),
+        "budget_range": budget or None,
+        "commercial_terms": load_saas_plans_config().get("commercial_terms", {}),
+    }))
 
 
 @router.get("/wechat-redirect")
@@ -122,19 +117,16 @@ def checkout(
 
             proxied = proxy_checkout(plan_id=plan_id, channel=channel, auth_token=market_token)
             if proxied.get("success"):
-                return JSONResponse({"success": True, "data": proxied.get("data")})
+                return JSONResponse(route_success(data=proxied.get("data")))
             proxy_failed = True
-        return JSONResponse(
-            {
-                "success": False,
-                "message": modstore_payment_hint(),
-                "data": {
-                    "use_checkout": "/api/market/payment/checkout",
-                    "use_plans": "/api/market/payment/plans",
-                    "proxy_error": "market_checkout_unavailable" if proxy_failed else None,
-                },
+        return route_failure(
+            409,
+            message=modstore_payment_hint(),
+            data={
+                "use_checkout": "/api/market/payment/checkout",
+                "use_plans": "/api/market/payment/plans",
+                "proxy_error": "market_checkout_unavailable" if proxy_failed else None,
             },
-            status_code=409,
         )
     require_local_payment_backend()
     if is_json_legacy_payment_sot():
@@ -142,20 +134,17 @@ def checkout(
 
         dbu = (os.environ.get("DATABASE_URL") or "").strip().lower()
         if "postgresql" in dbu or "postgres://" in dbu:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "message": (
-                        "检测到 PostgreSQL DATABASE_URL；本地 PostgreSQL 订单后端尚未实现，"
-                        "请使用已绑定账号的市场支付（MODEL_PAYMENT_BACKEND=modstore）。"
-                        f"JSON 订单存储将于 {MODEL_PAYMENT_JSON_DEPRECATED_AFTER} 后废弃。"
-                    ),
-                    "data": {
-                        "supported_backend": "modstore",
-                        "postgres_order_store_available": False,
-                    },
+            return route_failure(
+                409,
+                message=(
+                    "检测到 PostgreSQL DATABASE_URL；本地 PostgreSQL 订单后端尚未实现，"
+                    "请使用已绑定账号的市场支付（MODEL_PAYMENT_BACKEND=modstore）。"
+                    f"JSON 订单存储将于 {MODEL_PAYMENT_JSON_DEPRECATED_AFTER} 后废弃。"
+                ),
+                data={
+                    "supported_backend": "modstore",
+                    "postgres_order_store_available": False,
                 },
-                status_code=409,
             )
     legacy_channel = str(body.get("channel") or "").strip().lower()
     if legacy_channel and legacy_channel != "alipay":
@@ -195,22 +184,17 @@ def checkout(
             order_id,
             plan_id,
         )
-        return JSONResponse(
-            {
-                "success": True,
-                "data": {
-                    "order_id": order_id,
-                    "channel": channel,
-                    "status": "demo_pending",
-                    "amount_cents": plan["amount_cents"],
-                    "plan_id": plan_id,
-                    "client_payload": {"demo": True},
-                    "redirect_url": None,
-                    "qr_code": None,
-                    "setup_hint": hint,
-                },
-            }
-        )
+        return JSONResponse(route_success(data={
+            "order_id": order_id,
+            "channel": channel,
+            "status": "demo_pending",
+            "amount_cents": plan["amount_cents"],
+            "plan_id": plan_id,
+            "client_payload": {"demo": True},
+            "redirect_url": None,
+            "qr_code": None,
+            "setup_hint": hint,
+        }))
 
     # 自动根据 User-Agent 选择 page.pay / wap.pay / 回退 precreate
     pay_res = mp_ali.create_pay_order(
@@ -247,21 +231,16 @@ def checkout(
         logger.exception("[model-payment] 写入本地订单失败（notify 将无法幂等关联）: %s", e)
         return route_failure(503, message="订单记录失败，尚未提供付款入口，请稍后重试")
 
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "order_id": order_id,
-                "channel": channel,
-                "status": "pending_payment",
-                "amount_cents": plan["amount_cents"],
-                "plan_id": plan_id,
-                "client_payload": pay_res.get("raw"),
-                "redirect_url": pay_res.get("redirect_url"),
-                "qr_code": pay_res.get("qr_code"),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "order_id": order_id,
+        "channel": channel,
+        "status": "pending_payment",
+        "amount_cents": plan["amount_cents"],
+        "plan_id": plan_id,
+        "client_payload": pay_res.get("raw"),
+        "redirect_url": pay_res.get("redirect_url"),
+        "qr_code": pay_res.get("qr_code"),
+    }))
 
 
 @router.post("/notify/alipay")
@@ -355,7 +334,7 @@ def diagnostics():
         data["db_table"] = None
         data["backend_available"] = False
         data["backend_error"] = "postgres_order_store_not_implemented"
-    return JSONResponse({"success": True, "data": data})
+    return JSONResponse(route_success(data=data))
 
 
 @router.get("/entitlements")
@@ -368,9 +347,7 @@ def entitlements(request: Request):
 
     user = get_logged_in_user(request)
     items = mp_orders.list_owned_entitlements(local_user_id=user.id, tenant_id=user.tenant_id)
-    return JSONResponse(
-        {"success": True, "data": {"entitlements": items, "backend": model_payment_backend()}}
-    )
+    return JSONResponse(route_success(data={"entitlements": items, "backend": model_payment_backend()}))
 
 
 class TenantBudgetUpdate(BaseModel):
@@ -397,7 +374,7 @@ def tenant_budget(request: Request):
     from app.infrastructure.billing.tenant_budget import read_budget
 
     user = _tenant_billing_owner(request)
-    return {"success": True, "data": read_budget(str(user.tenant_id))}
+    return route_success(data=read_budget(str(user.tenant_id)))
 
 
 @router.put("/usage/budget")
@@ -412,7 +389,7 @@ def set_tenant_budget(request: Request, body: TenantBudgetUpdate):
         )
     except BudgetRevisionConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    return {"success": True, "data": receipt}
+    return route_success(data=receipt)
 
 
 @router.get("/usage")
@@ -435,7 +412,7 @@ def usage(
 
     if scope == "tenant":
         user = _tenant_billing_owner(request)
-        return JSONResponse({"success": True, "data": tenant_usage_summary(str(user.tenant_id))})
+        return JSONResponse(route_success(data=tenant_usage_summary(str(user.tenant_id))))
     user = get_logged_in_user(request)
     owner = str(user.id)
     if user_id and user_id != owner:
@@ -444,19 +421,14 @@ def usage(
         limit=limit, run_id=run_id, user_id=owner, tenant_id=str(user.tenant_id or "")
     )
     wallet = get_model_wallet(owner) if user_id else None
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "entries": items,
-                "count": len(items),
-                "wallet": wallet,
-                "wallet_backend": model_usage_wallet_backend(),
-                "ledger_path": str(model_usage_database_path()),
-                "backend": model_payment_backend(),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "entries": items,
+        "count": len(items),
+        "wallet": wallet,
+        "wallet_backend": model_usage_wallet_backend(),
+        "ledger_path": str(model_usage_database_path()),
+        "backend": model_payment_backend(),
+    }))
 
 
 def _same_amount_in_cents(amount: Any, expected_cents: int) -> bool:
@@ -516,12 +488,11 @@ def query_trade(request: Request, out_trade_no: str):
             data={"local": local},
         )
     return JSONResponse(
-        {
-            "success": True,
-            "gateway_payment_reconciled": bool(verified),
-            "bank_settlement_verified": False,
-            "data": {"trade": trade, "local": local},
-        }
+        route_success(
+            gateway_payment_reconciled=bool(verified),
+            bank_settlement_verified=False,
+            data={"trade": trade, "local": local},
+        ),
     )
 
 
@@ -558,20 +529,17 @@ def refund_trade(request: Request, body: dict[str, Any] = Body(default_factory=d
         logger.exception("[model-payment] refund claim persistence failed")
         return route_failure(503, requires_reconciliation=True)
     if reason != "refund_reserved":
-        return JSONResponse(
-            {
-                "success": False,
-                "reason_code": reason,
-                "requires_reconciliation": reason
-                in {
-                    "refund_request_replay",
-                    "refund_requires_reconciliation",
-                    "refund_order_not_settled",
-                    "refund_history_corrupt",
-                },
-                "message": "原退款状态无法安全重复提交，请先查询渠道退款记录",
+        return route_failure(
+            409,
+            reason_code=reason,
+            requires_reconciliation=reason
+            in {
+                "refund_request_replay",
+                "refund_requires_reconciliation",
+                "refund_order_not_settled",
+                "refund_history_corrupt",
             },
-            status_code=409,
+            message="原退款状态无法安全重复提交，请先查询渠道退款记录",
         )
     # From here on: external side effects may exist even after an exception.
     # Keep the original pending claim; never retry with a fresh request ID.
@@ -635,7 +603,7 @@ def close_trade(request: Request, body: dict[str, Any] = Body(default_factory=di
     if not isinstance(closed, dict) or closed.get("status") != "closed":
         return route_failure(503, requires_reconciliation=True, message="渠道可能已关闭原交易但本地回执尚未持久核对，禁止重复关闭")
     logger.info("[model-payment] close verified locally out_trade_no=%s", out_trade_no)
-    return JSONResponse({"success": True, "data": res.get("raw")})
+    return JSONResponse(route_success(data=res.get("raw")))
 
 
 @router.get("/refund/query")
@@ -688,11 +656,10 @@ def refund_query(request: Request, out_trade_no: str, out_request_no: str | None
             message="渠道退款金额与原有请求不一致，禁止自动入账",
         )
     return JSONResponse(
-        {
-            "success": True,
-            "gateway_refund_confirmed": True,
-            "bank_settlement_verified": False,
-            "refund_request_no": request_no,
-            "receipt": receipt,
-        }
+        route_success(
+            gateway_refund_confirmed=True,
+            bank_settlement_verified=False,
+            refund_request_no=request_no,
+            receipt=receipt,
+        ),
     )

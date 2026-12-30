@@ -24,7 +24,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -145,13 +145,12 @@ def install_system_voice(request: Request) -> Any:
                 msg = f"启动提权安装失败（ShellExecute={code}）。"
             return route_failure(400, code=code, message=msg)
 
-        return {
-            "success": True,
-            "message": (
+        return route_success(
+            message=(
                 "已弹出管理员授权。请在 UAC 对话框点“是”，"
                 "然后在自动打开的 PowerShell 窗口观察安装进度，完成后重启浏览器即可。"
             ),
-        }
+        )
     except RECOVERABLE_ERRORS:  # pragma: no cover — ctypes/系统调用异常
         logger.exception("install_system_voice failed")
         return route_failure(500, message="无法启动安装，请稍后重试")

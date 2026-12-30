@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
+from app.domain.shared_services import service_failure
 from app.domain.shared_services.fhd_payment_reconciliation import (
     _aware,
     _parse_dt,
@@ -44,11 +45,7 @@ def _cycle(*, persist: bool) -> dict[str, Any]:
     except (OSError, ValueError):
         # Only a genuinely absent state is a first run. Never overwrite
         # existing unreadable evidence or move an invalid checkpoint.
-        return {
-            "success": False,
-            "dry_run": not persist,
-            "error": "reconciliation_state_unreadable",
-        }
+        return service_failure(dry_run=not persist, error="reconciliation_state_unreadable")
     try:
         snap = compute_fhd_period_snapshot(
             last_end or end - timedelta(days=1),
@@ -60,11 +57,7 @@ def _cycle(*, persist: bool) -> dict[str, Any]:
             and "activity_totals" not in state["last_run"],
         )
     except (OSError, ValueError):
-        return {
-            "success": False,
-            "dry_run": not persist,
-            "error": "reconciliation_source_unreadable",
-        }
+        return service_failure(dry_run=not persist, error="reconciliation_source_unreadable")
     activity = snap["activity"]
     activity_totals: dict[str, dict[str, int]] = {}
     for event in activity:
@@ -111,11 +104,7 @@ def _cycle(*, persist: bool) -> dict[str, Any]:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
         except OSError:
-            return {
-                "success": False,
-                "dry_run": False,
-                "error": "reconciliation_state_write_failed",
-            }
+            return service_failure(dry_run=False, error="reconciliation_state_write_failed")
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)

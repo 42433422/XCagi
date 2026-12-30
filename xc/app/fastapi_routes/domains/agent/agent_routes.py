@@ -38,7 +38,7 @@ from app.application.agent_orchestrator.worker_repository import task_state_snap
 from app.application.dataset_rag.store_identity import StoreIdentityError
 from app.domain.shared_services.conversation_service import ConversationRevisionError
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.agent.artifact_routes import (
     download_agent_artifact as download_agent_artifact,
 )
@@ -532,12 +532,7 @@ def answer_agent_clarification(
             context = authenticated_runtime_context({}, principal) if prepare or external else {}
             if prepare:
                 proposal = owner_question(current, step_id, binding.owner_contact_for(context))
-                return {
-                    "success": True,
-                    "tool_id": "kellai",
-                    "action": "send",
-                    "params": proposal["send_params"],
-                }
+                return route_success(tool_id="kellai", action="send", params=proposal["send_params"])
             queue = get_task_execution_repository()
             durable = isinstance(runs, SQLAlchemyAgentRunRepository)
             if durable != isinstance(queue, SQLAlchemyTaskExecutionRepository):

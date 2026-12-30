@@ -1,5 +1,5 @@
 {
-  "lines": 3172068,
+  "lines": 3171797,
   "updated": "2026-12-31",
-  "note": "Consolidate route failures and share Rust gateway and child budget accounting"
+  "note": "Retire repeated business response construction and migrate dispatcher, calendars and revision accounting"
 }

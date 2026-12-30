@@ -17,7 +17,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, Request
 
 from app.application.im_app_service import ImApplicationService, ensure_im_tables
 from app.db import HostSessionLocal, get_host_engine
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.mobile_api import get_mobile_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -129,10 +129,7 @@ def im_list_conversations(user: Any = Depends(get_mobile_user)) -> Any:
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "conversations": ImApplicationService(db).list_conversations(uid),
-        }
+        return route_success(conversations=ImApplicationService(db).list_conversations(uid))
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_conversations")
         return route_failure(500, message="服务器内部错误")
@@ -153,10 +150,7 @@ def im_create_direct(
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "conversation": ImApplicationService(db).get_or_create_direct(uid, peer),
-        }
+        return route_success(conversation=ImApplicationService(db).get_or_create_direct(uid, peer))
     except ValueError:
         return route_failure(400, message="请求参数无效")
     except RECOVERABLE_ERRORS:
@@ -178,10 +172,9 @@ def im_list_messages(
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "messages": ImApplicationService(db).list_messages(conversation_id, uid, limit=limit),
-        }
+        return route_success(
+            messages=ImApplicationService(db).list_messages(conversation_id, uid, limit=limit),
+        )
     except PermissionError:
         return route_failure(403, message="无权访问该会话")
     except RECOVERABLE_ERRORS:

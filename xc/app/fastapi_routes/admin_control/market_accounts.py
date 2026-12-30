@@ -8,7 +8,7 @@ from fastapi import Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, MarketProxy
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 
 class MarketAccounts:
@@ -70,16 +70,13 @@ class MarketAccounts:
             target_user_id=result.get("market_user_id"),
             detail=f"username={username}",
         )
-        return {
-            "success": True,
-            "data": {
-                "market_user_id": result.get("market_user_id"),
-                "username": username,
-                "email": email,
-                "market_base_url": result.get("market_base_url"),
-                "raw": result.get("raw"),
-            },
-        }
+        return route_success(data={
+            "market_user_id": result.get("market_user_id"),
+            "username": username,
+            "email": email,
+            "market_base_url": result.get("market_base_url"),
+            "raw": result.get("raw"),
+        })
 
     async def admin_list_assignable_mods(self, request: Request):
         return await self._proxy(request, "GET", "/api/admin/enterprise/assignable-mods")

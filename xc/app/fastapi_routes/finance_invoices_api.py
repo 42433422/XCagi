@@ -10,7 +10,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.xcmax_admin_auth import (
     require_admin_account_session as _require_admin_session,
 )
@@ -44,14 +44,13 @@ def finance_tax_channel(request: Request):
         "stub": "自建 Stub（账单号 + 凭证归档，无需外部 ERP）",
         "baiwang": "百望云（可选税控通道，当前为占位实现）",
     }
-    return {
-        "success": True,
-        "provider": raw or "stub",
-        "label": labels.get(raw, raw),
-        "self_hosted": True,
-        "baiwang_configured": raw in ("baiwang", "百望"),
-        "external_erp": False,
-    }
+    return route_success(
+        provider=raw or "stub",
+        label=labels.get(raw, raw),
+        self_hosted=True,
+        baiwang_configured=raw in ("baiwang", "百望"),
+        external_erp=False,
+    )
 
 
 @router.get("/crm")
@@ -91,7 +90,7 @@ def finance_crm_invoice_detail(request: Request, invoice_id: int):
         inv = get_crm_invoice(int(invoice_id))
         if not inv:
             return route_failure(404, message="发票不存在")
-        return {"success": True, "invoice": inv}
+        return route_success(invoice=inv)
     except RECOVERABLE_ERRORS:
         logger.exception("crm invoice detail failed")
         return route_failure(500, message=_INVOICE_UNAVAILABLE)
@@ -134,7 +133,7 @@ def finance_crm_invoice_issue(request: Request, body: CrmInvoiceIssueBody):
         doc = issue_pipeline_invoice(doc)
         doc = save_customer_pipeline(doc, strict_crm=False)
         inv = doc.get("invoice") if isinstance(doc.get("invoice"), dict) else {}
-        return {"success": True, "pipeline": doc, "invoice": inv}
+        return route_success(pipeline=doc, invoice=inv)
     except ValueError:
         return route_failure(400, message="发票参数无效")
     except RECOVERABLE_ERRORS:
@@ -156,11 +155,7 @@ def finance_crm_invoice_archive(request: Request, invoice_id: int):
         uid = int(inv.get("market_user_id") or 0)
         result = archive_crm_invoice(inv, market_user_id=uid)
         inv = get_crm_invoice(int(invoice_id))
-        return {
-            "success": True,
-            "archive": result,
-            "invoice": inv,
-        }
+        return route_success(archive=result, invoice=inv)
     except RECOVERABLE_ERRORS:
         logger.exception("crm invoice archive failed")
         return route_failure(500, message=_INVOICE_UNAVAILABLE)

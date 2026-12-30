@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TypedDict
 
+from app.domain.shared_services import service_failure, service_success
+
 logger = logging.getLogger(__name__)
 from app.domain.shared_services.tools_workflow_business_db import supported_read_fields
 from app.domain.shared_services.tools_workflow_common import (
@@ -67,14 +69,14 @@ def _registered_router_customers(
         )
     if action == "query":
         if not supported_read_fields("customers", "customers", params):
-            return {"success": False, "error_code": "invalid_customer_selector", "data": []}
+            return service_failure(error_code="invalid_customer_selector", data=[])
         if "customer_names" in params:
             return svc.query_exact_names(params)
         if "id" in params or "customer_id" in params:
             raw_id = params.get("id") if params.get("id") is not None else params.get("customer_id")
             text_id = str(raw_id).strip()
             if not text_id.isdecimal() or int(text_id) <= 0:
-                return {"success": False, "message": "客户 id 须为正整数", "error_code": "invalid_id"}
+                return service_failure(message="客户 id 须为正整数", error_code="invalid_id")
             result = svc.get_by_id(int(text_id))
             fields = {"data": result.get("data")}
         else:
@@ -85,7 +87,7 @@ def _registered_router_customers(
     if action in ("update", "delete"):
         customer_id = int(params.get("id") or params.get("customer_id") or 0)
         if customer_id <= 0:
-            return {"success": False, "message": "缺少 id"}
+            return service_failure(message="缺少 id")
         if action == "delete":
             result = svc.delete(customer_id, force=bool(params.get("force")), runtime_context=runtime_context)
             return dict(result or {})
@@ -102,7 +104,7 @@ def _registered_router_customers(
             payload["expected_version"] = params.get("expected_version")
         update_result = svc.update(customer_id, payload)
         if update_result.get("success"):
-            return {"success": True, "data": update_result.get("data", {})}
+            return service_success(data=update_result.get("data", {}))
         rejected = {"success": False, "message": update_result.get("message") or "更新失败"}
         if update_result.get("error_code"):
             rejected["error_code"] = update_result.get("error_code")
@@ -110,7 +112,7 @@ def _registered_router_customers(
     if action == "batch_delete":
         raw_ids = params.get("ids") or params.get("customer_ids") or []
         if not isinstance(raw_ids, list) or not raw_ids:
-            return {"success": False, "message": "ids 须为非空数组"}
+            return service_failure(message="ids 须为非空数组")
         result = svc.batch_delete(raw_ids, force=bool(params.get("force")), runtime_context=runtime_context)
         return dict(result or {})
     if action == "clear":
@@ -127,7 +129,7 @@ def _registered_router_customers(
                 }
             rows = listed.get("data")
             if not isinstance(rows, list):
-                return {"success": False, "message": "客户列表响应无效，未执行清理"}
+                return service_failure(message="客户列表响应无效，未执行清理")
             if not rows:
                 break
             for row in rows:
@@ -145,7 +147,7 @@ def _registered_router_customers(
             page += 1
         collected = [item for item in collected if item > 0]
         if not collected:
-            return {"success": True, "message": "客户列表为空，无需清理", "deleted_count": 0}
+            return service_success(message="客户列表为空，无需清理", deleted_count=0)
         result = dict(
             svc.batch_delete(collected, force=True, runtime_context=runtime_context) or {}
         )
@@ -157,12 +159,12 @@ def _registered_router_customers(
     if action in ("set_credit_limit", "get_addresses"):
         customer_id = int(params.get("customer_id") or params.get("id") or 0)
         if customer_id <= 0:
-            return {"success": False, "message": "缺少 customer_id"}
+            return service_failure(message="缺少 customer_id")
         if action == "get_addresses":
             return dict(svc.get_addresses(customer_id) or {})
         limit = params.get("credit_limit") or params.get("limit") or 0
         return dict(svc.set_credit_limit(customer_id, limit) or {})
-    return {"success": False, "message": f"未注册的 customers 动作: {action}"}
+    return service_failure(message=f"未注册的 customers 动作: {action}")
 
 
 class _Page(TypedDict):
@@ -187,11 +189,7 @@ def _registered_router_inventory(
 
         tenant_id = runtime_context.get("tenant_id")
         if not tenant_id:
-            return {
-                "success": False,
-                "error_code": "tool_permission_denied",
-                "http_status_code": 403,
-            }
+            return service_failure(error_code="tool_permission_denied", http_status_code=403)
         with get_db() as db:
             warehouse, created = ensure_default_warehouse(db, int(tenant_id))
             data = {
@@ -201,13 +199,7 @@ def _registered_router_inventory(
                 "status": warehouse.status,
                 "created": bool(created),
             }
-        return {
-            "success": True,
-            "data": data,
-            "message": (
-                "已创建默认仓库，请先入库再销售发货" if created else "已有可用仓库，无需初始化"
-            ),
-        }
+        return service_success(data=data, message="已创建默认仓库，请先入库再销售发货" if created else "已有可用仓库，无需初始化")
     from app.application.inventory_app_service import InventoryAppService
 
     svc = InventoryAppService()
@@ -290,7 +282,7 @@ def _registered_router_inventory(
             end_date=params.get("end_date"),
             **_page(params),
         )
-    return {"success": False, "message": f"未注册的 inventory 动作: {action}"}
+    return service_failure(message=f"未注册的 inventory 动作: {action}")
 
 
 def _registered_router_purchase(
@@ -308,7 +300,7 @@ def _registered_router_purchase(
             str(runtime_context.get("tenant_id") or ""),
         )
         if action == "create_inbound" and not params.get("order_id"):
-            return {"success": False, "message": "自治采购入库需要原已审批订单"}
+            return service_failure(message="自治采购入库需要原已审批订单")
         params = {**params, "inbound_no" if action == "create_inbound" else "order_no": number}
 
     svc = PurchaseService()
@@ -343,7 +335,7 @@ def _registered_router_purchase(
             or not isinstance(approval.get("approved_by"), str)
             or not approval["approved_by"].strip()
         ):
-            return {"success": False, "message": "采购审批缺少原操作的人审回执"}
+            return service_failure(message="采购审批缺少原操作的人审回执")
         return svc.approve_purchase_order(int(params.get("order_id") or 0), approval["approved_by"])
     if action == "cancel_order":
         return svc.cancel_purchase_order(int(params.get("order_id") or 0))
@@ -353,7 +345,7 @@ def _registered_router_purchase(
         # Use the same ToolSpecV2/approval/tenant execution path. The posting
         # service independently checks the original approval and frozen inputs.
         return svc.post_purchase_return(dict(params or {}))
-    return {"success": False, "message": f"未注册的 purchase 动作: {action}"}
+    return service_failure(message=f"未注册的 purchase 动作: {action}")
 
 
 def _registered_router_sales(
@@ -411,7 +403,7 @@ def _registered_router_sales(
         from app.application.sales.verification import verify_closed_loop
 
         return verify_closed_loop(dict(params.get("payload") or {}))
-    return {"success": False, "message": f"未注册的 sales 动作: {action}"}
+    return service_failure(message=f"未注册的 sales 动作: {action}")
 
 
 def _registered_router_reports(
@@ -430,22 +422,14 @@ def _registered_router_reports(
     if action == "dashboard":
         return svc.get_dashboard_summary()
     if action != "export":
-        return {"success": False, "message": f"未注册的 reports 动作: {action}"}
+        return service_failure(message=f"未注册的 reports 动作: {action}")
     if report_source_ambiguous(params):
-        return {
-            "success": False,
-            "message": "显式表格数据不能同时指定数据库报表查询条件",
-            "error_code": "report_source_ambiguous",
-        }
+        return service_failure(message="显式表格数据不能同时指定数据库报表查询条件", error_code="report_source_ambiguous")
     report_type = resolve_report_type(params, user_message)
     rows = params.get("data")
     if rows is None:
         if report_type not in REPORT_FILTERS:
-            return {
-                "success": False,
-                "message": "请指定销售、库存或采购报表类型",
-                "error_code": "missing_report_type",
-            }
+            return service_failure(message="请指定销售、库存或采购报表类型", error_code="missing_report_type")
         report = svc.query_report(report_type, params)
         if not report.get("success"):
             return report
@@ -463,13 +447,12 @@ def _registered_router_reports(
     )
     from app.application.agent_orchestrator.artifact_files import verified_spreadsheet_path
 
-    return {
-        "success": True,
-        "message": "报表文件已生成",
-        "row_count": len(rows),
-        "data": {"file_path": str(verified_spreadsheet_path(run_id, artifact))},
-        "artifacts": [artifact],
-    }
+    return service_success(
+        message="报表文件已生成",
+        row_count=len(rows),
+        data={"file_path": str(verified_spreadsheet_path(run_id, artifact))},
+        artifacts=[artifact],
+    )
 
 
 def _registered_router_finance(
@@ -503,7 +486,7 @@ def _registered_router_finance(
     if action == "journal_entry_reverse":
         entry_id = int(params.get("entry_id") or params.get("id") or 0)
         if entry_id <= 0:
-            return {"success": False, "message": "缺少 entry_id"}
+            return service_failure(message="缺少 entry_id")
         return ledger.journal_entry_reverse(entry_id, description=params.get("description"))
     if action == "aging_report":
         raw_type = str(params.get("account_type") or params.get("party_type") or "应收").strip()
@@ -515,4 +498,4 @@ def _registered_router_finance(
         return ledger.aging_report(party_type=party_type, party_id=party_id)
     if action == "chart_seed":
         return ledger.seed_default_chart_of_accounts()
-    return {"success": False, "message": f"未注册的 finance 动作: {action}"}
+    return service_failure(message=f"未注册的 finance 动作: {action}")

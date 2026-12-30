@@ -16,7 +16,7 @@ from app.application.admin_control.protocols import (
     LocalProxy,
     MarketProxy,
 )
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 
 class DigestReader:
@@ -229,16 +229,13 @@ class DigestReader:
             self._errors.logger.debug(
                 "digest-identity: upstream 404, returning empty code payload for HTML fallback"
             )
-            return {
-                "success": True,
-                "data": {
-                    "code": "",
-                    "expires_at": "",
-                    "valid": False,
-                    "daily_digest_id": None,
-                    "digest_api_base": api_base,
-                },
-            }
+            return route_success(data={
+                "code": "",
+                "expires_at": "",
+                "valid": False,
+                "daily_digest_id": None,
+                "digest_api_base": api_base,
+            })
         if isinstance(out, dict):
             return self._inject_digest_base(out, api_base)
         return out

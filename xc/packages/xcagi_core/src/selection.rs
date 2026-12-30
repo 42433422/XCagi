@@ -1128,6 +1128,250 @@ fn review_segment_items(
     Ok(Some((size, starts)))
 }
 
+// Codex ext/goal/src/accounting.rs measures only changes since the preceding
+// checkpoint. XCAGI additionally keeps unsettled amounts unknown, even when
+// the root later settles, and never treats an interval as strategy reward.
+#[cfg(feature = "python")]
+mod accounting {
+    use super::{revision_failures, Dict};
+    use crate::{
+        context::View,
+        memory_graph::object,
+        request::{gateway_terminal, model_unsettled},
+    };
+    use pyo3::{
+        intern,
+        prelude::*,
+        types::{PyDict, PyFloat, PyInt, PyList},
+    };
+    type Obj<'p> = Bound<'p, PyAny>;
+
+    fn number(row: &Dict<'_>, key: &str) -> PyResult<Option<f64>> {
+        let Some(v) = row.get_item(key)? else {
+            return Ok(None);
+        };
+        if !v.is_exact_instance_of::<PyInt>() && !v.is_exact_instance_of::<PyFloat>() {
+            return Ok(None);
+        }
+        let n = v.extract::<f64>()?;
+        Ok((n.is_finite() && n >= 0.).then_some(n))
+    }
+
+    fn mapping<'p>(v: Obj<'p>) -> PyResult<Dict<'p>> {
+        if v.is_truthy()? {
+            Ok(v.cast_into()?)
+        } else {
+            Ok(PyDict::new(v.py()))
+        }
+    }
+
+    fn settled(meta: &Dict<'_>, runtime: &Dict<'_>) -> PyResult<bool> {
+        let requests = dict_field!(runtime, "model_requests");
+        let calls = dict_field!(runtime, "calls");
+        if requests.is_truthy()? && !requests.is_instance_of::<PyDict>()
+            || calls.is_truthy()? && !calls.is_instance_of::<PyDict>()
+            || model_unsettled(runtime, false)?
+            || (meta.contains("reserved_cost_units")?
+                && number(meta, "reserved_cost_units")? != Some(0.))
+        {
+            return Ok(false);
+        }
+        if let Ok(requests) = requests.cast::<PyDict>() {
+            for (_, request) in requests.iter() {
+                let Ok(row) = request.cast::<PyDict>() else {
+                    return Ok(false);
+                };
+                if !gateway_terminal(row)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Ok(calls) = calls.cast::<PyDict>() {
+            for (_, call) in calls.iter() {
+                let Ok(row) = call.cast::<PyDict>() else {
+                    return Ok(false);
+                };
+                let state = dict_field!(row, "state");
+                state.hash()?;
+                if !matches!(
+                    state.extract::<&str>(),
+                    Ok("completed" | "failed" | "cancelled" | "rejected" | "blocked")
+                ) || !dict_field!(row, "reservation_state").eq("settled")?
+                    || number(row, "reservation_units")? != Some(0.)
+                    || number(row, "accounted_cost_units")?.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[pyfunction]
+    pub(super) fn revision_snapshot<'p>(
+        run: &Obj<'p>,
+        previous: &Obj<'p>,
+        event_time: f64,
+        digest: &Obj<'p>,
+        verified: &Obj<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let py = run.py();
+        let meta = run.getattr("metadata")?.cast_into::<PyDict>()?;
+        let runtime = mapping(dict_field!(&meta, "xiaox_runtime"))?;
+        let calls = mapping(dict_field!(&runtime, "calls"))?;
+        let plan = mapping(previous.clone())?;
+        let nodes = mapping(dict_field!(&plan, "nodes"))?;
+        let mut active = number(&runtime, "active_seconds")?;
+        if let (Some(t), Some(start)) = (&mut active, number(&runtime, "active_started_at")?) {
+            *t += (event_time - start).max(0.);
+        }
+        let snapshots = PyDict::new(py);
+        let keys = calls.keys();
+        keys.sort()?;
+        let (mut accepted, mut failed, mut unknown, mut waiting) = (0usize, 0usize, 0usize, 0usize);
+        for key in keys.iter() {
+            let row = calls.as_any().get_item(&key)?.cast_into::<PyDict>()?;
+            let receipt = dict_field!(&row, "receipt");
+            let valid = verified.call1((&row,))?;
+            accepted += usize::from(valid.is_truthy()?);
+            snapshots.set_item(key, object!(py;
+                fingerprint: dict_field!(&row, "fingerprint"), goal_node_id: dict_field!(&row, "goal_node_id"),
+                plan_version: dict_field!(&row, "hierarchy_plan_version"), child_run_id: dict_field!(&row, "child_run_id"),
+                status: dict_field!(&row, "status"), state: dict_field!(&row, "state"),
+                read_only: dict_field!(&row, "read_only"), reservation_state: dict_field!(&row, "reservation_state"),
+                reservation_units: number(&row, "reservation_units")?, accounted_cost_units: number(&row, "accounted_cost_units")?,
+                receipt_sha256: digest.call1((&receipt,))?, verified: valid,
+            ))?;
+            let mut status = if receipt.is_truthy()? {
+                dict_field!(receipt.cast::<PyDict>()?, "status")
+            } else {
+                receipt
+            };
+            if !status.is_truthy()? {
+                status = dict_field!(&row, "status");
+            }
+            if !status.is_truthy()? {
+                status = dict_field!(&row, "state");
+            }
+            match status.str()?.to_str()? {
+                "failed" => failed += 1,
+                "unknown" | "outcome_unknown" => unknown += 1,
+                "waiting_approval" | "waiting_auth" | "waiting_user" | "blocked" => waiting += 1,
+                _ => {}
+            }
+        }
+        let (mut atomic, mut composite) = (0usize, 0usize);
+        for (_, node) in nodes.iter() {
+            let kind = dict_field!(node.cast::<PyDict>()?, "kind");
+            atomic += usize::from(kind.eq("atomic")?);
+            composite += usize::from(kind.eq("composite")?);
+        }
+        let allowed = dict_field!(&runtime, "allowed_actions");
+        let depth = match plan.get_item("quality")? {
+            Some(q) => q.call_method1("get", ("maximum_depth", 0))?,
+            None => 0usize.into_pyobject(py)?.into_any(),
+        };
+        let counts = object!(py;
+            nodes: nodes.len(), atomic: atomic, composite: composite, maximum_depth: depth,
+            calls: calls.len(), verified_calls: accepted, failed_calls: failed,
+            unknown_calls: unknown, waiting_calls: waiting, model_calls: run.getattr("llm_calls")?.len()?,
+            allowed_actions: if allowed.is_truthy()?{allowed.len()?}else{0},
+        );
+        Ok(object!(py;
+            plan_digest: digest.call1((previous,))?, plan_version: plan.call_method1("get",("version", 0))?,
+            calls: snapshots, calls_sha256: digest.call1((calls,))?, counts: counts,
+            budget_units: number(&meta, "ai_cost_budget_units")?, spent_units: number(&meta, "ai_cost_units_total")?,
+            accounting_settled: settled(&meta, &runtime)?, reserved_units: number(&meta, "reserved_cost_units")?,
+            active_seconds: active, deadline_at: number(&runtime, "deadline_at")?,
+        ))
+    }
+
+    fn delta(before: Option<f64>, after: Option<f64>) -> Option<f64> {
+        before
+            .zip(after)
+            .and_then(|(a, b)| (b >= a).then_some(b - a))
+    }
+
+    #[pyfunction]
+    pub(super) fn revision_accounting<'p>(
+        run: &Obj<'p>,
+        rows: &Bound<'p, PyList>,
+        digest: &Obj<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let py = run.py();
+        let meta = run.getattr("metadata")?.cast_into::<PyDict>()?;
+        let runtime = mapping(dict_field!(&meta, "xiaox_runtime"))?;
+        let paid = settled(&meta, &runtime)?;
+        let total = if paid {
+            number(&meta, "ai_cost_units_total")?
+        } else {
+            None
+        };
+        let active = if dict_field!(&runtime, "active_started_at").is_none() {
+            number(&runtime, "active_seconds")?
+        } else {
+            None
+        };
+        let mut times = Vec::with_capacity(rows.len() + 1);
+        let mut sequences = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            sequences.push(row.get_item("event_sequence")?.extract::<usize>()?);
+            let state = match row.cast::<PyDict>()?.get_item("before_state")? {
+                Some(state) => state.cast_into::<PyDict>()?,
+                None if times.is_empty() => PyDict::new(py),
+                None => {
+                    return Err(pyo3::exceptions::PyAttributeError::new_err(
+                        "'NoneType' object has no attribute 'get'",
+                    ))
+                }
+            };
+            times.push((
+                dict_field!(&state, "accounting_settled").is_true(),
+                number(&state, "spent_units")?,
+                number(&state, "active_seconds")?,
+            ));
+        }
+        let (initial_settled, initial_cost, initial_time) =
+            times.first().copied().unwrap_or_default();
+        times.push((paid, total, active));
+        let intervals = PyDict::new(py);
+        if !rows.is_empty() {
+            let failures = revision_failures(run.getattr("events")?.cast()?, sequences)?;
+            for (i, events) in failures.into_iter().enumerate() {
+                let row = rows.get_item(i)?;
+                let end = if i + 1 < rows.len() {
+                    Some(rows.get_item(i + 1)?.get_item("event_id")?)
+                } else {
+                    None
+                };
+                let evidence = PyList::empty(py);
+                for event in events {
+                    evidence.append(object!(py;
+                        event_ref: digest.call1((event.getattr("event_id")?,))?,
+                        event_type: event.getattr("event_type")?,
+                        error_code: dict_field!(event.getattr("data")?.cast_into::<PyDict>()?, "error_code"),
+                        evidence_level: "HOST_OBSERVATION",
+                    ))?;
+                }
+                let ((a, start, time), (b, stop, until)) = (times[i], times[i + 1]);
+                intervals.set_item(row.get_item("decision_id")?, object!(py;
+                    cost_units: if a && b { delta(start, stop) } else { None }, accounting_settled: a && b,
+                    cost_basis: "settled_accounting_increment_not_causal_strategy_cost",
+                    active_seconds: delta(time, until), scope: "disjoint_revision_interval",
+                    from_event_id: row.get_item("event_id")?, to_event_id: end, cause_evidence: evidence,
+                    causal_effect: py.None(), credit_assignment: "independent_local_attribution_required",
+                ))?;
+            }
+        }
+        Ok(object!(py;
+            protocol: "xcmax.replanning-accounting.v1", root_total_cost_units: total, root_active_seconds: active,
+            before_first_revision_cost_units: if initial_settled { initial_cost } else { None },
+            before_first_revision_active_seconds: initial_time,
+            revision_count: rows.len(), root_status: run.getattr("status")?, decisions: intervals, reward: py.None(),
+        ))
+    }
+}
+
 /// Preserve the frozen critic's dimension order, including unknown accounting.
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -1303,7 +1547,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         signals, selection_schedule, select_plans, candidate_score,
     )?;
     m.add("PLAN_WEIGHTS", WEIGHTS.into_py_dict(m.py())?)?;
-    native_functions!(m; stress_plan, uncovered_goals)
+    native_functions!(m; stress_plan, uncovered_goals, accounting::revision_accounting, accounting::revision_snapshot)
 }
 
 #[test]

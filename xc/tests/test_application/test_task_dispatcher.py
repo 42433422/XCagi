@@ -827,6 +827,30 @@ def test_stop_during_storage_preflight_leaves_next_claim_untouched(monkeypatch):
     assert dispatcher._stop.is_set() and row.state == "queued" and row.execution_count == 0
 
 
+def test_stop_after_claim_preserves_lease_without_publishing_a_worker(monkeypatch):
+    repo, queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
+    dispatcher = _claim_dispatcher(monkeypatch, repo, queue)
+    run = repo.save(AgentRun("u", "stop during claim"))
+    queue.enqueue(run)
+    claim = queue.claim
+    started = threading.Event()
+
+    def stop_after_claim(*args, **kwargs):
+        row = claim(*args, **kwargs)
+        dispatcher.stop()
+        return row
+
+    monkeypatch.setattr(queue, "claim", stop_after_claim)
+    monkeypatch.setattr(dispatcher, "_execute_claim", lambda *_: started.set())
+    dispatcher._dispatch_available()
+    row = queue.get(run.run_id)
+    assert row.execution_count == 1 and row.state == "running"
+    assert dispatcher.snapshot()["active_count"] == 0 and not started.is_set()
+    assert not queue.lifecycle(run.run_id).get("effects")
+    assert claim("other", lease_seconds=15) is None
+    assert claim("other", lease_seconds=15, now=row.lease_expires_at).execution_count == 2
+
+
 def test_worker_start_failure_leaves_fenced_claim_recoverable_and_peers_available(monkeypatch):
     repository, queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
     first = repository.save(AgentRun("u", "first"))

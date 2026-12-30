@@ -8,6 +8,7 @@ from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
 from app.application.six_line_event_app_service import get_six_line_event_app_service
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 admin_router = APIRouter(prefix="/api/admin/production-line", tags=["production-line-event"])
 xcmax_router = APIRouter(prefix="/api/xcmax/production-line", tags=["production-line-event"])
@@ -32,18 +33,16 @@ async def production_line_process_outbox(request: Request, limit: int | None = N
 
 def _post_event(body: dict[str, Any]) -> JSONResponse:
     data = get_six_line_event_app_service().dispatch(body)
-    return JSONResponse({"success": True, "data": data})
+    return JSONResponse(route_success(data=data))
 
 
 def _status() -> JSONResponse:
-    return JSONResponse(
-        {"success": True, "data": get_six_line_event_app_service().status_snapshot()}
-    )
+    return JSONResponse(route_success(data=get_six_line_event_app_service().status_snapshot()))
 
 
 def _backlog_preview(limit: int) -> JSONResponse:
     items = get_six_line_event_app_service().list_backlog_for_digest(limit=limit)
-    return JSONResponse({"success": True, "data": {"items": items, "count": len(items)}})
+    return JSONResponse(route_success(data={"items": items, "count": len(items)}))
 
 
 @admin_router.post("/event")
@@ -67,14 +66,14 @@ async def production_line_event_backlog(limit: int = 50):
 def _time_rail_graph() -> JSONResponse:
     from app.application.time_rail_app_service import get_time_rail_app_service
 
-    return JSONResponse({"success": True, "data": get_time_rail_app_service().graph_payload()})
+    return JSONResponse(route_success(data=get_time_rail_app_service().graph_payload()))
 
 
 async def _time_rail_status(node_id: str | None = None) -> JSONResponse:
     from app.application.time_rail_app_service import get_time_rail_app_service
 
     data = await get_time_rail_app_service().runtime_status(node_id=node_id)
-    return JSONResponse({"success": True, "data": data})
+    return JSONResponse(route_success(data=data))
 
 
 def _coerce_limit(value: Any, default: int = 32) -> int:
@@ -100,19 +99,16 @@ async def production_line_time_rail_maintenance_sync(
     )
     data = await get_time_rail_app_service().maintenance_sync(limit=req_limit)
     if not isinstance(data, dict) or data.get("ok") is False:
-        return JSONResponse(
-            {
-                "success": False,
-                "error": str(
-                    data.get("error")
-                    if isinstance(data, dict)
-                    else "time-rail maintenance sync failed",
-                ),
-                "data": data,
-            },
-            status_code=200,
+        return route_failure(
+            200,
+            error=str(
+                data.get("error")
+                if isinstance(data, dict)
+                else "time-rail maintenance sync failed",
+            ),
+            data=data,
         )
-    return JSONResponse({"success": True, "data": data})
+    return JSONResponse(route_success(data=data))
 
 
 @admin_router.get("/time-rail/graph")

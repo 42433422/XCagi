@@ -20,6 +20,7 @@ from app.application.local_file_access import (
     revoke_grant,
     status_snapshot,
 )
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agent_principal
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.infrastructure.tenant_scope import tenant_id_for_write
@@ -59,20 +60,17 @@ def _fail(exc: LocalFileAccessError) -> HTTPException:
 @router.get("/status")
 def local_file_status(request: Request) -> dict[str, Any]:
     owner_id, tenant = _require_actor(request)
-    return {
-        "success": True,
-        "data": {
-            "desktop": True,
-            "full_disk_access": detect_full_disk_access(),
-            "grants": list_grants(owner_id=owner_id, tenant=tenant),
-        },
-    }
+    return route_success(data={
+        "desktop": True,
+        "full_disk_access": detect_full_disk_access(),
+        "grants": list_grants(owner_id=owner_id, tenant=tenant),
+    })
 
 
 @router.get("/grants")
 def local_file_grants(request: Request) -> dict[str, Any]:
     owner_id, tenant = _require_actor(request)
-    return {"success": True, "data": list_grants(owner_id=owner_id, tenant=tenant)}
+    return route_success(data=list_grants(owner_id=owner_id, tenant=tenant))
 
 
 @router.post("/grants")
@@ -89,7 +87,7 @@ def local_file_create_grant(body: GrantCreate, request: Request) -> dict[str, An
     except LocalFileAccessError as exc:
         raise _fail(exc) from exc
     request_sync(grant["id"], owner_id, tenant)
-    return {"success": True, "data": grant}
+    return route_success(data=grant)
 
 
 @router.post("/grants/{grant_id}/revoke")
@@ -99,7 +97,7 @@ def local_file_revoke(grant_id: int, request: Request) -> dict[str, Any]:
         grant = revoke_grant(owner_id=owner_id, tenant=tenant, grant_id=grant_id)
     except LocalFileAccessError as exc:
         raise _fail(exc) from exc
-    return {"success": True, "data": grant}
+    return route_success(data=grant)
 
 
 @router.post("/grants/{grant_id}/sync")
@@ -114,10 +112,7 @@ def local_file_sync(grant_id: int, request: Request) -> dict[str, Any]:
     if not grant.is_active:
         raise HTTPException(status_code=409, detail="授权已撤销，不能重新同步")
     queued = request_sync(grant_id, owner_id, tenant)
-    return {
-        "success": True,
-        "data": {"queued": queued, **status_snapshot(grant_id, owner_id, tenant)},
-    }
+    return route_success(data={"queued": queued, **status_snapshot(grant_id, owner_id, tenant)})
 
 
 @router.get("/grants/{grant_id}")
@@ -129,7 +124,7 @@ def local_file_grant_detail(grant_id: int, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     if not snapshot:
         raise HTTPException(status_code=404, detail="授权不存在或不属于当前账号")
-    return {"success": True, "data": snapshot}
+    return route_success(data=snapshot)
 
 
 class FileReviewDutyRequest(BaseModel):

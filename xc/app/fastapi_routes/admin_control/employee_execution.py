@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.application.admin_control.employee_run import EmployeeWork
 from app.application.admin_control.protocols import ErrorPolicy, JsonObject
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 from .employee_backend import EmployeePrincipal, trusted_tenant
 
@@ -245,10 +245,7 @@ class EmployeeExecution:
         from app.application.employee_runtime.run_ledger import expire_employee_approvals
 
         expire_employee_approvals(tenant_id=tenant_id, employee_id=pid)
-        return {
-            "success": True,
-            "data": list_employee_run_logs(pid, tenant_id=tenant_id, limit=limit),
-        }
+        return route_success(data=list_employee_run_logs(pid, tenant_id=tenant_id, limit=limit))
 
     async def local_employee_decision(
         self,
@@ -323,10 +320,9 @@ class EmployeeExecution:
             return route_failure(404, message="员工执行记录不存在")
         except ValueError:
             return route_failure(409, message="审批决定无效或任务状态已变化")
-        return {
-            "success": True,
-            "run_id": int(run_id),
-            "decision": decision,
-            "decision_scope": "historical_employee_log",
-            "execution_approved": False,
-        }
+        return route_success(
+            run_id=int(run_id),
+            decision=decision,
+            decision_scope="historical_employee_log",
+            execution_approved=False,
+        )

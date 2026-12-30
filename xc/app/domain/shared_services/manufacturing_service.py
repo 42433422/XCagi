@@ -16,6 +16,7 @@ from app.db.models import InventoryLedger, InventoryTransaction, Warehouse
 from app.db.models.mrp import Bom, BomLine, ManufacturingOrder, ManufacturingOrderLine
 from app.db.session import get_db
 from app.domain.context.current_request import current_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.inventory_service import InventoryService
 from app.domain.shared_services.manufacturing_work_reports import completion_report_error
 from app.domain.task_lifecycle.write_authority import write_transaction_guard
@@ -102,8 +103,8 @@ def _order_replay(order, bom_id, quantity, warehouse_id) -> dict[str, Any]:
         quantity,
         warehouse_id,
     ):
-        return {"success": True, "data": order.to_dict(), "already_posted": True}
-    return {"success": False, "message": "工单号已使用，请核对原始订单参数"}
+        return service_success(data=order.to_dict(), already_posted=True)
+    return service_failure(message="工单号已使用，请核对原始订单参数")
 
 
 def _matches_movement(row, product_id, warehouse_id, quantity):
@@ -190,11 +191,11 @@ class ManufacturingService:
                 db.add(bom)
                 db.commit()
                 db.refresh(bom)
-                return {"success": True, "data": bom.to_dict()}
+                return service_success(data=bom.to_dict())
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("创建 BOM 失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     def query_boms(
         self,
@@ -209,8 +210,8 @@ class ManufacturingService:
         with get_db() as db:
             bom = db.query(Bom).filter(Bom.id == bom_id).first()
             if not bom:
-                return {"success": False, "message": "BOM 不存在"}
-            return {"success": True, "data": bom.to_dict()}
+                return service_failure(message="BOM 不存在")
+            return service_success(data=bom.to_dict())
 
     def preview_material_requirements(
         self, bom_id: int, quantity: Any, warehouse_id: int
@@ -218,15 +219,15 @@ class ManufacturingService:
         """Read-only single-level material demand and warehouse free-stock snapshot."""
         tenant_id = current_tenant_id()
         if tenant_id is None:
-            return {"success": False, "message": "缺少企业租户上下文"}
+            return service_failure(message="缺少企业租户上下文")
         try:
             quantity = _production_quantity(quantity)
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         with get_db() as db:
             bom = db.query(Bom).filter(Bom.id == bom_id, Bom.tenant_id == tenant_id).first()
             if bom is None:
-                return {"success": False, "message": "BOM 不存在"}
+                return service_failure(message="BOM 不存在")
             warehouse = (
                 db.query(Warehouse)
                 .filter(
@@ -237,11 +238,11 @@ class ManufacturingService:
                 .first()
             )
             if warehouse is None:
-                return {"success": False, "message": "仓库不存在或未启用"}
+                return service_failure(message="仓库不存在或未启用")
             try:
                 requirements = _material_requirements(bom, quantity)
             except ValueError as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             product_ids = [row["product_id"] for row in requirements]
             ledgers = (
                 db.query(InventoryLedger)
@@ -266,7 +267,7 @@ class ManufacturingService:
                     try:
                         available += _available_material_stock(ledger, row["unit"])
                     except ValueError as exc:
-                        return {"success": False, "message": str(exc)}
+                        return service_failure(message=str(exc))
                 required = row["required_quantity"]
                 shortage = max(Decimal(0), required - available)
                 rows.append(
@@ -277,9 +278,8 @@ class ManufacturingService:
                         "shortage_quantity": float(shortage),
                     }
                 )
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "bom_id": bom.id,
                     "quantity": quantity,
                     "warehouse_id": warehouse.id,
@@ -288,8 +288,8 @@ class ManufacturingService:
                     "all_materials_sufficient": all(row["shortage_quantity"] == 0 for row in rows),
                     "materials": rows,
                 },
-                "message": "单级物料需求预估；不锁定库存，不代表实际领料已完成",
-            }
+                message="单级物料需求预估；不锁定库存，不代表实际领料已完成",
+            )
 
     # ------------------------------------------------------------------
     # 生产工单
@@ -299,10 +299,10 @@ class ManufacturingService:
         try:
             quantity = _production_quantity(data.get("quantity", 1))
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         order_no = data.get("order_no") or f"MO-{uuid4().hex}"
         if not isinstance(order_no, str) or not order_no.strip() or len(order_no) > 50:
-            return {"success": False, "message": "工单号无效"}
+            return service_failure(message="工单号无效")
         order_no = order_no.strip()
         bom_id, warehouse_id = data.get("bom_id"), data.get("warehouse_id")
         with get_db() as db, write_transaction_guard.get()(db):
@@ -317,15 +317,15 @@ class ManufacturingService:
                     .first()
                     is None
                 ):
-                    return {"success": False, "message": "仓库不存在或未启用"}
+                    return service_failure(message="仓库不存在或未启用")
                 bom = db.query(Bom).filter_by(id=bom_id, tenant_id=current_tenant_id()).first()
                 if not bom:
-                    return {"success": False, "message": "BOM 不存在"}
+                    return service_failure(message="BOM 不存在")
 
                 try:
                     requirements = _material_requirements(bom, quantity)
                 except ValueError as exc:
-                    return {"success": False, "message": str(exc)}
+                    return service_failure(message=str(exc))
 
                 order = ManufacturingOrder(
                     order_no=order_no,
@@ -354,31 +354,27 @@ class ManufacturingService:
                     )
                 db.commit()
                 db.refresh(order)
-                return {"success": True, "data": order.to_dict()}
+                return service_success(data=order.to_dict())
             except IntegrityError:
                 db.rollback()
                 existing = _orders(db).filter_by(order_no=order_no).first()
                 if existing is not None:
                     return _order_replay(existing, bom_id, quantity, warehouse_id)
-                return {"success": False, "message": "工单未创建，请核对单号与关联数据"}
+                return service_failure(message="工单未创建，请核对单号与关联数据")
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("创建生产工单失败: %s", e)
-                return {
-                    "success": False,
-                    "error_code": "storage_error",
-                    "message": "生产工单写入失败",
-                }
+                return service_failure(error_code="storage_error", message="生产工单写入失败")
 
     def confirm_order(self, order_id: int) -> dict[str, Any]:
         """工单下达：draft → confirmed。"""
         with get_db() as db, write_transaction_guard.get()(db):
             order, changed = _transition(db, order_id, "draft", "confirmed")
             if order is None:
-                return {"success": False, "message": "工单不存在"}
+                return service_failure(message="工单不存在")
             if not changed and order.status != "confirmed":
-                return {"success": False, "message": f"工单状态 {order.status} 不可下达"}
-            return {"success": True, "message": "工单已下达", "data": order.to_dict()}
+                return service_failure(message=f"工单状态 {order.status} 不可下达")
+            return service_success(message="工单已下达", data=order.to_dict())
 
     def consume(
         self, order_id: int, warehouse_id: int, operator: str | None = None
@@ -387,19 +383,19 @@ class ManufacturingService:
         with get_db() as db, write_transaction_guard.get()(db):
             order, changed = _transition(db, order_id, "confirmed", "in_progress")
             if order is None:
-                return {"success": False, "message": "工单不存在"}
+                return service_failure(message="工单不存在")
             if not changed and order.status not in {"in_progress", "done"}:
-                return {"success": False, "message": f"工单状态 {order.status} 不可领料"}
+                return service_failure(message=f"工单状态 {order.status} 不可领料")
 
             posted = _movements(db, order_id).filter_by(transaction_type="out").all()
             try:
                 issued = _verified_issues(order, posted, warehouse_id=warehouse_id)
             except ValueError as exc:
                 db.rollback()
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             if not changed and len(issued) != len(order.lines):
                 db.rollback()
-                return {"success": False, "message": "领料流水不完整，须先核对"}
+                return service_failure(message="领料流水不完整，须先核对")
             if changed and len(issued) != len(order.lines):
                 # Lock warehouse before ledgers, matching inventory_out lock ordering.
                 warehouse = (
@@ -410,7 +406,7 @@ class ManufacturingService:
                 )
                 if warehouse is None:
                     db.rollback()
-                    return {"success": False, "message": "仓库不存在或未启用"}
+                    return service_failure(message="仓库不存在或未启用")
             if changed:
                 for line in order.lines:
                     if line.product_id not in issued:
@@ -419,12 +415,11 @@ class ManufacturingService:
                             db.rollback()
                             return result
                     line.consumed_quantity = line.quantity
-            return {
-                "success": True,
-                "message": "领料成功",
-                "data": order.to_dict(),
-                "consumed": [float(line.quantity) for line in order.lines],
-            }
+            return service_success(
+                message="领料成功",
+                data=order.to_dict(),
+                consumed=[float(line.quantity) for line in order.lines],
+            )
 
     def _issue_line(self, db, order, line, warehouse_id, operator) -> dict[str, Any]:
         # FEFO for dated lots, FIFO for undated lots, stable ID as final tie-break.
@@ -450,11 +445,11 @@ class ManufacturingService:
             try:
                 amount = min(remaining, _available_material_stock(ledger, line.unit))
             except ValueError as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             if not amount:
                 continue
             if Decimal(str(float(amount))) != amount:
-                return {"success": False, "message": "单批领料数量超过库存服务精度"}
+                return service_failure(message="单批领料数量超过库存服务精度")
             result = self.inventory_service.inventory_out(
                 product_id=line.product_id,
                 warehouse_id=warehouse_id,
@@ -472,8 +467,8 @@ class ManufacturingService:
                 return result
             remaining -= amount
         if remaining:
-            return {"success": False, "message": f"原料 {line.product_name} 可用库存不足"}
-        return {"success": True}
+            return service_failure(message=f"原料 {line.product_name} 可用库存不足")
+        return service_success()
 
     def finish(
         self, order_id: int, warehouse_id: int, operator: str | None = None
@@ -482,34 +477,34 @@ class ManufacturingService:
         with get_db() as db, write_transaction_guard.get()(db):
             order, changed = _transition(db, order_id, "in_progress", "done")
             if order is None:
-                return {"success": False, "message": "工单不存在"}
+                return service_failure(message="工单不存在")
             if not changed and order.status != "done":
-                return {"success": False, "message": f"工单状态 {order.status} 不可完工"}
+                return service_failure(message=f"工单状态 {order.status} 不可完工")
             if changed:
                 report_error = completion_report_error(db, order)
                 if report_error:
                     db.rollback()
-                    return {"success": False, "message": report_error}
+                    return service_failure(message=report_error)
             issued = _movements(db, order_id).filter_by(transaction_type="out").all()
             try:
                 totals = _verified_issues(order, issued)
             except ValueError as exc:
                 db.rollback()
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             if any(
                 totals.get(line.product_id) != line.quantity
                 or line.consumed_quantity != line.quantity
                 for line in order.lines
             ):
                 db.rollback()
-                return {"success": False, "message": "工单缺少完整的实际领料凭证，须先核对"}
+                return service_failure(message="工单缺少完整的实际领料凭证，须先核对")
             receipts = _movements(db, order_id).filter_by(transaction_type="in").limit(2).all()
             if receipts or not changed:
                 if len(receipts) != 1 or not _matches_movement(
                     receipts[0], order.product_id, warehouse_id, order.quantity
                 ):
                     db.rollback()
-                    return {"success": False, "message": "完工入库记录与工单不符，须核对库存流水"}
+                    return service_failure(message="完工入库记录与工单不符，须核对库存流水")
                 inbound = {
                     "ledger_id": receipts[0].ledger_id,
                     "quantity": order.quantity,
@@ -530,19 +525,14 @@ class ManufacturingService:
                     db.rollback()
                     return result
                 inbound = result["data"]
-            return {
-                "success": True,
-                "message": "完工入库成功",
-                "data": order.to_dict(),
-                "inbound": inbound,
-            }
+            return service_success(message="完工入库成功", data=order.to_dict(), inbound=inbound)
 
     def get_order_execution(self, order_id: int) -> dict[str, Any]:
         """Return the authoritative order plus its persisted stock movements."""
         with get_db() as db:
             order = _orders(db).filter_by(id=order_id).first()
             if order is None:
-                return {"success": False, "message": "工单不存在"}
+                return service_failure(message="工单不存在")
             movements = [
                 {
                     "transaction_id": row.id,
@@ -558,7 +548,7 @@ class ManufacturingService:
                 }
                 for row in _movements(db, order_id).all()
             ]
-            return {"success": True, "data": {**order.to_dict(), "movements": movements}}
+            return service_success(data={**order.to_dict(), "movements": movements})
 
     def query_orders(
         self,
@@ -585,13 +575,12 @@ def _manufacturing_page(
             query = query.filter(model.product_id == product_id)
         total = query.count()
         items = query.order_by(model.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
-        return {
-            "success": True,
-            "data": [item.to_dict() for item in items],
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-        }
+        return service_success(
+            data=[item.to_dict() for item in items],
+            total=total,
+            page=page,
+            per_page=per_page,
+        )
 
 
 # NEURO-DDD: 为 Services 层类添加 instrumentation

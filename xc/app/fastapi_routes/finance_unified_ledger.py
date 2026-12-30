@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import DBAPIError
 
 from app.domain.context.current_request import TenantScopeError
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -56,12 +56,7 @@ def finance_unified_ledger(
             track=track,
             limit=limit,
         )
-        return {
-            "success": True,
-            "items": items,
-            "finance_self_hosted": True,
-            "count": len(items),
-        }
+        return route_success(items=items, finance_self_hosted=True, count=len(items))
     except TenantScopeError:
         return route_failure(403, message="财务台账需要已验证的企业范围", items=[], count=0)
     except (DBAPIError, *RECOVERABLE_ERRORS):
@@ -80,12 +75,7 @@ def finance_unified_ledger_summary(
 
         _require_ledger_session(request)
         summary = summarize_ledger(market_user_id=market_user_id)
-        return {
-            "success": True,
-            "summary": summary,
-            "summary_currency": "CNY",
-            "finance_self_hosted": True,
-        }
+        return route_success(summary=summary, summary_currency="CNY", finance_self_hosted=True)
     except TenantScopeError:
         return route_failure(403, message="财务汇总需要已验证的企业范围", summary=None)
     except (DBAPIError, *RECOVERABLE_ERRORS):

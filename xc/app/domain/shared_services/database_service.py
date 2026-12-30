@@ -16,6 +16,7 @@ from sqlalchemy.dialects.sqlite import dialect
 from sqlalchemy.schema import DropTable
 
 from app.desktop_runtime.database_generation_registry import GenerationObservationError
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -102,12 +103,7 @@ class DatabaseService(NeuroEventPublisherMixin):
 
             logger.info("数据库备份成功：%s", backup_path)
 
-            return {
-                "success": True,
-                "message": "数据库备份成功",
-                "file_path": backup_path,
-                "filename": backup_filename,
-            }
+            return service_success(message="数据库备份成功", file_path=backup_path, filename=backup_filename)
 
         except RECOVERABLE_ERRORS:
             logger.exception("数据库备份失败")
@@ -138,7 +134,7 @@ class DatabaseService(NeuroEventPublisherMixin):
             db_path = self._get_db_path()
 
             if not db_path:
-                return {"success": False, "message": "仅支持 SQLite 数据库恢复"}
+                return service_failure(message="仅支持 SQLite 数据库恢复")
 
             from app.desktop_runtime.database_generation_registry import owned_source_lifecycle
 
@@ -152,19 +148,19 @@ class DatabaseService(NeuroEventPublisherMixin):
                     backup_path = backup_file
 
                 if not os.path.exists(backup_path):
-                    return {"success": False, "message": f"备份文件不存在：{backup_path}"}
+                    return service_failure(message=f"备份文件不存在：{backup_path}")
 
                 db_dir = os.path.dirname(db_path)
                 if db_dir and not os.path.exists(db_dir):
                     os.makedirs(db_dir, exist_ok=True)
 
                 if os.path.exists(db_path) and os.path.samefile(backup_path, db_path):
-                    return {"success": False, "message": "备份与当前数据库不能是同一文件"}
+                    return service_failure(message="备份与当前数据库不能是同一文件")
                 with closing(
                     sqlite3.connect(Path(backup_path).resolve().as_uri() + "?mode=ro", uri=True)
                 ) as source:
                     if source.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                        return {"success": False, "message": "备份完整性检查失败，未恢复"}
+                        return service_failure(message="备份完整性检查失败，未恢复")
                     with tempfile.TemporaryDirectory(
                         prefix="xcagi-restore-", dir=db_dir or "."
                     ) as work:
@@ -229,7 +225,7 @@ class DatabaseService(NeuroEventPublisherMixin):
                                     raise sqlite3.OperationalError("恢复目标日志模式已变化，未恢复")
                                 staged.backup(target, pages=1, progress=check_progress, sleep=0.01)
                                 if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                                    return {"success": False, "message": "恢复完整性检查失败"}
+                                    return service_failure(message="恢复完整性检查失败")
 
                 logger.info("数据库恢复成功：从 %s 恢复到 %s", backup_path, db_path)
 
@@ -249,14 +245,14 @@ class DatabaseService(NeuroEventPublisherMixin):
                             f"restored:{Path(backup_path).name}"
                         )
 
-                return {"success": True, "message": "数据库恢复成功"}
+                return service_success(message="数据库恢复成功")
 
         except _RestoreAuditReferenceError as error:
             logger.warning("数据库恢复被审计关联阻断：%s", error)
-            return {"success": False, "message": str(error)}
+            return service_failure(message=str(error))
         except RECOVERABLE_ERRORS + (GenerationObservationError,):
             logger.exception("数据库恢复失败")
-            return {"success": False, "message": "数据库恢复失败"}
+            return service_failure(message="数据库恢复失败")
 
     @staticmethod
     def _stage_restore(
@@ -392,7 +388,7 @@ class DatabaseService(NeuroEventPublisherMixin):
             backup_dir = self._get_backup_dir()
 
             if not os.path.exists(backup_dir):
-                return {"success": True, "backups": [], "count": 0}
+                return service_success(backups=[], count=0)
 
             backups = []
             for filename in os.listdir(backup_dir):
@@ -412,16 +408,11 @@ class DatabaseService(NeuroEventPublisherMixin):
 
             backups.sort(key=lambda item: str(item["created_at"]), reverse=True)
 
-            return {"success": True, "backups": backups, "count": len(backups)}
+            return service_success(backups=backups, count=len(backups))
 
         except RECOVERABLE_ERRORS:
             logger.exception("列出备份失败")
-            return {
-                "success": False,
-                "message": "数据库备份列表暂时不可用",
-                "backups": [],
-                "count": 0,
-            }
+            return service_failure(message="数据库备份列表暂时不可用", backups=[], count=0)
 
     def delete_backup(self, backup_file: str) -> dict[str, Any]:
         """删除指定备份文件。"""
@@ -433,17 +424,17 @@ class DatabaseService(NeuroEventPublisherMixin):
                 backup_path = backup_file
 
             if not os.path.exists(backup_path):
-                return {"success": False, "message": f"备份文件不存在：{backup_path}"}
+                return service_failure(message=f"备份文件不存在：{backup_path}")
 
             os.remove(backup_path)
 
             logger.info("备份文件删除成功：%s", backup_path)
 
-            return {"success": True, "message": "备份文件删除成功"}
+            return service_success(message="备份文件删除成功")
 
         except RECOVERABLE_ERRORS:
             logger.exception("删除备份失败")
-            return {"success": False, "message": "删除数据库备份失败"}
+            return service_failure(message="删除数据库备份失败")
 
 
 def get_database_service() -> DatabaseService:

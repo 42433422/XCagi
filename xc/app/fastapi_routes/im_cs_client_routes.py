@@ -33,7 +33,7 @@ from app.application.im_app_service import (
 from app.db import HostSessionLocal, get_host_engine
 from app.db.models.im import ImCustomerServiceAutomationState, ImMessage
 from app.db.models.user import User
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import (
     CurrentUser,
     require_identified_user,
@@ -192,16 +192,15 @@ def _canonical_thread(db: Any, customer: User, *, limit: int) -> dict[str, Any]:
         except RECOVERABLE_ERRORS:
             logger.debug("canonical CS mark-read skipped", exc_info=True)
     state = EnterpriseCsAutomationService(db).public_state(conversation_id)
-    return {
-        "success": True,
-        "conversation": {
+    return route_success(
+        conversation={
             "id": conversation_id,
             "title": "企业专属客服",
             "is_enterprise_dedicated_cs": True,
             **state,
         },
-        "messages": messages,
-    }
+        messages=messages,
+    )
 
 
 @router.get(_REMOTE_PATH)
@@ -289,12 +288,11 @@ async def remote_enterprise_cs_send(
             text,
             market_token=_bearer_token(request),
         )
-        return {
-            "success": True,
-            "conversation_id": conversation_id,
-            "message": message,
-            "state": EnterpriseCsAutomationService(db).public_state(conversation_id),
-        }
+        return route_success(
+            conversation_id=conversation_id,
+            message=message,
+            state=EnterpriseCsAutomationService(db).public_state(conversation_id),
+        )
     except HTTPException:
         raise
     except ValueError:

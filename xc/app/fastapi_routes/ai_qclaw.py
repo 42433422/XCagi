@@ -25,7 +25,7 @@ from starlette.testclient import TestClient
 
 from app.application.agent_orchestrator.chat_trace import create_chat_trace_run
 from app.application.aiopen.service import AIOPEN_STATE
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.aiopen_route_support import retired_openclaw_chat_response
 from app.infrastructure.auth.dependencies import require_admin_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -81,10 +81,9 @@ def _trace_qclaw_control_result(
 
 @router.get("/api/ai/qclaw/routes")
 def ai_qclaw_routes():
-    return {
-        "success": True,
-        "source": "qclaw",
-        "permissions": {
+    return route_success(
+        source="qclaw",
+        permissions={
             "normal_routes": [
                 "/api/ai/unified_chat",
                 "/api/tools/execute",
@@ -101,20 +100,19 @@ def ai_qclaw_routes():
                 "/api/print/*",
             ],
         },
-        "note": "Qclaw/AIOPEN 来源允许同时访问普通版与专业版主链路。",
-    }
+        note="Qclaw/AIOPEN 来源允许同时访问普通版与专业版主链路。",
+    )
 
 
 @router.get("/api/ai/qclaw/panel")
 def ai_qclaw_panel(_admin: Any = Depends(require_admin_user)):
     whitelist = _QCLOW_RUNTIME_STATE.get("whitelist", {})
     routes = [{"path": path, "enabled": bool(enabled)} for path, enabled in whitelist.items()]
-    return {
-        "success": True,
-        "wechat_open": bool(_QCLOW_RUNTIME_STATE.get("wechat_open", False)),
-        "openclaw_base": str(_QCLOW_RUNTIME_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
-        "routes": routes,
-    }
+    return route_success(
+        wechat_open=bool(_QCLOW_RUNTIME_STATE.get("wechat_open", False)),
+        openclaw_base=str(_QCLOW_RUNTIME_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
+        routes=routes,
+    )
 
 
 @router.post("/api/ai/qclaw/wechat-gateway")

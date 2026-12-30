@@ -16,7 +16,7 @@ from app.application.shipment_excel_elt_security import (
     resolve_elt_output_path,
     resolve_elt_path,
 )
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.excel.extract_context import (
     TEMP_EXCEL_DIR as TEMP_EXCEL_DIR,
 )
@@ -330,13 +330,7 @@ def download_generated_excel(data: dict[str, Any] = Body(default_factory=dict)):
 
 @router.get("/extract/test")
 def extract_test():
-    return JSONResponse(
-        {
-            "success": True,
-            "message": "Excel 提取服务运行正常",
-            "timestamp": datetime.now().isoformat(),
-        }
-    )
+    return JSONResponse(route_success(message="Excel 提取服务运行正常", timestamp=datetime.now().isoformat()))
 
 
 @router.post("/import/products", dependencies=[Depends(_PRODUCT_IMPORT_GUARD)])
@@ -462,14 +456,13 @@ def import_customers(data: dict[str, Any] = Body(default_factory=dict)):
         )
 
         return JSONResponse(
-            {
-                "success": True,
-                "log_id": log_id,
-                "imported": result["imported"],
-                "skipped": result["skipped"],
-                "failed": result["failed"],
-                "details": result["details"],
-            }
+            route_success(
+                log_id=log_id,
+                imported=result["imported"],
+                skipped=result["skipped"],
+                failed=result["failed"],
+                details=result["details"],
+            ),
         )
     except RECOVERABLE_ERRORS:
         logger.exception("导入客户数据失败")

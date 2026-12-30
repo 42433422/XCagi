@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.application.admin_control.protocols import ErrorPolicy, JsonObject
+from app.fastapi_routes._route_helpers import route_success
 
 
 class RemoteHealth:
@@ -56,31 +57,25 @@ class RemoteHealth:
             with response_ctx as resp:
                 latency_ms = round((time.time() - t0) * 1000)
                 body = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
-                return {
-                    "success": True,
-                    "data": {
-                        "reachable": True,
-                        "latency_ms": latency_ms,
-                        "version": body.get("version") or body.get("git_sha") or "",
-                        "deploy_time": body.get("timestamp") or "",
-                        "host": self._remote_host(),
-                        "port": self._remote_port(),
-                    },
-                }
-        except self._errors.recoverable() as exc:
-            self._errors.logger.debug("remote_status probe failed: %s", exc)
-            return {
-                "success": True,
-                "data": {
-                    "reachable": False,
-                    "latency_ms": None,
-                    "version": "",
-                    "deploy_time": "",
+                return route_success(data={
+                    "reachable": True,
+                    "latency_ms": latency_ms,
+                    "version": body.get("version") or body.get("git_sha") or "",
+                    "deploy_time": body.get("timestamp") or "",
                     "host": self._remote_host(),
                     "port": self._remote_port(),
-                    "error": str(exc),
-                },
-            }
+                })
+        except self._errors.recoverable() as exc:
+            self._errors.logger.debug("remote_status probe failed: %s", exc)
+            return route_success(data={
+                "reachable": False,
+                "latency_ms": None,
+                "version": "",
+                "deploy_time": "",
+                "host": self._remote_host(),
+                "port": self._remote_port(),
+                "error": str(exc),
+            })
 
     async def remote_status(self):
         """探测远端服务器连接状态（轻量 HTTP GET /api/health）。"""

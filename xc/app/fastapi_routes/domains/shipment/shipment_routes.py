@@ -6,9 +6,8 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends
-from fastapi.responses import JSONResponse
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_admin_user
 from app.infrastructure.auth.tenant_context import tenant_id_for_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -94,7 +93,7 @@ def ai_approval_pending(user: Any = Depends(get_logged_in_user)):
                 "created_at": req.created_at.isoformat() if req.created_at else None,
             }
         )
-    return {"success": True, "data": {"pending_approvals": all_pending}}
+    return route_success(data={"pending_approvals": all_pending})
 
 
 @router.get("/api/ai/config/approval")
@@ -102,12 +101,11 @@ def ai_config_approval_get():
     from resources.config.approval_config import get_approval_config
 
     c = get_approval_config()
-    return {
-        "success": True,
-        "enabled": c.enabled,
-        "rules": c.rules,
-        "attendance_policy": getattr(c, "attendance_policy", None) or {},
-    }
+    return route_success(
+        enabled=c.enabled,
+        rules=c.rules,
+        attendance_policy=getattr(c, "attendance_policy", None) or {},
+    )
 
 
 @router.post("/api/ai/config/approval")
@@ -291,14 +289,11 @@ def ai_approval_reject(
             if not isinstance(workflow_result, dict) or not (
                 workflow_result.get("code") == "approval_rejected" or workflow_result.get("success")
             ):
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "message": (workflow_result or {}).get("message")
-                        or "审批拒绝后工作流取消失败",
-                        "data": workflow_result,
-                    },
-                    status_code=500,
+                return route_failure(
+                    500,
+                    message=(workflow_result or {}).get("message")
+                    or "审批拒绝后工作流取消失败",
+                    data=workflow_result,
                 )
             message = str(workflow_result.get("message") or "审批已拒绝，AI 工作流已取消")
             return _trace_approval_route(

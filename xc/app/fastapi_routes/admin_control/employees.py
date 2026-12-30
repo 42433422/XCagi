@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.application.admin_control.protocols import ErrorPolicy
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 # Bound an HTTP observer, including time queued for the shared I/O pool. This
 # does not cancel the scheduler or promise that a blocked filesystem read ends.
@@ -78,11 +78,7 @@ class LocalEmployees:
         ):
             return route_failure(403, message="缺少可信租户")
         context = _trusted_context(request, int(principal.user.id), tenant_id)
-        return {
-            "success": True,
-            "source": "local",
-            "jobs": get_employee_cron_jobs(runtime_context=context),
-        }
+        return route_success(source="local", jobs=get_employee_cron_jobs(runtime_context=context))
 
     async def local_employee_cron_job_run(
         self,

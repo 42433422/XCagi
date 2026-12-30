@@ -8,6 +8,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from app.domain.shared_services import service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -192,9 +193,4 @@ def build_kitten_business_snapshot(
     if len(text) > max_text_chars:
         text = text[: max_text_chars - 24] + "\n…（业务快照已截断）"
 
-    return {
-        "success": True,
-        "generated_at": _iso_now(),
-        "stats": stats,
-        "text": text,
-    }
+    return service_success(generated_at=_iso_now(), stats=stats, text=text)

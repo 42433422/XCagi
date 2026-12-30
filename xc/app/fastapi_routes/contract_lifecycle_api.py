@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.xcmax_admin_auth import (
     require_admin_account_session as _require_admin_session,
 )
@@ -43,22 +43,17 @@ def contract_lifecycle_status(market_user_id: int, username: str = ""):
     sign_url = str(task.get("sign_url") or "").strip()
     if not isinstance(fields, dict):
         fields = {}
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "market_user_id": uid,
-                "stage": doc.get("stage"),
-                "username": doc.get("username"),
-                "erp_customer_name": doc.get("erp_customer_name"),
-                "contract_lifecycle": block,
-                "sign_url": sign_url,
-                "party_a_default": str(
-                    fields.get("party_a_name") or doc.get("erp_customer_name") or ""
-                ).strip(),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "market_user_id": uid,
+        "stage": doc.get("stage"),
+        "username": doc.get("username"),
+        "erp_customer_name": doc.get("erp_customer_name"),
+        "contract_lifecycle": block,
+        "sign_url": sign_url,
+        "party_a_default": str(
+            fields.get("party_a_name") or doc.get("erp_customer_name") or ""
+        ).strip(),
+    }))
 
 
 @router.post("/transition")
@@ -76,7 +71,7 @@ def contract_transition(body: ContractTransitionBody):
     doc = transition_customer_contract(doc, status, source="api", note=body.note)
     doc = sync_contract_crm_metadata(doc)
     doc = save_customer_pipeline(doc)
-    return JSONResponse({"success": True, "data": {"pipeline": doc}})
+    return JSONResponse(route_success(data={"pipeline": doc}))
 
 
 def _esign_unavailable() -> JSONResponse:
@@ -113,7 +108,7 @@ def esign_start(body: EsignStartBody):
         return _esign_unavailable()
     doc = sync_contract_crm_metadata(doc)
     doc = save_customer_pipeline(doc)
-    return JSONResponse({"success": True, "data": {"pipeline": doc}})
+    return JSONResponse(route_success(data={"pipeline": doc}))
 
 
 def _read_public_signing_task(task_id: str, token: str, *, agreed: bool = True):
@@ -147,21 +142,16 @@ def esign_sign_task_public(task_id: str, token: str = ""):
     task = _read_public_signing_task(task_id, token)
     if isinstance(task, JSONResponse):
         return task
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "task_id": task.get("task_id"),
-                "subject": task.get("subject"),
-                "party_a": task.get("party_a"),
-                "party_b": task.get("party_b"),
-                "amount_cents": task.get("amount_cents"),
-                "status": task.get("status"),
-                "signed_at": task.get("signed_at"),
-                "signer_name": task.get("signer_name"),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "task_id": task.get("task_id"),
+        "subject": task.get("subject"),
+        "party_a": task.get("party_a"),
+        "party_b": task.get("party_b"),
+        "amount_cents": task.get("amount_cents"),
+        "status": task.get("status"),
+        "signed_at": task.get("signed_at"),
+        "signer_name": task.get("signer_name"),
+    }))
 
 
 @router.post(
@@ -221,8 +211,8 @@ def esign_sign_complete_public(task_id: str, body: EsignSignCompleteBody):
     if not result.get("success"):
         return JSONResponse(result, status_code=400)
     if already_signed:
-        return JSONResponse({"success": True, "data": {"already_signed": True}})
-    return JSONResponse({"success": True, "data": {"signed": True, "signer_name": signer}})
+        return JSONResponse(route_success(data={"already_signed": True}))
+    return JSONResponse(route_success(data={"signed": True, "signer_name": signer}))
 
 
 @router.post("/esign/webhook", responses={503: {"description": "电子签通道不可用"}})

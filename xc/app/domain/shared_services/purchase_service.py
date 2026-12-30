@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.domain.context.current_request import current_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.inventory_service import InventoryService
 from app.domain.shared_services.purchase_event_delivery import (
     purchase_event_receipts,
@@ -119,7 +120,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
         with get_db() as db:
             order = db.query(PurchaseOrder).filter(PurchaseOrder.id == order_id).first()
             if not order:
-                return {"success": False, "message": "采购订单不存在"}
+                return service_failure(message="采购订单不存在")
 
             order_dict = self._model_to_dict(order)
             order_dict["supplier_name"] = order.supplier.name if order.supplier else None
@@ -130,7 +131,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                 item_dict["product_name"] = item.product.name if item.product else None
                 order_dict["items"].append(item_dict)
 
-            return {"success": True, "data": order_dict}
+            return service_success(data=order_dict)
 
     def create_purchase_order(self, data: dict[str, Any]) -> dict[str, Any]:
         if invalid := items_without_product(data.get("items") or []):
@@ -187,26 +188,24 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                 receipt = self._model_to_dict(order)
             # The standard get_db unit of work commits once on successful exit.
         except IntegrityError:
-            return {"success": False, "message": "采购订单身份冲突，未重复创建"}
+            return service_failure(message="采购订单身份冲突，未重复创建")
         except RECOVERABLE_ERRORS as exc:
             if receipt is None:
                 logger.error("创建采购订单失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             if not confirmed_order_receipt(self, receipt):
-                return {
-                    "success": False,
-                    "reconciliation_required": True,
-                    "reason": "purchase_order_commit_unconfirmed",
-                    "order_no": order_no,
-                    "message": "采购订单提交结果待核对，请按原单号查询",
-                }
+                return service_failure(
+                    reconciliation_required=True,
+                    reason="purchase_order_commit_unconfirmed",
+                    order_no=order_no,
+                    message="采购订单提交结果待核对，请按原单号查询",
+                )
 
-        return {
-            "success": True,
-            "data": receipt,
-            "message": "采购订单创建成功",
-            "event_delivery": order_created_delivery(receipt, items_data, total_amount),
-        }
+        return service_success(
+            data=receipt,
+            message="采购订单创建成功",
+            event_delivery=order_created_delivery(receipt, items_data, total_amount),
+        )
 
     def update_purchase_order(self, order_id: int, data: dict[str, Any]) -> dict[str, Any]:
         if set(data) - {
@@ -217,7 +216,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
             "remark",
             "items",
         }:
-            return {"success": False, "message": "订单身份、审批状态及金额只能由原业务动作变更"}
+            return service_failure(message="订单身份、审批状态及金额只能由原业务动作变更")
         if invalid := items_without_product(data.get("items") or []):
             return invalid
         with get_db() as db:
@@ -230,10 +229,10 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     .first()
                 )
                 if not order:
-                    return {"success": False, "message": "采购订单不存在"}
+                    return service_failure(message="采购订单不存在")
 
                 if order.status not in ("draft", "rejected"):
-                    return {"success": False, "message": "只有草稿状态的订单可以修改"}
+                    return service_failure(message="只有草稿状态的订单可以修改")
 
                 for key, value in data.items():
                     if key == "items":
@@ -282,11 +281,11 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
 
                 db.commit()
                 db.refresh(order)
-                return {"success": True, "data": self._model_to_dict(order)}
+                return service_success(data=self._model_to_dict(order))
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("更新采购订单失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     def approve_purchase_order(self, order_id: int, approver: str) -> dict[str, Any]:
         with get_db() as db:
@@ -299,10 +298,10 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     .first()
                 )
                 if not order:
-                    return {"success": False, "message": "采购订单不存在"}
+                    return service_failure(message="采购订单不存在")
 
                 if order.status != "draft":
-                    return {"success": False, "message": "只有草稿状态的订单可以审核"}
+                    return service_failure(message="只有草稿状态的订单可以审核")
                 lines = [
                     _line_amount(
                         *_line_values({"quantity": item.quantity, "unit_price": item.unit_price})
@@ -357,11 +356,11 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     item.status = "approved"
 
                 db.commit()
-                return {"success": True, "message": "审核成功", "data": self._model_to_dict(order)}
+                return service_success(message="审核成功", data=self._model_to_dict(order))
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("审核采购订单失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     def cancel_purchase_order(self, order_id: int) -> dict[str, Any]:
         with get_db() as db:
@@ -374,10 +373,10 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     .first()
                 )
                 if not order:
-                    return {"success": False, "message": "采购订单不存在"}
+                    return service_failure(message="采购订单不存在")
 
                 if order.status not in {"draft", "rejected", "approved"}:
-                    return {"success": False, "message": "已履约或终态的采购订单不可取消"}
+                    return service_failure(message="已履约或终态的采购订单不可取消")
                 if (
                     Decimal(str(order.paid_amount or 0)) != 0
                     or any(
@@ -394,10 +393,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     .first()
                     is not None
                 ):
-                    return {
-                        "success": False,
-                        "message": "采购订单已有入库、开票或付款，须通过原业务冲销，不得直接取消",
-                    }
+                    return service_failure(message="采购订单已有入库、开票或付款，须通过原业务冲销，不得直接取消")
 
                 order.status = "cancelled"
                 order.updated_at = datetime.now()
@@ -406,15 +402,11 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     item.status = "cancelled"
 
                 db.commit()
-                return {
-                    "success": True,
-                    "message": "订单已取消",
-                    "data": self._model_to_dict(order),
-                }
+                return service_success(message="订单已取消", data=self._model_to_dict(order))
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("取消采购订单失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     def create_purchase_inbound(
         self,
@@ -582,11 +574,11 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     previous = _existing_auto_inbound(db, event_numbers, data)
                     if previous is not None:
                         return previous
-                return {"success": False, "message": "采购入库身份冲突，未重复入库"}
+                return service_failure(message="采购入库身份冲突，未重复入库")
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("创建采购入库单失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
         from app.neuro_bus.bus import get_neuro_bus
 
@@ -729,7 +721,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
 
         tenant_id = current_tenant_id()
         if tenant_id is None:
-            return {"success": False, "reason_code": "tenant_context_required"}
+            return service_failure(reason_code="tenant_context_required")
         with get_db() as db:
             receipt = (
                 db.query(PurchaseInbound)
@@ -740,10 +732,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                 .one_or_none()
             )
             if receipt is None or receipt.status != "completed":
-                return {
-                    "success": False,
-                    "reason_code": "completed_purchase_receipt_required",
-                }
+                return service_failure(reason_code="completed_purchase_receipt_required")
 
             issues: list[str] = []
             expected: dict[tuple[int, int, str | None, int | None], Decimal] = defaultdict(

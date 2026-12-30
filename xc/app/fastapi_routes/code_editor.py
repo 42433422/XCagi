@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from app.db.models.local_file import CodeEditProposal
 from app.db.session import get_host_db
 from app.domain.ai.tier import assert_p2_elevated_claim_or_raise, resolve_ai_tier
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.utils.path_io.path_utils import get_app_data_dir
 
@@ -109,12 +110,11 @@ def _owned_edit(edit_id: str, user: Any) -> dict[str, Any]:
 
 @router.get("/status")
 def code_editor_status() -> dict:
-    return {
-        "success": True,
-        "phase": "edit_diff_apply",
-        "capabilities": ["analyze_readonly", "apply_p2", "propose_new_file"],
-        "version": 4,
-    }
+    return route_success(
+        phase="edit_diff_apply",
+        capabilities=["analyze_readonly", "apply_p2", "propose_new_file"],
+        version=4,
+    )
 
 
 class AnalyzeBody(BaseModel):
@@ -125,16 +125,16 @@ class AnalyzeBody(BaseModel):
 @router.post("/analyze")
 def code_editor_analyze(body: AnalyzeBody, _user: Any = Depends(get_logged_in_user)) -> dict:
     if not (body.path and str(body.path).strip()):
-        return {"success": True, "kind": "noop"}
+        return route_success(kind="noop")
     rel = str(body.path).strip()
     try:
         path = _safe_rel_path(rel)
     except HTTPException:
         raise
     if not path.is_file():
-        return {"success": True, "kind": "noop"}
+        return route_success(kind="noop")
     text = path.read_text(encoding="utf-8", errors="replace")
-    return {"success": True, "kind": "text_preview", "preview": text}
+    return route_success(kind="text_preview", preview=text)
 
 
 class EditBody(BaseModel):
@@ -188,26 +188,20 @@ def code_editor_edit(body: EditBody, user: Any = Depends(get_logged_in_user)) ->
                 payload_json=json.dumps(payload),
             )
         )
-    return {
-        "success": True,
-        "edit_id": edit_id,
-        "unified_diff": diff,
-        "is_new_file": is_new,
-    }
+    return route_success(edit_id=edit_id, unified_diff=diff, is_new_file=is_new)
 
 
 @router.get("/diff/{edit_id}")
 def code_editor_diff(edit_id: str, user: Any = Depends(get_logged_in_user)) -> dict:
     row = _owned_edit(edit_id, user)
-    return {
-        "success": True,
-        "edit_id": edit_id,
-        "state": row["state"],
-        "path": row["rel"],
-        "created": bool(row["is_new_file"]),
-        "target_sha256": row.get("target_sha256"),
-        "unified_diff": (row.get("unified_diff") or "") if row["state"] == "pending" else "",
-    }
+    return route_success(
+        edit_id=edit_id,
+        state=row["state"],
+        path=row["rel"],
+        created=bool(row["is_new_file"]),
+        target_sha256=row.get("target_sha256"),
+        unified_diff=(row.get("unified_diff") or "") if row["state"] == "pending" else "",
+    )
 
 
 def _target_snapshot(info: os.stat_result) -> list[int]:
@@ -256,12 +250,7 @@ def _finish_edit(edit_id: str, user: Any, path: Path, receipt: dict[str, Any]) -
         )
         if consumed != 1:
             raise HTTPException(status_code=409, detail="edit outcome requires verification")
-    return {
-        "success": True,
-        "edit_id": edit_id,
-        "state": "applied",
-        "created": receipt["is_new_file"],
-    }
+    return route_success(edit_id=edit_id, state="applied", created=receipt["is_new_file"])
 
 
 @router.post("/apply/{edit_id}")

@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import Body, HTTPException, Request
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 
 class AccountEntitlements:
@@ -160,10 +160,7 @@ class AccountEntitlements:
             target_user_id=user_id,
             detail=f"username={username}; change_id={change_id}; sent={push_result.get('sent')}",
         )
-        return {
-            "success": True,
-            "data": {"change_id": change_id, "snapshot": snapshot, "push": push_result},
-        }
+        return route_success(data={"change_id": change_id, "snapshot": snapshot, "push": push_result})
 
     async def sync_current_entitlements(self, request: Request):
         """读取当前登录账号最近一次收到的账号权益强推快照。
@@ -189,16 +186,13 @@ class AccountEntitlements:
                 user = None
             meta = load_session_account_meta(sid) if user is not None else None
             if not meta:
-                return {
-                    "success": True,
-                    "data": {
-                        "has_snapshot": False,
-                        "account": None,
-                        "snapshot": None,
-                        "updated_at_ms": 0,
-                        "note": "no active session",
-                    },
-                }
+                return route_success(data={
+                    "has_snapshot": False,
+                    "account": None,
+                    "snapshot": None,
+                    "updated_at_ms": 0,
+                    "note": "no active session",
+                })
             market_user_id = effective_entitlement_market_user_id(sid)
             username_candidates = [
                 str(meta.get("impersonating_username") or "").strip(),
@@ -235,21 +229,18 @@ class AccountEntitlements:
 
             snapshot = max(snapshots, key=_snap_updated_at_ms) if snapshots else None
             updated_at_ms = _snap_updated_at_ms(snapshot or {})
-            return {
-                "success": True,
-                "data": {
-                    "has_snapshot": bool(snapshot),
-                    "account": {
-                        "market_user_id": market_user_id,
-                        "username": next((u for u in username_candidates if u), ""),
-                        "account_kind": meta.get("account_kind"),
-                        "market_is_enterprise": bool(meta.get("market_is_enterprise")),
-                        "market_is_admin": bool(meta.get("market_is_admin")),
-                    },
-                    "snapshot": snapshot,
-                    "updated_at_ms": updated_at_ms,
+            return route_success(data={
+                "has_snapshot": bool(snapshot),
+                "account": {
+                    "market_user_id": market_user_id,
+                    "username": next((u for u in username_candidates if u), ""),
+                    "account_kind": meta.get("account_kind"),
+                    "market_is_enterprise": bool(meta.get("market_is_enterprise")),
+                    "market_is_admin": bool(meta.get("market_is_admin")),
                 },
-            }
+                "snapshot": snapshot,
+                "updated_at_ms": updated_at_ms,
+            })
         except self._errors.recoverable() as exc:
             self._errors.logger.warning("sync_current_entitlements failed: %s", exc)
             return route_failure(500, message="当前账号权益同步失败")

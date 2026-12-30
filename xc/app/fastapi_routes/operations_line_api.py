@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_success
 from app.http.response_envelope import from_legacy_ok_payload
 
 router = APIRouter(prefix="/api/operations-line", tags=["operations-line"])
@@ -14,26 +15,21 @@ router = APIRouter(prefix="/api/operations-line", tags=["operations-line"])
 def operations_health():
     from app.application.operations_line_app_service import compute_operations_health
 
-    return JSONResponse({"success": True, "data": compute_operations_health()})
+    return JSONResponse(route_success(data=compute_operations_health()))
 
 
 @router.post("/contracts/scan-expiry")
 def operations_scan_contract_expiry(days_ahead: int = 30, dry_run: bool = True):
     from app.application.operations_line_app_service import run_contract_expiry_scan
 
-    return JSONResponse(
-        {
-            "success": True,
-            "data": run_contract_expiry_scan(days_ahead=days_ahead, dry_run=dry_run),
-        }
-    )
+    return JSONResponse(route_success(data=run_contract_expiry_scan(days_ahead=days_ahead, dry_run=dry_run)))
 
 
 @router.get("/signoff/status")
 def operations_signoff_status():
     from app.application.operations_line_app_service import signoff_backend_info
 
-    return JSONResponse({"success": True, "data": signoff_backend_info()})
+    return JSONResponse(route_success(data=signoff_backend_info()))
 
 
 @router.get("/reconciliation/status")

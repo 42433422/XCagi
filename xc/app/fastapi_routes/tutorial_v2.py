@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.application.tutorial_v2.scope import COOKIE_MAX_AGE_SECONDS, TUTORIAL_COOKIE
 from app.application.tutorial_v2.service import TutorialServiceError, TutorialV2Service
 from app.db.session import get_db_dependency
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.schemas.tutorial_v2 import TutorialCourseDTO, TutorialRunDTO
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -44,15 +45,12 @@ def _error(exc: TutorialServiceError) -> JSONResponse:
 
 def _unexpected(operation: str) -> JSONResponse:
     logger.warning("tutorial v2 operation failed operation=%s", operation)
-    return JSONResponse(
-        {
-            "success": False,
-            "error": {
-                "code": "tutorial_service_unavailable",
-                "hint": "教程服务暂时不可用，请保存当前工作后重试。",
-            },
-        },
-        status_code=503,
+    return route_failure(
+        503,
+        error={
+        "code": "tutorial_service_unavailable",
+        "hint": "教程服务暂时不可用，请保存当前工作后重试。",
+    },
     )
 
 
@@ -78,7 +76,7 @@ def courses(
             TutorialCourseDTO.model_validate(item).model_dump(mode="json")
             for item in service.list_courses(db, user)
         ]
-        return {"success": True, "data": data}
+        return route_success(data=data)
     except TutorialServiceError as exc:
         return _error(exc)
     except RECOVERABLE_ERRORS:
@@ -93,10 +91,7 @@ def create_or_resume_run(
 ):
     try:
         run = service.start_run(db, user, body.course_id)
-        return {
-            "success": True,
-            "data": TutorialRunDTO.model_validate(service.run_dto(run)).model_dump(mode="json"),
-        }
+        return route_success(data=TutorialRunDTO.model_validate(service.run_dto(run)).model_dump(mode="json"))
     except TutorialServiceError as exc:
         return _error(exc)
     except RECOVERABLE_ERRORS:
@@ -115,7 +110,7 @@ def current_run(
             user,
             preferred_run_id=request.cookies.get(TUTORIAL_COOKIE),
         )
-        return {"success": True, "data": service.run_dto(run) if run else None}
+        return route_success(data=service.run_dto(run) if run else None)
     except TutorialServiceError as exc:
         return _error(exc)
     except RECOVERABLE_ERRORS:
@@ -227,7 +222,7 @@ def reports(
     user: Any = Depends(get_logged_in_user),
 ):
     try:
-        return {"success": True, "data": service.reports(db, user)}
+        return route_success(data=service.reports(db, user))
     except TutorialServiceError as exc:
         return _error(exc)
     except RECOVERABLE_ERRORS:

@@ -8,6 +8,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger("app.domain.shared_services.inventory_service")
@@ -56,11 +57,7 @@ class InventoryWarehouseMixin:
             if status:
                 query = query.filter(model.status == status)
             rows = query.order_by(model.code).all()
-            return {
-                "success": True,
-                "data": [self._model_to_dict(row) for row in rows],
-                "count": len(rows),
-            }
+            return service_success(data=[self._model_to_dict(row) for row in rows], count=len(rows))
 
     def get_warehouse(self, warehouse_id: int) -> dict[str, Any]:
         with _facade().get_db() as db:
@@ -68,8 +65,8 @@ class InventoryWarehouseMixin:
                 db.query(_facade().Warehouse).filter(_facade().Warehouse.id == warehouse_id).first()
             )
             if not warehouse:
-                return {"success": False, "message": "仓库不存在"}
-            return {"success": True, "data": self._model_to_dict(warehouse)}
+                return service_failure(message="仓库不存在")
+            return service_success(data=self._model_to_dict(warehouse))
 
     def create_warehouse(self, data: dict[str, Any]) -> dict[str, Any]:
         return self._create_site(data, location=False)
@@ -102,12 +99,12 @@ class InventoryWarehouseMixin:
             except RECOVERABLE_ERRORS as exc:
                 db.rollback()
                 _facade().logger.error("创建库位失败: %s" if location else "创建仓库失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
 
     def _commit_site(self, db: Any, row: Any) -> dict[str, Any]:
         db.commit()
         db.refresh(row)
-        return {"success": True, "data": self._model_to_dict(row)}
+        return service_success(data=self._model_to_dict(row))
 
     def update_warehouse(self, warehouse_id: int, data: dict[str, Any]) -> dict[str, Any]:
         return self._change_site(warehouse_id, data, action="更新仓库")
@@ -127,11 +124,11 @@ class InventoryWarehouseMixin:
                 model = _facade().StorageLocation if location else _facade().Warehouse
                 row = db.query(model).filter(model.id == site_id).first()
                 if not row:
-                    return {"success": False, "message": "库位不存在" if location else "仓库不存在"}
+                    return service_failure(message="库位不存在" if location else "仓库不存在")
                 if action == "删除仓库":
                     row.status = "deleted"
                     db.commit()
-                    return {"success": True, "message": "仓库已删除"}
+                    return service_success(message="仓库已删除")
                 if location:
                     for field in ("code", "name", "max_capacity", "status"):
                         if field in data:
@@ -148,4 +145,4 @@ class InventoryWarehouseMixin:
             except RECOVERABLE_ERRORS as exc:
                 db.rollback()
                 _facade().logger.error(f"{action}失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))

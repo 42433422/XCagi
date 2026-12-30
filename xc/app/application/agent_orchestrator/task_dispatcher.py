@@ -260,75 +260,22 @@ class AgentTaskDispatcher:
         }
 
     def _run_loop(self) -> None:
-        while True:
-            # Drain and restart the same coordinator so there is never a second claim loop.
-            with self._active_lock:
-                restart = self._active.after_drain(self._stop.is_set())
-                if restart is False:
-                    self._coordinator = None
-                    return
-                if restart:
-                    self._stop = threading.Event()  # Old observers keep their cancelled event.
-            failed = False
-            try:
-                if self._stop.is_set():
-                    self._prune_and_heartbeat()
-                else:
-                    self._dispatch_available()
-            except _DISPATCH_CYCLE_ERRORS:
-                logger.exception("agent task dispatcher cycle failed; retrying")
-                failed = True
-            with self._active_lock:
-                delay = self._active.wait_delay(self._stop.is_set(), self._poll_seconds, failed, time.monotonic())
-            if delay is not None:
-                self._wake.wait(timeout=delay)
-                self._wake.clear()
+        core.run_coordinator(self, time.monotonic, threading.Event, _DISPATCH_CYCLE_ERRORS, logger)
 
     def _dispatch_available(self) -> None:
-        generation = self._stop
-        assert_shared_task_storage(self._run_repo, self._execution_repo)
-        self._prune_and_heartbeat()
-        self._recover_outcomes()
-        self._diagnose_runs()
-        admitted = 0
-        while True:
-            with self._active_lock:
-                action = self._active.admission(
-                    generation.is_set(), self._max_workers, admitted, time.monotonic()
-                )
-            if action not in {"claim", "renew"}:
-                if action == "wake":
-                    self._wake.set()
-                return
-            if action == "renew":
-                self._prune_and_heartbeat()
-            assert_shared_task_storage(self._run_repo, self._execution_repo)
-            # Codex admit_start rechecks cancellation after slow admission work.
-            if generation.is_set():
-                return
-            owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
-            execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
-            if execution is None:
-                break
-            worker = threading.Thread(
-                target=self._execute_claim, args=(execution, owner_id),
-                name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
-            )
-            with self._active_lock:
-                if generation.is_set():
-                    break
-                claim = (execution.run_id, owner_id, execution.execution_count)
-                item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
-                if not self._active.register(claim, item, self._max_workers):
-                    break
-                try:
-                    # Publish and start under one lock so stop() can safely join.
-                    worker.start()
-                except (RuntimeError, OSError):
-                    self._active.release(claim)
-                    logger.exception("agent task worker could not start for %s", execution.run_id)
-                    break
-            admitted += 1
+        core.dispatch_workers(self, time.monotonic, assert_shared_task_storage, logger)
+
+    def _claim_worker(self) -> _ActiveWorker | None:
+        """Claim once outside the directory lock. The native coordinator publishes and starts it."""
+        owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
+        execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
+        if execution is None:
+            return None
+        worker = threading.Thread(
+            target=self._execute_claim, args=(execution, owner_id),
+            name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
+        )
+        return _ActiveWorker(execution, owner_id, worker, 0.0)
 
     def _diagnose_runs(self) -> None:
         """Observe independently; a slow support service cannot delay heartbeats or QC."""

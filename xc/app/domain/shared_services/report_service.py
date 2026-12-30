@@ -23,6 +23,7 @@ from app.db.models import (
 )
 from app.db.models.sales import inclusive_order_bound, sales_status_predicate
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.report_export import export_report_to_excel
 from app.domain.value_objects.date_range import reporting_date_bounds
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
@@ -78,8 +79,8 @@ def _sales_groups(
     fields = {"product": "product_name", "customer": "customer_name", "date": "date"}
     if group_by not in fields:
         if shipments:
-            return {"success": True, "data": [], "summary": {}}
-        return {"success": False, "message": f"不支持的 group_by: {group_by}"}
+            return service_success(data=[], summary={})
+        return service_failure(message=f"不支持的 group_by: {group_by}")
 
     field = fields[group_by]
     by_product = group_by == "product"
@@ -125,7 +126,7 @@ def _sales_groups(
     else:
         summary = {"total_customers" if group_by == "customer" else "total_days": len(data)}
     summary["total_amount"] = sum(row["amount"] for row in data) if shipments else order_total
-    return {"success": True, "data": data, "summary": summary}
+    return service_success(data=data, summary=summary)
 
 
 class ReportService(NeuroEventPublisherMixin):
@@ -267,17 +268,16 @@ class ReportService(NeuroEventPublisherMixin):
                 )
                 product_inventory[key]["reserved_quantity"] += float(ledger.reserved_quantity or 0)
 
-            return {
-                "success": True,
-                "data": list(product_inventory.values()),
-                "summary": {
+            return service_success(
+                data=list(product_inventory.values()),
+                summary={
                     "total_products": len(product_inventory),
                     "total_quantity": sum(p["total_quantity"] for p in product_inventory.values()),
                     "total_available": sum(
                         p["available_quantity"] for p in product_inventory.values()
                     ),
                 },
-            }
+            )
 
     def get_purchase_report(
         self,
@@ -298,7 +298,7 @@ class ReportService(NeuroEventPublisherMixin):
             orders = query.all()
 
             if group_by not in ("supplier", "status", "date"):
-                return {"success": True, "data": []}
+                return service_success(data=[])
             by_supplier = group_by == "supplier"
             field = "supplier_name" if by_supplier else group_by
             stats: dict[str, dict[str, Any]] = {}
@@ -373,7 +373,7 @@ class ReportService(NeuroEventPublisherMixin):
                     }
                 )
 
-            return {"success": True, "data": result, "count": len(result)}
+            return service_success(data=result, count=len(result))
 
     def get_dashboard_summary(self) -> dict[str, Any]:
         with get_db() as db:
@@ -416,22 +416,19 @@ class ReportService(NeuroEventPublisherMixin):
                 or 0
             )
 
-            return {
-                "success": True,
-                "data": {
-                    "product_count": product_count,
-                    "supplier_count": supplier_count,
-                    "monthly_sales": {
-                        "order_count": month_sales[0] or 0,
-                        "total_amount": self._decimal_to_float(month_sales[1]),
-                    },
-                    "monthly_purchases": {
-                        "order_count": month_purchases[0] or 0,
-                        "total_amount": self._decimal_to_float(month_purchases[1]),
-                    },
-                    "alerts": {"low_stock": low_stock_count, "pending_orders": pending_orders},
+            return service_success(data={
+                "product_count": product_count,
+                "supplier_count": supplier_count,
+                "monthly_sales": {
+                    "order_count": month_sales[0] or 0,
+                    "total_amount": self._decimal_to_float(month_sales[1]),
                 },
-            }
+                "monthly_purchases": {
+                    "order_count": month_purchases[0] or 0,
+                    "total_amount": self._decimal_to_float(month_purchases[1]),
+                },
+                "alerts": {"low_stock": low_stock_count, "pending_orders": pending_orders},
+            })
 
     def export_to_excel(
         self, report_type: str, data: list[dict[str, Any]], filename: str

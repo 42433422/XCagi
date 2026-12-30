@@ -9,6 +9,7 @@ import os
 import sys
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -55,7 +56,7 @@ class SystemService(NeuroEventPublisherMixin):
 
     def _set_startup(self, enabled: bool) -> dict[str, Any]:
         if sys.platform != "win32":
-            return {"success": False, "message": f"当前平台不支持开机自启：{sys.platform}"}
+            return service_failure(message=f"当前平台不支持开机自启：{sys.platform}")
         try:
             import winreg
 
@@ -72,17 +73,17 @@ class SystemService(NeuroEventPublisherMixin):
             except FileNotFoundError:
                 if enabled:
                     raise
-                return {"success": True, "message": "开机自启原本就未启用"}
+                return service_success(message="开机自启原本就未启用")
 
             if enabled:
                 logger.info("开机自启已启用：%s", command)
-                return {"success": True, "message": "开机自启已启用", "command": command}
+                return service_success(message="开机自启已启用", command=command)
             logger.info("开机自启已禁用")
-            return {"success": True, "message": "开机自启已禁用"}
+            return service_success(message="开机自启已禁用")
         except RECOVERABLE_ERRORS:
             message = "启用开机自启失败" if enabled else "禁用开机自启失败"
             logger.exception(message)
-            return {"success": False, "message": message}
+            return service_failure(message=message)
 
     def get_system_info(self) -> dict[str, Any]:
         """
@@ -127,20 +128,15 @@ class SystemService(NeuroEventPublisherMixin):
                 printers = printer_service.list_printers()
                 default_printer = printer_service.get_default_printer()
 
-                return {"success": True, "printers": printers, "default_printer": default_printer}
+                return service_success(printers=printers, default_printer=default_printer)
 
             except RECOVERABLE_ERRORS:
                 logger.exception("获取打印机配置失败")
-                return {
-                    "success": False,
-                    "message": "获取打印机配置失败",
-                    "printers": [],
-                    "default_printer": None,
-                }
+                return service_failure(message="获取打印机配置失败", printers=[], default_printer=None)
 
         except RECOVERABLE_ERRORS:
             logger.exception("获取打印机配置失败")
-            return {"success": False, "message": "获取打印机配置失败"}
+            return service_failure(message="获取打印机配置失败")
 
     def set_default_printer(self, printer_name: str) -> dict[str, Any]:
         """
@@ -156,11 +152,11 @@ class SystemService(NeuroEventPublisherMixin):
             from app.domain.shared_services.printer_service import PrinterService
 
             if PrinterService().set_default_printer(printer_name):
-                return {"success": True, "message": f"已设置默认打印机：{printer_name}"}
-            return {"success": False, "message": f"设置默认打印机失败：{printer_name}"}
+                return service_success(message=f"已设置默认打印机：{printer_name}")
+            return service_failure(message=f"设置默认打印机失败：{printer_name}")
         except RECOVERABLE_ERRORS:
             logger.exception("设置默认打印机失败")
-            return {"success": False, "message": "设置默认打印机失败"}
+            return service_failure(message="设置默认打印机失败")
 
 
 def get_system_service() -> SystemService:

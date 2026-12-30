@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -50,19 +51,15 @@ def _registered_router_ocr(
             request_id = str(params.get("request_id") or "").strip()
             image_url = str(params.get("image_url") or "").strip()
             if not request_id:
-                return {"success": False, "message": "缺少 request_id"}
+                return service_failure(message="缺少 request_id")
             if not image_url:
-                return {"success": False, "message": "缺少 image_url"}
+                return service_failure(message="缺少 image_url")
             ocr_type = str(params.get("ocr_type") or "general").strip() or "general"
             user_id = str(
                 runtime_context.get("actor_id") or runtime_context.get("user_id") or ""
             ).strip()
             if not user_id:
-                return {
-                    "success": False,
-                    "error_code": "tool_identity_required",
-                    "message": "OCR 请求缺少已验证账号",
-                }
+                return service_failure(error_code="tool_identity_required", message="OCR 请求缺少已验证账号")
             from app.neuro_bus.domains.ocr_domain import get_ocr_domain
 
             ok = get_ocr_domain().emit_ocr_requested(
@@ -71,23 +68,22 @@ def _registered_router_ocr(
                 ocr_type=ocr_type,
                 user_id=user_id,
             )
-            return {
-                "success": False,
-                "execution_state": "pending" if ok else "failed",
-                "retryable": False,
-                "message": "OCR 请求已发布" if ok else "OCR 请求发布失败",
-                "request_id": request_id,
-                "image_url": image_url,
-                "ocr_type": ocr_type,
-                "user_id": user_id,
-                "event": "ocr.requested",
-                "published": bool(ok),
-            }
+            return service_failure(
+                execution_state="pending" if ok else "failed",
+                retryable=False,
+                message="OCR 请求已发布" if ok else "OCR 请求发布失败",
+                request_id=request_id,
+                image_url=image_url,
+                ocr_type=ocr_type,
+                user_id=user_id,
+                event="ocr.requested",
+                published=bool(ok),
+            )
         service = _get_ocr_service()
         if action == "recognize":
             file_path = str(params.get("file_path") or "").strip()
             if not file_path:
-                return {"success": False, "message": "缺少 file_path"}
+                return service_failure(message="缺少 file_path")
             result = dict(service.recognize_file(file_path) or {})
             if result.get("success"):
                 text = str(result.get("text") or "")
@@ -103,32 +99,31 @@ def _registered_router_ocr(
         if action == "extract":
             text = str(params.get("text") or "").strip()
             if not text:
-                return {"success": False, "message": "缺少 text"}
+                return service_failure(message="缺少 text")
             data = dict(service.extract_structured_data(text) or {})
-            return {"success": True, "message": "提取成功", "data": data}
+            return service_success(message="提取成功", data=data)
         if action == "analyze":
             text = str(params.get("text") or "").strip()
             if not text:
-                return {"success": False, "message": "缺少 text"}
+                return service_failure(message="缺少 text")
             data = dict(service.analyze_text(text) or {})
-            return {"success": True, "message": "分析成功", "data": data}
+            return service_success(message="分析成功", data=data)
         if action == "recognize_and_extract":
             file_path = str(params.get("file_path") or "").strip()
             if not file_path:
-                return {"success": False, "message": "缺少 file_path"}
+                return service_failure(message="缺少 file_path")
             recognize_result = dict(service.recognize_file(file_path) or {})
             if not recognize_result.get("success"):
                 return recognize_result
             text = str(recognize_result.get("text") or "")
             structured_data = dict(service.extract_structured_data(text) or {})
             analysis = dict(service.analyze_text(text) or {})
-            return {
-                "success": True,
-                "message": "识别和提取成功",
-                "text": text,
-                "data": structured_data,
-                "analysis": analysis,
-                "artifacts": [
+            return service_success(
+                message="识别和提取成功",
+                text=text,
+                data=structured_data,
+                analysis=analysis,
+                artifacts=[
                     _ocr_artifact_payload(
                         text=text,
                         file_path=str(recognize_result.get("file_path") or file_path),
@@ -137,16 +132,16 @@ def _registered_router_ocr(
                         confidence=analysis.get("confidence", 0),
                     )
                 ],
-            }
+            )
     except RECOVERABLE_ERRORS as err:
         logger.error("ocr 工具执行失败: %s", err, exc_info=True)
-        return {"success": False, "message": str(err), "error_code": "ocr_exception"}
-    return {"success": False, "message": f"未知 ocr action: {action}"}
+        return service_failure(message=str(err), error_code="ocr_exception")
+    return service_failure(message=f"未知 ocr action: {action}")
 
 
 def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
     if not records:
-        return {"success": False, "message": "没有可导入的记录"}
+        return service_failure(message="没有可导入的记录")
     created_units = created_products = skipped_products = failed_rows = 0
     updated_prices = 0
     touched_units: set[str] = set()
@@ -309,7 +304,7 @@ def _registered_router_excel_import(
         file_path = str(params.get("file_path") or "").strip()
         notes = params.get("notes")
         if not file_path and (not isinstance(notes, list)):
-            return {"success": False, "message": "缺少 file_path 或 notes"}
+            return service_failure(message="缺少 file_path 或 notes")
         try:
             from app.application.shipment_excel_elt_app_service import (
                 get_shipment_excel_elt_app_service,
@@ -323,11 +318,11 @@ def _registered_router_excel_import(
             )
         except RECOVERABLE_ERRORS as err:
             logger.error("shipment delivery etl failed: %s", err, exc_info=True)
-            return {"success": False, "message": f"送货单闭环失败：{err}"}
+            return service_failure(message=f"送货单闭环失败：{err}")
     if action == "preview_delivery_notes":
         file_path = str(params.get("file_path") or "").strip()
         if not file_path:
-            return {"success": False, "message": "缺少 file_path"}
+            return service_failure(message="缺少 file_path")
         try:
             from app.application.shipment_excel_elt_app_service import (
                 get_shipment_excel_elt_app_service,
@@ -335,7 +330,7 @@ def _registered_router_excel_import(
 
             return get_shipment_excel_elt_app_service().preview(file_path)
         except RECOVERABLE_ERRORS as err:
-            return {"success": False, "message": str(err)}
+            return service_failure(message=str(err))
     if action == "execute_import":
         from app.application.agent_orchestrator.tool_spec import execution_tool_identity
 
@@ -352,18 +347,17 @@ def _registered_router_excel_import(
             )
         pending_import_id = str(params.get("pending_import_id") or "").strip()
         if not pending_import_id:
-            return {
-                "success": False,
-                "error_code": "excel_import_execute_target_required",
-                "message": "缺少 run_id（elt_import.preview 返回的预演编号）或 pending_import_id 参数",
-            }
+            return service_failure(
+                error_code="excel_import_execute_target_required",
+                message="缺少 run_id（elt_import.preview 返回的预演编号）或 pending_import_id 参数",
+            )
         from app.application import get_ai_chat_app_service
 
         ai_chat_service = get_ai_chat_app_service()
         pending_imports = getattr(ai_chat_service, "_pending_excel_imports", {})
         import_data = pending_imports.get(pending_import_id)
         if not import_data:
-            return {"success": False, "message": "未找到待处理的导入数据或已过期"}
+            return service_failure(message="未找到待处理的导入数据或已过期")
         if str(import_data.get("kind") or "") == "shipment_delivery_elt":
             try:
                 from app.application.shipment_excel_elt_app_service import (
@@ -380,10 +374,10 @@ def _registered_router_excel_import(
                     pending_imports.pop(pending_import_id, None)
                 return result
             except RECOVERABLE_ERRORS as err:
-                return {"success": False, "message": f"送货单闭环失败：{err}"}
+                return service_failure(message=f"送货单闭环失败：{err}")
         records = import_data.get("records", [])
         if not isinstance(records, list):
-            return {"success": False, "message": "待导入记录格式错误"}
+            return service_failure(message="待导入记录格式错误")
         result = _execute_excel_import_records([r for r in records if isinstance(r, dict)])
         if result.get("success"):
             pending_imports.pop(pending_import_id, None)
@@ -391,22 +385,22 @@ def _registered_router_excel_import(
     if action == "import_records":
         records = params.get("records")
         if not isinstance(records, list):
-            return {"success": False, "message": "records 必须是数组"}
+            return service_failure(message="records 必须是数组")
         return _execute_excel_import_records([r for r in records if isinstance(r, dict)])
-    return {"success": False, "message": f"未知 excel_import action: {action}"}
+    return service_failure(message=f"未知 excel_import action: {action}")
 
 
 def _registered_router_unit_products_import(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     if action != "execute_import":
-        return {"success": False, "message": f"未知 unit_products_import action: {action}"}
+        return service_failure(message=f"未知 unit_products_import action: {action}")
     saved_name = str(params.get("saved_name") or "").strip()
     unit_name = str(params.get("unit_name") or "").strip()
     if not saved_name:
-        return {"success": False, "message": "缺少 saved_name 参数"}
+        return service_failure(message="缺少 saved_name 参数")
     if not unit_name:
-        return {"success": False, "message": "缺少 unit_name 参数"}
+        return service_failure(message="缺少 unit_name 参数")
     try:
         from app.application import get_unit_products_import_app_service
 
@@ -434,4 +428,4 @@ def _registered_router_unit_products_import(
         return result
     except RECOVERABLE_ERRORS as err:
         logger.error("unit products 导入执行失败: %s", err, exc_info=True)
-        return {"success": False, "message": f"导入执行失败：{str(err)}"}
+        return service_failure(message=f"导入执行失败：{str(err)}")

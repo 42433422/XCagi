@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -42,13 +43,13 @@ def _registered_router_mrp(
     if action == "get_bom":
         bom_id = int(params.get("bom_id") or params.get("id") or 0)
         if bom_id <= 0:
-            return {"success": False, "message": "缺少 bom_id"}
+            return service_failure(message="缺少 bom_id")
         return svc.get_bom(bom_id)
     if action == "preview_material_requirements":
         preview_bom = _opt_int(params.get("bom_id"))
         warehouse_id = _opt_int(params.get("warehouse_id"))
         if not preview_bom or preview_bom <= 0 or not warehouse_id or warehouse_id <= 0:
-            return {"success": False, "message": "缺少有效 BOM 或仓库编号"}
+            return service_failure(message="缺少有效 BOM 或仓库编号")
         return svc.preview_material_requirements(
             bom_id=preview_bom, quantity=params.get("quantity"), warehouse_id=warehouse_id
         )
@@ -56,14 +57,14 @@ def _registered_router_mrp(
         order_id = int(params.get("order_id") or 0)
         warehouse_id = int(params.get("warehouse_id") or 0) if action != "confirm_order" else 0
         if order_id <= 0:
-            return {"success": False, "message": "缺少 order_id"}
+            return service_failure(message="缺少 order_id")
         if action == "confirm_order":
             return svc.confirm_order(order_id)
         post = svc.consume if action == "consume" else svc.finish
         return post(
             order_id=order_id, warehouse_id=warehouse_id, operator=params.get("operator")
         )
-    return {"success": False, "message": f"未注册的 mrp 动作: {action}"}
+    return service_failure(message=f"未注册的 mrp 动作: {action}")
 
 
 def _registered_router_suppliers(
@@ -80,12 +81,12 @@ def _registered_router_suppliers(
     if action == "get_supplier":
         supplier_id = int(params.get("supplier_id") or params.get("id") or 0)
         if supplier_id <= 0:
-            return {"success": False, "message": "缺少 supplier_id"}
+            return service_failure(message="缺少 supplier_id")
         result = svc.get_supplier(supplier_id)
         if isinstance(result, dict):
             return result
-        return {"success": True, "data": result}
-    return {"success": False, "message": f"未注册的 suppliers 动作: {action}"}
+        return service_success(data=result)
+    return service_failure(message=f"未注册的 suppliers 动作: {action}")
 
 
 def _registered_router_shipment_records(
@@ -96,13 +97,13 @@ def _registered_router_shipment_records(
     svc = get_shipment_application_service_core()
     if action in ("list", "query"):
         unit = str(params.get("unit") or params.get("unit_name") or "").strip() or None
-        return {"success": True, "data": svc.get_shipment_records(unit)}
+        return service_success(data=svc.get_shipment_records(unit))
     if action == "create":
         from app.domain.shipment.shipment_inputs import missing_shipment_fields
 
         missing = missing_shipment_fields(params)
         if missing:
-            return {"success": False, "message": "缺少有效出货参数：" + "、".join(missing)}
+            return service_failure(message="缺少有效出货参数：" + "、".join(missing))
         unit_name = str(params.get("unit_name") or params.get("purchase_unit")).strip()
         products = cast("list[dict[str, Any]]", params.get("products") or params.get("items"))
         return cast(
@@ -132,7 +133,7 @@ def _registered_router_shipment_records(
                 runtime_context=runtime_context if runtime_context.get("run_id") else None,
             ),
         )
-    return {"success": False, "message": f"未注册的 shipment_records 动作: {action}"}
+    return service_failure(message=f"未注册的 shipment_records 动作: {action}")
 
 
 def _registered_router_shipment_orders(
@@ -145,9 +146,9 @@ def _registered_router_shipment_orders(
         unit_name = str(params.get("unit_name") or params.get("purchase_unit") or "").strip()
         products = params.get("products") or params.get("items") or []
         if not unit_name:
-            return {"success": False, "message": "缺少 unit_name"}
+            return service_failure(message="缺少 unit_name")
         if not isinstance(products, list) or not products:
-            return {"success": False, "message": "products 须为非空数组"}
+            return service_failure(message="products 须为非空数组")
         gen_kwargs: dict[str, Any] = {
             "unit_name": unit_name,
             "products": products,
@@ -184,7 +185,7 @@ def _registered_router_shipment_orders(
     if action == "generate_batch":
         shipments = params.get("shipments") or []
         if not isinstance(shipments, list) or not shipments:
-            return {"success": False, "message": "shipments 不能为空"}
+            return service_failure(message="shipments 不能为空")
         ok_count = 0
         errors: list[dict[str, Any]] = []
         for idx, shipment in enumerate(shipments):
@@ -226,7 +227,7 @@ def _registered_router_shipment_orders(
     if action == "print":
         file_path = str(params.get("file_path") or "").strip()
         if not file_path:
-            return {"success": False, "message": "文件路径不能为空"}
+            return service_failure(message="文件路径不能为空")
         order_id = params.get("order_id")
         if order_id:
             shipment_id = int(order_id)
@@ -237,18 +238,17 @@ def _registered_router_shipment_orders(
             if "updated" not in result:
                 result["updated"] = bool(result.get("success"))
             return result
-        return {
-            "success": True,
-            "message": "发货单打印请求已完成，但未更新记录（缺少 order_id）",
-            "printed_at": datetime.now().isoformat(),
-            "file_path": file_path,
-            "updated": False,
-            "warning": "缺少 order_id，已跳过数据库状态更新",
-        }
+        return service_success(
+            message="发货单打印请求已完成，但未更新记录（缺少 order_id）",
+            printed_at=datetime.now().isoformat(),
+            file_path=file_path,
+            updated=False,
+            warning="缺少 order_id，已跳过数据库状态更新",
+        )
     if action == "clear_shipment":
         purchase_unit = str(params.get("purchase_unit") or params.get("unit_name") or "").strip()
         if not purchase_unit:
-            return {"success": False, "message": "缺少购买单位参数"}
+            return service_failure(message="缺少购买单位参数")
         result = dict(svc.clear_shipment_by_unit(purchase_unit) or {})
         result.setdefault("purchase_unit", purchase_unit)
         return result
@@ -268,17 +268,17 @@ def _registered_router_shipment_orders(
         result = dict(svc.delete_shipment(shipment_id) or {})
         result.setdefault("deleted_id", shipment_id)
         return result
-    return {"success": False, "message": f"未注册的 shipment_orders 动作: {action}"}
+    return service_failure(message=f"未注册的 shipment_orders 动作: {action}")
 
 
 def _registered_router_business_docking_family(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     if action in ("view",):
-        return {"success": True, "redirect": "/console?view=business-docking"}
+        return service_success(redirect="/console?view=business-docking")
     file_path = str(params.get("file_path") or "").strip()
     if not file_path:
-        return {"success": False, "message": "缺少参数：file_path"}
+        return service_failure(message="缺少参数：file_path")
     from app.domain.shared_services.document_templates import (
         _extract_excel_all_sheets_preview,
         _extract_excel_grid_preview,
@@ -293,13 +293,12 @@ def _registered_router_business_docking_family(
     try:
         frozen_content = _read_owned_template_input(file_path, runtime_context)
     except (ValueError, PermissionError, OSError):
-        return {
-            "success": False,
-            "error_code": "template_input_unavailable",
-            "message": "原始模板输入不可用或已变化，请重新上传",
-            "execution_status": "not_started",
-            "retryable": False,
-        }
+        return service_failure(
+            error_code="template_input_unavailable",
+            message="原始模板输入不可用或已变化，请重新上传",
+            execution_status="not_started",
+            retryable=False,
+        )
 
     from io import BytesIO
 
@@ -307,7 +306,7 @@ def _registered_router_business_docking_family(
         return BytesIO(frozen_content) if frozen_content is not None else file_path
 
     if frozen_content is None and not os.path.exists(file_path):
-        return {"success": False, "message": f"文件不存在：{file_path}"}
+        return service_failure(message=f"文件不存在：{file_path}")
     sheet_name = str(params.get("sheet_name") or "").strip() or None
     structured = _extract_structured_excel_preview(source(), sheet_name=sheet_name, sample_limit=8)
     grid_preview = _extract_excel_grid_preview(
@@ -340,17 +339,16 @@ def _registered_router_business_docking_family(
         },
         "metadata": {"parser_used": "template_extract", "sheet_name": sheet_name or ""},
     }
-    return {
-        "success": True,
-        "file_path": file_path,
-        "sheet_names": artifact["preview"]["sheet_names"],
-        "fields": structured.get("fields") or [],
-        "sample_rows": structured.get("sample_rows") or [],
-        "grid_preview": grid_preview,
-        "grid_style_cache": style_cache,
-        "sheets": all_sheets,
-        "artifacts": [artifact],
-    }
+    return service_success(
+        file_path=file_path,
+        sheet_names=artifact["preview"]["sheet_names"],
+        fields=structured.get("fields") or [],
+        sample_rows=structured.get("sample_rows") or [],
+        grid_preview=grid_preview,
+        grid_style_cache=style_cache,
+        sheets=all_sheets,
+        artifacts=[artifact],
+    )
 
 
 def _registered_router_business_event(
@@ -393,11 +391,7 @@ def _registered_router_business_event(
         )
 
         if not payload["items"]:
-            return {
-                "success": False,
-                "error_code": "PRODUCTS_REQUIRED",
-                "message": "产品列表不能为空",
-            }
+            return service_failure(error_code="PRODUCTS_REQUIRED", message="产品列表不能为空")
         try:
             validate_shipment_products(payload["items"])
         except ShipmentQuantityValidationError as exc:
@@ -405,7 +399,7 @@ def _registered_router_business_event(
         if task_id := runtime_context.get("task_id"):
             payload["task_id"] = task_id
         return publish_shipment_creation(payload)
-    return {"success": False, "message": f"未知 business_event action: {action}"}
+    return service_failure(message=f"未知 business_event action: {action}")
 
 
 def _registered_router_system_maintenance(
@@ -448,7 +442,7 @@ def _registered_router_system_maintenance(
 
         optimizer = get_performance_optimizer()
         if not optimizer.redis_cache:
-            return {"success": False, "message": "Redis 缓存未初始化", "http_status_code": 503}
+            return service_failure(message="Redis 缓存未初始化", http_status_code=503)
         pattern = str(params.get("pattern") or "").strip()
         if pattern:
             cleared = optimizer.redis_cache.clear_pattern(pattern)
@@ -456,31 +450,25 @@ def _registered_router_system_maintenance(
         else:
             optimizer.redis_cache.clear_local_cache()
             message = "已清除本地缓存"
-        return {"success": True, "message": message, "http_status_code": 200}
+        return service_success(message=message, http_status_code=200)
     if action == "invalidate_performance_cache":
         from app.utils.performance.performance_initializer import get_performance_optimizer
 
         optimizer = get_performance_optimizer()
         if not optimizer.redis_cache:
-            return {"success": False, "message": "Redis 缓存未初始化", "http_status_code": 503}
+            return service_failure(message="Redis 缓存未初始化", http_status_code=503)
         keys = list(params.get("keys") or [])
         if not keys:
-            return {"success": False, "message": "keys 不能为空", "http_status_code": 400}
+            return service_failure(message="keys 不能为空", http_status_code=400)
         deleted = optimizer.redis_cache.delete(*keys)
-        return {
-            "success": True,
-            "data": {"deleted_count": deleted, "requested_keys": len(keys)},
-            "message": f"已删除 {deleted} 个缓存键",
-            "http_status_code": 200,
-        }
+        return service_success(
+            data={"deleted_count": deleted, "requested_keys": len(keys)},
+            message=f"已删除 {deleted} 个缓存键",
+            http_status_code=200,
+        )
     if action == "reinitialize_performance":
         from app.utils.performance.performance_initializer import init_performance_optimization
 
         optimizer = init_performance_optimization()
-        return {
-            "success": True,
-            "message": "性能优化系统已重新初始化",
-            "data": optimizer.get_status(),
-            "http_status_code": 200,
-        }
-    return {"success": False, "message": f"未知 system_maintenance action: {action}"}
+        return service_success(message="性能优化系统已重新初始化", data=optimizer.get_status(), http_status_code=200)
+    return service_failure(message=f"未知 system_maintenance action: {action}")

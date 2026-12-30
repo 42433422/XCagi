@@ -6,15 +6,11 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 
 def ok(data: Any = None, **extra: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {"success": True}
-    if data is not None:
-        payload["data"] = data
-    payload.update(extra)
-    return payload
+    return route_success(**extra) if data is None else route_success(data=data, **extra)
 
 
 def fail(message: str, status: int = 400, **extra: Any) -> JSONResponse:

@@ -26,7 +26,7 @@ from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
 from app.domain.task_lifecycle.agent_runtime_result_base import QUEUE_NOTICE
-from app.fastapi_routes._route_helpers import require_execution_host, route_failure
+from app.fastapi_routes._route_helpers import require_execution_host, route_failure, route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -234,7 +234,7 @@ def _trace_intent_test_run(
 
 @router.get("/api/ai/test")
 def ai_test():
-    return {"success": True, "message": "AI 聊天服务运行正常", "timestamp": time.time()}
+    return route_success(message="AI 聊天服务运行正常", timestamp=time.time())
 
 
 def _dispatch_unified_alias(
@@ -343,11 +343,7 @@ def intent_packages_post(body: dict = Body(default_factory=dict)):
     for pkg_id, state in package_states.items():
         if pkg_id in _INTENT_PACKAGES_STATE:
             _INTENT_PACKAGES_STATE[pkg_id] = bool(state)
-    return {
-        "success": True,
-        "message": "意图包配置已更新",
-        "data": {"packages": _INTENT_PACKAGES_STATE},
-    }
+    return route_success(message="意图包配置已更新", data={"packages": _INTENT_PACKAGES_STATE})
 
 
 @router.put("/api/intent-packages/{package_id}")
@@ -358,10 +354,7 @@ def intent_packages_put(package_id: str, body: dict = Body(default_factory=dict)
     enabled = data.get("enabled")
     if enabled is not None:
         _INTENT_PACKAGES_STATE[package_id] = bool(enabled)
-    return {
-        "success": True,
-        "data": {"package_id": package_id, "enabled": _INTENT_PACKAGES_STATE[package_id]},
-    }
+    return route_success(data={"package_id": package_id, "enabled": _INTENT_PACKAGES_STATE[package_id]})
 
 
 def _bert_intent_classifier():

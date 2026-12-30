@@ -5,6 +5,7 @@ from sqlalchemy import func
 from app.db.models.mrp import ManufacturingOrder, ManufacturingWorkReport
 from app.db.session import get_db
 from app.domain.context.current_request import current_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.domain.task_lifecycle.write_authority import write_transaction_guard
 
 
@@ -40,15 +41,15 @@ def record_work_report(
 ) -> dict:
     tenant = current_tenant_id()
     if tenant is None:
-        return {"success": False, "message": "缺少企业租户上下文"}
+        return service_failure(message="缺少企业租户上下文")
     fields = (request_id, operation, work_center, shift, operator)
     if any(
         not isinstance(v, str) or not v.strip() or len(v.strip()) > limit
         for v, limit in zip(fields, (80, 80, 80, 80, 200))
     ):
-        return {"success": False, "message": "报工凭证、工序、工作中心、班次和经办人须有效"}
+        return service_failure(message="报工凭证、工序、工作中心、班次和经办人须有效")
     if type(good_quantity) is not int or not 1 <= good_quantity <= 2147483647:
-        return {"success": False, "message": "合格数量必须为正整数"}
+        return service_failure(message="合格数量必须为正整数")
     request_id, operation, work_center, shift, operator = [v.strip() for v in fields]
     with get_db() as db, write_transaction_guard.get()(db):
         orders = db.query(ManufacturingOrder).filter_by(tenant_id=tenant, id=order_id)
@@ -62,7 +63,7 @@ def record_work_report(
             synchronize_session=False,
         )
         if not locked:
-            return {"success": False, "message": "工单不存在"}
+            return service_failure(message="工单不存在")
         order = orders.one()
         records = _records(db, order)
         existing = records.filter_by(request_id=request_id).one_or_none()
@@ -75,10 +76,10 @@ def record_work_report(
         }
         if existing:
             if all(getattr(existing, key) == value for key, value in values.items()):
-                return {"success": True, "data": existing.to_dict(), "already_posted": True}
-            return {"success": False, "message": "报工凭证已使用，请核对原始记录"}
+                return service_success(data=existing.to_dict(), already_posted=True)
+            return service_failure(message="报工凭证已使用，请核对原始记录")
         if order.status != "in_progress":
-            return {"success": False, "message": "仅生产中的工单可以报工"}
+            return service_failure(message="仅生产中的工单可以报工")
         completed = (
             records.filter_by(operation=operation)
             .with_entities(func.sum(ManufacturingWorkReport.good_quantity))
@@ -86,43 +87,39 @@ def record_work_report(
             or 0
         )
         if completed + good_quantity > order.quantity:
-            return {
-                "success": False,
-                "message": f"工序累计合格数量超过计划，剩余可报 {order.quantity - completed}",
-            }
+            return service_failure(message=f"工序累计合格数量超过计划，剩余可报 {order.quantity - completed}")
         row = ManufacturingWorkReport(
             tenant_id=tenant, order_id=order_id, request_id=request_id, **values
         )
         db.add(row)
         db.flush()
-        return {"success": True, "data": row.to_dict(), "already_posted": False}
+        return service_success(data=row.to_dict(), already_posted=False)
 
 
 def list_work_reports(order_id: int, *, page: int = 1, per_page: int = 30) -> dict:
     tenant = current_tenant_id()
     if tenant is None:
-        return {"success": False, "message": "缺少企业租户上下文"}
+        return service_failure(message="缺少企业租户上下文")
     if (
         type(page) is not int
         or type(per_page) is not int
         or not 1 <= page <= 2147483647
         or not 1 <= per_page <= 100
     ):
-        return {"success": False, "message": "报工分页参数无效"}
+        return service_failure(message="报工分页参数无效")
     with get_db() as db:
         order = db.query(ManufacturingOrder).filter_by(tenant_id=tenant, id=order_id).one_or_none()
         if order is None:
-            return {"success": False, "message": "工单不存在"}
+            return service_failure(message="工单不存在")
         records = _records(db, order)
         page_rows = (
             records.order_by(ManufacturingWorkReport.id.desc())
             .offset((page - 1) * per_page)
             .limit(per_page)
         )
-        return {
-            "success": True,
-            "data": [r.to_dict() for r in page_rows],
-            "total": records.count(),
-            "page": page,
-            "per_page": per_page,
-        }
+        return service_success(
+            data=[r.to_dict() for r in page_rows],
+            total=records.count(),
+            page=page,
+            per_page=per_page,
+        )

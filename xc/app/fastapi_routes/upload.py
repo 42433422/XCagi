@@ -10,7 +10,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import JSONResponse
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.secure_filename import secure_filename
@@ -76,13 +76,12 @@ async def upload_temp(
         relative_path = os.path.join("uploads", "temp", new_filename)
         logger.info("文件上传成功：%s", relative_path)
         return JSONResponse(
-            {
-                "success": True,
-                "file_path": relative_path,
-                "filename": original_filename,
-                "url": f"/{relative_path.replace(os.sep, '/')}",
-                "size": os.path.getsize(file_path),
-            }
+            route_success(
+                file_path=relative_path,
+                filename=original_filename,
+                url=f"/{relative_path.replace(os.sep, '/')}",
+                size=os.path.getsize(file_path),
+            ),
         )
     except RECOVERABLE_ERRORS:
         logger.exception("文件上传失败")
@@ -107,7 +106,7 @@ def delete_temp_file(filename: str, user=Depends(get_logged_in_user)):
         if not os.path.exists(file_path):
             return route_failure(404, message="文件不存在")
         os.remove(file_path)
-        return JSONResponse({"success": True, "message": "文件已删除"})
+        return JSONResponse(route_success(message="文件已删除"))
     except RECOVERABLE_ERRORS:
         logger.exception("删除文件失败")
         return route_failure(500, message="文件删除服务暂时不可用")
@@ -115,13 +114,8 @@ def delete_temp_file(filename: str, user=Depends(get_logged_in_user)):
 
 @router.get("/config")
 def get_upload_config():
-    return JSONResponse(
-        {
-            "success": True,
-            "config": {
-                "max_size": "16MB",
-                "max_size_bytes": MAX_CONTENT_LENGTH,
-                "allowed_extensions": list(ALLOWED_EXTENSIONS),
-            },
-        }
-    )
+    return JSONResponse(route_success(config={
+        "max_size": "16MB",
+        "max_size_bytes": MAX_CONTENT_LENGTH,
+        "allowed_extensions": list(ALLOWED_EXTENSIONS),
+    }))

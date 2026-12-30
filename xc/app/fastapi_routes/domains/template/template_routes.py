@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -404,15 +405,14 @@ async def templates_extract_grid(
     sheet_names = list(wb.sheetnames or [])
     logger.info("extract-grid: workbook loaded filename=%r sheet_count=%d", name, len(sheet_names))
     if not sheet_names:
-        return {
-            "success": True,
-            "template_name": name,
-            "file_path": persisted_rel,
-            "upload_id": receipt["upload_id"],
-            "workspace_root": workspace_root_str,
-            "fields": [],
-            "sheets": [],
-            "preview_data": {
+        return route_success(
+            template_name=name,
+            file_path=persisted_rel,
+            upload_id=receipt["upload_id"],
+            workspace_root=workspace_root_str,
+            fields=[],
+            sheets=[],
+            preview_data={
                 "sheet_names": [],
                 "selected_sheet_name": "",
                 "sheet_name": "",
@@ -424,7 +424,7 @@ async def templates_extract_grid(
                 "tables": [],
                 "all_sheets": [],
             },
-        }
+        )
 
     analyze_all = _form_bool(analyze_all_sheets)
     sn_arg = (sheet_name or "").strip()
@@ -438,15 +438,14 @@ async def templates_extract_grid(
         first = bundles[0]
         sheets_top = [_bundle_to_sheet_entry(b, i + 1) for i, b in enumerate(bundles)]
         all_sheets = [_bundle_to_sheet_entry(b, i + 1) for i, b in enumerate(bundles)]
-        return {
-            "success": True,
-            "template_name": name,
-            "file_path": persisted_rel,
-            "upload_id": receipt["upload_id"],
-            "workspace_root": workspace_root_str,
-            "fields": first["fields"],
-            "sheets": sheets_top,
-            "preview_data": {
+        return route_success(
+            template_name=name,
+            file_path=persisted_rel,
+            upload_id=receipt["upload_id"],
+            workspace_root=workspace_root_str,
+            fields=first["fields"],
+            sheets=sheets_top,
+            preview_data={
                 "sheet_names": sheet_names,
                 "selected_sheet_name": first["sheet_name"],
                 "sheet_name": first["sheet_name"],
@@ -458,20 +457,19 @@ async def templates_extract_grid(
                 "tables": first["tables"],
                 "all_sheets": all_sheets,
             },
-        }
+        )
 
     chosen = sn_arg if sn_arg in sheet_names else sheet_names[0]
     bundle = _extract_single_sheet_bundle(wb, chosen, sheet_names, persisted_rel, name)
     one = _bundle_to_sheet_entry(bundle, 1)
-    return {
-        "success": True,
-        "template_name": name,
-        "file_path": persisted_rel,
-        "upload_id": receipt["upload_id"],
-        "workspace_root": workspace_root_str,
-        "fields": bundle["fields"],
-        "sheets": [one],
-        "preview_data": {
+    return route_success(
+        template_name=name,
+        file_path=persisted_rel,
+        upload_id=receipt["upload_id"],
+        workspace_root=workspace_root_str,
+        fields=bundle["fields"],
+        sheets=[one],
+        preview_data={
             "sheet_names": sheet_names,
             "selected_sheet_name": bundle["sheet_name"],
             "sheet_name": bundle["sheet_name"],
@@ -483,4 +481,4 @@ async def templates_extract_grid(
             "tables": bundle["tables"],
             "all_sheets": [one],
         },
-    }
+    )

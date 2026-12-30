@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
+
 
 def ok(data: Any = None, *, message: str | None = None, **extra: Any) -> dict[str, Any]:
     """Build a success JSON envelope."""
-    out: dict[str, Any] = {"success": True}
+    out = service_success()
     if data is not None:
         out["data"] = data
     if message is not None:
@@ -24,7 +26,7 @@ def fail(
     **extra: Any,
 ) -> dict[str, Any]:
     """Build an error JSON envelope."""
-    out: dict[str, Any] = {"success": False, "message": message}
+    out = service_failure(message=message)
     if error_code is not None:
         out["error_code"] = error_code
     if data is not None:

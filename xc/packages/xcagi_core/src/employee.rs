@@ -4,6 +4,8 @@ mod continuity;
 pub mod dispatch;
 #[cfg(feature = "python")]
 mod knowledge;
+#[cfg(feature = "python")]
+mod slots;
 pub mod workspace;
 #[cfg(feature = "python")]
 use pyo3::{
@@ -1184,6 +1186,7 @@ fn employee_failure<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     continuity::register(m)?;
     knowledge::register(m)?;
+    slots::register(m)?;
     dispatch::register(m)?;
     m.add_class::<workspace::EmployeePathGlob>()?;
     native_functions!(m;

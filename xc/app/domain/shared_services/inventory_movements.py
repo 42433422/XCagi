@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.application.agent_orchestrator.business_write_guard import worker_write_guard
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.inventory_warehouses import _facade
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -53,7 +54,7 @@ def _post_movement(db, transaction, ledger, quantity, *, commit) -> dict[str, An
     }
     if commit:
         db.commit()
-    return {"success": True, "message": "入库成功" if inbound else "出库成功", "data": data}
+    return service_success(message="入库成功" if inbound else "出库成功", data=data)
 
 
 def _replayed_out(posted, quantity, warehouse_id, batch_no, location_id, conflict) -> dict[str, Any]:
@@ -63,12 +64,11 @@ def _replayed_out(posted, quantity, warehouse_id, batch_no, location_id, conflic
         or posted.batch_no != batch_no
         or posted.location_id != location_id
     ):
-        return {"success": False, "error_code": "inventory_replay_conflict", "message": conflict}
-    return {
-        "success": True,
-        "message": "该业务单据已出库，未重复扣减",
-        "data": {"already_posted": True, "ledger_id": posted.ledger_id, "quantity": quantity},
-    }
+        return service_failure(error_code="inventory_replay_conflict", message=conflict)
+    return service_success(
+        message="该业务单据已出库，未重复扣减",
+        data={"already_posted": True, "ledger_id": posted.ledger_id, "quantity": quantity},
+    )
 
 
 def _stock_balance_matches(db: Any, column: Any, observed: Decimal) -> Any:
@@ -235,7 +235,7 @@ class InventoryMovementsMixin:
         try:
             quantity = _positive_movement_quantity(quantity)
         except ValueError:
-            return {"success": False, "message": "入库数量必须是有效正数"}
+            return service_failure(message="入库数量必须是有效正数")
         facade = _facade()
         with (
             nullcontext(session) if session is not None else facade.get_db() as db,
@@ -250,19 +250,16 @@ class InventoryMovementsMixin:
                         .all()
                     )
                     if len(products) != 1:
-                        return {
-                            "success": False,
-                            "message": "产品型号不存在或不唯一，请选择明确的产品",
-                        }
+                        return service_failure(message="产品型号不存在或不唯一，请选择明确的产品")
                     product = products[0]
                 else:
                     product = (
                         db.query(facade.Product).filter(facade.Product.id == product_id).first()
                     )
                 if not product:
-                    return {"success": False, "message": "产品不存在"}
+                    return service_failure(message="产品不存在")
                 if model_number and product.model_number != model_number:
-                    return {"success": False, "message": "产品编号与型号不符"}
+                    return service_failure(message="产品编号与型号不符")
                 if warehouse_id is None and warehouse_name:
                     warehouses = (
                         db.query(facade.Warehouse)
@@ -271,10 +268,7 @@ class InventoryMovementsMixin:
                         .all()
                     )
                     if len(warehouses) != 1:
-                        return {
-                            "success": False,
-                            "message": "仓库名称不存在或不唯一，请选择明确的仓库",
-                        }
+                        return service_failure(message="仓库名称不存在或不唯一，请选择明确的仓库")
                     warehouse = warehouses[0]
                 else:
                     warehouse = (
@@ -283,35 +277,29 @@ class InventoryMovementsMixin:
                         .first()
                     )
                 if warehouse is None or warehouse.status != "active":
-                    return {"success": False, "message": "仓库不存在或未启用"}
+                    return service_failure(message="仓库不存在或未启用")
                 if warehouse_name and warehouse.name != warehouse_name:
-                    return {"success": False, "message": "仓库编号与名称不符"}
+                    return service_failure(message="仓库编号与名称不符")
                 product_id, warehouse_id = product.id, warehouse.id
                 if not _active_location(db, warehouse_id, location_id):
-                    return {"success": False, "message": "入库库位不属于当前仓库或未启用"}
+                    return service_failure(message="入库库位不属于当前仓库或未启用")
                 rows = _physical_ledgers(db, product_id, warehouse_id, batch_no, location_id)
                 if len(rows) > 1:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_identity_ambiguous",
-                        "message": "物理库存台账重复，需先核对历史记录",
-                    }
+                    return service_failure(
+                        error_code="inventory_identity_ambiguous",
+                        message="物理库存台账重复，需先核对历史记录",
+                    )
                 ledger = rows[0] if rows else None
                 now = datetime.now()
                 before_quantity = Decimal(str(ledger.quantity)) if ledger else Decimal(0)
                 if not _stock_values_fit(db, Decimal(str(quantity))):
-                    return {
-                        "success": False,
-                        "error_code": "inventory_precision_loss",
-                        "message": "数据库无法精确保存库存数量",
-                    }
+                    return service_failure(error_code="inventory_precision_loss", message="数据库无法精确保存库存数量")
                 if ledger:
                     if not _move_available(db, ledger, Decimal(str(quantity)), now):
-                        return {
-                            "success": False,
-                            "error_code": "inventory_concurrent_change",
-                            "message": "入库库存基线已变更或账实不一致，未重复记账",
-                        }
+                        return service_failure(
+                            error_code="inventory_concurrent_change",
+                            message="入库库存基线已变更或账实不一致，未重复记账",
+                        )
                 else:
                     ledger = facade.InventoryLedger(
                         product_id=product_id,
@@ -353,12 +341,8 @@ class InventoryMovementsMixin:
                     db.rollback()
                 facade.logger.error("入库失败: %s", e)
                 if session is not None:
-                    return {
-                        "success": False,
-                        "error_code": "storage_error",
-                        "message": "库存写入失败",
-                    }
-                return {"success": False, "message": str(e)}
+                    return service_failure(error_code="storage_error", message="库存写入失败")
+                return service_failure(message=str(e))
 
     def inventory_out(
         self,
@@ -377,21 +361,17 @@ class InventoryMovementsMixin:
         try:
             quantity = _positive_movement_quantity(quantity)
         except ValueError:
-            return {"success": False, "message": "出库数量必须是有效正数"}
+            return service_failure(message="出库数量必须是有效正数")
         # MES serializes the entire order by a status CAS within its transaction.
         # A document can issue several physical lots of one material.
         split_issue = manufacturing_ledger_id is not None
         if split_issue and (
             session is None or reference_type != "manufacturing" or not reference_id
         ):
-            return {"success": False, "message": "分批领料需要工单事务"}
+            return service_failure(message="分批领料需要工单事务")
         resolved_product_id = _positive_id(product_id)
         if resolved_product_id is None:
-            return {
-                "success": False,
-                "error_code": "invalid_product_reference",
-                "message": "出库产品编号无效：请先查询并确认要出库的具体产品",
-            }
+            return service_failure(error_code="invalid_product_reference", message="出库产品编号无效：请先查询并确认要出库的具体产品")
         with (
             nullcontext(session) if session is not None else _facade().get_db() as db,
             worker_write_guard(db),
@@ -402,7 +382,7 @@ class InventoryMovementsMixin:
                     db, warehouse_id
                 )
                 if resolved_warehouse_id is None:
-                    return {"success": False, "error_code": error_code, "message": problem}
+                    return service_failure(error_code=error_code, message=problem)
                 if not split_issue and reference_type and reference_id not in (None, ""):
                     posted = _posted_stock_out(
                         db, stock_model, resolved_product_id, str(reference_type), reference_id
@@ -424,11 +404,7 @@ class InventoryMovementsMixin:
                     .first()
                 )
                 if active_warehouse is None:
-                    return {
-                        "success": False,
-                        "error_code": "invalid_warehouse_reference",
-                        "message": "出库仓库不存在或未启用",
-                    }
+                    return service_failure(error_code="invalid_warehouse_reference", message="出库仓库不存在或未启用")
                 query = db.query(_facade().InventoryLedger).filter(
                     _facade().InventoryLedger.product_id == resolved_product_id,
                     _facade().InventoryLedger.warehouse_id == resolved_warehouse_id,
@@ -442,28 +418,22 @@ class InventoryMovementsMixin:
                     query = query.filter(_facade().InventoryLedger.location_id == location_id)
                 rows = query.limit(2).all()
                 if len(rows) > 1:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_identity_ambiguous",
-                        "message": "多个批次或库位均可出库，请明确原库存归属",
-                    }
+                    return service_failure(
+                        error_code="inventory_identity_ambiguous",
+                        message="多个批次或库位均可出库，请明确原库存归属",
+                    )
                 ledger = rows[0] if rows else None
                 if not ledger:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_insufficient_stock",
-                        "message": "库存不足或库存记录不存在",
-                    }
+                    return service_failure(error_code="inventory_insufficient_stock", message="库存不足或库存记录不存在")
                 now = datetime.now()
                 before_quantity = Decimal(str(ledger.quantity))
                 if not _move_available(
                     db, ledger, -Decimal(str(quantity)), now, require_active_warehouse=True
                 ):
-                    return {
-                        "success": False,
-                        "error_code": "inventory_concurrent_change",
-                        "message": "仓库状态或库存基线已变更、可用库存不足或账实不一致，未扣减",
-                    }
+                    return service_failure(
+                        error_code="inventory_concurrent_change",
+                        message="仓库状态或库存基线已变更、可用库存不足或账实不一致，未扣减",
+                    )
                 transaction = stock_model(
                     ledger_id=ledger.id,
                     transaction_type="out",
@@ -502,12 +472,8 @@ class InventoryMovementsMixin:
                     db.rollback()
                 _facade().logger.error("出库失败: %s", e)
                 if session is not None:
-                    return {
-                        "success": False,
-                        "error_code": "storage_error",
-                        "message": "库存写入失败",
-                    }
-                return {"success": False, "message": str(e)}
+                    return service_failure(error_code="storage_error", message="库存写入失败")
+                return service_failure(message=str(e))
 
     def inventory_transfer(
         self,
@@ -526,9 +492,9 @@ class InventoryMovementsMixin:
         try:
             quantity = _positive_movement_quantity(quantity)
         except ValueError:
-            return {"success": False, "message": "调拨数量必须是有效正数"}
+            return service_failure(message="调拨数量必须是有效正数")
         if from_warehouse_id == to_warehouse_id:
-            return {"success": False, "message": "调拨的源仓库和目标仓库不能相同"}
+            return service_failure(message="调拨的源仓库和目标仓库不能相同")
         facade = _facade()
         with facade.get_db() as db, worker_write_guard(db):
             try:
@@ -541,9 +507,9 @@ class InventoryMovementsMixin:
                     .all()
                 )
                 if {w.id for w in warehouses} != {from_warehouse_id, to_warehouse_id}:
-                    return {"success": False, "message": "调拨仓库不存在或未启用"}
+                    return service_failure(message="调拨仓库不存在或未启用")
                 if not _active_location(db, to_warehouse_id, to_location_id):
-                    return {"success": False, "message": "目标库位不属于目标仓库或未启用"}
+                    return service_failure(message="目标库位不属于目标仓库或未启用")
                 source = db.query(facade.InventoryLedger).filter(
                     facade.InventoryLedger.product_id == product_id,
                     facade.InventoryLedger.warehouse_id == from_warehouse_id,
@@ -555,42 +521,38 @@ class InventoryMovementsMixin:
                     source = source.filter(facade.InventoryLedger.location_id == from_location_id)
                 source_rows = source.limit(2).all()
                 if len(source_rows) > 1:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_identity_ambiguous",
-                        "message": "调拨来源存在多个批次或库位，请明确选择",
-                    }
+                    return service_failure(
+                        error_code="inventory_identity_ambiguous",
+                        message="调拨来源存在多个批次或库位，请明确选择",
+                    )
                 from_ledger = source_rows[0] if source_rows else None
                 if not from_ledger:
-                    return {"success": False, "message": "源仓库库存不足"}
+                    return service_failure(message="源仓库库存不足")
                 now = datetime.now()
                 source_before = Decimal(str(from_ledger.quantity))
                 if not _move_available(db, from_ledger, -Decimal(str(quantity)), now):
-                    return {
-                        "success": False,
-                        "error_code": "inventory_concurrent_change",
-                        "message": "源仓库存已被并发修改或账实不一致，未调拨",
-                    }
+                    return service_failure(
+                        error_code="inventory_concurrent_change",
+                        message="源仓库存已被并发修改或账实不一致，未调拨",
+                    )
                 target_rows = _physical_ledgers(
                     db, product_id, to_warehouse_id, from_ledger.batch_no, to_location_id
                 )
                 if len(target_rows) > 1:
                     db.rollback()
-                    return {
-                        "success": False,
-                        "error_code": "inventory_identity_ambiguous",
-                        "message": "目标物理库存重复，原调出已回滚",
-                    }
+                    return service_failure(
+                        error_code="inventory_identity_ambiguous",
+                        message="目标物理库存重复，原调出已回滚",
+                    )
                 to_ledger = target_rows[0] if target_rows else None
                 target_before = Decimal(str(to_ledger.quantity)) if to_ledger else Decimal(0)
                 if to_ledger:
                     if not _move_available(db, to_ledger, Decimal(str(quantity)), now):
                         db.rollback()
-                        return {
-                            "success": False,
-                            "error_code": "inventory_concurrent_change",
-                            "message": "目标仓库存已被并发修改或账实不一致，原调出已回滚",
-                        }
+                        return service_failure(
+                            error_code="inventory_concurrent_change",
+                            message="目标仓库存已被并发修改或账实不一致，原调出已回滚",
+                        )
                 else:
                     to_ledger = facade.InventoryLedger(
                         product_id=product_id,
@@ -646,8 +608,8 @@ class InventoryMovementsMixin:
                     "quantity": quantity,
                 }
                 db.commit()
-                return {"success": True, "message": "调拨成功", "data": data}
+                return service_success(message="调拨成功", data=data)
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 facade.logger.error("调拨失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))

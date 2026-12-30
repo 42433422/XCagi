@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from app.domain.context.current_request import owned_tenant_id, tenant_id_for_write
+from app.domain.shared_services import service_failure
 from app.domain.shared_services.tools_workflow_common import (
     _DEFAULT_PREPARE_BUSINESS_DB_WRITE_TARGET,
     _business_db_payload_contains_key,
@@ -75,19 +76,15 @@ def _registered_router_business_db(
 ) -> dict:
     entity = _normalize_business_db_entity(params.get("entity"), user_message)
     if not entity:
-        return {
-            "success": False,
-            "message": "缺少或不支持的 entity；允许 customers/products/materials/shipment_records。",
-            "allowed_entities": ["customers", "products", "materials", "shipment_records"],
-        }
+        return service_failure(
+            message="缺少或不支持的 entity；允许 customers/products/materials/shipment_records。",
+            allowed_entities=["customers", "products", "materials", "shipment_records"],
+        )
     if any(k in params for k in ("sql", "raw_sql", "query_sql")):
-        return {
-            "success": False,
-            "message": "business_db 不接受任意 SQL，请使用 entity/operation/payload。",
-        }
+        return service_failure(message="business_db 不接受任意 SQL，请使用 entity/operation/payload。")
     if action in ("read", "query", "list"):
         if not supported_read_fields("business_db", entity, params):
-            return {"success": False, "message": "批量读取请用 ids，批量客户全名请用 customers.query"}
+            return service_failure(message="批量读取请用 ids，批量客户全名请用 customers.query")
         if "id" in params or "ids" in params:
             from app.application.agent_orchestrator.tool_permission import actor_tool_denial
             from app.application.business_db_write_verification import _model_config
@@ -95,7 +92,7 @@ def _registered_router_business_db(
 
             ids = business_read_ids(params)
             if not ids or ("ids" in params and params["entity"] != entity):
-                return {"success": False, "data": [], "message": "请单独指定 id 或不重复的正整数 ids"}
+                return service_failure(data=[], message="请单独指定 id 或不重复的正整数 ids")
             if "ids" in params:
                 tenant = owned_tenant_id()
                 if (
@@ -103,7 +100,7 @@ def _registered_router_business_db(
                     or str(tenant) != str(runtime_context.get("tenant_id"))
                     or not isinstance(runtime_context.get("_actor_authorization"), dict)
                 ):
-                    return {"success": False, "error_code": "tool_identity_required"}
+                    return service_failure(error_code="tool_identity_required")
                 if denied := actor_tool_denial("business_db", "read", runtime_context, params):
                     return denied
             else:
@@ -131,22 +128,19 @@ def _registered_router_business_db(
             profile = "admin"
         return router("query", read_params, runtime_context, profile, user_message)
     if action != "write":
-        return {"success": False, "message": f"未注册的 business_db 动作: {action}"}
+        return service_failure(message=f"未注册的 business_db 动作: {action}")
     operation = str(params.get("operation") or params.get("op") or "create").strip().lower()
     payload = params.get("payload")
     if not isinstance(payload, dict):
-        return {"success": False, "message": "business_db.write 需要 dict payload。"}
+        return service_failure(message="business_db.write 需要 dict payload。")
     if _business_db_payload_contains_key(payload, {"sql", "raw_sql", "query_sql"}):
-        return {
-            "success": False,
-            "message": "business_db 不接受任意 SQL，请使用 entity/operation/payload。",
-        }
+        return service_failure(message="business_db 不接受任意 SQL，请使用 entity/operation/payload。")
     if _business_db_payload_contains_key(payload, {"tenant_id"}):
-        return {"success": False, "message": "tenant_id 只能来自当前登录会话，拒绝跨租户目标。"}
+        return service_failure(message="tenant_id 只能来自当前登录会话，拒绝跨租户目标。")
     try:
         tenant_id_for_write()
     except RECOVERABLE_ERRORS as exc:
-        return {"success": False, "message": f"缺少有效租户上下文，拒绝写入：{exc}"}
+        return service_failure(message=f"缺少有效租户上下文，拒绝写入：{exc}")
     # Preserve both historical patch seams: direct callers patch this extracted
     # function's globals, while integration callers patch the public facade.
     # Compare against the module-load-time default so a globals patch cannot
@@ -167,11 +161,11 @@ def _registered_router_business_db(
     payload = dict(prepared.get("payload") or {})
 
     if entity not in ("customers", "products", "materials", "shipment_records"):
-        return {"success": False, "message": f"不支持的 entity: {entity}"}
+        return service_failure(message=f"不支持的 entity: {entity}")
     if operation == "update":
         fields = _business_db_update_fields(payload)
         if not fields:
-            return {"success": False, "message": f"{entity}.{operation} 缺少 changes/fields。"}
+            return service_failure(message=f"{entity}.{operation} 缺少 changes/fields。")
         arguments = {"id": payload["id"], **fields}
     elif operation == "delete":
         arguments = {"id": payload["id"]}
@@ -188,7 +182,7 @@ def _registered_router_business_db(
             else "create/update/delete"
         )
         hint = "；查询请用 read" if entity == "products" else ""
-        return {"success": False, "message": f"{entity} 支持 {supported}{hint}。"}
+        return service_failure(message=f"{entity} 支持 {supported}{hint}。")
 
     router = getattr(_facade(), f"_registered_router_{entity}")
     result = router(operation, arguments, runtime_context, profile, user_message)
@@ -206,7 +200,7 @@ def _registered_router_business_db(
                 .delete(synchronize_session=False)
             )
         if deleted != 1:
-            return {"success": False, "message": "原材料软删除后物理清理未命中唯一租户记录。"}
+            return service_failure(message="原材料软删除后物理清理未命中唯一租户记录。")
 
     # Verify the original prepared target, not the router's flattened arguments.
     from app.application.business_db_write_verification import verify_business_db_write

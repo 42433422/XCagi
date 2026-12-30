@@ -7,6 +7,7 @@ import uuid
 from typing import Any, cast
 
 from app.domain.product.entities import TRIVIAL_MEASURE_UNITS
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ def read_products(svc, params, *, exists=False, recheck=False) -> dict:
             or any(not isinstance(c, str) or not c.strip() or len(c) > 255 or "\0" in c for c in codes)
             or len({c.strip().lower() for c in codes}) != len(codes)
         ):
-            return {"success": False, "error_code": "invalid_product_models", "data": []}
+            return service_failure(error_code="invalid_product_models", data=[])
         exact = tuple(c.strip().lower() for c in codes)
     raw = svc.get_products(
         unit_name=unit or (legacy if legacy in TRIVIAL_MEASURE_UNITS else None),
@@ -57,18 +58,17 @@ def read_products(svc, params, *, exists=False, recheck=False) -> dict:
         return raw
     rows = raw.get("data") if isinstance(raw, dict) else None
     if not isinstance(rows, list) or raw.get("success") is not True or any(not isinstance(r, dict) for r in rows):
-        return {"success": False, "error_code": "product_query_invalid_response"}
+        return service_failure(error_code="product_query_invalid_response")
     if codes:
         by_code = {str(r.get("model_number") or "").strip().lower(): r for r in rows}
         if len(by_code) != len(rows) or raw["total"] != len(rows) or by_code.keys() - set(exact):
             return {"success": False, "error_code": "ambiguous_product_model", "data": [],
                     "message": "同一型号有多条档案，请按型号和单位分别核对"}
-        return {
-            "success": True,
-            "data": [by_code[c] for c in exact if c in by_code],
-            "missing_model_numbers": [value for value, c in zip(codes, exact) if c not in by_code],
-            "missing_positions": [i for i, c in enumerate(exact, 1) if c not in by_code],
-        }
+        return service_success(
+            data=[by_code[c] for c in exact if c in by_code],
+            missing_model_numbers=[value for value, c in zip(codes, exact) if c not in by_code],
+            missing_positions=[i for i, c in enumerate(exact, 1) if c not in by_code],
+        )
     if exists:
         if model:
             found = any(str(r.get("model_number") or "").strip().lower() == model.lower() for r in rows)
@@ -76,8 +76,8 @@ def read_products(svc, params, *, exists=False, recheck=False) -> dict:
             found = any(str(r.get("name") or r.get("product_name") or "").strip() == name for r in rows)
         else:
             found = bool(keyword and rows)
-        return {"success": True, "exists": found, "matched_count": len(rows)}
-    return {"success": True, "data": rows, "raw": raw}
+        return service_success(exists=found, matched_count=len(rows))
+    return service_success(data=rows, raw=raw)
 
 
 def _registered_router_products(
@@ -103,7 +103,7 @@ def _registered_router_products(
     if action == "create":
         name_or_model = str(params.get("name_or_model") or product_name or model_number).strip()
         if not name_or_model:
-            return {"success": False, "message": "缺少 name_or_model"}
+            return service_failure(message="缺少 name_or_model")
         price = params.get("unit_price", params.get("price", 0.0))
         try:
             price = float(price)
@@ -154,7 +154,7 @@ def _registered_router_products(
     if action == "batch_create":
         raw_products = params.get("products") or []
         if not isinstance(raw_products, list) or not raw_products:
-            return {"success": False, "message": "products 必须为非空数组"}
+            return service_failure(message="products 必须为非空数组")
         return cast(
             "dict[Any, Any]",
             svc.batch_add_products([dict(item) for item in raw_products if isinstance(item, dict)]),
@@ -162,7 +162,7 @@ def _registered_router_products(
     if action == "batch_delete":
         raw_ids = params.get("ids") or params.get("product_ids") or []
         if not isinstance(raw_ids, list) or not raw_ids:
-            return {"success": False, "message": "ids 须为非空数组"}
+            return service_failure(message="ids 须为非空数组")
         ids: list[int] = []
         skipped: list = []
         for raw_id in raw_ids:
@@ -171,7 +171,7 @@ def _registered_router_products(
             except RECOVERABLE_ERRORS:
                 skipped.append(raw_id)
         if not ids:
-            return {"success": False, "message": "ids 须包含有效数字", "skipped": skipped}
+            return service_failure(message="ids 须包含有效数字", skipped=skipped)
         result = dict(svc.batch_delete_products(ids) or {})
         if skipped:
             result["skipped"] = list(result.get("skipped") or []) + skipped
@@ -190,9 +190,9 @@ def _registered_router_products(
             if product_id > 0:
                 ids.append(product_id)
         if not ids:
-            return {"success": True, "message": "产品列表为空，无需清理", "deleted_count": 0}
+            return service_success(message="产品列表为空，无需清理", deleted_count=0)
         return dict(svc.batch_delete_products(ids) or {})
-    return {"success": False, "message": f"未注册的 products 动作: {action}"}
+    return service_failure(message=f"未注册的 products 动作: {action}")
 
 
 def _registered_router_materials(
@@ -222,14 +222,14 @@ def _registered_router_materials(
         result = svc.update_material(material_id, **payload)
         if isinstance(result, dict):
             return result
-        return {"success": True, "message": "更新成功", "data": {"id": material_id}}
+        return service_success(message="更新成功", data={"id": material_id})
     if action == "delete":
         material_id = int(params.get("id") or 0)
         result = svc.delete_material(material_id)
         if isinstance(result, dict):
             result.setdefault("message", "删除成功")
             return result
-        return {"success": True, "message": "删除成功", "data": {"id": material_id}}
+        return service_success(message="删除成功", data={"id": material_id})
     if action in {"batch_delete", "clear"}:
         if action == "clear":
             listed = svc.get_all_materials(page=1, per_page=100000)
@@ -241,11 +241,7 @@ def _registered_router_materials(
                 or listed.get("success") is not True
                 or not isinstance(rows, list)
             ):
-                return {
-                    "success": False,
-                    "message": "读取原材料列表失败",
-                    "execution_state": "not_started",
-                }
+                return service_failure(message="读取原材料列表失败", execution_state="not_started")
             ids = []
             for row in rows:
                 if not isinstance(row, dict):
@@ -257,7 +253,7 @@ def _registered_router_materials(
                 if material_id > 0:
                     ids.append(material_id)
             if not ids:
-                return {"success": True, "message": "原材料列表为空，无需清理", "deleted_count": 0}
+                return service_success(message="原材料列表为空，无需清理", deleted_count=0)
         else:
             raw_ids = params.get("ids") or params.get("material_ids") or []
             ids = [int(x) for x in raw_ids if str(x).strip()]
@@ -286,4 +282,4 @@ def _registered_router_materials(
                 template_id=params.get("template_id"),
             ),
         )
-    return {"success": False, "message": f"未注册的 materials 动作: {action}"}
+    return service_failure(message=f"未注册的 materials 动作: {action}")

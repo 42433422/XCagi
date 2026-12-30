@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 
 router = APIRouter(prefix="/api/sales-contract", tags=["sales-contract"])
@@ -64,7 +65,7 @@ def _template_options(tenant: int) -> list[dict[str, Any]]:
 @router.get("/templates")
 def list_templates(user: Any = Depends(get_logged_in_user)):
     options = _template_options(_tenant(user))
-    return JSONResponse({"success": True, "data": options})
+    return JSONResponse(route_success(data=options))
 
 
 @router.get("/template-preview")
@@ -102,7 +103,7 @@ def template_preview(
         raise HTTPException(404, "模板原件不存在") from None
     except (OSError, ValueError, KeyError):
         raise HTTPException(422, "合同原件无法核验，请检查文件和表头") from None
-    return JSONResponse({"success": True, "data": preview})
+    return JSONResponse(route_success(data=preview))
 
 
 @router.post("/resolve-from-text")
@@ -112,15 +113,10 @@ def resolve_from_text(body: ResolveFromTextBody):
     products: list[dict[str, Any]] = []
     if "产品" in text or "SKU" in text:
         products.append({"name": "定制软件服务", "quantity": 1, "unit_price": 0})
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "party_a": "",
-                "party_b": "",
-                "total_amount_number": "",
-                "products": products,
-                "raw_text": text[:4000],
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "party_a": "",
+        "party_b": "",
+        "total_amount_number": "",
+        "products": products,
+        "raw_text": text[:4000],
+    }))

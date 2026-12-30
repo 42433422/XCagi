@@ -16,6 +16,7 @@ from app.domain.auth.ports import (
     PasswordBackend,
     RouteResult,
 )
+from app.fastapi_routes._route_helpers import route_success
 from app.http.error_codes import (
     ACCOUNT_DISABLED,
     INVALID_INPUT,
@@ -82,10 +83,7 @@ class AccountSecurity:
             conflict = _commit_mfa_transition(db, u, {"totp_secret": secret})
             if conflict is not None:
                 return conflict
-        return {
-            "success": True,
-            "data": {"secret": secret, "otpauth_uri": self.provisioning_uri(secret, username)},
-        }
+        return route_success(data={"secret": secret, "otpauth_uri": self.provisioning_uri(secret, username)})
 
     def enable(self, request: Request, body: JsonObject) -> RouteResult:
         """校验 TOTP 后开启 MFA。"""
@@ -113,7 +111,7 @@ class AccountSecurity:
             conflict = _commit_mfa_transition(db, u, {"mfa_enabled": True})
             if conflict is not None:
                 return conflict
-        return {"success": True, "message": "MFA 已开启"}
+        return route_success(message="MFA 已开启")
 
     def disable(self, request: Request, body: JsonObject) -> RouteResult:
         """关闭 MFA（已开启时需校验当前 TOTP）。"""
@@ -138,7 +136,7 @@ class AccountSecurity:
             conflict = _commit_mfa_transition(db, u, {"mfa_enabled": False, "totp_secret": None})
             if conflict is not None:
                 return conflict
-        return {"success": True, "message": "MFA 已关闭"}
+        return route_success(message="MFA 已关闭")
 
     def change_password(self, body: JsonObject, user: User) -> RouteResult:
         old_password = body.get("old_password", "")

@@ -69,7 +69,7 @@ from app.application.aiopen.service import (
     seed_capability_whitelist,
 )
 from app.domain.aiopen.principal import ScreenPrincipal
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.aiopen_access_dependency import bind_aiopen_principal
 from app.fastapi_routes.aiopen_route_support import (
     DENY_STATUS as _DENY_STATUS,
@@ -481,14 +481,7 @@ def aiopen_catalog_operations(
     total = len(operations)
     window = operations[offset : offset + limit]
     items = [_catalog_item(entry) for entry in window]
-    return {
-        "success": True,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "count": len(items),
-        "items": items,
-    }
+    return route_success(total=total, offset=offset, limit=limit, count=len(items), items=items)
 
 
 @router.get("/api/aiopen/catalog/operations/{operation_id}")
@@ -506,7 +499,7 @@ def aiopen_catalog_operation(
     entry = find_operation(get_catalog(request.app, current_execution_context()), operation_id)
     if entry is None:
         return route_failure(404, code="OPERATION_NOT_FOUND", message=operation_id)
-    return {"success": True, "operation": _catalog_item(entry)}
+    return route_success(operation=_catalog_item(entry))
 
 
 @router.get("/api/aiopen/catalog/schema/{entity}")
@@ -541,7 +534,7 @@ def aiopen_coverage(request: Request, x_aiopen_key: AiOpenKeyHeader = None):
 
 @router.get("/api/aiopen/keys")
 def aiopen_keys_list(_admin: Any = Depends(require_admin_user)):
-    return {"success": True, "keys": list_api_keys()}
+    return route_success(keys=list_api_keys())
 
 
 @router.post("/api/aiopen/keys")
@@ -594,11 +587,7 @@ def aiopen_usage(
     _admin: Any = Depends(require_admin_user),
 ):
     """AaaS 控制面：近 N 天调用计量与最近调用明细。"""
-    return {
-        "success": True,
-        "summary": api_key_usage_summary(days),
-        "recent": api_key_usage_recent(recent),
-    }
+    return route_success(summary=api_key_usage_summary(days), recent=api_key_usage_recent(recent))
 
 
 @router.delete("/api/aiopen/keys")
@@ -757,21 +746,20 @@ def aiopen_panel(request: Request, _admin: Any = Depends(require_admin_user)):
     whitelist = AIOPEN_STATE.get("whitelist", {})
     base = str(request.base_url).rstrip("/")
     manifest = aiopen_manifest()
-    return {
-        "success": True,
-        "wechat_open": bool(AIOPEN_STATE.get("wechat_open", False)),
-        "openclaw_base": str(AIOPEN_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
-        "remote_control_enabled": bool(AIOPEN_STATE.get("remote_control_enabled", False)),
-        "routes": [{"path": p, "enabled": bool(e)} for p, e in whitelist.items()],
-        "screen_sessions": aiopen_cursor_hub.sessions_info(),
-        "recent_commands": aiopen_cursor_hub.recent_commands(30),
-        "keys": list_api_keys(),
-        "mcp": {
+    return route_success(
+        wechat_open=bool(AIOPEN_STATE.get("wechat_open", False)),
+        openclaw_base=str(AIOPEN_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
+        remote_control_enabled=bool(AIOPEN_STATE.get("remote_control_enabled", False)),
+        routes=[{"path": p, "enabled": bool(e)} for p, e in whitelist.items()],
+        screen_sessions=aiopen_cursor_hub.sessions_info(),
+        recent_commands=aiopen_cursor_hub.recent_commands(30),
+        keys=list_api_keys(),
+        mcp={
             "tool_count": len(manifest["tools"]),
             "endpoint": f"{base}/api/aiopen/mcp",
             "install_url": f"{base}/api/aiopen/install",
         },
-    }
+    )
 
 
 @router.post("/api/aiopen/whitelist")

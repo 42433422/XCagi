@@ -18,6 +18,7 @@ from typing import Literal, cast
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.fastapi_routes._route_helpers import route_success
 from app.security.lan_config import get_lan_config
 from app.security.lan_ip import get_client_ip
 from app.security.lan_ip import ip_in_admin_hosts as _ip_in_admin_hosts
@@ -187,15 +188,14 @@ async def my_access_request(request: Request) -> dict:
     in_dynamic = is_ip_explicitly_allowed(ip or "")
     in_white = in_static or in_dynamic
     record = get_latest_access_request_by_ip(ip or "")
-    return {
-        "success": True,
-        "enabled": cfg.enabled,
-        "ip": ip,
-        "in_whitelist": in_white,
-        "in_static_cidr": in_static,
-        "in_dynamic_allowlist": in_dynamic,
-        "request": to_dict_access_request(record) if record else None,
-    }
+    return route_success(
+        enabled=cfg.enabled,
+        ip=ip,
+        in_whitelist=in_white,
+        in_static_cidr=in_static,
+        in_dynamic_allowlist=in_dynamic,
+        request=to_dict_access_request(record) if record else None,
+    )
 
 
 @router.post("/access-requests")
@@ -210,12 +210,11 @@ async def request_access(
     ip = get_client_ip(request.scope, cfg.trusted_proxies) or ""
     if is_ip_explicitly_allowed(ip):
         latest = get_latest_access_request_by_ip(ip)
-        return {
-            "success": True,
-            "already_allowed": True,
-            "ip": ip,
-            "request": to_dict_access_request(latest) if latest else None,
-        }
+        return route_success(
+            already_allowed=True,
+            ip=ip,
+            request=to_dict_access_request(latest) if latest else None,
+        )
 
     record = create_access_request(
         ip=ip,
@@ -230,7 +229,7 @@ async def request_access(
         ip=ip,
         detail=f"label={payload.device_label!r}",
     )
-    return {"success": True, "request": to_dict_access_request(record), "ip": ip}
+    return route_success(request=to_dict_access_request(record), ip=ip)
 
 
 @router.post("/activate", response_model=ActivateResponse)
@@ -349,4 +348,4 @@ async def logout(request: Request, response: Response) -> dict:
         except TokenError:
             pass
     _clear_token_cookie(response)
-    return {"success": True}
+    return route_success()

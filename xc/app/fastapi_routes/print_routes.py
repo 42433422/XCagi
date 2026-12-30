@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.print_agent_helpers import (
     run_print_agent as _run_print_agent,
 )
@@ -84,7 +84,7 @@ def get_printers():
 def get_printer_selection():
     try:
         selection = _svc().get_printer_selection()
-        return JSONResponse({"success": True, "selection": selection})
+        return JSONResponse(route_success(selection=selection))
     except RECOVERABLE_ERRORS:
         logger.exception("获取打印机选择失败")
         return route_failure(500, message=_PRINT_UNAVAILABLE)
@@ -207,7 +207,7 @@ def get_document_printer():
     try:
         printer = _svc().get_document_printer()
         if printer:
-            return JSONResponse({"success": True, "printer": printer})
+            return JSONResponse(route_success(printer=printer))
         return route_failure(200, message="未找到发货单打印机")
     except RECOVERABLE_ERRORS:
         logger.exception("获取发货单打印机失败")
@@ -219,7 +219,7 @@ def get_label_printer():
     try:
         printer = _svc().get_label_printer()
         if printer:
-            return JSONResponse({"success": True, "printer": printer})
+            return JSONResponse(route_success(printer=printer))
         return route_failure(200, message="未找到标签打印机")
     except RECOVERABLE_ERRORS:
         logger.exception("获取标签打印机失败")
@@ -228,12 +228,7 @@ def get_label_printer():
 
 @router.get("/test")
 def test_print_service_get():
-    return JSONResponse(
-        {
-            "success": True,
-            "message": "打印服务运行正常",
-        }
-    )
+    return JSONResponse(route_success(message="打印服务运行正常"))
 
 
 @router.post("/workflow/label-print/dispatch")
@@ -273,13 +268,7 @@ def list_labels(limit: int = Query(default=2, ge=1, le=20)):
 
         labels_dir = get_resource_path("ai_assistant", "商标导出")
         if not os.path.isdir(labels_dir):
-            return JSONResponse(
-                {
-                    "success": True,
-                    "labels": [],
-                    "message": "商标导出目录不存在",
-                }
-            )
+            return JSONResponse(route_success(labels=[], message="商标导出目录不存在"))
 
         image_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
         labels: list[dict[str, str]] = []
@@ -304,7 +293,7 @@ def list_labels(limit: int = Query(default=2, ge=1, le=20)):
 
         labels.sort(key=lambda x: x.get("filename", ""), reverse=True)
         labels = labels[:limit]
-        return JSONResponse({"success": True, "labels": labels})
+        return JSONResponse(route_success(labels=labels))
     except RECOVERABLE_ERRORS:
         logger.exception("获取标签列表失败")
         return route_failure(500, labels=[], message=_PRINT_UNAVAILABLE)

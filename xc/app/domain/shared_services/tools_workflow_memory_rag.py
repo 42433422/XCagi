@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from app.domain.dataset_rag.metadata_condition import with_query_tags
+from app.domain.shared_services import service_failure
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ def _registered_router_dataset_rag(
 ) -> dict:
     dataset_id = str(params.get("dataset_id") or "").strip()
     if not dataset_id and action != "multi_query":
-        return {"success": False, "message": f"dataset_rag.{action} 缺少 dataset_id 参数"}
+        return service_failure(message=f"dataset_rag.{action} 缺少 dataset_id 参数")
     from app.application.dataset_rag_app_service import (
         DatasetAccessContext,
         get_agent_dataset_access_context,
@@ -133,14 +134,14 @@ def _registered_router_dataset_rag(
         multi = action == "multi_query"
         query = str(params.get("query") or params.get("question") or user_message or "").strip()
         if not query:
-            return {"success": False, "message": f"dataset_rag.{action} 缺少 query 参数"}
+            return service_failure(message=f"dataset_rag.{action} 缺少 query 参数")
         target: dict[str, Any] = {"dataset_id": dataset_id}
         if multi:
             raw_ids = params.get("dataset_ids")
             ids = [str(value) for value in raw_ids] if isinstance(raw_ids, list) else []
             target = {"dataset_ids": [value for value in ids if value.strip()]}
             if not target["dataset_ids"]:
-                return {"success": False, "message": "dataset_rag.multi_query 缺少 dataset_ids 参数"}
+                return service_failure(message="dataset_rag.multi_query 缺少 dataset_ids 参数")
         raw_history = params.get("history")
         history = raw_history if isinstance(raw_history, list) else []
         metadata_filter = with_query_tags(
@@ -180,7 +181,7 @@ def _registered_router_dataset_rag(
     if action in ("refresh_document", "update_document_acl", "delete_document"):
         document_id = str(params.get("document_id") or "").strip()
         if not document_id:
-            return {"success": False, "message": f"dataset_rag.{action} 缺少 document_id 参数"}
+            return service_failure(message=f"dataset_rag.{action} 缺少 document_id 参数")
         if action == "refresh_document":
             result = service.refresh_document(
                 dataset_id=dataset_id,
@@ -209,11 +210,11 @@ def _registered_router_dataset_rag(
     if action in ("diff_versions", "rollback_version"):
         source = str(params.get("source") or "").strip()
         if not source:
-            return {"success": False, "message": f"dataset_rag.{action} 缺少 source 参数"}
+            return service_failure(message=f"dataset_rag.{action} 缺少 source 参数")
         version_key = "from_version" if action == "diff_versions" else "target_version"
         version = params.get(version_key) or ""
         if not version:
-            return {"success": False, "message": f"dataset_rag.{action} 缺少 {version_key} 参数"}
+            return service_failure(message=f"dataset_rag.{action} 缺少 {version_key} 参数")
         scope: dict[str, Any] = {
             "dataset_id": dataset_id, "source": source,
             "tenant_id": tenant_id, "access_context": bound_access,
@@ -240,7 +241,7 @@ def _registered_router_dataset_rag(
     if action == "cancel_rebuild":
         job_id = str(params.get("job_id") or "").strip()
         if not job_id:
-            return {"success": False, "message": "dataset_rag.cancel_rebuild 缺少 job_id 参数"}
+            return service_failure(message="dataset_rag.cancel_rebuild 缺少 job_id 参数")
         result = service.cancel_rebuild_job(
             dataset_id, job_id, access_context=bound_access
         )
@@ -259,7 +260,7 @@ def _registered_router_dataset_rag(
                 access_context=bound_access,
             )
         return finalize(result, dataset_id=dataset_id)
-    return {"success": False, "message": f"未注册的 dataset_rag 动作: {action}"}
+    return service_failure(message=f"未注册的 dataset_rag 动作: {action}")
 
 
 def _registered_router_memory_v2(
@@ -271,18 +272,10 @@ def _registered_router_memory_v2(
     service = get_user_memory_service()
     user_id = authorized_personal_memory_id(runtime_context)
     if not user_id:
-        return {
-            "success": False,
-            "error_code": "memory_scope_denied",
-            "message": "需要有效的用户记忆作用域",
-        }
+        return service_failure(error_code="memory_scope_denied", message="需要有效的用户记忆作用域")
     owner = str(runtime_context.get("local_user_id") or runtime_context.get("actor_id") or "")
     if any(str(params.get(key) or owner) != owner for key in ("user_id", "userId")):
-        return {
-            "success": False,
-            "error_code": "memory_scope_denied",
-            "message": "只能访问当前账户的记忆",
-        }
+        return service_failure(error_code="memory_scope_denied", message="只能访问当前账户的记忆")
 
     def as_float(value: Any, default: float) -> tuple[float, str]:
         if value in (None, ""):
@@ -296,12 +289,12 @@ def _registered_router_memory_v2(
         memory_type = str(params.get("memory_type") or params.get("type") or "preference").strip()
         key = str(params.get("key") or "").strip()
         if not key:
-            return {"success": False, "message": "memory_v2.propose_candidate 缺少 key 参数"}
+            return service_failure(message="memory_v2.propose_candidate 缺少 key 参数")
         if "value" not in params:
-            return {"success": False, "message": "memory_v2.propose_candidate 缺少 value 参数"}
+            return service_failure(message="memory_v2.propose_candidate 缺少 value 参数")
         confidence, error = as_float(params.get("confidence"), 0.5)
         if error:
-            return {"success": False, "message": error}
+            return service_failure(message=error)
         try:
             return service.propose_memory_candidate(
                 user_id,
@@ -315,10 +308,10 @@ def _registered_router_memory_v2(
                 ),
             )
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
     memory_id = str(params.get("memory_id") or params.get("id") or "").strip()
     if not memory_id:
-        return {"success": False, "message": f"memory_v2.{action} 缺少 memory_id 参数"}
+        return service_failure(message=f"memory_v2.{action} 缺少 memory_id 参数")
     if action == "confirm":
         correction = (
             params.get("correction") if isinstance(params.get("correction"), dict) else None
@@ -338,4 +331,4 @@ def _registered_router_memory_v2(
         )
     if action == "delete":
         return service.delete_memory(user_id, memory_id, reason=str(params.get("reason") or ""))
-    return {"success": False, "message": f"未注册的 memory_v2 动作: {action}"}
+    return service_failure(message=f"未注册的 memory_v2 动作: {action}")

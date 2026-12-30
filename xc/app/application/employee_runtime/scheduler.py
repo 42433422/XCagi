@@ -22,9 +22,12 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xcagi_core import (
+    employee_cron_accepts,
     employee_cron_dates,
     employee_cron_deadline,
+    employee_cron_manual,
     employee_cron_rule_change,
+    employee_cron_slot,
     employee_cron_view,
     employee_cron_window,
     employee_flag,
@@ -85,19 +88,9 @@ def _calendar_slot(
     *,
     direction: int,
 ) -> datetime:
-    # Actual slot order is UTC, including both sides of a repeated local hour.
-    instant = now.astimezone(UTC)
-    # Weekly calendars repeat every seven days (ordinal 1 is Monday).
     start = now.toordinal() if monthdays else now.isoweekday()
-    for offset in _date_offsets(start, tuple(weekdays), tuple(monthdays), direction or 1):
-        day = now + offset if offset else now
-        candidate = _daily_instant(day, hour, minute)
-        if direction and (candidate > instant) != (direction > 0):
-            continue
-        slot = candidate.astimezone(now.tzinfo)
-        if not monthdays or slot.date() == day.date():
-            return slot
-    raise ValueError("employee cron has no enabled calendar slot")
+    offsets = _date_offsets(start, tuple(weekdays), tuple(monthdays), direction or 1)
+    return employee_cron_slot(now, hour, minute, offsets, bool(monthdays), direction, UTC)
 
 
 _initial_daily_run = _initial_scheduled_run = partial(_calendar_slot, direction=0)
@@ -105,22 +98,10 @@ _next_daily_run = partial(_calendar_slot, direction=1)
 _latest_daily_run = partial(_calendar_slot, direction=-1)
 
 
-def _daily_instant(now: datetime, hour: int, minute: int) -> datetime:
-    """Use the first occurrence of an ambiguous time and shift gaps forward."""
-    local = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-    return local.astimezone(UTC)
-
-
 def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
     """Manual verification must never consume an upcoming automatic slot."""
     latest = _latest_daily_run(now, job.hour, job.minute, job.weekdays, job.monthdays)
-    if (
-        job.next_run_at is not None
-        and job.accepts_slot(job.next_run_at)
-        and job.next_run_at.astimezone(UTC) < latest.astimezone(UTC)
-    ):
-        return job.next_run_at
-    return latest
+    return employee_cron_manual(job, latest, ZoneInfo, UTC)
 
 
 def _is_non_retryable_configuration_error(error: str) -> bool:
@@ -195,13 +176,7 @@ class EmployeeCronJob:
         return fields
 
     def accepts_slot(self, slot: datetime) -> bool:
-        local = slot.astimezone(ZoneInfo(self.timezone or "UTC"))
-        if not self.monthdays:
-            return local.isoweekday() in self.weekdays
-        return local.day in self.monthdays and (
-            _daily_instant(local, self.hour, self.minute)
-            == slot.astimezone(UTC)
-        )
+        return employee_cron_accepts(self, slot, ZoneInfo, UTC)
 
     def to_dict(self) -> dict[str, Any]:
         return employee_cron_view(self, self.enabled and _auto_cron_enabled())

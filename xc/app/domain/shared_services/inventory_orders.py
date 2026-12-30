@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from app.db.models.inventory import InventoryLedger, InventoryTransaction
 from app.db.session import get_db
+from app.domain.shared_services import service_failure
 from app.domain.shared_services.inventory_movements import _commit_stock_change
 from app.domain.shared_services.inventory_warehouses import _facade
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -83,7 +84,7 @@ def _post_order(
     label, conflict, failure = _MESSAGES[action]
     qty = _order_quantity(quantity)
     if qty is None:
-        return {"success": False, "message": f"{label}数量必须大于 0"}
+        return service_failure(message=f"{label}数量必须大于 0")
     # Preserve the direct model and session bindings used for releases.
     model = InventoryLedger if action == "release" else _facade().InventoryLedger
 
@@ -97,15 +98,15 @@ def _post_order(
             rows = rows.filter(model.location_id == location_id)
         ledger = rows.first()
         if not ledger and action != "return":
-            return {"success": False, "message": "库存台账记录不存在"}
+            return service_failure(message="库存台账记录不存在")
 
         if action == "reserve":
             if Decimal(str(ledger.available_quantity or 0)) < amount:
-                return {"success": False, "message": "可用库存不足，无法预留"}
+                return service_failure(message="可用库存不足，无法预留")
             physical, reserved = _ZERO, amount
         elif action == "release":
             if Decimal(str(ledger.reserved_quantity or 0)) < amount:
-                return {"success": False, "message": "预留数量不足，无法释放"}
+                return service_failure(message="预留数量不足，无法释放")
             physical, reserved = _ZERO, -amount
         elif action == "out":
             from app.db.models.sales import SalesOrderItem
@@ -121,7 +122,7 @@ def _post_order(
                 .first()
             )
             if item is None:
-                return {"success": False, "message": "销售订单和出库明细身份不匹配"}
+                return service_failure(message="销售订单和出库明细身份不匹配")
             item_reserved = Decimal(str(item.reserved_quantity or 0))
             consume_reserved = min(amount, item_reserved)
             if consume_reserved > 0:
@@ -138,15 +139,12 @@ def _post_order(
                     .all()
                 )
                 if not reserves or {r[0] for r in reserves} != {ledger.id}:
-                    return {
-                        "success": False,
-                        "message": "无法唯一定位该订单预留库存，拒绝跨批次扣减",
-                    }
+                    return service_failure(message="无法唯一定位该订单预留库存，拒绝跨批次扣减")
             free_needed = amount - consume_reserved
             available = Decimal(str(ledger.available_quantity or 0))
             held = Decimal(str(ledger.reserved_quantity or 0))
             if available < free_needed or held < consume_reserved:
-                return {"success": False, "message": "本单预留或剩余可用库存不足，无法出库"}
+                return service_failure(message="本单预留或剩余可用库存不足，无法出库")
             physical, reserved = -amount, -consume_reserved
         else:
             physical, reserved = amount, _ZERO
@@ -164,7 +162,7 @@ def _post_order(
             session, ledger, physical_delta=physical, reserved_delta=reserved,
             available_delta=physical - reserved, now=now,
         ):
-            return {"success": False, "message": conflict}
+            return service_failure(message=conflict)
         session.flush()
         transaction = InventoryTransaction if action == "release" else _facade().InventoryTransaction
         after = Decimal(str(ledger.quantity if action == "out" else ledger.quantity or 0))
@@ -211,7 +209,7 @@ def _post_order(
             session.rollback()
             log = logger if action == "release" else _facade().logger
             log.error(f"{failure}失败: %s", exc)
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
 
 
 class InventoryOrdersMixin:

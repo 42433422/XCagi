@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.inventory_movements import _stock_balance_matches
 from app.domain.shared_services.inventory_warehouses import _facade
 from app.domain.task_lifecycle.write_authority import write_transaction_guard
@@ -69,15 +70,14 @@ class InventoryCountingMixin:
             ):
                 raise ValueError("盘点数量必须为四位小数以内的非负数")
         except (ValueError, TypeError, InvalidOperation):
-            return {"success": False, "message": "盘点数量必须为四位小数以内的非负数"}
+            return service_failure(message="盘点数量必须为四位小数以内的非负数")
         if type(confirmed) is not bool:
-            return {"success": False, "message": "确认选项必须为布尔值"}
+            return service_failure(message="确认选项必须为布尔值")
         if confirmed and not expected_baseline_version:
-            return {
-                "success": False,
-                "error_code": "inventory_count_baseline_required",
-                "message": "确认盘点前必须重新预览并提交原基线版本",
-            }
+            return service_failure(
+                error_code="inventory_count_baseline_required",
+                message="确认盘点前必须重新预览并提交原基线版本",
+            )
         facade = _facade()
         with facade.get_db() as db, write_transaction_guard.get()(db):
             try:
@@ -93,40 +93,36 @@ class InventoryCountingMixin:
                     query = query.filter(model.location_id == location_id)
                 ledgers = query.limit(2).all()
                 if len(ledgers) > 1:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_identity_ambiguous",
-                        "message": "同一产品批次存在多个库位，请明确选择盘点库位",
-                    }
+                    return service_failure(
+                        error_code="inventory_identity_ambiguous",
+                        message="同一产品批次存在多个库位，请明确选择盘点库位",
+                    )
                 ledger = ledgers[0] if ledgers else None
                 if ledger is None:
-                    return {"success": False, "message": "库存台账记录不存在，请先入库"}
+                    return service_failure(message="库存台账记录不存在，请先入库")
                 book = Decimal(str(ledger.quantity or 0))
                 available = Decimal(str(ledger.available_quantity or 0))
                 reserved = Decimal(str(ledger.reserved_quantity or 0))
                 if min(book, available, reserved) < 0 or book != available + reserved:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_ledger_inconsistent",
-                        "message": "原库存台账不平衡，禁止盘点覆盖，需先独立对账",
-                    }
+                    return service_failure(
+                        error_code="inventory_ledger_inconsistent",
+                        message="原库存台账不平衡，禁止盘点覆盖，需先独立对账",
+                    )
                 if actual < reserved:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_reservation_conflict",
-                        "message": "盘点实存量低于已冻结库存，请先核实或释放原预留",
-                    }
+                    return service_failure(
+                        error_code="inventory_reservation_conflict",
+                        message="盘点实存量低于已冻结库存，请先核实或释放原预留",
+                    )
                 if expected_book_quantity is not None:
                     try:
                         expected = Decimal(str(expected_book_quantity))
                     except (TypeError, ValueError, InvalidOperation):
-                        return {"success": False, "message": "盘点快照数量无效"}
+                        return service_failure(message="盘点快照数量无效")
                     if not expected.is_finite() or expected != book:
-                        return {
-                            "success": False,
-                            "error_code": "inventory_count_stale",
-                            "message": "盘点预览后账面数量已变更，请重新盘点",
-                        }
+                        return service_failure(
+                            error_code="inventory_count_stale",
+                            message="盘点预览后账面数量已变更，请重新盘点",
+                        )
                 movement = facade.InventoryTransaction
                 movement_query = db.query(func.coalesce(func.max(movement.id), 0)).filter(
                     movement.ledger_id == ledger.id,
@@ -135,11 +131,7 @@ class InventoryCountingMixin:
                 movement_id = movement_query.scalar()
                 baseline_version = _count_baseline(ledger, movement_id, actual, location_id)
                 if confirmed and expected_baseline_version != baseline_version:
-                    return {
-                        "success": False,
-                        "error_code": "inventory_count_stale",
-                        "message": "库存基线或实盘输入已变化，请重新预览",
-                    }
+                    return service_failure(error_code="inventory_count_stale", message="库存基线或实盘输入已变化，请重新预览")
                 diff = actual - book
                 snapshot = {
                     "ledger_id": ledger.id,
@@ -156,12 +148,7 @@ class InventoryCountingMixin:
                     "diff_exact": format(diff, ".4f"),
                 }
                 if not confirmed:
-                    return {
-                        "success": True,
-                        "confirmed": False,
-                        "message": "盘点待确认",
-                        "data": snapshot,
-                    }
+                    return service_success(confirmed=False, message="盘点待确认", data=snapshot)
                 if location_id is not None:
                     location = (
                         db.query(facade.StorageLocation)
@@ -173,7 +160,7 @@ class InventoryCountingMixin:
                         .first()
                     )
                     if location is None:
-                        return {"success": False, "message": "盘点库位不属于当前仓库或未启用"}
+                        return service_failure(message="盘点库位不属于当前仓库或未启用")
                 now = datetime.now()
                 values = {
                     model.quantity: actual,
@@ -196,11 +183,7 @@ class InventoryCountingMixin:
                 )
                 if changed != 1:
                     db.rollback()
-                    return {
-                        "success": False,
-                        "error_code": "inventory_count_stale",
-                        "message": "盘点确认时库存已并发变化，未覆盖新库存",
-                    }
+                    return service_failure(error_code="inventory_count_stale", message="盘点确认时库存已并发变化，未覆盖新库存")
                 movement = facade.InventoryTransaction(
                     ledger_id=ledger.id,
                     tenant_id=ledger.tenant_id,
@@ -232,23 +215,21 @@ class InventoryCountingMixin:
                     or movement.quantity != diff
                 ):
                     db.rollback()
-                    return {
-                        "success": False,
-                        "error_code": "inventory_count_precision_loss",
-                        "message": "当前数据库无法精确保存盘点数量，本次调整已撤销",
-                    }
+                    return service_failure(
+                        error_code="inventory_count_precision_loss",
+                        message="当前数据库无法精确保存盘点数量，本次调整已撤销",
+                    )
                 posted_id = movement.id
                 db.commit()
-                return {
-                    "success": True,
-                    "confirmed": True,
-                    "message": "盘点确认成功",
-                    "data": {**snapshot, "movement_id": posted_id, "total_quantity": float(actual)},
-                }
+                return service_success(
+                    confirmed=True,
+                    message="盘点确认成功",
+                    data={**snapshot, "movement_id": posted_id, "total_quantity": float(actual)},
+                )
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 facade.logger.error("盘点失败: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     def get_inventory_transactions(
         self,
@@ -294,13 +275,7 @@ class InventoryCountingMixin:
                 item_dict["warehouse_name"] = item.warehouse.name if item.warehouse else None
                 item_dict["location_name"] = item.location.name if item.location else None
                 result.append(item_dict)
-            return {
-                "success": True,
-                "data": result,
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(data=result, total=total, page=page, per_page=per_page)
 
     def query_transactions(self, **kwargs: Any) -> dict[str, Any]:
         """流水查询薄封装，动作名与 get_inventory_transactions 保持一致。"""
@@ -320,4 +295,4 @@ class InventoryCountingMixin:
                 item_dict["product_name"] = item.product.name if item.product else None
                 item_dict["product_code"] = item.product.model_number if item.product else None
                 result.append(item_dict)
-            return {"success": True, "data": result, "count": len(result)}
+            return service_success(data=result, count=len(result))
