@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 from typing import Any
 from uuid import uuid4
@@ -49,7 +48,6 @@ from modstore_server.customer_service_triage import (
 )
 from modstore_server.models import User
 from modstore_server.models_cs import (
-    CustomerServiceMessage,
     CustomerServiceSession,
     CustomerServiceTicket,
 )
@@ -197,7 +195,14 @@ def _account_word_is_product_defect(text: str) -> bool:
 
 
 def wants_ticket_escalation(text: str) -> bool:
-    return bool(_facade().ESCALATE_RE.search(text or ""))
+    from modstore_server.customer_service_employee import (
+        explicit_ticket_submission,
+        ticket_submission_blocked,
+    )
+
+    if ticket_submission_blocked(text):
+        return False
+    return explicit_ticket_submission(text) or bool(_facade().ESCALATE_RE.search(text or ""))
 
 
 def should_create_ticket(
@@ -614,6 +619,8 @@ def handle_customer_message(
     target_ticket_id: int | None = None,
     intake_confirmation: NegativeIntakeConfirmation | None = None,
     status_number: str | None = None,
+    accepted_support_offer: bool = False,
+    support_receipt_number: str | None = None,
 ) -> _facade().Dict[str, _facade().Any]:
     context = _facade()._enrich_cs_context(user, context, db=db)
     text = (message or "").strip()
@@ -738,8 +745,9 @@ def handle_customer_message(
             original=user_msg,
             user=user,
             session=_facade().session_payload(session),
-            default_reply=status_for_owner(
-                db, user.id, session.id, status_number, text, target_ticket_id
+            default_reply=(
+                ("该问题已登记。 " if support_receipt_number else "")
+                + status_for_owner(db, user.id, session.id, status_number, text, target_ticket_id)
             ),
             intent="ticket_status",
             classified={"intent": "ticket_status", "need_ticket": False, "source": "cs_status"},
@@ -747,6 +755,7 @@ def handle_customer_message(
             reviewed_report=None,
             intake_review=None,
             may_offer_confirmation=False,
+            support_receipt_number=support_receipt_number,
         )
     anchored = target_ticket_id is not None and open_ticket is not None
     same_source_report = bool(
@@ -855,8 +864,12 @@ def handle_customer_message(
         classified.update(intent="general", triage_lane=resolve_triage_lane("general"))
     intent = str(classified.get("intent") or "general")
     need_ticket = bool(classified.get("need_ticket"))
-    if _facade().wants_ticket_escalation(text):
+    if _facade().wants_ticket_escalation(text) or (
+        accepted_support_offer and intent == "product_issue"
+    ):
         need_ticket = True
+    if accepted_support_offer and need_ticket:
+        classified["need_ticket"] = True
     domain_clarify = _facade()._parse_domain_clarify_reply(text)
     domain_info = _facade().resolve_issue_domain(
         intent=intent,
@@ -1175,6 +1188,7 @@ def handle_customer_message(
                 "cards": cards,
                 "intent": classified,
                 **({"origin": "assistant_disposition"} if confirmed_intake else {}),
+                **({"support_intake_receipt": ticket.ticket_no} if accepted_support_offer else {}),
             }
         ),
     )

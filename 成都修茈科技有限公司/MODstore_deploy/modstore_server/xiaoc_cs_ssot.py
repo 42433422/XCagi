@@ -137,6 +137,39 @@ PUBLIC_AUTOMATION_FACTS = (
 )
 
 
+# Public projection of xc/docs/QUICK_START.md (customer section), the
+# official download center, PaymentCheckoutView and the existing support intake.
+# Do not persist customer data or pin a release version in the public guide.
+_PUBLIC_AFTER_SALES_GUIDE = {
+    "install": {
+        "source": "xc/docs/QUICK_START.md#客户安装与首次使用; /download; PaymentCheckoutView",
+        "text": "请打开[官方下载中心](/download)，按设备选择已核验的企业版安装包（Windows 64位，Mac先确认芯片），安装后用本次下单账号登录，按需要安装已授权行业Mod。下载页以实际开放的安装包为准。若登录提示未授权，告诉我设备系统及提示原文。",
+    },
+    "employee_issue": {
+        "source": "XIAOC_MARKET_CS_DUTIES; /market/customer-service",
+        "text": "请告诉我定制员工的名称、原本应该做什么、实际发生了什么（报错原文或截图），以及能否再次复现。如需正式登记，直接说『请帮忙提交客服工单』即可；没有真实工单回执，不表示已建单或已通知研发。",
+    },
+}
+
+
+def public_after_sales_guide(question: str) -> dict[str, str] | None:
+    """A narrow read-only answer from the same public role knowledge surface."""
+    query = re.sub(r"[\s，。？！,?!]", "", question or "").casefold()
+    install = re.fullmatch(
+        r"(?:我)?(?:已经|刚刚|刚)?(?:买了|购买了|付款了|付过款了)(?:请问)?"
+        r"(?:怎么|如何)(?:下载(?:并)?安装|安装(?:和)?下载|下载|安装)",
+        query,
+    )
+    issue = re.fullmatch(
+        r"(?:我|我们)(?:的)?(?:定制的|定制)(?:ai)?员工(?:有问题|出问题了|不能用|不好用|无法运行|运行失败)",
+        query,
+    )
+    topic = "install" if install else ("employee_issue" if issue else "")
+    if not topic:
+        return None
+    return {"topic": topic, **_PUBLIC_AFTER_SALES_GUIDE[topic]}
+
+
 def direct_public_automation_answer(question: str) -> str:
     """Only standalone capability questions; leave mixed requests to consultation."""
     q = re.sub(r"[ \t\u3000]+", "", question).strip().casefold().rstrip("？?。！!")
@@ -495,6 +528,18 @@ def retrieve_knowledge_for_mode(
             out.append(item)
             if len(out) >= k:
                 return out
+    if not out and policy.get("mode") == "market_cs" and PUBLIC_DATASET_ID in read_ids:
+        guide = public_after_sales_guide(q)
+        if guide:
+            out.append(
+                {
+                    "source": guide["source"],
+                    "text": guide["text"],
+                    "dataset_id": PUBLIC_DATASET_ID,
+                    "_kb_label": _dataset_label(PUBLIC_DATASET_ID),
+                    "source_kind": "versioned_public_guide_projection",
+                }
+            )
     return out
 
 

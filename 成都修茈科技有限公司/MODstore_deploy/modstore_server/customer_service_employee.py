@@ -13,7 +13,37 @@ logger = logging.getLogger(__name__)
 Reply = dict[str, Any]
 Operation = Callable[[], Awaitable[Reply]]
 Status = Callable[[str], Awaitable[Reply]]
-_SUBMIT = re.compile(r"(?:提交|创建|新建|登记|发起|开)(?:一[张个份])?(?:故障|售后|客服)?工单|报修")
+_SUBMIT_TERM = r"(?:提交|创建|新建|登记|发起|开)(?:一[张个份])?(?:故障|售后|客服)?工单|报修"
+_SUBMIT = re.compile(_SUBMIT_TERM)
+_SUBMIT_NEGATED = re.compile(
+    r"(?:不要|不用|不必|无需|别|暂不|先不|不想|不希望|不需要)\s*(?:帮我|帮忙|立即|现在|再)?\s*(?:"
+    + _SUBMIT_TERM
+    + r")"
+)
+_SUBMIT_QUESTION = re.compile(
+    r"(?:怎么|如何|是否|要不要|能否|可不可以|能不能|可以吗|能不能够)\s*(?:帮我|帮忙|请|你)?\s*(?:"
+    + _SUBMIT_TERM
+    + r")"
+)
+_SUBMIT_IMPERATIVE = re.compile(
+    r"(?:^|[，。；：,;:\s])(?:请\s*(?:帮我|帮忙|你)?|麻烦\s*(?:你|帮我|帮忙)?|帮我|帮忙|我要|我想)\s*(?:"
+    + _SUBMIT_TERM
+    + r")|^\s*(?:"
+    + _SUBMIT_TERM
+    + r")(?:[：:！!。]|$)"
+)
+
+
+def ticket_submission_blocked(message: str) -> bool:
+    """Do not turn a question about filing, or an explicit refusal, into a ticket."""
+    text = str(message or "")
+    return bool(_SUBMIT_NEGATED.search(text) or _SUBMIT_QUESTION.search(text))
+
+
+def explicit_ticket_submission(message: str) -> bool:
+    """Recognize the same narrow, affirmative intake request in routing and creation."""
+    text = str(message or "")
+    return not ticket_submission_blocked(text) and bool(_SUBMIT_IMPERATIVE.search(text))
 
 
 async def serve_website_turn(
@@ -35,7 +65,9 @@ async def serve_website_turn(
     async def invoke(tool: str) -> bool:
         nonlocal result
         if tool == "cs_intake":
-            if number is not None or (not intake_required and not _SUBMIT.search(message)):
+            if number is not None or (
+                not intake_required and not explicit_ticket_submission(message)
+            ):
                 return False
             if submit is None:
                 result = _login("提交工单", "本次咨询尚未创建工单。")
