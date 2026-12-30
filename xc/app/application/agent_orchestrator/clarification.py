@@ -11,8 +11,13 @@ from xcagi_core import (
     clarification_candidates,
     clarification_fields,
     clarification_target,
+    plan_waiting_step,
     question_target,
     same_planned_call,
+    standalone_plan_question,
+)
+from xcagi_core import (
+    is_plan_confirmation as is_plan_confirmation,
 )
 from xcagi_core import (
     waiting_question as _waiting_question,
@@ -182,11 +187,7 @@ def control_verification_report(run: AgentRun, step: AgentStep) -> dict[str, Any
 
 def find_waiting_step(run: AgentRun, *, approved_step_id: str = "") -> AgentStep | None:
     """Select the pending interaction, optionally constrained to an approved step."""
-    wanted = str(approved_step_id or "").strip()
-    for step in run.steps:
-        if step.status == "waiting_user" and (not wanted or wanted in {step.step_id, step.node_id}):
-            return step
-    return None
+    return plan_waiting_step(run, str(approved_step_id or "").strip())
 
 
 def is_planning_clarification(run: AgentRun, step: AgentStep) -> bool:
@@ -194,38 +195,7 @@ def is_planning_clarification(run: AgentRun, step: AgentStep) -> bool:
     from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
 
     plan = plan_from_dict(run.metadata.get("plan"))
-    return bool(
-        plan
-        and not validate_plan_graph(plan)
-        and plan.metadata.get("planning_clarification") is True
-        and len(plan.nodes) == len(run.steps) == 1
-        and run.steps[0].step_id == step.step_id
-        and run.status == step.status == "waiting_user"
-        and not run.tool_calls
-        and (step.tool_id, step.action) == ("clarify", "ask")
-        and step.params.get("clarification") == {"reason": "planning_scope"}
-        and not step.params.get("target_node_id")
-        and plan.nodes[0].node_id == step.node_id
-        and plan.nodes[0].params == step.params
-        and not plan.nodes[0].depends_on
-        and not plan.nodes[0].branches
-        and plan.nodes[0].next is None
-    )
-
-
-def is_plan_confirmation(step: AgentStep) -> bool:
-    """计划级确认：澄清不绑定具体节点，只做「继续/取消」闸门。
-
-    ``clarify.ask`` 有两种形态：绑定 ``target_node_id`` 的用于补参数；不绑定的
-    只能是计划级确认。后者绝不能走「丢弃旧计划重新规划」的分支——旧计划可能已经
-    执行过预览步骤，重规划既不安全也无法让用户继续。
-    """
-    if (step.tool_id, step.action) != ("clarify", "ask"):
-        return False
-    if str(step.params.get("target_node_id") or "").strip():
-        return False
-    detail = step.params.get("clarification")
-    return not isinstance(detail, dict) or not detail
+    return bool(plan and not validate_plan_graph(plan) and standalone_plan_question(run, step, plan))
 
 
 def _answer_step(step: AgentStep, confirmed: bool, *, accepted: bool = True) -> None:

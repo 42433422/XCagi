@@ -98,7 +98,7 @@ def client(monkeypatch):
     )
 
     def verified_install(mod_id):
-        if mod_id == "private-unverified":
+        if mod_id not in manifests or mod_id == "private-unverified":
             raise HTTPException(409, "未验证安装")
         owner = "tenant:22" if mod_id == "private-b" else "tenant:11"
         return {"mod_id": mod_id, "owner_scope": owner, "package_version": "1.0.0"}
@@ -227,13 +227,15 @@ def test_mobile_bearer_uses_its_bound_session_for_private_installs(
     assert "private-b" not in employees
 
 
-def test_platform_admin_sees_real_host_directory_and_six_departments(client):
+def test_platform_admin_sees_real_host_directory_and_six_departments(client, monkeypatch):
+    monkeypatch.delenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", raising=False)
     directory = get(client, "employee-directory", "platform").json()["data"]
     assert directory["scope"] == "platform"
     assert {row["pack_id"] for row in directory["employees"]} == {HOST, "shared", "prompt"}
     data = get(client, "employee-ssot", "platform").json()["data"]
     assert data["scope"] == "platform"
     assert len(data["admin"]["departments"]) == 6
+    assert data["super_employee_ids"] == []
     assert data["admin"]["on_duty_employee_ids"] == [HOST]
     assert HOST in {row["employee_id"] for row in data["contacts"]}
     assert "private-a" not in data["employee_labels"]

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from xcagi_core import TurnItems
+from xcagi_core import Sampling, TurnItems
 
 from app.infrastructure.xiaox import XiaoxTransport, XiaoxTransportConfig, XiaoxTransportError
 from app.infrastructure.xiaox.launcher import launch_arguments, runtime_environment
@@ -857,9 +857,25 @@ async def test_linux_workspace_reexec_reads_only_the_resolved_binary(config, fak
         runtime._prepare(wildcard.parent)
 
 
+def test_native_sampling_sends_checked_text_and_structured_events():
+    options = {"tools": [{"name": "task_evidence", "inputSchema": {"type": "object"}}], "items": []}
+    sampler = Sampling("scope", "thread", "model", "", json.dumps(options), None)
+    sampler.start("turn", 65536, 1, "查询库存", None, None)
+    fits = Mock(return_value=True)
+    kind, body = sampler.poll_host(fits_context=fits)
+    assert kind == "sample" and body is fits.call_args.args[0]
+    sampler.push_host('data: {"type":"response.created","response":{"model":"model"}}')
+    sampler.push_host("")
+    event = {"type": "response.output_text.delta", "item_id": "msg", "delta": "已"}
+    notices = sampler.push_host("data: " + json.dumps(event)) + sampler.push_host("")
+    assert notices[0]["params"]["delta"] == "已"
+
+
 @pytest.mark.parametrize("stop", ["abandon", "deadline", "idle", "interrupt", "persist"])
 async def test_native_stream_only_commits_a_delivered_turn(config, monkeypatch, stop):
     from app.infrastructure.xiaox import sampling_io
+
+    monkeypatch.setitem(sys.modules, "codex_cli_bin", None)
 
     async def catalog(_):
         return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
@@ -1031,3 +1047,25 @@ async def test_native_context_budget_compacts_only_complete_prior_turns(config, 
                 await _collect_turn(runtime, long_text)
             assert not attempted
             assert path.read_bytes() == before
+
+
+async def test_native_thread_creation_never_replaces_a_concurrent_binding(config, monkeypatch):
+    from app.infrastructure.xiaox import sampling_io
+
+    options = replace(config, sampling_limits=(65536, 2))
+    async with XiaoxTransport(options) as first, XiaoxTransport(options) as second:
+        async def catalog(_):
+            return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+        async def interleave(_):
+            monkeypatch.setattr(sampling_io, "list_tools", catalog)
+            await first.start_thread()
+            return await catalog(_)
+
+        monkeypatch.setattr(sampling_io, "list_tools", interleave)
+        with pytest.raises(XiaoxTransportError) as conflict:
+            await second.start_thread()
+        assert conflict.value.code == "xiaox_scope_mismatch"
+        assert not second.thread_id
+    async with XiaoxTransport(options) as restored:
+        assert await restored.resume_thread(first.thread_id) == first.thread_id

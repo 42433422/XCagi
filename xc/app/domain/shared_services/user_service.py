@@ -7,6 +7,7 @@ from typing import Any
 from app.db.models import User
 from app.db.session import get_db
 from app.di.registry import get_service_registry
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.password_hash import generate_password_hash
@@ -54,7 +55,7 @@ class UserService(NeuroEventPublisherMixin):
             try:
                 existing = db.query(User).filter(User.username == username).first()
                 if existing:
-                    return {"success": False, "message": "用户名已存在"}
+                    return service_failure(message="用户名已存在")
 
                 user = User(
                     username=username,
@@ -69,16 +70,12 @@ class UserService(NeuroEventPublisherMixin):
                 db.add(user)
                 db.commit()
                 db.refresh(user)
-                return {"success": True, "user": self._user_to_dict(user)}
+                return service_success(user=self._user_to_dict(user))
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("create_user failed (error_id=%s username=%s)", err_id, username)
-                return {
-                    "success": False,
-                    "message": "创建用户失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="创建用户失败，请稍后重试", error_id=err_id)
 
     def update_user(
         self,
@@ -92,7 +89,7 @@ class UserService(NeuroEventPublisherMixin):
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 if display_name is not None:
                     user.display_name = display_name
@@ -105,36 +102,28 @@ class UserService(NeuroEventPublisherMixin):
 
                 db.commit()
                 db.refresh(user)
-                return {"success": True, "user": self._user_to_dict(user)}
+                return service_success(user=self._user_to_dict(user))
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("update_user failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "更新用户失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="更新用户失败，请稍后重试", error_id=err_id)
 
     def delete_user(self, user_id: int) -> dict[str, Any]:
         with get_db() as db:
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 user.is_active = False
                 db.commit()
-                return {"success": True, "message": "用户已删除"}
+                return service_success(message="用户已删除")
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("delete_user failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "删除用户失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="删除用户失败，请稍后重试", error_id=err_id)
 
     def _user_to_dict(self, user: User) -> dict[str, Any]:
         return {

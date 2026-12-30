@@ -20,14 +20,15 @@ pub fn target<V: RunData>(run: &V, step: &V) -> Result<Option<V>, V::Error> {
     )
 }
 
+fn asks<V: RunData>(step: &V) -> Result<bool, V::Error> {
+    Ok(step.attr("tool_id")?.equals("clarify")? && step.attr("action")?.equals("ask")?)
+}
+
 pub fn question<V: RunData>(run: &V, id: &V) -> Result<Option<V>, V::Error> {
     let Some(step) = find(run, "step_id", id)? else {
         return Ok(None);
     };
-    Ok((step.attr("status")?.equals("waiting_user")?
-        && step.attr("tool_id")?.equals("clarify")?
-        && step.attr("action")?.equals("ask")?)
-    .then_some(step))
+    Ok((step.attr("status")?.equals("waiting_user")? && asks(&step)?).then_some(step))
 }
 
 pub fn unexecuted<V: RunData>(run: &V, id: &V) -> Result<Option<(V, V)>, V::Error> {
@@ -138,7 +139,7 @@ pub(super) mod python {
 
     // Keep native strings in their original representation across both passes.
     fn target_key<'a>(node: &Obj<'a>) -> PyResult<Option<Bound<'a, PyString>>> {
-        if node.attr("tool_id")?.equals("clarify")? && node.attr("action")?.equals("ask")? {
+        if super::asks(node)? {
             let value = node.attr("params")?.field("target_node_id")?;
             if value.is_truthy()? {
                 return Ok(Some(value.str()?));
@@ -277,6 +278,84 @@ pub(super) mod python {
     fn question_target<'a>(run: &Obj<'a>, step: &Obj<'a>) -> PyResult<Option<Obj<'a>>> {
         super::target(run, step)
     }
+    // Locating a wait may use the node alias. Accepting an answer still
+    // requires waiting_question's exact step ID on the original waiting run.
+    #[pyfunction]
+    fn plan_waiting_step<'a>(
+        run: &Obj<'a>,
+        wanted: &Bound<'a, PyString>,
+    ) -> PyResult<Option<Obj<'a>>> {
+        for entry in run.attr("steps")?.entries()? {
+            let step = entry?;
+            if !step.attr("status")?.equals("waiting_user")? {
+                continue;
+            }
+            if !wanted.is_truthy()?
+                || PySet::new(run.py(), [step.attr("step_id")?, step.attr("node_id")?])?
+                    .contains(wanted)?
+            {
+                return Ok(Some(step));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An untargeted confirmation resumes the existing graph, including earlier previews.
+    #[pyfunction]
+    fn is_plan_confirmation(step: &Obj<'_>) -> PyResult<bool> {
+        if !super::asks(step)? {
+            return Ok(false);
+        }
+        let params = step.attr("params")?;
+        let get = intern!(step.py(), "get");
+        let target = params.call_method1(get, (intern!(step.py(), "target_node_id"),))?;
+        if target.is_truthy()?
+            && target
+                .str()?
+                .call_method0(intern!(step.py(), "strip"))?
+                .is_truthy()?
+        {
+            return Ok(false);
+        }
+        let detail = params.call_method1(get, (intern!(step.py(), "clarification"),))?;
+        Ok(!detail.is_object() || !detail.is_truthy()?)
+    }
+
+    /// Only an untouched, standalone planning question may be replaced.
+    #[pyfunction]
+    fn standalone_plan_question<'a>(
+        run: &Obj<'a>,
+        step: &Obj<'a>,
+        plan: &Obj<'a>,
+    ) -> PyResult<bool> {
+        let metadata = plan.attr("metadata")?;
+        if !metadata.field("planning_clarification")?.is_true() {
+            return Ok(false);
+        }
+        let nodes = plan.attr("nodes")?;
+        let steps = run.attr("steps")?;
+        if nodes.len()? != 1 || steps.len()? != 1 {
+            return Ok(false);
+        }
+        let node = nodes.get_item(0)?;
+        let params = step.attr("params")?;
+        let scope = PyDict::new(run.py());
+        scope.set_item("reason", "planning_scope")?;
+        let first = steps.get_item(0)?;
+        Ok(first.attr("step_id")?.eq(step.attr("step_id")?)?
+            && run.attr("status")?.eq(step.attr("status")?)?
+            && step.attr("status")?.equals("waiting_user")?
+            && !run.attr("tool_calls")?.is_truthy()?
+            && super::asks(step)?
+            && params.field("clarification")?.eq(scope)?
+            && !params.field("target_node_id")?.is_truthy()?
+            && node.attr("node_id")?.eq(step.attr("node_id")?)?
+            && node.attr("params")?.eq(params)?
+            && !node.attr("depends_on")?.is_truthy()?
+            && !node.attr("branches")?.is_truthy()?
+            && node.attr("next")?.is_none())
+    }
+
     #[pyfunction]
     fn waiting_question<'a>(run: &Obj<'a>, step_id: &Obj<'a>) -> PyResult<Option<Obj<'a>>> {
         if !run.getattr("status")?.eq("waiting_user")? {
@@ -303,5 +382,6 @@ pub(super) mod python {
     native_functions!(pub(crate) register;
         clarification_event_step_id, question_target, waiting_question, unexecuted_target,
         clarification_event, plan_question_index, deferred_plan_fields, bind_plan_questions,
+        plan_waiting_step, is_plan_confirmation, standalone_plan_question,
     );
 }

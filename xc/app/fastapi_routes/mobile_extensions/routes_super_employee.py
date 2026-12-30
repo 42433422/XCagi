@@ -34,7 +34,8 @@ from app.application.mobile_extensions.protocols import (
     TraeSuperEmployeeServiceFactory,
     UserDependency,
 )
-from app.fastapi_routes._route_helpers import require_execution_host
+from app.fastapi_routes._route_helpers import require_execution_host, route_failure
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     ClaudeSuperEmployeeMobileMessageBody,
     CodexSuperEmployeeMobileMessageBody,
@@ -211,15 +212,12 @@ def _unknown_turn() -> dict[str, Any]:
 
 
 def _turn_conflict(turn: dict[str, Any]) -> JSONResponse:
-    return JSONResponse(
-        {
-            "success": False,
-            "error_code": "CHAT_RECEIPT_PENDING",
-            "execution_state": "blocked",
-            "turn_id": turn["turn_id"],
-            "message": "这个编号已属于另一执行意图，请核对原任务，未覆盖或重新派发。",
-        },
-        status_code=409,
+    return route_failure(
+        409,
+        error_code="CHAT_RECEIPT_PENDING",
+        execution_state="blocked",
+        turn_id=turn["turn_id"],
+        message="这个编号已属于另一执行意图，请核对原任务，未覆盖或重新派发。",
     )
 
 
@@ -315,24 +313,13 @@ class SuperEmployeeRoutes:
             require_execution_host(request)
             uid = ports.mobile_request_user_id(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             service = _super_employee_service_for_tool(tool)
             if service is None:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, f"未知超级员工工具：{tool}", success=False, code=400
-                    ),
-                    status_code=400,
-                )
+                return mobile_error(f"未知超级员工工具：{tool}", 400)
             text = str((body or {}).get("message") or (body or {}).get("body") or "").strip()
             if not text:
-                return JSONResponse(
-                    format_mobile_response(None, "message 必填", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("message 必填", 400)
             context = _mobile_execution_context(request, (body or {}).get("context"))
             if (
                 str((ports.mobile_session_meta(request) or {}).get("account_kind") or "")
@@ -522,9 +509,7 @@ class SuperEmployeeRoutes:
             return error
         uid = self.ports.mobile_request_user_id(request, user)
         if uid <= 0:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-            )
+            return mobile_error("未授权", 401)
         try:
             service = self._super_employee_service_for_tool(tool)
             if service is None:
@@ -605,10 +590,7 @@ class SuperEmployeeRoutes:
             return format_mobile_response(data={"messages": messages})
         except RECOVERABLE_ERRORS:
             logger.exception("mobile_admin_%s_super_employee_messages", tool)
-            return JSONResponse(
-                format_mobile_response(None, "超级员工服务暂不可用", success=False, code=500),
-                status_code=500,
-            )
+            return mobile_error("超级员工服务暂不可用", 500)
 
     def _reap_turn_worker(self, task: asyncio.Task) -> None:
         self._turn_workers.discard(task)
@@ -634,15 +616,10 @@ class SuperEmployeeRoutes:
         require_execution_host(request)
         uid = self.ports.mobile_request_user_id(request, user)
         if uid <= 0:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-            )
+            return mobile_error("未授权", 401)
         text = (body.message or body.body or "").strip()
         if tool == "codex" and not text:
-            return JSONResponse(
-                format_mobile_response(None, "message 不能为空", success=False, code=400),
-                status_code=400,
-            )
+            return mobile_error("message 不能为空", 400)
         context = _mobile_execution_context(request, body.context, trae_invoke=tool == "trae")
         # Cursor keeps its existing enterprise execution context. The other tools
         # receive factory scope only from the already-validated admin session.
@@ -691,13 +668,7 @@ class SuperEmployeeRoutes:
                 return _turn_conflict(turn)
             return format_mobile_response(data=result)
         except ValueError:
-            return JSONResponse(
-                format_mobile_response(None, "超级员工请求无效", success=False, code=400),
-                status_code=400,
-            )
+            return mobile_error("超级员工请求无效", 400)
         except RECOVERABLE_ERRORS:
             logger.exception("mobile_admin_%s_super_employee_invoke", tool)
-            return JSONResponse(
-                format_mobile_response(None, "超级员工服务暂不可用", success=False, code=500),
-                status_code=500,
-            )
+            return mobile_error("超级员工服务暂不可用", 500)

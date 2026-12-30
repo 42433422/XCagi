@@ -11,18 +11,18 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
-from xcagi_core import dispatch_candidates, queue_enqueue
+from xcagi_core import dispatch_candidates, queue_claim_present, queue_enqueue
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
-    _approval_timeout_run,
-    approval_deadline_elapsed,
+    approval_expiry,
     approval_outcome,
-    approval_request_time,
     approval_timeout_fields,
+    approval_timeout_run,
+    approval_window,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
     claim_enqueue_key,
@@ -37,7 +37,6 @@ from app.application.agent_orchestrator.task_execution_models import (
     remember_approval_timeout,
     require_execution_identity,
     resumed_execution_state,
-    same_execution_run,
     stage_enqueue,
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
@@ -160,11 +159,7 @@ class InMemoryTaskExecutionRepository:
                 if current_worker_execution_repository() is not None:
                     yield
                     return
-            if (
-                run.status != "cancelled"
-                and row is not None
-                and (row.state in LEASED_STATES or row.lease_owner or row.lease_expires_at)
-            ):
+            if run.status != "cancelled" and row is not None and queue_claim_present(row):
                 raise LegacyTransitionError("任务执行器仍持有执行权，请等待结果核对")
             try:
                 if run.status == "queued":
@@ -298,11 +293,7 @@ class InMemoryTaskExecutionRepository:
                 require_execution_identity(expected_run, row)
             if row is None:
                 return None
-            if (
-                expected_run is not None
-                and state == "cancelled"
-                and cancellation_preserves_unknown(row)
-            ):
+            if expected_run is not None and state == "cancelled" and cancellation_preserves_unknown(row):
                 return copy.deepcopy(row)
             return self._transition_locked(row, state, error_code=error_code)
 
@@ -321,14 +312,8 @@ class InMemoryTaskExecutionRepository:
             return copy.deepcopy(row)
         body = self._book.get("agent", row.tenant_id, row.run_id)
         values = execution_update(
-            row,
-            body,
-            requested,
-            error_code,
-            utc_now_iso(),
-            jitter_ratio=self._jitter_ratio,
-            rng=self._rng,
-            approver=approver,
+            row, body, requested, error_code, utc_now_iso(),
+            jitter_ratio=self._jitter_ratio, rng=self._rng, approver=approver,
             preserve_paused_deadline=True,
         )
         _apply(row, values)
@@ -396,21 +381,19 @@ class InMemoryTaskExecutionRepository:
             if row.state not in APPROVAL_STATES:
                 continue
             body = self._book.get("agent", row.tenant_id, row.run_id)
-            started = approval_request_time(body, row.updated_at)
-            if not approval_deadline_elapsed(
-                started, current, self._approval_timeout_seconds, expiry_scan=expiry_scan
-            ):
+            window = approval_window(body, row.updated_at, current, self._approval_timeout_seconds, expiry_scan)
+            if window is None:
+                continue
+            started, due = window
+            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
+            action = approval_expiry(run, row, standalone=run is None, due=due, expiry_scan=expiry_scan)
+            if action == "pending":
                 continue
             elapsed = True
-            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
-            if (
-                same_execution_run(run, row)
-                and run is not None
-                and run.metadata.get("runtime_type") == "xiaox"
-            ):
+            if action == "delegated":
                 continue
-            updated = _approval_timeout_run(run, row, current=current, requested_at=started)
-            if updated is not None and run is not None and self._run_repository is not None:
+            if action == "run" and run is not None and self._run_repository is not None:
+                updated = approval_timeout_run(run, row, current, started)
                 if not self._run_repository.save_if_unchanged(updated, run):
                     continue
             previous = row.state

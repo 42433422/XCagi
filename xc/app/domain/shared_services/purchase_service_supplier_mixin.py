@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.models import PurchaseOrder, Supplier
 from app.domain.context.current_request import current_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.time import as_date
 
@@ -71,12 +72,12 @@ def items_without_product(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     """明细 product_id 为非空外键：缺失时返回业务错误，而不是在 flush 时抛完整性异常。"""
     missing = [str(i) for i, item in enumerate(items, 1) if not (item or {}).get("product_id")]
     if missing:
-        return {"success": False, "message": f"第 {'、'.join(missing)} 行明细未选择产品"}
+        return service_failure(message=f"第 {'、'.join(missing)} 行明细未选择产品")
     return None
 
 
 def page_result(data: list[Any], total: int, page: int, per_page: int) -> dict[str, Any]:
-    return {"success": True, "data": data, "total": total, "page": page, "per_page": per_page}
+    return service_success(data=data, total=total, page=page, per_page=per_page)
 
 
 def _get_db():
@@ -119,36 +120,35 @@ class PurchaseSupplierMixin:
                     | Supplier.contact_person.like(f"%{keyword}%")
                 )
             suppliers = query.order_by(Supplier.code).all()
-            return {
-                "success": True,
-                "data": [self._model_to_dict(supplier) for supplier in suppliers],
-                "count": len(suppliers),
-            }
+            return service_success(
+                data=[self._model_to_dict(supplier) for supplier in suppliers],
+                count=len(suppliers),
+            )
 
     def get_supplier(self, supplier_id: int) -> dict[str, Any]:
         with _get_db() as db:
             supplier = db.query(Supplier).filter(Supplier.id == supplier_id).first()
             if not supplier:
-                return {"success": False, "message": "供应商不存在"}
-            return {"success": True, "data": self._model_to_dict(supplier)}
+                return service_failure(message="供应商不存在")
+            return service_success(data=self._model_to_dict(supplier))
 
     def create_supplier(self, data: dict[str, Any]) -> dict[str, Any]:
         name = str(data.get("name") or "").strip()
         tid = current_tenant_id()
         if tid is None:
-            return {"success": False, "message": "缺少已授权企业范围"}
+            return service_failure(message="缺少已授权企业范围")
         if not name:
-            return {"success": False, "message": "供应商名称不能为空"}
+            return service_failure(message="供应商名称不能为空")
         try:
             credit = _supplier_credit(data.get("credit_limit", 0))
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         code = str(data.get("code") or "").strip() or f"SUP{datetime.now():%Y%m%d%H%M%S%f}"
         with _get_db() as db:
             try:
                 _supplier_name_lock(db, tid, name)
                 if _supplier_name_taken(db, tid, name):
-                    return {"success": False, "message": "当前企业已有同名有效供应商"}
+                    return service_failure(message="当前企业已有同名有效供应商")
                 supplier = Supplier(
                     tenant_id=tid,
                     code=code,
@@ -168,30 +168,30 @@ class PurchaseSupplierMixin:
                 db.add(supplier)
                 db.commit()
                 db.refresh(supplier)
-                return {"success": True, "data": self._model_to_dict(supplier)}
+                return service_success(data=self._model_to_dict(supplier))
             except IntegrityError:
                 db.rollback()
-                return {"success": False, "message": f"供应商编码或身份冲突：{code}"}
+                return service_failure(message=f"供应商编码或身份冲突：{code}")
             except RECOVERABLE_ERRORS as exc:
                 db.rollback()
                 logger.error("创建供应商失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
 
     def update_supplier(self, supplier_id: int, data: dict[str, Any]) -> dict[str, Any]:
         tid = current_tenant_id()
         if tid is None:
-            return {"success": False, "message": "缺少已授权企业范围"}
+            return service_failure(message="缺少已授权企业范围")
         forbidden = set(data) - _SUPPLIER_MUTABLE
         if forbidden:
-            return {"success": False, "message": "供应商主键、编码及企业身份不可通过普通编辑更改"}
+            return service_failure(message="供应商主键、编码及企业身份不可通过普通编辑更改")
         if data.get("status") not in (None, "active", "inactive"):
-            return {"success": False, "message": "供应商删除必须经过关联采购与应付检查"}
+            return service_failure(message="供应商删除必须经过关联采购与应付检查")
         if "name" in data and not str(data["name"] or "").strip():
-            return {"success": False, "message": "供应商名称不能为空"}
+            return service_failure(message="供应商名称不能为空")
         try:
             credit = _supplier_credit(data["credit_limit"]) if "credit_limit" in data else None
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         with _get_db() as db:
             try:
                 if "name" in data:
@@ -204,10 +204,10 @@ class PurchaseSupplierMixin:
                     .first()
                 )
                 if supplier is None or supplier.status == "deleted":
-                    return {"success": False, "message": "供应商不存在或已删除"}
+                    return service_failure(message="供应商不存在或已删除")
                 name = str(data.get("name") or supplier.name).strip()
                 if _supplier_name_taken(db, tid, name, exclude_id=supplier.id):
-                    return {"success": False, "message": "当前企业已有同名有效供应商"}
+                    return service_failure(message="当前企业已有同名有效供应商")
                 for key, value in data.items():
                     if key == "name":
                         value = name
@@ -217,19 +217,19 @@ class PurchaseSupplierMixin:
                 supplier.updated_at = datetime.now()
                 db.commit()
                 db.refresh(supplier)
-                return {"success": True, "data": self._model_to_dict(supplier)}
+                return service_success(data=self._model_to_dict(supplier))
             except IntegrityError:
                 db.rollback()
-                return {"success": False, "message": "供应商身份冲突"}
+                return service_failure(message="供应商身份冲突")
             except RECOVERABLE_ERRORS as exc:
                 db.rollback()
                 logger.error("更新供应商失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
 
     def delete_supplier(self, supplier_id: int) -> dict[str, Any]:
         tid = current_tenant_id()
         if tid is None:
-            return {"success": False, "message": "缺少已授权企业范围"}
+            return service_failure(message="缺少已授权企业范围")
         with _get_db() as db:
             try:
                 supplier = (
@@ -239,9 +239,9 @@ class PurchaseSupplierMixin:
                     .first()
                 )
                 if supplier is None:
-                    return {"success": False, "message": "供应商不存在"}
+                    return service_failure(message="供应商不存在")
                 if supplier.status == "deleted":
-                    return {"success": False, "message": "供应商已经删除"}
+                    return service_failure(message="供应商已经删除")
                 pending = (
                     db.query(PurchaseOrder.id)
                     .filter(
@@ -259,18 +259,15 @@ class PurchaseSupplierMixin:
                     .first()
                 )
                 if pending is not None:
-                    return {
-                        "success": False,
-                        "message": "供应商仍有关联未完成采购或未结应付款，禁止删除",
-                    }
+                    return service_failure(message="供应商仍有关联未完成采购或未结应付款，禁止删除")
                 supplier.status = "deleted"
                 supplier.updated_at = datetime.now()
                 db.commit()
-                return {"success": True, "message": "供应商已停用，历史关联保留"}
+                return service_success(message="供应商已停用，历史关联保留")
             except RECOVERABLE_ERRORS as exc:
                 db.rollback()
                 logger.error("删除供应商失败: %s", exc)
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
 
     def _generate_order_no(self) -> str:
         return f"PO{datetime.now().strftime('%Y%m%d%H%M%S')}"
@@ -286,7 +283,7 @@ class PurchaseSupplierMixin:
                 .all()
             )
             result = {status or "unknown": count for status, count in stats}
-            return {"success": True, "data": result}
+            return service_success(data=result)
 
     def get_purchase_summary(
         self, start_date: datetime | None = None, end_date: datetime | None = None
@@ -309,4 +306,4 @@ class PurchaseSupplierMixin:
                 }
                 for status, count, amount in stats
             }
-            return {"success": True, "data": result}
+            return service_success(data=result)

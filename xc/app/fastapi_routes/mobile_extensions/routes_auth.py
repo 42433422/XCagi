@@ -6,8 +6,8 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
 
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import AuthQrConfirmBody, OidcExchangeBody
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -34,16 +34,10 @@ async def mobile_auth_qr_confirm(body: AuthQrConfirmBody, request: Request):
 
     rec = get_auth_qr(body.qr_id)
     if not rec or rec.get("status") == "expired":
-        return JSONResponse(
-            format_mobile_response(None, "二维码已过期", success=False, code=400),
-            status_code=400,
-        )
+        return mobile_error("二维码已过期", 400)
 
     if rec.get("status") != "pending":
-        return JSONResponse(
-            format_mobile_response(None, "二维码已确认", success=False, code=409),
-            status_code=409,
-        )
+        return mobile_error("二维码已确认", 409)
 
     username = (body.username or "").strip()
     password = body.password or ""
@@ -77,10 +71,7 @@ async def mobile_auth_qr_confirm(body: AuthQrConfirmBody, request: Request):
                     username = str(row.username or "")
 
     if not username or not password:
-        return JSONResponse(
-            format_mobile_response(None, "请提供账号与密码确认登录", success=False, code=400),
-            status_code=400,
-        )
+        return mobile_error("请提供账号与密码确认登录", 400)
 
     result, err = await run_market_first_login(
         username=username,
@@ -102,25 +93,16 @@ async def mobile_auth_qr_confirm(body: AuthQrConfirmBody, request: Request):
                 msg = _json.loads(bytes(err.body).decode("utf-8")).get("message") or msg
             except RECOVERABLE_ERRORS:
                 pass
-        return JSONResponse(
-            format_mobile_response(None, msg, success=False, code=401),
-            status_code=401,
-        )
+        return mobile_error(msg, 401)
     session_id = str((result or {}).get("session_id") or "")
     if not session_id:
-        return JSONResponse(
-            format_mobile_response(None, "会话创建失败", success=False, code=500),
-            status_code=500,
-        )
+        return mobile_error("会话创建失败", 500)
     ok = confirm_auth_qr(body.qr_id.strip(), session_id=session_id, login_payload=result or {})
     if not ok:
         # This request minted its own session. Revoke it if confirmation lost a race or expired.
         if not auth_app_service.logout(session_id):
             logger.warning("QR confirmation failed to revoke its unused session")
-        return JSONResponse(
-            format_mobile_response(None, "二维码无效", success=False, code=400),
-            status_code=400,
-        )
+        return mobile_error("二维码无效", 400)
     return format_mobile_response(data={"confirmed": True, "qr_id": body.qr_id.strip()})
 
 
@@ -139,31 +121,17 @@ async def mobile_auth_oidc_exchange(body: OidcExchangeBody):
 
     ok, _rt = verify_oidc_state(body.state)
     if not ok:
-        return JSONResponse(
-            format_mobile_response(None, "OIDC state 无效", success=False, code=400),
-            status_code=400,
-        )
+        return mobile_error("OIDC state 无效", 400)
     try:
         oidc_session = await exchange_oidc_authorization(body.code)
         raw_profile = oidc_session.get("profile")
         profile: dict[str, Any] = dict(raw_profile) if isinstance(raw_profile, dict) else {}
     except RECOVERABLE_ERRORS:
-        return JSONResponse(
-            format_mobile_response(None, "OIDC 登录服务暂不可用", success=False, code=502),
-            status_code=502,
-        )
+        return mobile_error("OIDC 登录服务暂不可用", 502)
     auth_app_service = get_auth_app_service()
     auth_result = auth_app_service.authenticate_oidc_user(profile)
     if not auth_result.get("success"):
-        return JSONResponse(
-            format_mobile_response(
-                None,
-                str(auth_result.get("message") or "OIDC 登录失败"),
-                success=False,
-                code=401,
-            ),
-            status_code=401,
-        )
+        return mobile_error(str(auth_result.get("message") or "OIDC 登录失败"), 401)
     sku = resolve_product_sku() or "personal"
     account_kind = normalize_account_kind(
         None, default="enterprise" if sku == "enterprise" else "personal"

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
 
 from app.application.mobile_extensions.protocols import (
     CachedDesktopRelayForAccountBindingCall,
@@ -35,6 +34,7 @@ from app.application.mobile_extensions.protocols import (
     TrustedDesktopPairingRequestCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     PairingExchangeBody,
     PairingIssueBody,
@@ -156,12 +156,7 @@ class PairingRoutes:
             relay = ports.register_desktop_relay_for_pairing(host, port)
             relay_code = str(relay.get("pairing_code") or "").strip() if relay else ""
             if len(relay_code) != 6 or not relay_code.isdigit():
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "云端设备码暂不可用，请稍后刷新", success=False, code=503
-                    ),
-                    status_code=503,
-                )
+                return mobile_error("云端设备码暂不可用，请稍后刷新", 503)
             payload = ports.issue_pairing_nonce(host, port)
             data = ports.enrich_pairing_payload(payload, request)
             if relay:
@@ -197,17 +192,11 @@ class PairingRoutes:
             if uid <= 0 or not getattr(user, "is_active", False):
                 return ports.mobile_unauthorized_response()
             if not ports.pairing_rate_allowed(str(uid), "mobile-pairing-lookup", 5, 3600):
-                return JSONResponse(
-                    format_mobile_response(None, "尝试过多，请稍后重试", success=False, code=429),
-                    status_code=429,
-                )
+                return mobile_error("尝试过多，请稍后重试", 429)
             code = body.code.strip()
             rec = ports.lookup_by_shortcode(code)
             if not rec:
-                return JSONResponse(
-                    format_mobile_response(None, "配对码不存在或已过期", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("配对码不存在或已过期", 404)
             return format_mobile_response(
                 data=ports.enrich_pairing_payload(
                     {
@@ -232,23 +221,12 @@ class PairingRoutes:
             nonce = body.nonce.strip()
             code = body.code.strip()
             if not nonce and (not code):
-                return JSONResponse(
-                    format_mobile_response(None, "缺少配对码", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少配对码", 400)
             if not ports.pairing_rate_allowed(str(uid), "mobile-pairing-exchange", 5, 3600):
-                return JSONResponse(
-                    format_mobile_response(None, "尝试过多，请稍后重试", success=False, code=429),
-                    status_code=429,
-                )
+                return mobile_error("尝试过多，请稍后重试", 429)
             rec = ports.consume_by_shortcode(code) if code else ports.consume_pairing_nonce(nonce)
             if not rec:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "配对码无效或已过期，请刷新二维码", success=False, code=400
-                    ),
-                    status_code=400,
-                )
+                return mobile_error("配对码无效或已过期，请刷新二维码", 400)
             user_public = ports.mobile_user_public_dict(user)
             data = {
                 **ports.enrich_pairing_payload(rec),

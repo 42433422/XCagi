@@ -11,6 +11,7 @@ from app.application.group_chat.protocols import (
     MobileRelay,
     SuperEmployee,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -79,11 +80,9 @@ def submit_super_employee_assignment(
             for key in ("_actor_authorization", "_mod_authorization", "_credential_authorization")
         )
     ):
-        return {
-            "success": False,
-            "error_code": "employee_parent_required",
-            "message": "超级员工派工缺少原持久父任务",
-        }
+        return service_failure(
+            error_code="employee_parent_required", message="超级员工派工缺少原持久父任务"
+        )
     identity = task_context_of(parent)
     trusted = dict(context)
     trusted.pop("_tool_approval_scope", None)
@@ -184,19 +183,16 @@ class EmployeeTransport:
         relay_task_id = str(relay_task.get("task_id") or "").strip()
         if not relay_task_id:
             return unknown
-        return {
-            "success": True,
-            "status": str(relay_task.get("status") or "queued"),
-            "summary": f"已接单，正在电脑执行端处理。任务号：{relay_task_id[:8]}。",
-            "risk": "暂无阻塞；执行完成后会自动回到群里汇报。",
-            "dispatch_request_id": relay_task_id,
-            "task_id": relay_task_id,
-            "dispatcher": "mobile_relay",
-            "relay_id": relay_id,
-            "branch_context": str(
-                input_data.get("branch_context") or input_data.get("branch") or ""
-            ),
-        }
+        return service_success(
+            status=str(relay_task.get("status") or "queued"),
+            summary=f"已接单，正在电脑执行端处理。任务号：{relay_task_id[:8]}。",
+            risk="暂无阻塞；执行完成后会自动回到群里汇报。",
+            dispatch_request_id=relay_task_id,
+            task_id=relay_task_id,
+            dispatcher="mobile_relay",
+            relay_id=relay_id,
+            branch_context=str(input_data.get("branch_context") or input_data.get("branch") or ""),
+        )
 
     @staticmethod
     def latest_relay_desktop(desktops: list[dict[str, Any]]) -> dict[str, Any] | None:

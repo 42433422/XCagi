@@ -4,9 +4,10 @@ import logging
 import uuid
 from typing import Any, cast
 
-from app.db.models import Permission, Role, User
+from app.db.models import User
 from app.db.models.permission import PERSONAL_PLAN_PERMISSIONS
 from app.db.session import get_host_db as get_db
+from app.domain.shared_services import service_failure, service_success, user_success
 from app.infrastructure.session import get_session_manager
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.password_hash import check_password_hash, generate_password_hash
@@ -87,33 +88,18 @@ class AuthApplicationService:
             with get_db() as db:
                 user = db.query(User).filter(User.username == username).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
                 if not user.is_active:
-                    return {"success": False, "message": "账户已被禁用"}
+                    return service_failure(message="账户已被禁用")
                 user.last_login = utc_now_naive()
                 session_result = self.session_manager.create_session_with_db(db, user.id)
                 if not session_result["success"]:
-                    return {"success": False, "message": "会话创建失败"}
-                return {
-                    "success": True,
-                    "user": {
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                    "session_id": session_result["session_id"],
-                    "expires_at": session_result["expires_at"],
-                }
+                    return service_failure(message="会话创建失败")
+                return user_success(user, session=session_result)
         except RECOVERABLE_ERRORS as exc:
             err_id = uuid.uuid4().hex[:12]
             logger.exception("create_session_for_username failed (error_id=%s)", err_id)
-            return {
-                "success": False,
-                "message": _authenticate_failure_message(exc),
-                "error_id": err_id,
-            }
+            return service_failure(message=_authenticate_failure_message(exc), error_id=err_id)
 
     def authenticate_oidc_user(self, profile: dict[str, Any]) -> dict[str, Any]:
         """OIDC userinfo → 本地用户 JIT + session。"""
@@ -123,7 +109,7 @@ class AuthApplicationService:
             profile.get("preferred_username") or profile.get("email") or profile.get("sub") or ""
         ).strip()
         if not username:
-            return {"success": False, "message": "OIDC 未返回可用用户名"}
+            return service_failure(message="OIDC 未返回可用用户名")
         email = str(profile.get("email") or "").strip()
         display_name = str(profile.get("name") or profile.get("given_name") or username).strip()
         try:
@@ -143,10 +129,7 @@ class AuthApplicationService:
                     from app.db.bootstrap.guarded import enabled
 
                     if enabled():
-                        return {
-                            "success": False,
-                            "message": "Guarded login requires an existing account",
-                        }
+                        return service_failure(message="Guarded login requires an existing account")
                     user = User(
                         username=username,
                         password=generate_password_hash(uuid.uuid4().hex),
@@ -167,7 +150,7 @@ class AuthApplicationService:
                 user.last_login = utc_now_naive()
                 session_result = self.session_manager.create_session_with_db(db, user.id)
                 if not session_result["success"]:
-                    return {"success": False, "message": "会话创建失败"}
+                    return service_failure(message="会话创建失败")
                 db.commit()
                 try:
                     from app.neuro_bus.application_neuro_bridge import (
@@ -179,26 +162,11 @@ class AuthApplicationService:
                     )
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_user_authenticated skipped", exc_info=True)
-                return {
-                    "success": True,
-                    "user": {
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                    "session_id": session_result["session_id"],
-                    "expires_at": session_result["expires_at"],
-                }
+                return user_success(user, session=session_result)
         except RECOVERABLE_ERRORS as exc:
             err_id = uuid.uuid4().hex[:12]
             logger.exception("authenticate_oidc_user failed (error_id=%s)", err_id)
-            return {
-                "success": False,
-                "message": _authenticate_failure_message(exc),
-                "error_id": err_id,
-            }
+            return service_failure(message=_authenticate_failure_message(exc), error_id=err_id)
 
     def authenticate(
         self,
@@ -232,30 +200,26 @@ class AuthApplicationService:
                 user = db.query(User).filter(User.username == username).first()
 
                 if not user:
-                    return {"success": False, "message": "用户名或密码错误"}
+                    return service_failure(message="用户名或密码错误")
 
                 if not user.is_active:
-                    return {"success": False, "message": "账户已被禁用"}
+                    return service_failure(message="账户已被禁用")
 
                 # 账户锁定：连续失败达阈值后临时锁定
                 if is_locked(user):
                     mins = max(1, lock_remaining_seconds(user) // 60)
-                    return {
-                        "success": False,
-                        "locked": True,
-                        "message": f"账户因多次登录失败已锁定，请约 {mins} 分钟后重试",
-                    }
+                    return service_failure(
+                        locked=True, message=f"账户因多次登录失败已锁定，请约 {mins} 分钟后重试"
+                    )
 
                 if not check_password_hash(user.password, password):
                     locked_now = register_failed_attempt(user)
                     db.commit()
                     if locked_now:
-                        return {
-                            "success": False,
-                            "locked": True,
-                            "message": "连续登录失败次数过多，账户已临时锁定",
-                        }
-                    return {"success": False, "message": "用户名或密码错误"}
+                        return service_failure(
+                            locked=True, message="连续登录失败次数过多，账户已临时锁定"
+                        )
+                    return service_failure(message="用户名或密码错误")
 
                 if offline:
                     from app.application.desktop_admin_gate import (
@@ -267,43 +231,24 @@ class AuthApplicationService:
                         return forbidden_payload()
                     # 本次离线尝试不能创建自己的首次成功登录证据。
                     if user.last_login is None:
-                        return {"success": False, "message": "请先在本机完成在线登录"}
+                        return service_failure(message="请先在本机完成在线登录")
 
                 # 市场已验证或本机已有成功登录的离线场景可免 MFA，密码仍逐次校验。
                 if enforce_mfa and getattr(user, "mfa_enabled", False):
                     if not verify_totp(getattr(user, "totp_secret", "") or "", totp_code or ""):
-                        return {
-                            "success": False,
-                            "mfa_required": True,
-                            "message": "请输入动态验证码（MFA）",
-                        }
+                        return service_failure(mfa_required=True, message="请输入动态验证码（MFA）")
 
                 reset_failed_attempts(user)
                 user.last_login = utc_now_naive()
                 session_result = self.session_manager.create_session_with_db(db, user.id)
                 if not session_result["success"]:
-                    return {"success": False, "message": "会话创建失败"}
+                    return service_failure(message="会话创建失败")
 
-                return {
-                    "success": True,
-                    "user": {
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                    "session_id": session_result["session_id"],
-                    "expires_at": session_result["expires_at"],
-                }
+                return user_success(user, session=session_result)
         except RECOVERABLE_ERRORS as exc:
             err_id = uuid.uuid4().hex[:12]
             logger.exception("authenticate failed (error_id=%s)", err_id)
-            return {
-                "success": False,
-                "message": _authenticate_failure_message(exc),
-                "error_id": err_id,
-            }
+            return service_failure(message=_authenticate_failure_message(exc), error_id=err_id)
 
     def logout(self, session_id: str) -> bool:
         return cast("bool", self.session_manager.delete_session(session_id))
@@ -318,12 +263,7 @@ class AuthApplicationService:
             return list(PERSONAL_PLAN_PERMISSIONS)
         if enabled():
             return existing_permissions(user)
-        from app.application.tenant_rbac_policy import (
-            TENANT_PERMISSION_CODES,
-            is_tenant_role,
-            owner_permission_for_user,
-            role_belongs_to_user,
-        )
+        from app.application.tenant_rbac_policy import login_permissions
 
         try:
             from app.db.init_db import ensure_runtime_auth_bootstrap
@@ -333,21 +273,7 @@ class AuthApplicationService:
             logger.warning("权限表自检跳过: %s", bootstrap_exc)
         try:
             with get_db() as db:
-                if user.role == "admin" and user.tier == "admin" and user.tenant_id is None:
-                    perms = db.query(Permission).all()
-                    return [p.code for p in perms]
-
-                role = db.query(Role).filter(Role.name == user.role).first()
-                codes = [p.code for p in role.permissions] if role else []
-                if is_tenant_role(user.role):
-                    codes = (
-                        [code for code in codes if code in TENANT_PERMISSION_CODES]
-                        if role_belongs_to_user(user.role, user.tenant_id)
-                        else []
-                    )
-                if owner_permission_for_user(user) and "tenant.manage_roles" not in codes:
-                    codes.append("tenant.manage_roles")
-                return codes
+                return login_permissions(db, user)
         except RECOVERABLE_ERRORS as exc:
             logger.warning("get_user_permissions 回退为空列表: %s", exc)
             if user.role == "admin" and user.tier == "admin" and user.tenant_id is None:
@@ -371,10 +297,10 @@ class AuthApplicationService:
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 if not check_password_hash(user.password, old_password):
-                    return {"success": False, "message": "原密码错误"}
+                    return service_failure(message="原密码错误")
 
                 user.password = generate_password_hash(new_password)
                 db.commit()
@@ -388,23 +314,19 @@ class AuthApplicationService:
                     )
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_user_authenticated skipped", exc_info=True)
-                return {"success": True, "message": "密码修改成功"}
+                return service_success(message="密码修改成功")
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("change_password failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "密码修改失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="密码修改失败，请稍后重试", error_id=err_id)
 
     def reset_password(self, user_id: int, new_password: str) -> dict[str, Any]:
         with get_db() as db:
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 user.password = generate_password_hash(new_password)
                 db.commit()
@@ -419,16 +341,12 @@ class AuthApplicationService:
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_user_authenticated skipped", exc_info=True)
                 self.session_manager.delete_user_sessions(user_id)
-                return {"success": True, "message": "密码已重置，请使用新密码登录"}
+                return service_success(message="密码已重置，请使用新密码登录")
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("reset_password failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "密码重置失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="密码重置失败，请稍后重试", error_id=err_id)
 
 
 from app.neuro_bus.neuro_application_instrumentation import instrument_application_service_class

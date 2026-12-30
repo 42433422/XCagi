@@ -1,7 +1,10 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, cast
+
+from retort_engine._evidence import read_text as _read
 
 SOURCE_SUFFIXES = {
     ".py",
@@ -892,10 +895,3 @@ def _project_files(root: Path) -> list[Path]:
             continue
         files.append(path)
     return files
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""

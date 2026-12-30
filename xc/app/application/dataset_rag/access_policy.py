@@ -171,3 +171,21 @@ def ambient_tenant_id() -> str:
 
     value = current_tenant_id()
     return "" if value is None else str(value)
+
+
+def _read_tenant(
+    context: DatasetAccessContext | dict[str, Any] | None, tenant_id: str, *, dataset_id: str
+) -> tuple[str, dict[str, Any] | None]:
+    return _resolve_tenant_for_access(
+        context, tenant_id, required_permission=DATASET_READ_PERMISSION,
+        default_without_context="", dataset_id=dataset_id,
+    )
+
+
+def _write_tenant(
+    context: DatasetAccessContext | dict[str, Any] | None, tenant_id: str, *, dataset_id: str
+) -> tuple[str, dict[str, Any] | None]:
+    return _resolve_tenant_for_access(
+        context, tenant_id, required_permission=DATASET_WRITE_PERMISSION,
+        default_without_context="", dataset_id=dataset_id,
+    )

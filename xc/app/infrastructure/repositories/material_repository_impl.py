@@ -6,6 +6,7 @@ from typing import Any
 from app.db.models.material import Material
 from app.db.session import get_db
 from app.domain.product.ports import MaterialRepository
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.tenant_scope import (
     TenantScopeError,
     apply_tenant_filter,
@@ -71,16 +72,15 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
                     .all()
                 )
 
-                return {
-                    "success": True,
-                    "data": [self._material_to_dict(m) for m in materials],
-                    "total": total,
-                    "page": page,
-                    "per_page": per_page,
-                }
+                return service_success(
+                    data=[self._material_to_dict(m) for m in materials],
+                    total=total,
+                    page=page,
+                    per_page=per_page,
+                )
 
         except _REPOSITORY_ERRORS as e:
-            return {"success": False, "message": f"获取失败：{str(e)}", "data": [], "total": 0}
+            return service_failure(message=f"获取失败：{str(e)}", data=[], total=0)
 
     def find_by_id(self, material_id: int) -> dict[str, Any] | None:
         try:
@@ -124,16 +124,14 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
                 db.commit()
                 db.refresh(material)
 
-                return {
-                    "success": True,
-                    "message": "原材料创建成功",
-                    "data": self._material_to_dict(material),
-                }
+                return service_success(
+                    message="原材料创建成功", data=self._material_to_dict(material)
+                )
 
         except TenantScopeError:
-            return {"success": False, "message": "原材料写入需要已认证的企业租户上下文"}
+            return service_failure(message="原材料写入需要已认证的企业租户上下文")
         except _REPOSITORY_ERRORS as e:
-            return {"success": False, "message": f"创建失败：{str(e)}"}
+            return service_failure(message=f"创建失败：{str(e)}")
 
     def update(self, material_id: int, data: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -145,7 +143,7 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
                 )
 
                 if not material:
-                    return {"success": False, "message": "原材料不存在"}
+                    return service_failure(message="原材料不存在")
 
                 allowed_fields = [
                     "material_code",
@@ -171,14 +169,12 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
                 db.commit()
                 db.refresh(material)
 
-                return {
-                    "success": True,
-                    "message": "原材料更新成功",
-                    "data": self._material_to_dict(material),
-                }
+                return service_success(
+                    message="原材料更新成功", data=self._material_to_dict(material)
+                )
 
         except _REPOSITORY_ERRORS as e:
-            return {"success": False, "message": f"更新失败：{str(e)}"}
+            return service_failure(message=f"更新失败：{str(e)}")
 
     def delete(self, material_id: int) -> bool:
         try:
@@ -288,20 +284,9 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
             template_path = None
             if template_id:
                 try:
-                    from app.application import get_template_app_service
+                    from app.application.template_app_service import export_template_path
 
-                    templates = (get_template_app_service().get_templates() or {}).get(
-                        "templates"
-                    ) or []
-                    target = next(
-                        (t for t in templates if str(t.get("id")) == str(template_id)), None
-                    )
-                    if target:
-                        candidate_path = str(
-                            target.get("path") or target.get("file_path") or ""
-                        ).strip()
-                        if candidate_path and os.path.exists(candidate_path):
-                            template_path = candidate_path
+                    template_path = export_template_path(template_id)
                 except RECOVERABLE_ERRORS:
                     template_path = None
 
@@ -345,17 +330,8 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
                     )
 
             wb.save(file_path)
-            return {
-                "success": True,
-                "file_path": str(file_path),
-                "filename": filename,
-                "count": len(records),
-            }
+            return service_success(file_path=str(file_path), filename=filename, count=len(records))
         except RECOVERABLE_ERRORS as e:
-            return {
-                "success": False,
-                "message": f"导出失败：{str(e)}",
-                "file_path": None,
-                "filename": None,
-                "count": 0,
-            }
+            return service_failure(
+                message=f"导出失败：{str(e)}", file_path=None, filename=None, count=0
+            )

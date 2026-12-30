@@ -14,6 +14,7 @@ import time
 from typing import Any, cast
 
 from app.domain.product.ports import ProductRepository
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -82,7 +83,7 @@ class ProductsService(NeuroEventPublisherMixin):
     ) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化", "data": [], "total": 0}
+            return service_failure(message="服务未正确初始化", data=[], total=0)
 
         start_time = time.perf_counter()
         cache_key = None
@@ -117,7 +118,7 @@ class ProductsService(NeuroEventPublisherMixin):
     def get_product_units(self) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化", "data": [], "count": 0}
+            return service_failure(message="服务未正确初始化", data=[], count=0)
 
         cache_key = "product_units:all"
 
@@ -137,7 +138,7 @@ class ProductsService(NeuroEventPublisherMixin):
     def get_product(self, product_id: int) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化", "data": None}
+            return service_failure(message="服务未正确初始化", data=None)
 
         cache_key = f"product:{product_id}"
 
@@ -148,7 +149,7 @@ class ProductsService(NeuroEventPublisherMixin):
 
         result = self._repository.find_by_id(product_id)
         if result is None:
-            return {"success": False, "message": "产品不存在", "data": None}
+            return service_failure(message="产品不存在", data=None)
 
         response = {"success": True, "data": result}
 
@@ -160,7 +161,7 @@ class ProductsService(NeuroEventPublisherMixin):
     def create_product(self, data: dict[str, Any]) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化"}
+            return service_failure(message="服务未正确初始化")
 
         try:
             payload = dict(data or {})
@@ -189,18 +190,15 @@ class ProductsService(NeuroEventPublisherMixin):
                 if result.get("product_id") is not None:
                     normalized["product_id"] = result["product_id"]
                 return normalized
-            return {
-                "success": True,
-                "data": result.to_dict() if hasattr(result, "to_dict") else result,
-            }
+            return service_success(data=result.to_dict() if hasattr(result, "to_dict") else result)
         except RECOVERABLE_ERRORS:
             logger.exception("创建产品失败")
-            return {"success": False, "message": "产品创建失败，请稍后重试"}
+            return service_failure(message="产品创建失败，请稍后重试")
 
     def update_product(self, product_id: int, data: dict[str, Any]) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化"}
+            return service_failure(message="服务未正确初始化")
 
         result = self._repository.update(product_id, data)
         self._invalidate_single_product_cache(product_id)
@@ -209,18 +207,18 @@ class ProductsService(NeuroEventPublisherMixin):
     def delete_product(self, product_id: int) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化"}
+            return service_failure(message="服务未正确初始化")
         success = self._repository.delete(product_id)
 
         if success:
             self._invalidate_single_product_cache(product_id)
-            return {"success": True, "message": "产品删除成功"}
-        return {"success": False, "message": "删除失败"}
+            return service_success(message="产品删除成功")
+        return service_failure(message="删除失败")
 
     def batch_add_products(self, products_data: list[dict[str, Any]]) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化"}
+            return service_failure(message="服务未正确初始化")
 
         start_time = time.perf_counter()
 
@@ -249,12 +247,12 @@ class ProductsService(NeuroEventPublisherMixin):
 
         except RECOVERABLE_ERRORS:
             logger.exception("批量添加产品失败")
-            return {"success": False, "message": "批量添加失败，请稍后重试"}
+            return service_failure(message="批量添加失败，请稍后重试")
 
     def batch_delete_products(self, product_ids: list[int]) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化"}
+            return service_failure(message="服务未正确初始化")
 
         start_time = time.perf_counter()
         result = self._repository.batch_delete(product_ids)
@@ -277,7 +275,7 @@ class ProductsService(NeuroEventPublisherMixin):
     def get_product_names(self, keyword: str | None = None) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {"success": False, "message": "服务未正确初始化", "data": [], "count": 0}
+            return service_failure(message="服务未正确初始化", data=[], count=0)
 
         cache_key = f"product_names:{keyword or 'all'}"
 
@@ -302,12 +300,7 @@ class ProductsService(NeuroEventPublisherMixin):
     ) -> dict[str, Any]:
         if self._repository is None:
             logger.error("ProductRepository 未注入")
-            return {
-                "success": False,
-                "message": "服务未正确初始化",
-                "file_path": None,
-                "filename": None,
-            }
+            return service_failure(message="服务未正确初始化", file_path=None, filename=None)
 
         start_time = time.perf_counter()
         result = self._repository.export_to_excel(

@@ -13,6 +13,7 @@ from typing import Any
 
 from xcagi_core import table_batches
 
+from app.application.dataset_rag.sheet_calc_ops import _col_letter
 from app.infrastructure.rag import SemanticChunker
 from app.infrastructure.rag.semantic_chunker import Chunk
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
@@ -91,14 +92,6 @@ def _clean_cell_text(raw: Any) -> str:
 def _clean_excel_value(raw: Any) -> str:
     text = _format_cell_value(raw)
     return re.sub(r"(\d)\.[\s\u00a0]*\n[\s\u00a0]*(\d)", r"\1.\2", text).strip()
-
-
-def _col_letter(index: int) -> str:
-    letters = ""
-    while index > 0:
-        index, rem = divmod(index - 1, 26)
-        letters = chr(65 + rem) + letters
-    return letters
 
 
 def _excel_row_text(values: Iterable[Any]) -> str:

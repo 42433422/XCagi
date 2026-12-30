@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-import importlib
-import logging
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import contains_eager, joinedload
 
-logger = logging.getLogger("app.domain.shared_services.inventory_service")
+from app.domain.shared_services import service_failure, service_success
+from app.domain.shared_services.inventory_warehouses import _facade
+
 INVENTORY_EXPORT_ROW_LIMIT = 50_000
-
-
-def _facade():
-    return importlib.import_module("app.domain.shared_services.inventory_service")
 
 
 class InventoryLookupMixin:
@@ -80,13 +76,7 @@ class InventoryLookupMixin:
                 item_dict["warehouse_name"] = item.warehouse.name if item.warehouse else None
                 item_dict["location_name"] = item.location.name if item.location else None
                 result.append(item_dict)
-            return {
-                "success": True,
-                "data": result,
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(data=result, total=total, page=page, per_page=per_page)
 
     def get_inventory_export(self, **filters: Any) -> dict[str, Any]:
         """Read one bounded SQL snapshot, without count/page or lazy-load races."""
@@ -100,21 +90,15 @@ class InventoryLookupMixin:
                 .all()
             )
             if len(items) > INVENTORY_EXPORT_ROW_LIMIT:
-                return {
-                    "success": False,
-                    "error_code": "INVENTORY_EXPORT_LIMIT",
-                    "message": f"库存导出最多支持 {INVENTORY_EXPORT_ROW_LIMIT:,} 条，请缩小仓库或关键词筛选范围后重试。",
-                }
+                return service_failure(
+                    error_code="INVENTORY_EXPORT_LIMIT",
+                    message=f"库存导出最多支持 {INVENTORY_EXPORT_ROW_LIMIT:,} 条，请缩小仓库或关键词筛选范围后重试。",
+                )
             if not items:
-                return {
-                    "success": False,
-                    "error_code": "INVENTORY_EXPORT_EMPTY",
-                    "message": "当前筛选条件下没有库存数据可导出。",
-                }
-            return {
-                "success": True,
-                "total": len(items),
-                "data": [
+                return service_failure(error_code="INVENTORY_EXPORT_EMPTY", message="当前筛选条件下没有库存数据可导出。")
+            return service_success(
+                total=len(items),
+                data=[
                     {
                         "product_name": item.product.name if item.product else "",
                         "product_code": item.product.model_number if item.product else "",
@@ -127,7 +111,7 @@ class InventoryLookupMixin:
                     }
                     for item in items
                 ],
-            }
+            )
 
     def get_inventory_summary(self, warehouse_id: int | None = None) -> dict[str, Any]:
         with _facade().get_db() as db:
@@ -146,16 +130,13 @@ class InventoryLookupMixin:
                 _facade().Product.model_number,
             )
             items = query.all()
-            return {
-                "success": True,
-                "data": [
-                    {
-                        "product_id": item.product_id,
-                        "product_name": item.product_name,
-                        "model_number": item.model_number,
-                        "total_quantity": self._decimal_to_float(item.total_quantity),
-                        "total_available": self._decimal_to_float(item.total_available),
-                    }
-                    for item in items
-                ],
-            }
+            return service_success(data=[
+                {
+                    "product_id": item.product_id,
+                    "product_name": item.product_name,
+                    "model_number": item.model_number,
+                    "total_quantity": self._decimal_to_float(item.total_quantity),
+                    "total_available": self._decimal_to_float(item.total_available),
+                }
+                for item in items
+            ])

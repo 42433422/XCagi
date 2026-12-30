@@ -2,9 +2,7 @@
 //! Codex codex-api/src/sse/responses.rs separates display deltas from
 //! completed output. XCAGI also waits for EOF before releasing any calls.
 use super::ModelStream;
-use crate::{
-    context::response_usage, lifecycle::valid_identity, model_tools::ModelToolContract, request,
-};
+use crate::{context::response_usage, lifecycle::valid_identity, model_tools::ModelToolContract};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -177,13 +175,8 @@ impl Responses {
             self.stream
                 .terminal(kind, response["status"].as_str().ok_or(BAD)?)
                 .map_err(|_| BAD)?;
-            if let Some((reason, _)) = request::completion(&response).unwrap() {
-                let status = if response["status"] == "completed" {
-                    reason
-                } else {
-                    response["status"].as_str().ok_or(BAD)?
-                };
-                return Err(format!("model_response_{status}"));
+            if let Some((code, _, _)) = super::rejection(&response).unwrap() {
+                return Err(code);
             }
             self.terminal = Some(event);
             return Ok(vec![]);

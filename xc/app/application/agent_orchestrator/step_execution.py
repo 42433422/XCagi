@@ -8,7 +8,14 @@ import threading
 import time
 from typing import Any, cast
 
-from xcagi_core import receipt_retention, step_completion, step_receipt_reusable, step_recovery
+from xcagi_core import (
+    executor_failure,
+    executor_validation_failure,
+    receipt_retention,
+    step_completion,
+    step_receipt_reusable,
+    step_recovery,
+)
 
 from app.application.agent_orchestrator.result_verification import (
     bind_execution_receipt,
@@ -32,11 +39,7 @@ from app.application.agent_orchestrator.runtime_dependencies import (
 )
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.task_context import ensure_run_trace
-from app.application.agent_orchestrator.tool_executor import (
-    AgentToolExecutor,
-    _execution_failure,
-    _validation_failure,
-)
+from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
     verified_plan_admission,
@@ -223,7 +226,6 @@ class StepExecution:
         step.status = "running"
         step.started_at = utc_now_iso()
         step.finished_at, step.error, step.duration_ms = "", "", 0
-        run.status = "running"
         attempt_count = step.attempt_count
         spec = self.dependencies.action_spec(step.tool_id, step.action)
         # Parallel scheduler prechecks can observe the same remaining credit.
@@ -242,7 +244,8 @@ class StepExecution:
                 step.error = str(denial["message"])
                 step.output = {"success": False, **denial, "retryable": False}
                 step.finished_at = utc_now_iso()
-                run.status, run.error = "failed", step.error
+                # A sibling may still be awaiting verification. Only the graph
+                # can settle the run after all admitted callbacks return.
                 run.metadata["ai_cost_budget_exceeded"] = True
                 step.duration_ms = max(0, int((time.perf_counter() - started) * 1000))
                 run.add_event(
@@ -258,6 +261,8 @@ class StepExecution:
                 )
                 self.repository.save(run)
                 return
+            if run.status in {"queued", "planning", "retrying"}:
+                run.status = "running"
             tool_call = ToolCall(
                 step_id=step.step_id, node_id=step.node_id, tool_id=step.tool_id, action=step.action,
                 params=copy.deepcopy(step.params or {}),
@@ -540,7 +545,7 @@ class StepExecution:
             tool_call.metadata["idempotency_key"] = ctx["idempotency_key"]
             validation = self.dependencies.validate(step.tool_id, step.action, step.params)
             if not validation.ok:
-                output = _validation_failure(validation)
+                output = executor_validation_failure(validation)
             elif not self.usage.record_tool_usage_entry(run, tool_call):
                 output = {
                     "success": False,
@@ -592,7 +597,7 @@ class StepExecution:
                     logger.error("agent tool execution failed: %s", type(exc).__name__)
                     read_only = getattr(spec, "is_read_only_call", None)
                     failure = failure_details(exc, read_only=bool(callable(read_only) and read_only(step.params or {})))
-                    output = _execution_failure(exc, failure)
+                    output = executor_failure(failure, type(exc).__name__)
             step.output = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),

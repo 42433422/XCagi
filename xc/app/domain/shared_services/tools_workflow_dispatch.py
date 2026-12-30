@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.tools_workflow_business_db import _registered_router_business_db
 from app.domain.shared_services.tools_workflow_elt import _registered_router_elt_import
 from app.domain.shared_services.tools_workflow_erp import (
@@ -60,7 +61,7 @@ from app.domain.shared_services.tools_workflow_workspace import (
 
 def _registered_router_client_product_issue(action, params, runtime_context, profile, user_message):
     if action != "submit":
-        return {"success": False, "message": "不支持的产品问题上报操作"}
+        return service_failure(message="不支持的产品问题上报操作")
     from app.application.client_product_issue_intake import resolve_issue_report_message
     from app.application.registered_client_issue import submit_client_product_issue
 
@@ -88,12 +89,8 @@ def _registered_router_conversation_history(action, params, runtime_context, pro
                 params.get("upload_id"), runtime_context, offset=params.get("offset")
             )
         except (PermissionError, ValueError):
-            return {
-                "success": False,
-                "error_code": "attachment_read_unavailable",
-                "message": "只能读取当前对话任务已绑定、仍有效的附件。",
-            }
-        return {"success": True, "data": data}
+            return service_failure(error_code="attachment_read_unavailable", message="只能读取当前对话任务已绑定、仍有效的附件。")
+        return service_success(data=data)
     from app.application.tools.conversation_history import read_conversation_history
 
     return read_conversation_history(action, params, runtime_context)
@@ -145,22 +142,19 @@ def _registered_router_image_generate(action, params, runtime_context, profile, 
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     if action != "generate":
-        return {"success": False, "message": "不支持的生图操作"}
+        return service_failure(message="不支持的生图操作")
     prompt = params.get("prompt", user_message)
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 4000:
-        return {"success": False, "message": "请提供不超过 4000 字的图片描述"}
+        return service_failure(message="请提供不超过 4000 字的图片描述")
     prompt = prompt.strip()
     request_id = params.get("client_request_id")
     if request_id is None:
         key = str(runtime_context.get("idempotency_key") or "").strip()
         if not key:
-            return {
-                "success": False,
-                "message": "生图任务缺少可恢复的请求键，请重新提交任务",
-            }
+            return service_failure(message="生图任务缺少可恢复的请求键，请重新提交任务")
         request_id = "agent-image-" + hashlib.sha256(key.encode()).hexdigest()
     if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", request_id):
-        return {"success": False, "message": "生图请求键格式无效"}
+        return service_failure(message="生图请求键格式无效")
     receipt = {"client_request_id": request_id}
     try:
         adapter = _image_adapter(runtime_context)

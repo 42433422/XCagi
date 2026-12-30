@@ -5,7 +5,7 @@ use pyo3::{
     exceptions::PyKeyError,
     intern,
     prelude::*,
-    types::{PyDict, PyList, PyTuple},
+    types::{PyDict, PyList, PyString, PyTuple},
 };
 
 const LEVELS: [&str; 4] = ["low", "medium", "high", "blocked"];
@@ -279,5 +279,91 @@ fn workflow_review<'p>(
     Ok((rows, ids, all, rejected, pending))
 }
 
+// The workflow contract has three levels. "blocked" belongs to the guard,
+// never to the plan persisted for a later (possibly different) approver.
 #[cfg(feature = "python")]
-native_functions!(pub(crate) register; autonomy_requirement, employee_risk, aggregate_risk, approval_conditions, workflow_review);
+#[pyfunction(signature=(value, *, default="medium"))]
+fn normalize_workflow_risk<'a>(value: &Obj<'_>, default: &'a str) -> PyResult<&'a str> {
+    if !value.is_truthy()? {
+        return Ok(default);
+    }
+    let level = |s: &str| rank(s).filter(|&i| i < 3).map(|i| LEVELS[i]);
+    if let Ok(text) = value.cast_exact::<PyString>() {
+        if let Some(valid) = level(&text.to_string_lossy()) {
+            return Ok(valid);
+        }
+    }
+    let py = value.py();
+    let normalized = value
+        .str()?
+        .call_method0(intern!(py, "strip"))?
+        .call_method0(intern!(py, "lower"))?;
+    Ok(level(&normalized.cast::<PyString>()?.to_string_lossy()).unwrap_or(default))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn workflow_policy(
+    tool: &Obj<'_>,
+    action: &Obj<'_>,
+    params: &Obj<'_>,
+    risk: &Obj<'_>,
+    idempotent: bool,
+    approval_required: bool,
+    employee: &Obj<'_>,
+) -> PyResult<(&'static str, bool)> {
+    let declared = normalize_workflow_risk(risk, "high")?;
+    if approval_required {
+        return Ok(("high", idempotent));
+    }
+    if tool.eq("employee")? && action.eq("execute")? {
+        let override_policy = employee.call1((params,))?;
+        if !override_policy.is_none() {
+            let (level, repeatable): (Obj<'_>, bool) = override_policy.extract()?;
+            return Ok((normalize_workflow_risk(&level, "high")?, repeatable));
+        }
+    }
+    Ok((declared, idempotent))
+}
+
+// Like Codex parallel.rs, select read vs exclusive access for this call.
+// A generic employee descriptor cannot certify the installed worker.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn workflow_reader(node: &Obj<'_>, spec: &Obj<'_>, employee: &Obj<'_>) -> PyResult<bool> {
+    let py = node.py();
+    let yes = pyo3::types::PyBool::new(py, true);
+    if spec.is_none()
+        || !node.getattr(intern!(py, "idempotent"))?.is(yes)
+        || !node.getattr(intern!(py, "risk"))?.eq("low")?
+    {
+        return Ok(false);
+    }
+    let tool = node.getattr(intern!(py, "tool_id"))?;
+    let action = node.getattr(intern!(py, "action"))?;
+    let risk = spec.getattr(intern!(py, "risk"))?;
+    let idempotent = spec.getattr(intern!(py, "idempotent"))?;
+    let eligible = if tool.eq("employee")? && action.eq("execute")? {
+        workflow_policy(
+            &tool,
+            &action,
+            &node.getattr(intern!(py, "params"))?,
+            &risk,
+            idempotent.is_truthy()?,
+            false,
+            employee,
+        )? == ("low", true)
+    } else {
+        idempotent.is(yes) && risk.eq("low")?
+    };
+    Ok(eligible
+        && spec
+            .call_method1(
+                intern!(py, "is_read_only_call"),
+                (node.getattr(intern!(py, "params"))?,),
+            )?
+            .is_truthy()?)
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub(crate) register; autonomy_requirement, employee_risk, aggregate_risk, approval_conditions, workflow_review, normalize_workflow_risk, workflow_policy, workflow_reader);

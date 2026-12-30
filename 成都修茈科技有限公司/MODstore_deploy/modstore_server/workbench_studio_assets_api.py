@@ -404,7 +404,7 @@ def _private_recording_duration(payload: bytes) -> int:
         raise HTTPException(503, "视频检查组件未安装") from exc
     try:
         with av.open(
-            io.BytesIO(payload), format="mov", options={"protocol_whitelist": "pipe"}
+            io.BytesIO(payload), mode="r", format="mov", options={"protocol_whitelist": "pipe"}
         ) as clip:
             if not clip.streams.video:
                 raise ValueError("no video")

@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.application.sales.validation import finite_decimal
+from app.domain.shared_services import service_failure, service_success
 
 
 def _inventory_matches(db, tenant_id: int, order_id: int, rows, outs, shipped, key: str) -> bool:
@@ -172,12 +173,9 @@ def verify_closed_loop(payload: dict[str, Any], *, db: Session | None = None) ->
     try:
         tenant_id = tenant_id_for_write()
     except TenantScopeError:
-        return {
-            "success": False,
-            "error_code": "NO_TENANT_CONTEXT",
-            "message": "缺少当前租户上下文，拒绝核对",
-            "retryable": False,
-        }
+        return service_failure(
+            error_code="NO_TENANT_CONTEXT", message="缺少当前租户上下文，拒绝核对", retryable=False
+        )
     ordered = [Decimal(str(item["quantity"])) for item in order["items"]]
     shipped = [
         Decimal(str(quantity))
@@ -196,7 +194,7 @@ def verify_closed_loop(payload: dict[str, Any], *, db: Session | None = None) ->
             .one_or_none()
         )
         if saved is None:
-            return {"success": False, "message": "未找到已提交的销售订单", "retryable": False}
+            return service_failure(message="未找到已提交的销售订单", retryable=False)
         customer = (
             db.query(Customer)
             .filter(Customer.id == saved.customer_id, Customer.tenant_id == tenant_id)
@@ -227,7 +225,7 @@ def verify_closed_loop(payload: dict[str, Any], *, db: Session | None = None) ->
             )
             verify_fingerprint(db, saved.id, fingerprint)
         except ClosedLoopExecutionError:
-            return {"success": False, "message": "销售批准范围与账本不一致", "retryable": False}
+            return service_failure(message="销售批准范围与账本不一致", retryable=False)
         rows = (
             db.query(SalesOrderItem)
             .filter(SalesOrderItem.order_id == saved.id, SalesOrderItem.tenant_id == tenant_id)
@@ -300,24 +298,22 @@ def verify_closed_loop(payload: dict[str, Any], *, db: Session | None = None) ->
         else:
             payment_ok = saved.payment_state == "unpaid" and paid == total_paid == 0
         if not (quantity_ok and amount_ok and stock_ok and invoice_ok and payment_ok):
-            return {
-                "success": False,
-                "message": "订单、库存、履约或应收与已批准载荷不一致",
-                "retryable": False,
-                "order_id": saved.id,
-            }
-        return {
-            "success": True,
-            "message": "销售结果与已批准载荷一致",
-            "order_id": saved.id,
-            "order_no": saved.order_no,
-            "quantity": str(sum(shipped)),
-            "amount": str(saved.total_amount),
-            "payment_state": saved.payment_state,
-            "paid_amount": str(paid),
-            "remaining_receivable": str(expected_amount - paid) if invoice_requested else None,
-            "transaction_fingerprint": fingerprint,
-        }
+            return service_failure(
+                message="订单、库存、履约或应收与已批准载荷不一致",
+                retryable=False,
+                order_id=saved.id,
+            )
+        return service_success(
+            message="销售结果与已批准载荷一致",
+            order_id=saved.id,
+            order_no=saved.order_no,
+            quantity=str(sum(shipped)),
+            amount=str(saved.total_amount),
+            payment_state=saved.payment_state,
+            paid_amount=str(paid),
+            remaining_receivable=str(expected_amount - paid) if invoice_requested else None,
+            transaction_fingerprint=fingerprint,
+        )
 
 
 def verify_agent_closed_loop_read(

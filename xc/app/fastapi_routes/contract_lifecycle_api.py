@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.xcmax_admin_auth import (
     require_admin_account_session as _require_admin_session,
 )
@@ -42,22 +43,17 @@ def contract_lifecycle_status(market_user_id: int, username: str = ""):
     sign_url = str(task.get("sign_url") or "").strip()
     if not isinstance(fields, dict):
         fields = {}
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "market_user_id": uid,
-                "stage": doc.get("stage"),
-                "username": doc.get("username"),
-                "erp_customer_name": doc.get("erp_customer_name"),
-                "contract_lifecycle": block,
-                "sign_url": sign_url,
-                "party_a_default": str(
-                    fields.get("party_a_name") or doc.get("erp_customer_name") or ""
-                ).strip(),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "market_user_id": uid,
+        "stage": doc.get("stage"),
+        "username": doc.get("username"),
+        "erp_customer_name": doc.get("erp_customer_name"),
+        "contract_lifecycle": block,
+        "sign_url": sign_url,
+        "party_a_default": str(
+            fields.get("party_a_name") or doc.get("erp_customer_name") or ""
+        ).strip(),
+    }))
 
 
 @router.post("/transition")
@@ -75,14 +71,11 @@ def contract_transition(body: ContractTransitionBody):
     doc = transition_customer_contract(doc, status, source="api", note=body.note)
     doc = sync_contract_crm_metadata(doc)
     doc = save_customer_pipeline(doc)
-    return JSONResponse({"success": True, "data": {"pipeline": doc}})
+    return JSONResponse(route_success(data={"pipeline": doc}))
 
 
 def _esign_unavailable() -> JSONResponse:
-    return JSONResponse(
-        {"success": False, "error": "电子签执行器尚未接入", "code": "ESIGN_UNAVAILABLE"},
-        status_code=503,
-    )
+    return route_failure(503, error="电子签执行器尚未接入", code="ESIGN_UNAVAILABLE")
 
 
 @router.post("/esign/start", responses={503: {"description": "电子签执行器不可用"}})
@@ -115,7 +108,7 @@ def esign_start(body: EsignStartBody):
         return _esign_unavailable()
     doc = sync_contract_crm_metadata(doc)
     doc = save_customer_pipeline(doc)
-    return JSONResponse({"success": True, "data": {"pipeline": doc}})
+    return JSONResponse(route_success(data={"pipeline": doc}))
 
 
 def _read_public_signing_task(task_id: str, token: str, *, agreed: bool = True):
@@ -128,18 +121,16 @@ def _read_public_signing_task(task_id: str, token: str, *, agreed: bool = True):
 
     try:
         if esign_provider_name() != "stub":
-            return JSONResponse(
-                {"success": False, "error": "当前通道非自建电子签"}, status_code=400
-            )
+            return route_failure(400, error="当前通道非自建电子签")
         if not agreed:
-            return JSONResponse({"success": False, "error": "请先勾选同意条款"}, status_code=400)
+            return route_failure(400, error="请先勾选同意条款")
         if verify_sign_token(task_id, token) is not True:
-            return JSONResponse({"success": False, "error": "链接无效或已过期"}, status_code=403)
+            return route_failure(403, error="链接无效或已过期")
         task = get_task(task_id)
         if not task:
-            return JSONResponse({"success": False, "error": "签署任务不存在"}, status_code=404)
+            return route_failure(404, error="签署任务不存在")
         if task_ttl_exceeded(task):
-            return JSONResponse({"success": False, "error": "签署链接已过期"}, status_code=410)
+            return route_failure(410, error="签署链接已过期")
     except NotImplementedError:
         return _esign_unavailable()
     return task
@@ -151,21 +142,16 @@ def esign_sign_task_public(task_id: str, token: str = ""):
     task = _read_public_signing_task(task_id, token)
     if isinstance(task, JSONResponse):
         return task
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {
-                "task_id": task.get("task_id"),
-                "subject": task.get("subject"),
-                "party_a": task.get("party_a"),
-                "party_b": task.get("party_b"),
-                "amount_cents": task.get("amount_cents"),
-                "status": task.get("status"),
-                "signed_at": task.get("signed_at"),
-                "signer_name": task.get("signer_name"),
-            },
-        }
-    )
+    return JSONResponse(route_success(data={
+        "task_id": task.get("task_id"),
+        "subject": task.get("subject"),
+        "party_a": task.get("party_a"),
+        "party_b": task.get("party_b"),
+        "amount_cents": task.get("amount_cents"),
+        "status": task.get("status"),
+        "signed_at": task.get("signed_at"),
+        "signer_name": task.get("signer_name"),
+    }))
 
 
 @router.post(
@@ -185,12 +171,12 @@ def esign_sign_complete_public(task_id: str, body: EsignSignCompleteBody):
     if isinstance(task, JSONResponse):
         return task
     if str(task.get("task_id") or "") != task_id or task.get("status") not in ("pending", "signed"):
-        return JSONResponse({"success": False, "error": "原签署任务不匹配"}, status_code=409)
+        return route_failure(409, error="原签署任务不匹配")
     owner = task.get("market_user_id")
     already_signed = task.get("status") == "signed"
     signer = (body.signer_name or task.get("party_b") or "").strip()
     if not already_signed and not signer:
-        return JSONResponse({"success": False, "error": "请填写签署人姓名"}, status_code=400)
+        return route_failure(400, error="请填写签署人姓名")
 
     def confirm_local_task() -> None:
         current = get_task(task_id)
@@ -225,8 +211,8 @@ def esign_sign_complete_public(task_id: str, body: EsignSignCompleteBody):
     if not result.get("success"):
         return JSONResponse(result, status_code=400)
     if already_signed:
-        return JSONResponse({"success": True, "data": {"already_signed": True}})
-    return JSONResponse({"success": True, "data": {"signed": True, "signer_name": signer}})
+        return JSONResponse(route_success(data={"already_signed": True}))
+    return JSONResponse(route_success(data={"signed": True, "signer_name": signer}))
 
 
 @router.post("/esign/webhook", responses={503: {"description": "电子签通道不可用"}})
@@ -236,7 +222,7 @@ async def esign_webhook(request: Request):
     content_type = (request.headers.get("content-type") or "").lower()
     if fasc_app_id or "application/x-www-form-urlencoded" in content_type:
         return await _fadada_esign_webhook(request)
-    return JSONResponse({"success": False, "error": "无法核验签署通知"}, status_code=403)
+    return route_failure(403, error="无法核验签署通知")
 
 
 async def _fadada_esign_webhook(request: Request) -> PlainTextResponse | JSONResponse:
@@ -250,20 +236,20 @@ async def _fadada_esign_webhook(request: Request) -> PlainTextResponse | JSONRes
     form = await request.form()
     values = form.getlist("bizContent")
     if len(values) > 1 or (values and not isinstance(values[0], str)):
-        return JSONResponse({"success": False, "error": "签署通知字段不唯一"}, status_code=400)
+        return route_failure(400, error="签署通知字段不唯一")
     biz_content = values[0] if values else ""
     headers = {}
     for key, value in request.headers.items():
         key = key.lower()
         if key.startswith("x-fasc-") and key in headers:
-            return JSONResponse({"success": False, "error": "签署通知字段不唯一"}, status_code=400)
+            return route_failure(400, error="签署通知字段不唯一")
         headers[key] = value
     try:
         verified = verify_fadada_callback_signature(headers, biz_content)
     except NotImplementedError:
-        return JSONResponse({"success": False, "error": "签署通知核验服务不可用"}, status_code=503)
+        return route_failure(503, error="签署通知核验服务不可用")
     if verified is not True:
-        return JSONResponse({"success": False, "error": "无法核验签署通知"}, status_code=403)
+        return route_failure(403, error="无法核验签署通知")
 
     try:
         biz = parse_fadada_callback_biz(biz_content)
@@ -280,9 +266,9 @@ async def _fadada_esign_webhook(request: Request) -> PlainTextResponse | JSONRes
     except NotImplementedError:
         return _esign_unavailable()
     except ValueError:
-        return JSONResponse({"success": False, "error": "签署通知格式无效"}, status_code=400)
+        return route_failure(400, error="签署通知格式无效")
     if not isinstance(parsed, dict):
-        return JSONResponse({"success": False, "error": "签署通知格式无效"}, status_code=400)
+        return route_failure(400, error="签署通知格式无效")
     result = handle_esign_webhook(parsed, provider="fadada")
     if not result.get("success"):
         return JSONResponse(result, status_code=400)

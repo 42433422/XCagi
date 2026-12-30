@@ -7,21 +7,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from xcagi_core import employee_management_call, tool_context_fields
+from xcagi_core import employee_management_call
 
 from app.application.employee_runtime.loader import verify_direct_python_pack_trust
+from app.domain.employee.invocation import employee_business_input as employee_business_input
 from app.infrastructure.auth.agent_mod_scope import _bound_actor, employee_admin
 from app.mod_sdk.duty_roster import load_duty_roster_document
 from app.mod_sdk.product_plane import company_duty_session, is_enterprise_client_plane
-
-_HOST_TRANSPORT = frozenset({
-    "source", "invoke_mode", "mode", "client_surface", "root_employee_id",
-    "skip_collaboration", "upstream_outputs",
-})
-
-
-def employee_business_input(data):
-    return tool_context_fields(data, _HOST_TRANSPORT)
 
 
 def load_management_skill(

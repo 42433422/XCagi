@@ -31,6 +31,7 @@ from app.application.tools.workflow_spreadsheet_scope import (
 )
 from app.db.models.elt import EltUpload
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.task_lifecycle.tool_timeouts import (
     ELT_LINKED_PREVIEW_TIMEOUT_SECONDS,
     EXECUTION_TIMEOUT_SECONDS,
@@ -1232,11 +1233,7 @@ def _execute(params: dict, runtime_context: dict) -> dict:
                 if status == "preview_ready" and _linked_shipment_id(current):
                     _verified_companion_source(service, db, actor.id, current)
                     if current.get("total_rows") == 0:
-                        return {
-                            "success": True,
-                            "message": "关联附表预演已完成，未识别到可入库的客户及产品。",
-                            "data": _summary(current),
-                        }
+                        return service_success(message="关联附表预演已完成，未识别到可入库的客户及产品。", data=_summary(current))
                 if not _has_stage_budget(runtime_context):
                     return _failure(
                         "elt_preview_not_ready",
@@ -1456,15 +1453,14 @@ def _review_existing(run_id: str, params: dict, runtime_context: dict) -> dict:
             else f"导入目标「{summary['target_type']}」，状态 {summary['status']}"
             + _companion_note(companion)
         )
-        return {
-            "success": True,
-            "preview": True,
-            "message": message,
-            "requires_user_decision": decision["requires_user_decision"],
-            "question": message if decision["requires_user_decision"] else "",
-            "resume_params": decision["resume_params"],
-            "data": summary,
-        }
+        return service_success(
+            preview=True,
+            message=message,
+            requires_user_decision=decision["requires_user_decision"],
+            question=message if decision["requires_user_decision"] else "",
+            resume_params=decision["resume_params"],
+            data=summary,
+        )
     except EltError as exc:
         return _failure(exc.code, exc.message)
 
@@ -1564,14 +1560,14 @@ def _registered_router_elt_import(
         paths = _split_paths(payload.get("file_paths"))
         if paths:
             if ids:
-                return {"success": False, "message": "请选择文件列表或预演编号作为导入范围。"}
+                return service_failure(message="请选择文件列表或预演编号作为导入范围。")
             return _preview_batch(paths, payload, runtime_context, write=True)
         if len(ids) > 1:
             return _execute_batch(ids, payload, runtime_context)
         if ids:
             return _run_execution_stage(ids[0], payload, runtime_context)
         return _execute(payload, runtime_context)
-    return {"success": False, "message": f"未知的 ELT 导入操作：{action}"}
+    return service_failure(message=f"未知的 ELT 导入操作：{action}")
 
 
 def _split_paths(value: object) -> list[str]:

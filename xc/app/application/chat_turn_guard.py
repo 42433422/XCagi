@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _POLICY: ContextVar[str] = ContextVar("xcagi_chat_mutation_policy", default="allow")
@@ -268,13 +269,12 @@ def prepare_turn(message: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
             if existing and existing.effect in {"opened", "executing", "unknown"}:
                 _use_policy("model_only")
                 text = "上一轮写入状态未确认，请先核对原任务；本次不会执行删除。"
-                return {
-                    "success": False,
-                    "response": text,
-                    "text": text,
-                    "message": text,
-                    "execution": {**execution_payload(existing), "effect": "unknown"},
-                }
+                return service_failure(
+                    response=text,
+                    text=text,
+                    message=text,
+                    execution={**execution_payload(existing), "effect": "unknown"},
+                )
             if (
                 not existing
                 or existing.effect != "preview"
@@ -298,7 +298,7 @@ def prepare_turn(message: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
             ):
                 _use_policy("block")
                 text = "删除范围或权限未确认，请重新预览；本次未执行删除。"
-                return {"success": False, "response": text, "text": text, "message": text}
+                return service_failure(response=text, text=text, message=text)
             record = TurnRecord(
                 key,
                 "bulk_destructive",
@@ -394,26 +394,20 @@ def mutation_block(name: str, raw_args: str, runtime_context: Any) -> dict[str, 
     with _LEDGER_LOCK:
         existing = _LEDGER.get(_scope_key(ctx)) if key else None
         if existing and (existing.committed or existing.effect in {"executing", "unknown"}):
-            return {
-                "success": False,
-                "committed": existing.committed,
-                "error": "already_committed" if existing.committed else "outcome_unknown",
-                "message": "原操作状态待核验，不会再次执行。",
-            }
+            return service_failure(
+                committed=existing.committed,
+                error="already_committed" if existing.committed else "outcome_unknown",
+                message="原操作状态待核验，不会再次执行。",
+            )
         if policy in {"block", "model_only"}:
-            return {
-                "success": False,
-                "committed": False,
-                "error": "mutation_blocked",
-                "message": "未授权或本轮只重试模型，未执行写入。",
-            }
+            return service_failure(
+                committed=False,
+                error="mutation_blocked",
+                message="未授权或本轮只重试模型，未执行写入。",
+            )
         if policy == "allow_once":
             if not existing or existing.effect != "opened":
-                return {
-                    "success": False,
-                    "error": "outcome_unknown",
-                    "message": "原操作状态待核验。",
-                }
+                return service_failure(error="outcome_unknown", message="原操作状态待核验。")
             if current_scope is None or (
                 (
                     "客户" in existing.request_text
@@ -425,25 +419,16 @@ def mutation_block(name: str, raw_args: str, runtime_context: Any) -> dict[str, 
                 )
             ):
                 existing.effect = "scope_changed"
-                return {
-                    "success": False,
-                    "committed": False,
-                    "error": "scope_changed",
-                    "message": "范围或权限已变化，本次未执行。",
-                }
+                return service_failure(
+                    committed=False, error="scope_changed", message="范围或权限已变化，本次未执行。"
+                )
             if not _matches_previewed_batch(name, raw_args, ctx, existing.request_text):
-                return {
-                    "success": False,
-                    "error": "scope_mismatch",
-                    "message": "工具操作与预览范围不一致，本次未执行。",
-                }
+                return service_failure(
+                    error="scope_mismatch", message="工具操作与预览范围不一致，本次未执行。"
+                )
             tool = json.loads(raw_args)["tool_id"]
             if tool in existing.submitted_tools:
-                return {
-                    "success": False,
-                    "error": "already_submitted",
-                    "message": "该范围已提交审批。",
-                }
+                return service_failure(error="already_submitted", message="该范围已提交审批。")
             ctx["_bulk_preview_scope"] = {
                 "tool": tool,
                 "digest": existing.customer_scope

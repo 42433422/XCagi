@@ -6,7 +6,7 @@ import copy
 import logging
 from typing import Any
 
-from xcagi_core import has_user_memory_marker
+from xcagi_core import has_user_memory_marker, interrupted_run, same_run_generation
 
 from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -74,8 +74,7 @@ from .trace_runs import TraceRunService
 logger = logging.getLogger(__name__)
 
 
-def _has_user_memory_marker(item: dict[str, Any]) -> bool:
-    return has_user_memory_marker(item)
+_has_user_memory_marker = has_user_memory_marker
 
 
 def _model_usage() -> ModelUsageRecorder:
@@ -182,61 +181,16 @@ def attach_chat_trace_run(
 
 def mark_chat_stream_interrupted(expected: AgentRun, *, pending: bool, reason: str) -> None:
     """Record lost observation using the original owner/generation, never settle tools."""
-    import copy
-
-    from app.application.agent_orchestrator.run_sql_repository import same_run_generation
-
     repository = get_agent_run_repository()
     for _attempt in range(8):
         previous = repository.get(expected.run_id)
-        if previous is None or previous.status not in {
-            "queued",
-            "planning",
-            "running",
-            "retrying",
-            "blocked",
-            "cancelled",
-            "paused",
-        }:
+        if previous is None or not same_run_generation(previous, expected):
             return
-        if not same_run_generation(previous, expected):
+        run = interrupted_run(previous, pending, reason, copy.deepcopy)
+        if run is None:
             return
-        if (
-            previous.status in {"cancelled", "paused"}
-            and (previous.metadata.get("control") or {}).get("state") != previous.status
-        ):
-            return
-        existing = previous.metadata.get("stream_interruption")
-        if previous.status == "blocked" and not existing:
-            return
-        if existing and existing.get("worker_pending") is False:
-            pending = False
-        state = {
-            "reason": reason,
-            "worker_pending": pending,
-            "business_outcome": "unknown",
-            "replay_allowed": False,
-        }
-        recovery = previous.metadata.get("recovery")
-        recovery = recovery if isinstance(recovery, dict) else {}
-        if (
-            existing == state
-            and previous.metadata.get("non_retryable") is True
-            and recovery.get("state") == "manual_reconciliation_required"
-        ):
-            return
-        run = copy.deepcopy(previous)
-        run.metadata["stream_interruption"] = state
-        # Reuse the server-side retry/resume/recovery gate, not only a UI hint.
-        run.metadata["non_retryable"] = True
-        run.metadata["recovery"] = {
-            **recovery,
-            "state": "manual_reconciliation_required",
-            "stream_interruption": state,
-        }
-        run.final_output["stream_interruption"] = state
-        if previous.status not in {"cancelled", "paused"}:
-            run.status = "running" if pending else "blocked"
+        state = run.metadata["stream_interruption"]
+        pending = state["worker_pending"]
         message = (
             "对话观察已中断，后台工作尚未结束；请核对任务结果，勿重复提交。"
             if pending
@@ -252,10 +206,6 @@ def record_legacy_stream_tool_receipt(
     expected: AgentRun, *, sequence: int, record: dict[str, Any]
 ) -> None:
     """Append bounded evidence only: no execution, billing, enrichment or finalization."""
-    import copy
-
-    from app.application.agent_orchestrator.run_sql_repository import same_run_generation
-
     repository = get_agent_run_repository()
     entry = {"sequence": sequence, "record": _trace_safe_value(record)}
     for _attempt in range(8):

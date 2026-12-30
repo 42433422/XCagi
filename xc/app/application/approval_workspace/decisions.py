@@ -22,6 +22,7 @@ from app.db.models.approval import (
     ApprovalStatus,
 )
 from app.db.models.user import User
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.application_neuro_bridge import notify_committed_approval
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -111,20 +112,18 @@ class ApprovalDecisions:
         with self.repository.session() as db:
             req = self.repository.request(db, request_id)
             if not req:
-                return JSONResponse(
-                    {"success": False, "message": "审批请求不存在"}, status_code=404
-                )
+                return JSONResponse(service_failure(message="审批请求不存在"), status_code=404)
             if req.status not in (
                 ApprovalStatus.PENDING.value,
                 ApprovalStatus.IN_PROGRESS.value,
             ):
                 return JSONResponse(
-                    {"success": False, "message": f"当前状态不可审批：{req.status}"},
+                    service_failure(message=f"当前状态不可审批：{req.status}"),
                     status_code=400,
                 )
             if not _active_decision_actor(db, req, actor):
                 return JSONResponse(
-                    {"success": False, "message": "审批人已停用或企业归属发生变更"},
+                    service_failure(message="审批人已停用或企业归属发生变更"),
                     status_code=403,
                 )
             current_node = req.current_node
@@ -138,12 +137,12 @@ class ApprovalDecisions:
                         opinion=opinion,
                     )
                 return JSONResponse(
-                    {"success": False, "message": "审批请求缺少当前节点"},
+                    service_failure(message="审批请求缺少当前节点"),
                     status_code=400,
                 )
             if not self.access.node_reviewer(current_node, actor):
                 return JSONResponse(
-                    {"success": False, "message": "当前用户不在审批人列表中"},
+                    service_failure(message="当前用户不在审批人列表中"),
                     status_code=403,
                 )
             status_before = req.status
@@ -162,7 +161,7 @@ class ApprovalDecisions:
             if not final_workflow and not _claim_open_step(db, req, status_before):
                 db.rollback()
                 return JSONResponse(
-                    {"success": False, "message": "审批节点已由其他请求处理或状态变更，请刷新"},
+                    service_failure(message="审批节点已由其他请求处理或状态变更，请刷新"),
                     status_code=409,
                 )
             final_restore = (
@@ -186,10 +185,7 @@ class ApprovalDecisions:
                 if (workflow_execution or {}).get("approval_claim_conflict"):
                     db.rollback()
                     return JSONResponse(
-                        {
-                            "success": False,
-                            "message": "该审批正在处理或结果待核对，请刷新任务状态。",
-                        },
+                        service_failure(message="该审批正在处理或结果待核对，请刷新任务状态。"),
                         status_code=409,
                     )
                 if final_restore and execution_outcome(workflow_execution)["success"]:
@@ -259,21 +255,15 @@ class ApprovalDecisions:
                 data = self.view(req, include_records=False)
                 data["workflow_execution"] = workflow_execution
                 return JSONResponse(
-                    {
-                        "success": False,
-                        "accepted": True,
-                        "data": data,
-                        "message": handoff_message,
-                    },
+                    service_failure(accepted=True, data=data, message=handoff_message),
                     status_code=202,
                 )
             if final_workflow and not outcome["success"]:
-                return {
-                    "success": False,
-                    "data": self.view(req, include_records=False),
-                    "workflow_execution": workflow_execution,
-                    "message": "审批未通过：AI 工作流未成功执行",
-                }
+                return service_failure(
+                    data=self.view(req, include_records=False),
+                    workflow_execution=workflow_execution,
+                    message="审批未通过：AI 工作流未成功执行",
+                )
             if req.applicant_id:
                 self.effects.notify(
                     int(req.applicant_id),
@@ -284,7 +274,7 @@ class ApprovalDecisions:
             data = self.view(req, include_records=True)
             if workflow_execution is not None:
                 data["workflow_execution"] = workflow_execution
-            return {"success": True, "data": data}
+            return service_success(data=data)
 
     def reject_request(
         self,
@@ -304,21 +294,19 @@ class ApprovalDecisions:
         with self.repository.receipt_session(identity) as db:
             req = self.repository.request(db, request_id)
             if not req:
-                return JSONResponse(
-                    {"success": False, "message": "审批请求不存在"}, status_code=404
-                )
+                return JSONResponse(service_failure(message="审批请求不存在"), status_code=404)
             replay = req.status == ApprovalStatus.REJECTED.value and self.access.is_workflow(req)
             if not replay and req.status not in (
                 ApprovalStatus.PENDING.value,
                 ApprovalStatus.IN_PROGRESS.value,
             ):
                 return JSONResponse(
-                    {"success": False, "message": f"当前状态不可拒绝：{req.status}"},
+                    service_failure(message=f"当前状态不可拒绝：{req.status}"),
                     status_code=400,
                 )
             if not _active_decision_actor(db, req, actor):
                 return JSONResponse(
-                    {"success": False, "message": "审批人已停用或企业归属发生变更"},
+                    service_failure(message="审批人已停用或企业归属发生变更"),
                     status_code=403,
                 )
             node = req.current_node
@@ -326,23 +314,23 @@ class ApprovalDecisions:
             if node is None:
                 if not workflow_without_node:
                     return JSONResponse(
-                        {"success": False, "message": "审批请求缺少当前节点"},
+                        service_failure(message="审批请求缺少当前节点"),
                         status_code=400,
                     )
                 if not self.access.workflow_reviewer(db, req, actor):
                     return JSONResponse(
-                        {"success": False, "message": "当前用户无权拒绝这条 AI 工作流"},
+                        service_failure(message="当前用户无权拒绝这条 AI 工作流"),
                         status_code=403,
                     )
                 node = self.nodes.audit_node(db, req)
                 if node is None:
                     return JSONResponse(
-                        {"success": False, "message": "AI 审批流程缺少合法留痕节点"},
+                        service_failure(message="AI 审批流程缺少合法留痕节点"),
                         status_code=409,
                     )
             elif not self.access.node_reviewer(node, actor):
                 return JSONResponse(
-                    {"success": False, "message": "当前用户不在审批人列表中"},
+                    service_failure(message="当前用户不在审批人列表中"),
                     status_code=403,
                 )
             if replay:
@@ -351,7 +339,7 @@ class ApprovalDecisions:
                     for record in req.records
                 ):
                     return JSONResponse(
-                        {"success": False, "message": "仅原审批人可核对原驳回操作"}, status_code=403
+                        service_failure(message="仅原审批人可核对原驳回操作"), status_code=403
                     )
             else:
                 status_before = req.status
@@ -382,10 +370,7 @@ class ApprovalDecisions:
                     if conflict:
                         db.rollback()
                         return JSONResponse(
-                            {
-                                "success": False,
-                                "message": "该审批已被领取或状态已变更，请核对原任务。",
-                            },
+                            service_failure(message="该审批已被领取或状态已变更，请核对原任务。"),
                             status_code=409,
                         )
                 if not self.access.is_workflow(req) and not _claim_open_step(
@@ -393,7 +378,7 @@ class ApprovalDecisions:
                 ):
                     db.rollback()
                     return JSONResponse(
-                        {"success": False, "message": "审批已被其他请求处理或状态变更，请刷新"},
+                        service_failure(message="审批已被其他请求处理或状态变更，请刷新"),
                         status_code=409,
                     )
                 db.add(
@@ -463,7 +448,7 @@ class ApprovalDecisions:
                 )
             except RECOVERABLE_ERRORS:
                 data["notification_delivery"] = "unconfirmed"
-        return {"success": True, "data": data}
+        return service_success(data=data)
 
     def _expire_stale_workflow(
         self,
@@ -517,12 +502,9 @@ class ApprovalDecisions:
                 {"route": f"/app/approval/{req.id}", "request_id": str(req.id)},
             )
         return JSONResponse(
-            {
-                "success": False,
-                "expired": True,
-                "data": self.view(req, include_records=False),
-                "message": message,
-            },
+            service_failure(
+                expired=True, data=self.view(req, include_records=False), message=message
+            ),
             status_code=409,
         )
 
@@ -538,7 +520,7 @@ class ApprovalDecisions:
         """审批由 AI workflow 持久化、没有传统审批节点的请求。"""
         if not self.access.workflow_reviewer(db, req, actor):
             return JSONResponse(
-                {"success": False, "message": "当前用户无权审批这条 AI 工作流"},
+                service_failure(message="当前用户无权审批这条 AI 工作流"),
                 status_code=403,
             )
         if not supported_approval_flow(req.flow, self.nodes.ordered(db, req.flow_id)):
@@ -546,11 +528,7 @@ class ApprovalDecisions:
         pending = self.workflows.pending(req.request_no)
         if pending is None:
             return JSONResponse(
-                {
-                    "success": False,
-                    "retryable": True,
-                    "message": "暂时无法核实工作流状态，请稍后重试",
-                },
+                service_failure(retryable=True, message="暂时无法核实工作流状态，请稍后重试"),
                 status_code=503,
             )
         if not pending:
@@ -560,7 +538,7 @@ class ApprovalDecisions:
         audit_node = self.nodes.audit_node(db, req)
         if audit_node is None:
             return JSONResponse(
-                {"success": False, "message": "AI 审批流程缺少合法留痕节点"},
+                service_failure(message="AI 审批流程缺少合法留痕节点"),
                 status_code=409,
             )
         try:
@@ -600,7 +578,7 @@ class ApprovalDecisions:
         if snapshot is not None and not (uses_agent_claim or cross_module):
             if mark_durable_request_approved_and_load(request_no) is None:
                 return JSONResponse(
-                    {"success": False, "message": "审批决定未能先于执行落库"},
+                    service_failure(message="审批决定未能先于执行落库"),
                     status_code=409,
                 )
             db.refresh(req)
@@ -612,10 +590,7 @@ class ApprovalDecisions:
         if (workflow_execution or {}).get("approval_claim_conflict"):
             db.rollback()
             return JSONResponse(
-                {
-                    "success": False,
-                    "message": "该审批正在处理或结果待核对，请刷新任务状态。",
-                },
+                service_failure(message="该审批正在处理或结果待核对，请刷新任务状态。"),
                 status_code=409,
             )
         if (
@@ -739,22 +714,12 @@ class ApprovalDecisions:
                     workflow_execution or {}
                 ).get("next_approval_request_id")
             return JSONResponse(
-                {
-                    "success": False,
-                    "accepted": True,
-                    "data": data,
-                    "message": handoff_message,
-                },
+                service_failure(accepted=True, data=data, message=handoff_message),
                 status_code=202,
             )
         if uncertain:
             return JSONResponse(
-                {
-                    "success": False,
-                    "accepted": True,
-                    "data": data,
-                    "message": bounded_outcome["message"],
-                },
+                service_failure(accepted=True, data=data, message=bounded_outcome["message"]),
                 status_code=202,
             )
         if not _execution_success:
@@ -762,10 +727,10 @@ class ApprovalDecisions:
             if safe_code in SETUP_GUIDANCE_CODES:
                 failure_message = f"{failure_message}：{safe_message}"
             return JSONResponse(
-                {"success": False, "data": data, "message": failure_message},
+                service_failure(data=data, message=failure_message),
                 status_code=409,
             )
-        return {"success": True, "data": data}
+        return service_success(data=data)
 
 
 def advance_request(

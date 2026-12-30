@@ -26,6 +26,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.bus import get_neuro_bus
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
 from app.neuro_bus.event_publisher_mixin import publish_domain_event
@@ -121,17 +122,16 @@ async def handle_approval_requested(event: NeuroEvent, *, bus=None) -> dict[str,
     if purchase and (
         business_type != "purchase_inbound" or event.metadata.source != "InventoryServiceDomain"
     ):
-        return {
-            "success": False,
-            "reconciliation_required": True,
-            "stage": "purchase_approval",
-            "business_id": business_id,
-            "error": "缺少采购审批原始签发记录",
-        }
+        return service_failure(
+            reconciliation_required=True,
+            stage="purchase_approval",
+            business_id=business_id,
+            error="缺少采购审批原始签发记录",
+        )
     try:
         amount = float(payload.get("amount") or 0)
     except (ValueError, TypeError, OverflowError):
-        return {"success": False, "reconciliation_required": True, "error": "审批金额无法核实"}
+        return service_failure(reconciliation_required=True, error="审批金额无法核实")
     applicant_id = payload.get("applicant_id")
     inbound_no = payload.get("inbound_no") or ""
     supplier_id = payload.get("supplier_id")
@@ -168,15 +168,14 @@ async def handle_approval_requested(event: NeuroEvent, *, bus=None) -> dict[str,
         try:
             receipt = persist_purchase_approval(event, node, _resolve_approval_service()())
         except (SQLAlchemyError,) + RECOVERABLE_ERRORS as exc:
-            return {
-                "success": False,
-                "audit_id": None,
-                "audit_status": "unknown",
-                "reconciliation_required": True,
-                "stage": "purchase_approval",
-                "business_id": business_id,
-                "error": str(exc),
-            }
+            return service_failure(
+                audit_id=None,
+                audit_status="unknown",
+                reconciliation_required=True,
+                stage="purchase_approval",
+                business_id=business_id,
+                error=str(exc),
+            )
         if receipt["reconciliation_required"] or receipt["replayed"]:
             return {"success": not receipt["reconciliation_required"], **receipt}
         approval_id, plan_id, status_value = (
@@ -205,12 +204,9 @@ async def handle_approval_requested(event: NeuroEvent, *, bus=None) -> dict[str,
                 parent=event,
                 priority=EventPriority.HIGH,
             )
-            return {
-                "success": False,
-                "error": str(exc),
-                "stage": "create_approval_request",
-                "business_id": business_id,
-            }
+            return service_failure(
+                error=str(exc), stage="create_approval_request", business_id=business_id
+            )
 
         # request 可能是 ApprovalRequest dataclass 或 MagicMock（测试）
         approval_id = getattr(request, "request_id", None) or str(getattr(request, "id", "") or "")
@@ -295,11 +291,7 @@ async def handle_approval_completed(event: NeuroEvent, *, bus=None) -> dict[str,
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": f"unknown decision: {decision}",
-            "business_id": business_id,
-        }
+        return service_failure(error=f"unknown decision: {decision}", business_id=business_id)
 
     # 解析 PurchaseService 类（支持测试 patch）
     try:
@@ -318,12 +310,7 @@ async def handle_approval_completed(event: NeuroEvent, *, bus=None) -> dict[str,
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": str(exc),
-            "stage": "import",
-            "business_id": business_id,
-        }
+        return service_failure(error=str(exc), stage="import", business_id=business_id)
 
     try:
         service = purchase_service_cls()
@@ -343,12 +330,7 @@ async def handle_approval_completed(event: NeuroEvent, *, bus=None) -> dict[str,
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": str(exc),
-            "stage": "update_inbound",
-            "business_id": business_id,
-        }
+        return service_failure(error=str(exc), stage="update_inbound", business_id=business_id)
 
     if not result.get("success"):
         error_msg = result.get("message") or "update_inbound_approval_status returned failure"
@@ -369,12 +351,7 @@ async def handle_approval_completed(event: NeuroEvent, *, bus=None) -> dict[str,
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": error_msg,
-            "stage": "business",
-            "business_id": business_id,
-        }
+        return service_failure(error=error_msg, stage="business", business_id=business_id)
 
     archived_event_id = _publish_event(
         "finance.approval_archived",
@@ -398,13 +375,12 @@ async def handle_approval_completed(event: NeuroEvent, *, bus=None) -> dict[str,
         archived_event_id,
     )
 
-    return {
-        "success": True,
-        "business_id": business_id,
-        "decision": decision,
-        "approval_id": approval_id,
-        "archived_event_id": archived_event_id,
-    }
+    return service_success(
+        business_id=business_id,
+        decision=decision,
+        approval_id=approval_id,
+        archived_event_id=archived_event_id,
+    )
 
 
 # ---------------------------------------------------------------------------

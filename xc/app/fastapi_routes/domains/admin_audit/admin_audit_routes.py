@@ -11,6 +11,7 @@ from app.domain.app_pure.audit_log_reader import (
     list_audit_log_entries,
     read_audit_receipt,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.infrastructure.auth.tenant_context import is_platform_admin
 
@@ -41,10 +42,7 @@ def admin_audit_logs(
         try:
             csv_text = export_audit_log_csv(limit=limit if limit is not None else 500)
         except AuditSourceUnavailable as exc:
-            return JSONResponse(
-                {"success": False, "source_status": str(exc), "message": "审计来源不完整或不可用"},
-                status_code=503,
-            )
+            return route_failure(503, source_status=str(exc), message="审计来源不完整或不可用")
         return PlainTextResponse(
             csv_text,
             media_type="text/csv; charset=utf-8",
@@ -62,12 +60,9 @@ def admin_audit_receipt(audit_id: int, _admin=Depends(_require_admin_user)):
     try:
         record = read_audit_receipt(audit_id)
     except AuditSourceUnavailable as exc:
-        return JSONResponse(
-            {"success": False, "source_status": str(exc), "message": "审计回执无法核验"},
-            status_code=503,
-        )
+        return route_failure(503, source_status=str(exc), message="审计回执无法核验")
     if record is None:
-        return JSONResponse({"success": False, "message": "未找到审计回执"}, status_code=404)
+        return route_failure(404, message="未找到审计回执")
     return {"success": True, "audit_id": str(audit_id), "data": record}
 
 
@@ -84,13 +79,7 @@ def admin_ai_action_receipt(record_id: int, _admin=Depends(_require_admin_user))
         with get_host_db() as db:
             record = read_ai_action(db, f"ai_action_audit:{record_id}")
     except (SQLAlchemyError,) + RECOVERABLE_ERRORS:
-        return JSONResponse(
-            {"success": False, "source": "ai_action_audit", "source_status": "unavailable"},
-            status_code=503,
-        )
+        return route_failure(503, source="ai_action_audit", source_status="unavailable")
     if record is None:
-        return JSONResponse(
-            {"success": False, "source": "ai_action_audit", "source_status": "not_found"},
-            status_code=404,
-        )
+        return route_failure(404, source="ai_action_audit", source_status="not_found")
     return {"success": True, "audit_id": record["audit_id"], "data": record}

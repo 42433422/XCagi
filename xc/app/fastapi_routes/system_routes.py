@@ -22,6 +22,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_admin_user
 from app.infrastructure.auth.tenant_context import is_platform_admin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -121,13 +122,10 @@ async def get_industries(request: Request):
         if allowed_ids is not None and current not in allowed_ids and fallback_current:
             current = fallback_current
 
-        return {
-            "success": True,
-            "data": {
-                "industries": result_industries,
-                "current": current,
-            },
-        }
+        return route_success(data={
+            "industries": result_industries,
+            "current": current,
+        })
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get industries: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -174,7 +172,7 @@ async def get_current_industry_endpoint(request: Request):
             current_id = fallback_current
         profile = get_industry_profile(current_id)
 
-        return {"success": True, "data": _build_industry_response(current_id, profile)}
+        return route_success(data=_build_industry_response(current_id, profile))
     except RECOVERABLE_ERRORS as e:
         logger.exception("Failed to get current industry: %s", e)
         # 避免 Mod manifest / YAML 异常时侧栏整页 500：回退到内置「涂料」档案
@@ -183,7 +181,7 @@ async def get_current_industry_endpoint(request: Request):
 
             fid = "涂料"
             profile = get_industry_profile(fid)
-            return {"success": True, "data": _build_industry_response(fid, profile)}
+            return route_success(data=_build_industry_response(fid, profile))
         except RECOVERABLE_ERRORS:
             raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -220,7 +218,7 @@ async def get_host_profile():
     try:
         from app.mod_sdk.host_profile import build_host_profile_api_payload
 
-        return {"success": True, "data": build_host_profile_api_payload()}
+        return route_success(data=build_host_profile_api_payload())
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get host profile: %s", e)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -233,14 +231,11 @@ async def get_industry_presets():
         from app.mod_sdk.host_profile import load_industry_presets_document
 
         doc = load_industry_presets_document()
-        return {
-            "success": True,
-            "data": {
-                "schema_version": doc.get("schema_version", 1),
-                "preset_ids": doc.get("preset_ids") or list((doc.get("presets") or {}).keys()),
-                "presets": doc.get("presets") or {},
-            },
-        }
+        return route_success(data={
+            "schema_version": doc.get("schema_version", 1),
+            "preset_ids": doc.get("preset_ids") or list((doc.get("presets") or {}).keys()),
+            "presets": doc.get("presets") or {},
+        })
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get industry presets: %s", e)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -256,14 +251,11 @@ async def get_workflow_employee_catalog(
     本企业员工应通过企业 Mod 自身接口获取。
     """
     if not is_platform_admin(user):
-        return {
-            "success": True,
-            "data": {
-                "catalog": [],
-                "static_catalog": [],
-                "scope": "tenant",
-            },
-        }
+        return route_success(data={
+            "catalog": [],
+            "static_catalog": [],
+            "scope": "tenant",
+        })
     try:
         from app.mod_sdk.host_profile import (
             load_host_profile,
@@ -273,17 +265,14 @@ async def get_workflow_employee_catalog(
 
         catalog = scan_workflow_employee_catalog_from_mods()
         prof = load_host_profile()
-        return {
-            "success": True,
-            "data": {
-                "catalog": catalog,
-                "workflow_delivery": prof.get("workflow_delivery"),
-                "workflow_monolith_mod_id": prof.get("workflow_monolith_mod_id"),
-                "workflow_split_mod_ids": prof.get("workflow_split_mod_ids"),
-                "static_catalog": load_workflow_employee_catalog(),
-                "scope": "platform",
-            },
-        }
+        return route_success(data={
+            "catalog": catalog,
+            "workflow_delivery": prof.get("workflow_delivery"),
+            "workflow_monolith_mod_id": prof.get("workflow_monolith_mod_id"),
+            "workflow_split_mod_ids": prof.get("workflow_split_mod_ids"),
+            "static_catalog": load_workflow_employee_catalog(),
+            "scope": "platform",
+        })
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get workflow employee catalog: %s", e)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -295,7 +284,7 @@ async def get_employee_registry_rules():
     try:
         from app.mod_sdk.host_profile import get_employee_registry_rules
 
-        return {"success": True, "data": get_employee_registry_rules()}
+        return route_success(data=get_employee_registry_rules())
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get employee registry rules: %s", e)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -314,10 +303,7 @@ async def get_duty_roster(
     不暴露宿主部门、员工 id 与中文名。
     """
     if not is_platform_admin(user):
-        return {
-            "success": True,
-            "data": {**_EMPTY_DUTY_ROSTER, "schema_version": 0, "scope": "tenant"},
-        }
+        return route_success(data={**_EMPTY_DUTY_ROSTER, "schema_version": 0, "scope": "tenant"})
     try:
         from app.mod_sdk.duty_roster import (
             all_planned_duty_employee_ids,
@@ -338,18 +324,15 @@ async def get_duty_roster(
 
         all_planned_ids = sorted(all_planned_duty_employee_ids())
 
-        return {
-            "success": True,
-            "data": {
-                "areas": areas,
-                "departments": departments,
-                "employee_labels": employee_labels,
-                "employee_descriptions": employee_descriptions,
-                "all_planned_ids": all_planned_ids,
-                "schema_version": doc.get("schema_version", 1),
-                "scope": "platform",
-            },
-        }
+        return route_success(data={
+            "areas": areas,
+            "departments": departments,
+            "employee_labels": employee_labels,
+            "employee_descriptions": employee_descriptions,
+            "all_planned_ids": all_planned_ids,
+            "schema_version": doc.get("schema_version", 1),
+            "scope": "platform",
+        })
     except RECOVERABLE_ERRORS as e:
         logger.error("Failed to get duty roster: %s", e)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -372,7 +355,7 @@ async def get_industry_detail(industry_id: str):
 
         profile = get_industry_profile(industry_id)
 
-        return {"success": True, "data": _build_industry_response(industry_id, profile)}
+        return route_success(data=_build_industry_response(industry_id, profile))
     except HTTPException:
         raise
     except RECOVERABLE_ERRORS as e:

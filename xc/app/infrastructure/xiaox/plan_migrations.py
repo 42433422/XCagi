@@ -12,7 +12,7 @@ from typing import Any
 
 from xcagi_core import event_delta
 
-from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot, utc_now_iso
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.execution_migration import (
     MigrationError,
@@ -290,7 +290,7 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
                     locked = store.repository._record_to_run(record) if record is not None else None
                     if locked is None:
                         raise XiaoxBindingError("binding_missing", "原任务不存在")
-                    if locked.to_dict() != snapshot.to_dict():
+                    if not same_run_snapshot(locked, snapshot):
                         continue
                     prepared = copy.deepcopy(snapshot)
                     metadata = prepared.metadata.setdefault("xiaox_runtime", {})
@@ -307,7 +307,7 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
                     _prepare_locked(
                         store, prepared, metadata, proposal, generation, validator, controls, key
                     )
-                    if prepared.to_dict() != snapshot.to_dict():
+                    if not same_run_snapshot(prepared, snapshot):
                         if not store.repository.save_if_unchanged_in_session(
                             db, prepared, snapshot, skip_unchanged=True
                         ):
@@ -336,7 +336,7 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
                             controls,
                             entry,
                         )
-                    if current.to_dict() != prepared.to_dict():
+                    if not same_run_snapshot(current, prepared):
                         if not store.repository.save_if_unchanged_in_session(
                             db, current, prepared, skip_unchanged=True
                         ):

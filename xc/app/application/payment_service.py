@@ -24,6 +24,7 @@ from app.db.models.receivable_allocation import (
     RECEIVABLE_STATUS_UNPAID,
 )
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.accounting_services import create_journal_entry
 from app.infrastructure.tenant_scope import apply_tenant_filter
 
@@ -120,20 +121,18 @@ def payment(
             raise ValueError("invalid amount")
         amount_dec = amount_dec.quantize(_CENT)
     except (ValueError, TypeError, InvalidOperation):
-        return {"success": False, "message": "收款金额必须大于 0，且为有效的两位小数金额"}
+        return service_failure(message="收款金额必须大于 0，且为有效的两位小数金额")
     if idempotency_key is not None and (
         not isinstance(idempotency_key, str)
         or not idempotency_key.strip()
         or len(idempotency_key) > 128
         or not _valid_optional_text(idempotency_key)
     ):
-        return {"success": False, "message": "idempotency_key 必须为 1–128 字符的非空字符串"}
+        return service_failure(message="idempotency_key 必须为 1–128 字符的非空字符串")
     if not _valid_optional_text(partner_name) or not _valid_optional_text(reference):
-        return {
-            "success": False,
-            "code": "PAYMENT_TEXT_INVALID",
-            "message": "收款客户名称或引用包含无效字符，拒绝记账",
-        }
+        return service_failure(
+            code="PAYMENT_TEXT_INVALID", message="收款客户名称或引用包含无效字符，拒绝记账"
+        )
     key = idempotency_key.strip() if idempotency_key is not None else None
     fingerprint = _fingerprint(amount_dec, partner_id, partner_name, reference, journal_date)
     from app.application.sales.payment_verification import verified_sales_payment_total
@@ -141,7 +140,7 @@ def payment(
     with get_db() if db is None else nullcontext(db) as ctx:
         order = _locked_order(ctx, sales_order_id)
         if order is None:
-            return {"success": False, "message": f"销售订单不存在: sales_order_id={sales_order_id}"}
+            return service_failure(message=f"销售订单不存在: sales_order_id={sales_order_id}")
         if key is not None:
             prior = (
                 apply_tenant_filter(ctx.query(ReceivableAllocation), ReceivableAllocation)
@@ -154,27 +153,21 @@ def payment(
             )
             if prior is not None:
                 if prior.request_fingerprint != fingerprint:
-                    return {
-                        "success": False,
-                        "code": "IDEMPOTENCY_CONFLICT",
-                        "message": "同一收款幂等键不能用于不同请求",
-                    }
+                    return service_failure(
+                        code="IDEMPOTENCY_CONFLICT", message="同一收款幂等键不能用于不同请求"
+                    )
                 if (
                     prior.reference_type != "payment"
                     or verified_sales_payment_total(ctx, order.tenant_id, order) is None
                 ):
-                    return {
-                        "success": False,
-                        "code": "PAYMENT_RECEIPT_UNVERIFIED",
-                        "retryable": False,
-                        "message": "原收款与冲销账本无法核对，禁止重复收款",
-                    }
-                return {
-                    "success": True,
-                    "idempotent": True,
-                    "message": "收款请求已处理，返回原分配",
-                    "data": prior.to_dict(),
-                }
+                    return service_failure(
+                        code="PAYMENT_RECEIPT_UNVERIFIED",
+                        retryable=False,
+                        message="原收款与冲销账本无法核对，禁止重复收款",
+                    )
+                return service_success(
+                    idempotent=True, message="收款请求已处理，返回原分配", data=prior.to_dict()
+                )
 
         customer = (
             (apply_tenant_filter(ctx.query(Customer), Customer, tenant_id=order.tenant_id))
@@ -182,41 +175,33 @@ def payment(
             .one_or_none()
         )
         if customer is None:
-            return {
-                "success": False,
-                "code": "PAYMENT_CUSTOMER_UNAVAILABLE",
-                "message": "原销售订单缺少当前租户客户，拒绝记账",
-            }
+            return service_failure(
+                code="PAYMENT_CUSTOMER_UNAVAILABLE", message="原销售订单缺少当前租户客户，拒绝记账"
+            )
         if partner_id is not None and (
             type(partner_id) is not int or partner_id != order.customer_id
         ):
-            return {
-                "success": False,
-                "code": "PAYMENT_PARTNER_MISMATCH",
-                "message": "收款客户与原销售订单不一致，拒绝记账",
-            }
+            return service_failure(
+                code="PAYMENT_PARTNER_MISMATCH", message="收款客户与原销售订单不一致，拒绝记账"
+            )
         # Resolve only the new journal. The original caller fingerprint and
         # historical keyed receipt stay unchanged; missing evidence is not replayed.
         resolved_partner_id = order.customer_id
         resolved_partner_name = partner_name if partner_name is not None else order.customer_name
         current_allocated = verified_sales_payment_total(ctx, order.tenant_id, order)
         if current_allocated is None:
-            return {
-                "success": False,
-                "code": "PAYMENT_RECEIPT_UNVERIFIED",
-                "retryable": False,
-                "message": "原收款与冲销账本无法核对，拒绝继续收款",
-            }
+            return service_failure(
+                code="PAYMENT_RECEIPT_UNVERIFIED",
+                retryable=False,
+                message="原收款与冲销账本无法核对，拒绝继续收款",
+            )
         receivable = _to_decimal(order.total_amount)
         new_total = current_allocated + amount_dec
         if new_total > receivable + _MONEY_EPSILON:
-            return {
-                "success": False,
-                "message": (
-                    f"累计收款超应收被拒: 应收 ¥{receivable}，"
-                    f"已收 ¥{current_allocated}，本次 ¥{amount_dec}"
-                ),
-            }
+            return service_failure(
+                message=f"累计收款超应收被拒: 应收 ¥{receivable}，"
+                f"已收 ¥{current_allocated}，本次 ¥{amount_dec}"
+            )
         entry_result = create_journal_entry(
             {
                 "journal_date": journal_date or date.today(),
@@ -264,11 +249,10 @@ def payment(
         order.paid_amount, order.payment_state = new_total, status
         ctx.flush()
         ctx.refresh(alloc)
-        return {
-            "success": True,
-            "message": f"收款成功 ¥{amount_dec}，累计 ¥{new_total}，状态 {status}",
-            "data": alloc.to_dict(),
-        }
+        return service_success(
+            message=f"收款成功 ¥{amount_dec}，累计 ¥{new_total}，状态 {status}",
+            data=alloc.to_dict(),
+        )
 
 
 def _read_refund_replay(db: Any, alloc: ReceivableAllocation) -> dict[str, Any]:
@@ -287,18 +271,14 @@ def _read_refund_replay(db: Any, alloc: ReceivableAllocation) -> dict[str, Any]:
         payment_receipt_journal(db, alloc.tenant_id, order, alloc) is None
         or verified_sales_payment_total(db, alloc.tenant_id, order) is None
     ):
-        return {
-            "success": False,
-            "code": "REFUND_RECEIPT_UNVERIFIED",
-            "retryable": False,
-            "message": "原收款与冲销凭证无法核对，禁止重复退款",
-        }
-    return {
-        "success": True,
-        "idempotent": True,
-        "message": "该收款分配已退款/冲销，核对原凭证后幂等返回",
-        "data": alloc.to_dict(),
-    }
+        return service_failure(
+            code="REFUND_RECEIPT_UNVERIFIED",
+            retryable=False,
+            message="原收款与冲销凭证无法核对，禁止重复退款",
+        )
+    return service_success(
+        idempotent=True, message="该收款分配已退款/冲销，核对原凭证后幂等返回", data=alloc.to_dict()
+    )
 
 
 def refund(
@@ -306,25 +286,21 @@ def refund(
 ) -> dict[str, Any]:
     """Reverse a receipt, serialized against other payments/refunds of its order."""
     if not _valid_optional_text(reference):
-        return {
-            "success": False,
-            "code": "REFUND_TEXT_INVALID",
-            "message": "退款引用包含无效字符，拒绝冲销",
-        }
+        return service_failure(code="REFUND_TEXT_INVALID", message="退款引用包含无效字符，拒绝冲销")
     with get_db() as db:
         query = apply_tenant_filter(db.query(ReceivableAllocation), ReceivableAllocation).filter(
             ReceivableAllocation.id == int(allocation_id)
         )
         alloc = query.first()
         if alloc is None:
-            return {"success": False, "message": f"收款分配不存在: allocation_id={allocation_id}"}
+            return service_failure(message=f"收款分配不存在: allocation_id={allocation_id}")
         if alloc.status == RECEIVABLE_STATUS_REFUNDED:
             return _read_refund_replay(db, alloc)
         order = None
         if alloc.sales_order_id is not None:
             order = _locked_order(db, alloc.sales_order_id)
             if order is None:
-                return {"success": False, "message": "销售订单不存在或不可访问"}
+                return service_failure(message="销售订单不存在或不可访问")
             alloc = query.populate_existing().one()
             if alloc.status == RECEIVABLE_STATUS_REFUNDED:
                 return _read_refund_replay(db, alloc)
@@ -335,12 +311,11 @@ def refund(
 
         original = payment_receipt_journal(db, alloc.tenant_id, order, alloc)
         if original is None or verified_sales_payment_total(db, alloc.tenant_id, order) is None:
-            return {
-                "success": False,
-                "code": "REFUND_RECEIPT_UNVERIFIED",
-                "retryable": False,
-                "message": "原收款与冲销账本无法核对，拒绝自动冲销",
-            }
+            return service_failure(
+                code="REFUND_RECEIPT_UNVERIFIED",
+                retryable=False,
+                message="原收款与冲销账本无法核对，拒绝自动冲销",
+            )
         amount_dec = _to_decimal(alloc.allocated_amount)
         entry_result = create_journal_entry(
             {
@@ -384,11 +359,7 @@ def refund(
             _update_order_after_refund(db, alloc)
         db.flush()
         db.refresh(reversal)
-        return {
-            "success": True,
-            "message": f"收款已退款/冲销 ¥{amount_dec}",
-            "data": reversal.to_dict(),
-        }
+        return service_success(message=f"收款已退款/冲销 ¥{amount_dec}", data=reversal.to_dict())
 
 
 def _update_order_after_refund(db: Any, alloc: ReceivableAllocation) -> None:

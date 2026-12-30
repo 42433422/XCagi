@@ -9,6 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from modstore_server.api.deps import get_current_user, get_db
+from modstore_server.customer_delivery_quote_policy import (
+    _money,
+    confirmed_quote,
+    governed_payment_matches,
+    governed_quote_required,
+    unexpired,
+)
 from modstore_server.customer_delivery_workbench_start import (
     _save_delivery_evidence,
     _ticket_revision,
@@ -24,13 +31,6 @@ from modstore_server.customer_service_delivery_models import (
     custom_delivery_evidence,
     custom_delivery_pricing_mode,
 )
-from modstore_server.customer_delivery_quote_policy import (
-    confirmed_quote,
-    governed_quote_required,
-    governed_payment_matches,
-    unexpired,
-    _money,
-)
 from modstore_server.customer_service_orchestrator import audit
 from modstore_server.models import User
 from modstore_server.models_cs import CustomerServiceTicket
@@ -44,9 +44,7 @@ _get_current_user = get_current_user
 _custom_delivery_evidence = custom_delivery_evidence
 
 
-async def reconcile_custom_delivery_payment(
-    db: Session, ticket: CustomerServiceTicket
-) -> bool:
+async def reconcile_custom_delivery_payment(db: Session, ticket: CustomerServiceTicket) -> bool:
     """Turn a paid dedicated order into commerce proof and start production."""
     evidence = _custom_delivery_evidence(ticket)
     if custom_delivery_pricing_mode(evidence) != "post_delivery_addon":
@@ -85,16 +83,11 @@ async def reconcile_custom_delivery_payment(
     order = None
     order_no = ""
     for candidate in order_nos:
-        matched = find_matching_paid_order(
-            int(ticket.user_id), expected_out_trade_no=candidate
-        )
+        matched = find_matching_paid_order(int(ticket.user_id), expected_out_trade_no=candidate)
         if isinstance(matched, dict):
             order, order_no = matched, candidate
             break
-    if (
-        not isinstance(order, dict)
-        or str(order.get("order_kind") or "") != "custom_delivery"
-    ):
+    if not isinstance(order, dict) or str(order.get("order_kind") or "") != "custom_delivery":
         return False
     try:
         paid_amount = float(order.get("total_amount") or 0)
@@ -233,9 +226,7 @@ async def create_custom_delivery_checkout(
         "created_at": now,
         "updated_at": now,
     }
-    attempts = [
-        row for row in evidence.get("payment_attempts", []) if isinstance(row, dict)
-    ]
+    attempts = [row for row in evidence.get("payment_attempts", []) if isinstance(row, dict)]
     attempts.append(
         {
             "order_no": order_no,
@@ -258,9 +249,7 @@ async def create_custom_delivery_checkout(
             qr_code=str(checkout.get("qr_code") or ""),
         )
     # Payment reconciliation can commit the original production while checkout waits.
-    if not _save_delivery_evidence(
-        db, ticket, evidence, expected=checkout_claim_revision
-    ):
+    if not _save_delivery_evidence(db, ticket, evidence, expected=checkout_claim_revision):
         raise HTTPException(409, "工单已变化，请刷新后核对原付款及交付状态")
     audit(
         db,

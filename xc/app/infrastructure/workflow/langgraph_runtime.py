@@ -27,8 +27,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from langgraph.graph.state import END, START, StateGraph
-from xcagi_core import WorkflowGate
+from xcagi_core import WorkflowGate, workflow_reader
 
+from app.application.agent_orchestrator import tool_spec
+from app.application.workflow import planning_graph_policy
 from app.application.workflow.ports import StateEventPublisher, WorkflowRuntime
 from app.application.workflow.workflow_types import (
     StateSchema,
@@ -106,20 +108,8 @@ class _ReadersWriterGate:
 
     @staticmethod
     def is_reader(node: WorkflowNode) -> bool:
-        from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-        from app.application.workflow.planning_graph_policy import effective_execution_policy
-
-        spec = get_tool_action_spec(node.tool_id, node.action)
-        if spec is None or node.idempotent is not True or node.risk != "low":
-            return False
-        risk, idempotent = spec.risk, spec.idempotent
-        if (node.tool_id, node.action) == ("employee", "execute"):
-            # A generic employee.execute spec also covers writes. Recheck
-            # the specific installed reader and its payload at each gate.
-            risk, idempotent = effective_execution_policy(
-                node.tool_id, node.action, node.params, risk=risk, idempotent=idempotent
-            )
-        return idempotent is True and risk == "low" and spec.is_read_only_call(node.params)
+        spec = tool_spec.get_tool_action_spec(node.tool_id, node.action)
+        return workflow_reader(node, spec, planning_graph_policy.employee_policy)
 
     def execute(self, node: WorkflowNode, dispatch: Any, *args: Any) -> Any:
         return self._gate.invoke(self._parallel and self.is_reader(node), dispatch, node, *args)

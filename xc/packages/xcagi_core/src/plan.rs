@@ -3,6 +3,8 @@
 mod approval;
 pub mod attempt;
 pub mod clarification;
+#[cfg(feature = "python")]
+mod dispatch;
 pub mod preflight;
 pub mod revision;
 pub mod revision_execution;
@@ -832,9 +834,10 @@ pub fn product_import_verdict(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_functions!(m;
         product_preview_error, product_import_verdict, dependency_order, plan_bindings,
-        revision_calls, revision_effects_safe, plan_dispatch_step, plan_approvals,
+        revision_calls, revision_effects_safe, plan_dispatch_step, plan_approvals, dispatch::dispatch_attempts,
         can_replay_interrupted_read, continuation_allowed, preflight::python::plan_preflight,
-        same_planned_call, catalog_action_matches,
+        preflight::python::execution_plan, preflight::python::resume_plan_error,
+        preflight::python::plan_reconcile, same_planned_call, catalog_action_matches,
     )?;
     approval::register(m)?;
     attempt::python::register(m)?;

@@ -619,6 +619,40 @@ mod python {
         }
         Ok(command.getattr(intern!(py, "action"))?.eq(action)? && active_control(command)?)
     }
+    // Admission and post-read rebase use the same transition table. Legacy
+    // values require the host's normalization and typed exception.
+    fn permits(status: &Obj<'_>, target: &str, transition: &Obj<'_>) -> PyResult<bool> {
+        match status
+            .cast_exact::<pyo3::types::PyString>()
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| crate::task::adapted_task_transition("agent", s, target, false))
+        {
+            Some(allowed) => Ok(allowed),
+            None => transition.call1(("agent", status, target))?.is_truthy(),
+        }
+    }
+
+    #[pyfunction]
+    fn control_rebase<'py>(
+        run: &Obj<'py>,
+        command: &Obj<'py>,
+        action: &str,
+        command_id: &Obj<'py>,
+        transition: &Obj<'py>,
+    ) -> PyResult<bool> {
+        if !matches_control(command, action, Some(command_id))? {
+            return Ok(false);
+        }
+        let status = run.getattr("status")?;
+        let target = if action == "cancel" {
+            "cancelled"
+        } else {
+            "paused"
+        };
+        Ok(!control::terminal(&status)? && permits(&status, target, transition)?)
+    }
+
     // Codex interrupt_spawned_agent observes status before dispatch. XCAGI must
     // also repair an earlier projection and honour the original cancel command.
     #[pyfunction]
@@ -635,17 +669,7 @@ mod python {
             if cancel {
                 status.hash()?;
             }
-            let allowed = match status
-                .cast_exact::<pyo3::types::PyString>()
-                .ok()
-                .and_then(|s| s.to_str().ok())
-                .and_then(|s| crate::task::adapted_task_transition("agent", s, target, false))
-            {
-                Some(allowed) => allowed,
-                // Keep host normalization and its typed exception for legacy tokens.
-                None => transition.call1(("agent", status, target))?.is_truthy()?,
-            };
-            if !allowed {
+            if !permits(status, target, transition)? {
                 return Ok(("ignore", None));
             }
         }
@@ -661,6 +685,37 @@ mod python {
             }
         }
         Ok((phase, None))
+    }
+    // A live worker must see its own command via the existing run fence.
+    // Return its pending receipt without saving the caller's stale snapshot.
+    #[pyfunction]
+    fn request_run_control<'py>(
+        run: &Obj<'py>,
+        action: &str,
+        actor: &Obj<'py>,
+        id: &Obj<'py>,
+        current: &Obj<'py>,
+        create: &Obj<'py>,
+        transition: &Obj<'py>,
+    ) -> PyResult<(&'static str, Option<Obj<'py>>)> {
+        let status = run.getattr("status")?;
+        let (phase, command) =
+            control_request(&status, action == "cancel", id, current, transition)?;
+        if phase != "apply" {
+            return Ok((phase, command));
+        }
+        let command = match command {
+            Some(c) => c,
+            None => create.call0()?,
+        };
+        let meta = run.getattr("metadata")?;
+        let execution = meta.field("execution")?;
+        if execution.is_instance_of::<PyDict>() && execution.field("state")?.eq("active")? {
+            meta.set_item("control_request", crate::memory_graph::object!(run.py();
+                action: action, status: "requested", requested_by: actor, command_id: command.getattr("command_id")?))?;
+            return Ok(("ignore", None));
+        }
+        Ok((phase, Some(command)))
     }
     #[pyfunction]
     fn control_phase<'py>(run: &Obj<'py>, command: &Obj<'py>) -> PyResult<&'static str> {
@@ -735,6 +790,102 @@ mod python {
             },
         )
     }
+    // Retry preserves checkpoint-specific dispatch fields. An ordinary
+    // resume never inherits the previous attempt's approval or worker.
+    fn queue_resume<'py>(
+        meta: &Obj<'py>,
+        actor: &Obj<'py>,
+        step: &Obj<'py>,
+        now: Option<&Obj<'py>>,
+        clock: &Obj<'py>,
+    ) -> PyResult<()> {
+        let py = meta.py();
+        let dispatch = PyDict::new(py);
+        if step.is_truthy()? {
+            let prior = meta.field("dispatch")?;
+            if prior.is_truthy()? {
+                dispatch.call_method1(intern!(py, "update"), (prior,))?;
+            }
+        }
+        let now = match now {
+            Some(at) if at.is_truthy()? => at.clone(),
+            _ => clock.call0()?,
+        };
+        dispatch.set_item(intern!(py, "state"), intern!(py, "queued"))?;
+        dispatch.set_item(intern!(py, "approved_step_id"), step)?;
+        dispatch.set_item(intern!(py, "requested_by"), actor)?;
+        dispatch.set_item(intern!(py, "queued_at"), now)?;
+        meta.set_item(intern!(py, "dispatch"), dispatch)
+    }
+
+    #[pyfunction]
+    fn project_continuation<'py>(
+        run: &Obj<'py>,
+        actor: &Obj<'py>,
+        reason: &Obj<'py>,
+        step: &Obj<'py>,
+        clock: &Obj<'py>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let completed = rewind_continuation(run, clock)?;
+        run.setattr(intern!(py, "status"), intern!(py, "queued"))?;
+        run.setattr(intern!(py, "error"), "")?;
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        queue_resume(&meta, actor, step, None, clock)?;
+        meta.set_item(
+            "recovery",
+            crate::memory_graph::object!(run.py(); state: "safe_checkpoint_resume", reason: reason),
+        )?;
+        let data = crate::memory_graph::object!(run.py(); requested_by: actor, reason: reason, completed_step_ids: completed);
+        run.call_method1(
+            intern!(py, "add_event"),
+            (
+                intern!(py, "run.continuation_queued"),
+                intern!(py, "保留已完成步骤，等待继续执行剩余安全步骤"),
+                data,
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn project_run_resume<'py>(
+        run: &Obj<'py>,
+        command: &Obj<'py>,
+        context: &Obj<'py>,
+        queued: bool,
+        now: &Obj<'py>,
+        clock: &Obj<'py>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let by = command.getattr(intern!(py, "requested_by"))?;
+        let id = command.getattr(intern!(py, "command_id"))?;
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let state = if queued {
+            intern!(py, "queued")
+        } else {
+            intern!(py, "running")
+        };
+        meta.set_item(intern!(py, "runtime_context"), context)?;
+        meta.set_item(
+            intern!(py, "control"),
+            crate::memory_graph::object!(py; state: state, requested_by: &by, command_id: &id),
+        )?;
+        if queued && run.getattr(intern!(py, "status"))?.eq(state)? {
+            queue_resume(&meta, &by, intern!(py, "").as_any(), Some(now), clock)?;
+        }
+        let data = crate::memory_graph::object!(py; requested_by: by, command_id: id);
+        run.call_method1(
+            intern!(py, "add_event"),
+            (
+                intern!(py, "run.resumed"),
+                intern!(py, "Agent run 已恢复"),
+                data,
+            ),
+        )?;
+        Ok(())
+    }
+
     #[pyfunction]
     fn safe_retry_error<'py>(
         run: &Obj<'py>,
@@ -929,6 +1080,63 @@ mod python {
         Ok(state)
     }
 
+    // Codex binds completed items to their original turn. Require XCAGI's
+    // call fingerprint and original child proof before considering its output.
+    #[pyfunction]
+    fn receipt_completion<'py>(
+        row: &Row<'py>,
+        peers: &Obj<'py>,
+        read: bool,
+        steps: &Bound<'py, pyo3::types::PyType>,
+        digest: &Obj<'py>,
+        navigation: &Obj<'py>,
+        prerequisite: &Obj<'py>,
+    ) -> PyResult<bool> {
+        use crate::{
+            envelopes::python_rows,
+            outcomes::scan_error,
+            runtime_receipts::receipt_agreement,
+            verification::{business_completion, child, flag},
+        };
+        use pyo3::exceptions::{PyTypeError, PyValueError};
+        let Some(receipt) = child(row, "receipt")? else {
+            return Ok(false);
+        };
+        if dict_field!(row, "state").ne("completed")? {
+            return Ok(false);
+        }
+        let py = row.py();
+        let action = PyDict::new(py);
+        for key in ["tool_id", "action", "params"] {
+            action.set_item(key, row.as_any().field(key)?)?;
+        }
+        let invalid =
+            |e: &PyErr| e.is_instance_of::<PyTypeError>(py) || e.is_instance_of::<PyValueError>(py);
+        let fingerprint = match digest.call1((action,)) {
+            Err(e) if invalid(&e) => return Ok(false),
+            other => other?,
+        };
+        if !dict_field!(row, "fingerprint").eq(fingerprint)?
+            || receipt_agreement(row, &receipt, true, Some(steps.as_any()))?
+                .is_none_or(|v| v.string() != Some("completed"))
+            || !scan_error(python_rows(&receipt, steps, false))?.is_empty()
+        {
+            return Ok(false);
+        }
+        let report = dict_field!(&receipt, "verification");
+        if read
+            && dict_field!(row, "tool_id").ne("desktop_automation")?
+            && flag(row, "read_only", true)?
+        {
+            return business_completion(&report);
+        }
+        let verified = flag(&receipt, "verified", true)?;
+        Ok(verified && navigation.call1((row,))?.is_truthy()?
+            || business_completion(&report)?
+                && (verified
+                    || peers.is_truthy()? && prerequisite.call1((row, peers))?.is_truthy()?))
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::control::register(m)?;
         requests::host::register(m)?;
@@ -938,6 +1146,7 @@ mod python {
             control_conflict, control_stops_execution, control_phase, control_result,
             matches_control, control_request, restore_cancellation, restart_allowed,
             continuation_requires_history, rewind_continuation, safe_retry_error,
+            request_run_control, control_rebase, project_continuation, project_run_resume,
         )?;
 
         native_functions!(m; cancellation_cursor, valid_identity)?;
@@ -952,7 +1161,7 @@ mod python {
         )?;
         native_functions!(m;
             admit_lifecycle_attempt, lifecycle_refusal, lifecycle_summary, lifecycle_fact,
-            validate_lifecycle_fact, receipt_transition, project_native_receipt,
+            validate_lifecycle_fact, receipt_transition, project_native_receipt, receipt_completion,
         )
     }
 }

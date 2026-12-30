@@ -8,15 +8,13 @@ result is not causal credit for each revision.
 from __future__ import annotations
 
 import copy
-import math
-from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
-from xcagi_core import event_delta, revision_failures, revision_features
+from xcagi_core import event_delta, revision_accounting, revision_features, revision_snapshot
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
+from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 from app.domain.task_lifecycle.hierarchy import MAX_DEPTH, MAX_NODES, MAX_REVISIONS
 
 DECISIONS_KEY = "replanning_decisions"
@@ -35,94 +33,10 @@ REWARD_CONTRACT = {
 }
 
 
-def _number(value: Any) -> float | None:
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        return None
-    return float(value)
-
-
-def _accounting_settled(run: Any) -> bool:
-    """Read the original model and child reservation contracts without releasing holds."""
-    runtime = run.metadata.get("xiaox_runtime") or {}
-    requests = runtime.get("model_requests") or {}
-    calls = runtime.get("calls") or {}
-    if (
-        not isinstance(requests, dict)
-        or not isinstance(calls, dict)
-        or model_unsettled(runtime)
-        or _number(run.metadata.get("reserved_cost_units", 0)) != 0
-    ):
-        return False
-    return all(
-        isinstance(request, dict) and request.get("state") in {"completed", "failed"}
-        for request in requests.values()
-    ) and all(
-        isinstance(call, dict)
-        and call.get("state") in {"completed", "failed", "cancelled", "rejected", "blocked"}
-        and call.get("reservation_state") == "settled"
-        and _number(call.get("reservation_units")) == 0
-        and _number(call.get("accounted_cost_units")) is not None
-        for call in calls.values()
-    )
-
-
 def _before_state(run: Any, previous: dict | None, at: str) -> dict:
-    runtime = run.metadata.get("xiaox_runtime") or {}
-    calls = runtime.get("calls") or {}
-    nodes = (previous or {}).get("nodes") or {}
-    active_seconds = _number(runtime.get("active_seconds"))
-    active_started = _number(runtime.get("active_started_at"))
-    event_time = datetime.fromisoformat(at).timestamp()
-    if active_seconds is not None and active_started is not None:
-        active_seconds += max(0.0, event_time - active_started)
-    snapshots = {
-        key: {
-            "fingerprint": call.get("fingerprint"),
-            "goal_node_id": call.get("goal_node_id"),
-            "plan_version": call.get("hierarchy_plan_version"),
-            "child_run_id": call.get("child_run_id"),
-            "status": call.get("status"),
-            "state": call.get("state"),
-            "read_only": call.get("read_only"),
-            "reservation_state": call.get("reservation_state"),
-            "reservation_units": _number(call.get("reservation_units")),
-            "accounted_cost_units": _number(call.get("accounted_cost_units")),
-            "receipt_sha256": canonical_digest(call.get("receipt")),
-            "verified": receipt_verified(call),
-        }
-        for key, call in sorted(calls.items())
-    }
-    states = Counter(
-        str((row.get("receipt") or {}).get("status") or row.get("status") or row.get("state") or "")
-        for row in calls.values()
+    return revision_snapshot(
+        run, previous, datetime.fromisoformat(at).timestamp(), canonical_digest, receipt_verified
     )
-    waiting = ("waiting_approval", "waiting_auth", "waiting_user", "blocked")
-    counts = {
-        "nodes": len(nodes),
-        "atomic": sum(row.get("kind") == "atomic" for row in nodes.values()),
-        "composite": sum(row.get("kind") == "composite" for row in nodes.values()),
-        "maximum_depth": (previous or {}).get("quality", {}).get("maximum_depth", 0),
-        "calls": len(calls),
-        "verified_calls": sum(row["verified"] for row in snapshots.values()),
-        "failed_calls": states["failed"],
-        "unknown_calls": states["unknown"] + states["outcome_unknown"],
-        "waiting_calls": sum(states[key] for key in waiting),
-        "model_calls": len(run.llm_calls),
-        "allowed_actions": len(runtime.get("allowed_actions") or []),
-    }
-    return {
-        "plan_digest": canonical_digest(previous),
-        "plan_version": (previous or {}).get("version", 0),
-        "calls": snapshots,
-        "calls_sha256": canonical_digest(calls),
-        "counts": counts,
-        "budget_units": _number(run.metadata.get("ai_cost_budget_units")),
-        "spent_units": _number(run.metadata.get("ai_cost_units_total")),
-        "accounting_settled": _accounting_settled(run),
-        "reserved_units": _number(run.metadata.get("reserved_cost_units")),
-        "active_seconds": active_seconds,
-        "deadline_at": _number(runtime.get("deadline_at")),
-    }
 
 
 def _features(state: dict) -> list[float]:
@@ -387,59 +301,4 @@ def _preserve_policy(run: Any, previous: Any) -> None:
 
 def replanning_summary(run: Any) -> dict:
     """Disjoint accounting intervals are exposure facts, not causal strategy credit."""
-    runtime = run.metadata.get("xiaox_runtime") or {}
-    root_settled = _accounting_settled(run)
-    total = _number(run.metadata.get("ai_cost_units_total")) if root_settled else None
-    active = _number(runtime.get("active_seconds"))
-    if runtime.get("active_started_at") is not None:
-        active = None  # An unsettled active interval has no final duration yet.
-    rows = run.metadata.get(DECISIONS_KEY) or []
-    intervals = {}
-
-    def delta(before: Any, after: Any) -> float | None:
-        first, last = _number(before), _number(after)
-        return last - first if first is not None and last is not None and last >= first else None
-
-    failures = revision_failures(run.events, [row["event_sequence"] for row in rows]) if rows else []
-    root = {"accounting_settled": root_settled, "spent_units": total, "active_seconds": active}
-    for index, row in enumerate(rows):
-        before = row.get("before_state") or {}
-        following = rows[index + 1] if index + 1 < len(rows) else None
-        end = following.get("before_state") if following else root
-        settled = before.get("accounting_settled") is True and end.get("accounting_settled") is True
-        events = [
-            {
-                "event_ref": canonical_digest(event.event_id),
-                "event_type": event.event_type,
-                "error_code": event.data.get("error_code"),
-                "evidence_level": "HOST_OBSERVATION",
-            }
-            for event in failures[index]
-        ]
-        intervals[row["decision_id"]] = {
-            "cost_units": delta(before.get("spent_units"), end.get("spent_units"))
-            if settled else None,
-            "accounting_settled": settled,
-            "cost_basis": "settled_accounting_increment_not_causal_strategy_cost",
-            "active_seconds": delta(before.get("active_seconds"), end.get("active_seconds")),
-            "scope": "disjoint_revision_interval",
-            "from_event_id": row["event_id"],
-            "to_event_id": following["event_id"] if following else None,
-            "cause_evidence": events,
-            "causal_effect": None,
-            "credit_assignment": "independent_local_attribution_required",
-        }
-    first = rows[0].get("before_state", {}) if rows else {}
-    return {
-        "protocol": "xcmax.replanning-accounting.v1",
-        "root_total_cost_units": total,
-        "root_active_seconds": active,
-        "before_first_revision_cost_units": _number(first.get("spent_units"))
-        if first.get("accounting_settled") is True
-        else None,
-        "before_first_revision_active_seconds": _number(first.get("active_seconds")),
-        "revision_count": len(rows),
-        "root_status": run.status,
-        "decisions": intervals,
-        "reward": None,
-    }
+    return revision_accounting(run, run.metadata.get(DECISIONS_KEY) or [], canonical_digest)

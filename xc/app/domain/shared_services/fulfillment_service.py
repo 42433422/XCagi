@@ -18,10 +18,11 @@ import logging
 from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from app.db.models import InventoryTransaction, SalesOrder, SalesOrderItem
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.fulfillment_quantities import (
     effective_ordered as _effective_ordered,
 )
@@ -77,7 +78,7 @@ class FulfillmentService:
             return None
         # The existing persisted marker uses " | " as its remark separator.
         if not isinstance(key, str) or " | " in key:
-            return {"success": False, "message": "幂等键格式无效"}
+            return service_failure(message="幂等键格式无效")
         marker = f"idempotency:{op}:{key}"
         transaction_type, reference_type = {
             "reserve": ("reserve", "sale_reserve"),
@@ -122,12 +123,7 @@ class FulfillmentService:
             or row.remark != self._mark(remark, op, key)
         ):
             return conflict
-        return {
-            "success": True,
-            "message": "履行已处理（幂等）",
-            "data": self._item_fulfillment(item),
-            "idempotent": True,
-        }
+        return service_success(message="履行已处理（幂等）", data=self._item_fulfillment(item), idempotent=True)
 
     def _mark(self, remark: str | None, op: str, key: str | None) -> str | None:
         if not key:
@@ -259,7 +255,7 @@ class FulfillmentService:
         with get_db() as db:
             child = self._backorder_child(db, order_id)
             if child is None:
-                return {"success": True, "order_id": int(order_id), "backorder": None}
+                return service_success(order_id=int(order_id), backorder=None)
             remaining = sum(
                 (_to_decimal(ci.ordered_quantity) for ci in child.items),
                 Decimal("0"),
@@ -274,17 +270,16 @@ class FulfillmentService:
                 }
                 for ci in child.items
             ]
-            return {
-                "success": True,
-                "order_id": int(order_id),
-                "backorder": {
+            return service_success(
+                order_id=int(order_id),
+                backorder={
                     "order_id": child.id,
                     "order_no": child.order_no,
                     "backorder_of_id": child.backorder_of_id,
                     "remaining_quantity": float(remaining),
                     "items": items,
                 },
-            }
+            )
 
     # ── 预留 ────────────────────────────────────────────────────
 
@@ -302,71 +297,10 @@ class FulfillmentService:
         remark: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        with get_db() as db:
-            try:
-                order, item, err = self._get_order_and_item(db, order_id, item_id)
-                if err or order is None or item is None:
-                    return {"success": False, "message": err or "订单或明细不存在"}
-                receipt = self._idempotency_receipt(
-                    db, item, "reserve", idempotency_key,
-                    quantity=quantity, warehouse_id=warehouse_id, product_id=product_id,
-                    batch_no=batch_no, location_id=location_id, operator=operator, remark=remark,
-                )
-                if receipt is not None:
-                    return receipt
-                q = _to_decimal(quantity)
-                if q <= 0:
-                    return {"success": False, "message": "预留数量必须大于 0"}
-                ordered = _effective_ordered(item)
-                reserved = _to_decimal(item.reserved_quantity)
-                if reserved + q > ordered:
-                    return {
-                        "success": False,
-                        "message": f"预留超量被拒：已预留 {reserved}，本次 {q}，订购 {ordered}",
-                    }
-                pid = product_id or item.product_id
-                if not pid:
-                    return {"success": False, "message": "缺少产品"}
-                inv = self.inventory.reserve_for_order(
-                    product_id=pid,
-                    warehouse_id=warehouse_id,
-                    quantity=float(q),
-                    sales_order_id=order.id,
-                    sales_order_item_id=item.id,
-                    batch_no=batch_no,
-                    location_id=location_id,
-                    operator=operator,
-                    remark=self._mark(remark, "reserve", idempotency_key),
-                    db=db,
-                )
-                if not inv["success"]:
-                    return inv
-                changed = (
-                    db.query(SalesOrderItem)
-                    .filter(
-                        SalesOrderItem.id == item.id,
-                        SalesOrderItem.tenant_id == order.tenant_id,
-                        SalesOrderItem.reserved_quantity == reserved,
-                    )
-                    .update(
-                        {SalesOrderItem.reserved_quantity: reserved + q},
-                        synchronize_session=False,
-                    )
-                )
-                if changed != 1:
-                    db.rollback()
-                    return {"success": False, "message": "订单预留量并发变化，原库存预留已回滚"}
-                db.commit()
-                db.refresh(item)
-                return {
-                    "success": True,
-                    "message": "预留成功",
-                    "data": self._item_fulfillment(item),
-                }
-            except RECOVERABLE_ERRORS as e:
-                db.rollback()
-                logger.error("履行预留失败: %s", e)
-                return {"success": False, "message": str(e)}
+        return self._move(
+            "reserve", order_id, item_id, quantity, warehouse_id, product_id,
+            batch_no, location_id, operator, remark, idempotency_key,
+        )
 
     # ── 交付（partial / backorder）──────────────────────────────
 
@@ -392,99 +326,10 @@ class FulfillmentService:
         （由调用方负责提交/回滚）；缺省时沿用本模块 ``get_db()`` 自有会话并自行提交。
         ``InventoryService.deduct_for_order(..., db=db)`` 收到同一会话。
         """
-        owned = db is None
-        cm = nullcontext(db) if not owned else get_db()
-        with cm as ctx:
-            try:
-                order, item, err = self._get_order_and_item(ctx, order_id, item_id)
-                if err or order is None or item is None:
-                    return {"success": False, "message": err or "订单或明细不存在"}
-                receipt = self._idempotency_receipt(
-                    ctx, item, "deliver", idempotency_key,
-                    quantity=quantity, warehouse_id=warehouse_id, product_id=product_id,
-                    batch_no=batch_no, location_id=location_id, operator=operator, remark=remark,
-                )
-                if receipt is not None:
-                    return receipt
-                q = _to_decimal(quantity)
-                if q <= 0:
-                    return {"success": False, "message": "交付数量必须大于 0"}
-                ordered = _effective_ordered(item)
-                delivered = _to_decimal(item.delivered_quantity)
-                if delivered + q > ordered:
-                    over = delivered + q - ordered
-                    return {
-                        "success": False,
-                        "message": f"交付超量被拒：已交付 {delivered}，本次 {q}，订购 {ordered}，超出 {over}",
-                    }
-                pid = product_id or item.product_id
-                if not pid:
-                    return {"success": False, "message": "缺少产品"}
-                inv = self.inventory.deduct_for_order(
-                    product_id=pid,
-                    warehouse_id=warehouse_id,
-                    quantity=float(q),
-                    sales_order_id=order.id,
-                    sales_order_item_id=item.id,
-                    batch_no=batch_no,
-                    location_id=location_id,
-                    operator=operator,
-                    remark=self._mark(remark, "deliver", idempotency_key),
-                    db=ctx,
-                )
-                if not inv["success"]:
-                    return inv
-                old_reserved = _to_decimal(item.reserved_quantity)
-                new_delivered = delivered + q
-                changed = (
-                    ctx.query(SalesOrderItem)
-                    .filter(
-                        SalesOrderItem.id == item.id,
-                        SalesOrderItem.tenant_id == order.tenant_id,
-                        SalesOrderItem.delivered_quantity == delivered,
-                        SalesOrderItem.reserved_quantity == old_reserved,
-                    )
-                    .update(
-                        {
-                            SalesOrderItem.delivered_quantity: new_delivered,
-                            SalesOrderItem.reserved_quantity: max(Decimal("0"), old_reserved - q),
-                        },
-                        synchronize_session=False,
-                    )
-                )
-                if changed != 1:
-                    # A caller-owned UoW must not commit a successful stock move
-                    # without its corresponding order-item movement.
-                    ctx.rollback()
-                    return {"success": False, "message": "订单发货量并发变化，原库存扣减已回滚"}
-                ctx.refresh(item)
-                partial = new_delivered < ordered
-                backorder_qty = max(Decimal("0"), ordered - new_delivered)
-                child = self._sync_backorder(ctx, order, item, backorder_qty)
-                # 调用方会话 autoflush=False：先 flush 明细/backorder/库存事务，
-                # 再 refresh 才不会回读为旧值。
-                ctx.flush()
-                if owned:
-                    ctx.commit()
-                ctx.refresh(item)
-                return {
-                    "success": True,
-                    "message": "部分交付并触发 backorder" if partial else "交付完成",
-                    "data": {
-                        **self._item_fulfillment(item),
-                        "partial": partial,
-                        "backorder": partial,
-                        "backorder_quantity": float(backorder_qty),
-                        "backorder_order_id": child.id if child is not None else None,
-                        "backorder_order_no": child.order_no if child is not None else None,
-                        "fulfillment": order.fulfillment_state(),
-                    },
-                }
-            except RECOVERABLE_ERRORS as e:
-                if owned:
-                    ctx.rollback()
-                logger.error("履行交付失败: %s", e)
-                return {"success": False, "message": str(e)}
+        return self._move(
+            "deliver", order_id, item_id, quantity, warehouse_id, product_id,
+            batch_no, location_id, operator, remark, idempotency_key, db,
+        )
 
     # ── 退货（return）───────────────────────────────────────────
 
@@ -502,13 +347,37 @@ class FulfillmentService:
         remark: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        with get_db() as db:
+        return self._move(
+            "return", order_id, item_id, quantity, warehouse_id, product_id,
+            batch_no, location_id, operator, remark, idempotency_key,
+        )
+
+    def _move(
+        self,
+        op: Literal["reserve", "deliver", "return"],
+        order_id: int,
+        item_id: int,
+        quantity: float,
+        warehouse_id: int,
+        product_id: int | None,
+        batch_no: str | None,
+        location_id: int | None,
+        operator: str | None,
+        remark: str | None,
+        idempotency_key: str | None,
+        db: Any = None,
+    ) -> dict[str, Any]:
+        """同一事务内校验幂等键、登记库存流水并按原值更新订单明细。"""
+        label = {"reserve": "预留", "deliver": "交付", "return": "退货"}[op]
+        owned = db is None
+        cm = nullcontext(db) if not owned else get_db()
+        with cm as ctx:
             try:
-                order, item, err = self._get_order_and_item(db, order_id, item_id)
+                order, item, err = self._get_order_and_item(ctx, order_id, item_id)
                 if err or order is None or item is None:
-                    return {"success": False, "message": err or "订单或明细不存在"}
+                    return service_failure(message=err or "订单或明细不存在")
                 receipt = self._idempotency_receipt(
-                    db, item, "return", idempotency_key,
+                    ctx, item, op, idempotency_key,
                     quantity=quantity, warehouse_id=warehouse_id, product_id=product_id,
                     batch_no=batch_no, location_id=location_id, operator=operator, remark=remark,
                 )
@@ -516,18 +385,39 @@ class FulfillmentService:
                     return receipt
                 q = _to_decimal(quantity)
                 if q <= 0:
-                    return {"success": False, "message": "退货数量必须大于 0"}
-                delivered = _to_decimal(item.delivered_quantity)
-                returned = _to_decimal(item.returned_quantity)
-                if returned + q > delivered:
-                    return {
-                        "success": False,
-                        "message": f"退货超过已交付：已交付 {delivered}，已退 {returned}，本次 {q}",
-                    }
+                    return service_failure(message=f"{label}数量必须大于 0")
+                if op == "return":
+                    limit = _to_decimal(item.delivered_quantity)
+                    column = SalesOrderItem.returned_quantity
+                    previous = _to_decimal(item.returned_quantity)
+                    if previous + q > limit:
+                        return service_failure(message=f"退货超过已交付：已交付 {limit}，已退 {previous}，本次 {q}")
+                    conflict = "订单退货量并发变化，原库存回补已回滚"
+                else:
+                    limit = _effective_ordered(item)
+                    if op == "reserve":
+                        column = SalesOrderItem.reserved_quantity
+                        previous = _to_decimal(item.reserved_quantity)
+                        conflict = "订单预留量并发变化，原库存预留已回滚"
+                    else:
+                        column = SalesOrderItem.delivered_quantity
+                        previous = _to_decimal(item.delivered_quantity)
+                        conflict = "订单发货量并发变化，原库存扣减已回滚"
+                    if previous + q > limit:
+                        reason = f"{label}超量被拒：已{label} {previous}，本次 {q}，订购 {limit}"
+                        if op == "deliver":
+                            reason += f"，超出 {previous + q - limit}"
+                        return service_failure(message=reason)
                 pid = product_id or item.product_id
                 if not pid:
-                    return {"success": False, "message": "缺少产品"}
-                inv = self.inventory.restock_for_order(
+                    return service_failure(message="缺少产品")
+                if op == "reserve":
+                    post = self.inventory.reserve_for_order
+                elif op == "deliver":
+                    post = self.inventory.deduct_for_order
+                else:
+                    post = self.inventory.restock_for_order
+                inv = post(
                     product_id=pid,
                     warehouse_id=warehouse_id,
                     quantity=float(q),
@@ -536,37 +426,64 @@ class FulfillmentService:
                     batch_no=batch_no,
                     location_id=location_id,
                     operator=operator,
-                    remark=self._mark(remark, "return", idempotency_key),
-                    db=db,
+                    remark=self._mark(remark, op, idempotency_key),
+                    db=ctx,
                 )
                 if not inv["success"]:
                     return inv
-                changed = (
-                    db.query(SalesOrderItem)
-                    .filter(
-                        SalesOrderItem.id == item.id,
-                        SalesOrderItem.tenant_id == order.tenant_id,
-                        SalesOrderItem.returned_quantity == returned,
-                    )
-                    .update(
-                        {SalesOrderItem.returned_quantity: returned + q},
-                        synchronize_session=False,
-                    )
+                updated = previous + q
+                filters = [
+                    SalesOrderItem.id == item.id,
+                    SalesOrderItem.tenant_id == order.tenant_id,
+                    column == previous,
+                ]
+                values = {column: updated}
+                if op == "deliver":
+                    reserved = _to_decimal(item.reserved_quantity)
+                    filters.append(SalesOrderItem.reserved_quantity == reserved)
+                    values[SalesOrderItem.reserved_quantity] = max(Decimal("0"), reserved - q)
+                changed = ctx.query(SalesOrderItem).filter(*filters).update(
+                    values, synchronize_session=False
                 )
                 if changed != 1:
-                    db.rollback()
-                    return {"success": False, "message": "订单退货量并发变化，原库存回补已回滚"}
-                db.commit()
-                db.refresh(item)
-                return {
-                    "success": True,
-                    "message": "退货成功，库存已回补",
-                    "data": self._item_fulfillment(item),
-                }
+                    # Never leave a successful stock move without its order movement,
+                    # even in a caller-owned unit of work.
+                    ctx.rollback()
+                    return service_failure(message=conflict)
+                if op != "deliver":
+                    ctx.commit()
+                    ctx.refresh(item)
+                    return service_success(
+                        message="预留成功" if op == "reserve" else "退货成功，库存已回补",
+                        data=self._item_fulfillment(item),
+                    )
+                ctx.refresh(item)
+                partial = updated < limit
+                backorder_qty = max(Decimal("0"), limit - updated)
+                child = self._sync_backorder(ctx, order, item, backorder_qty)
+                # 调用方会话 autoflush=False：先 flush 明细/backorder/库存事务，
+                # 再 refresh 才不会回读为旧值。
+                ctx.flush()
+                if owned:
+                    ctx.commit()
+                ctx.refresh(item)
+                return service_success(
+                    message="部分交付并触发 backorder" if partial else "交付完成",
+                    data={
+                        **self._item_fulfillment(item),
+                        "partial": partial,
+                        "backorder": partial,
+                        "backorder_quantity": float(backorder_qty),
+                        "backorder_order_id": child.id if child is not None else None,
+                        "backorder_order_no": child.order_no if child is not None else None,
+                        "fulfillment": order.fulfillment_state(),
+                    },
+                )
             except RECOVERABLE_ERRORS as e:
-                db.rollback()
-                logger.error("履行退货失败: %s", e)
-                return {"success": False, "message": str(e)}
+                if owned:
+                    ctx.rollback()
+                logger.error("履行%s失败: %s", label, e)
+                return service_failure(message=str(e))
 
     # ── 履行派生口径 ────────────────────────────────────────────
 
@@ -575,24 +492,21 @@ class FulfillmentService:
         with get_db() as db:
             order = db.query(SalesOrder).filter(SalesOrder.id == int(order_id)).first()
             if order is None:
-                return {"success": False, "message": "销售订单不存在"}
-            return {"success": True, "order_id": order.id, "state": order.fulfillment_state()}
+                return service_failure(message="销售订单不存在")
+            return service_success(order_id=order.id, state=order.fulfillment_state())
 
     def get_fulfillment(self, order_id: int) -> dict[str, Any]:
         """返回订单的履行视图（按明细聚合四类数量）。"""
         with get_db() as db:
             order = db.query(SalesOrder).filter(SalesOrder.id == int(order_id)).first()
             if order is None:
-                return {"success": False, "message": "销售订单不存在"}
-            return {
-                "success": True,
-                "data": {
-                    "order_id": order.id,
-                    "order_no": order.order_no,
-                    "fulfillment": order.fulfillment_state(),
-                    "items": [self._item_fulfillment(i) for i in order.items],
-                },
-            }
+                return service_failure(message="销售订单不存在")
+            return service_success(data={
+                "order_id": order.id,
+                "order_no": order.order_no,
+                "fulfillment": order.fulfillment_state(),
+                "items": [self._item_fulfillment(i) for i in order.items],
+            })
 
 
 __all__ = ["FulfillmentService", "_effective_ordered"]

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.application.knowledge.protocols import AccessResolver, MemoryResponse
 from app.application.persy_memory_app_service import PersyMemoryApplicationService
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.knowledge.schemas import PersyMemoryMutationRequest, PersyMemoryQueryRequest
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -18,13 +19,10 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 def dataset_error(dataset_id: str, persy_dataset_id: str) -> JSONResponse | None:
     if str(dataset_id or "").strip() == persy_dataset_id:
         return None
-    return JSONResponse(
-        {
-            "success": False,
-            "message": "Persy memory is only available for the Persy knowledge dataset",
-            "error_code": "persy_dataset_required",
-        },
-        status_code=404,
+    return route_failure(
+        404,
+        message="Persy memory is only available for the Persy knowledge dataset",
+        error_code="persy_dataset_required",
     )
 
 

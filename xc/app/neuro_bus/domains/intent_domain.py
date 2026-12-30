@@ -4,16 +4,13 @@
 意图识别事件通道，优先级最高
 """
 
-import logging
 from dataclasses import dataclass
 from typing import Any
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.domains.intent_domain_handlers import register_intent_domain_handlers
 from app.neuro_bus.events.events_base import EventPriority
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -28,7 +25,7 @@ class IntentResult:
     latency_ms: float
 
 
-class IntentNeuroDomain(NeuroDomain):
+class IntentNeuroDomain(BuiltinDomain):
     """
     意图神经域
 
@@ -43,27 +40,14 @@ class IntentNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.FAST
 
     def __init__(self, bus=None):
-        super().__init__(bus)
-
-        # 统计
         self._recognized_count = 0
         self._reflex_count = 0
         self._failed_count = 0
-
-        # 注册默认处理器（子类可覆盖）
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         """设置默认事件处理器"""
         register_intent_domain_handlers(self)
-
-    async def initialize(self):
-        """初始化意图域"""
-        logger.info("IntentNeuroDomain initialized")
-
-    async def shutdown(self):
-        """关闭意图域"""
-        logger.info("IntentNeuroDomain shutdown")
 
     def emit_intent_recognized(
         self,
@@ -176,13 +160,7 @@ class IntentNeuroDomain(NeuroDomain):
 
 
 # 单例
-_intent_domain: IntentNeuroDomain | None = None
 
 
 def get_intent_domain() -> IntentNeuroDomain:
-    """获取意图域单例"""
-    global _intent_domain
-    if _intent_domain is None:
-        _intent_domain = IntentNeuroDomain()
-        get_domain_registry().register(_intent_domain)
-    return _intent_domain
+    return IntentNeuroDomain.registered()

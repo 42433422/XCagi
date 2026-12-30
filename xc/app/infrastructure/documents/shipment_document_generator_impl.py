@@ -5,6 +5,7 @@ import os
 from datetime import datetime
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 try:
@@ -311,12 +312,9 @@ class LegacyShipmentDocumentGenerator(ShipmentDocumentGeneratorPort):
         # 1) 统一单位名来源：purchase_units 主库
         resolved = resolve_purchase_unit(unit_name)
         if not resolved:
-            return {
-                "success": False,
-                "message": f"未找到客户：{unit_name}",
-                "doc_name": None,
-                "file_path": None,
-            }
+            return service_failure(
+                message=f"未找到客户：{unit_name}", doc_name=None, file_path=None
+            )
 
         from app.infrastructure.documents.shipment_workbook import (
             PurchaseUnitInfo,
@@ -340,12 +338,9 @@ class LegacyShipmentDocumentGenerator(ShipmentDocumentGeneratorPort):
         )
 
         if not parsed_products:
-            return {
-                "success": False,
-                "message": "产品列表为空或无有效产品名称",
-                "doc_name": None,
-                "file_path": None,
-            }
+            return service_failure(
+                message="产品列表为空或无有效产品名称", doc_name=None, file_path=None
+            )
 
         parsed_data: dict[str, Any] = {
             "purchase_unit": resolved.unit_name,
@@ -388,17 +383,16 @@ class LegacyShipmentDocumentGenerator(ShipmentDocumentGeneratorPort):
             order_number=order_number or filename.replace(".xlsx", ""), products=parsed_products
         )
 
-        return {
-            "success": True,
-            "message": "发货单生成成功",
-            "doc_name": filename,
-            "file_path": file_path,
-            "order_number": order_number,
-            "date": date or datetime.now().strftime("%Y-%m-%d"),
-            "total_amount": total_amount,
-            "total_quantity": total_quantity,
-            "purchase_unit": resolved.unit_name,
-            "unit_id": resolved.id,
-            "parsed_products": parsed_products,
-            "labels": generated_labels,
-        }
+        return service_success(
+            message="发货单生成成功",
+            doc_name=filename,
+            file_path=file_path,
+            order_number=order_number,
+            date=date or datetime.now().strftime("%Y-%m-%d"),
+            total_amount=total_amount,
+            total_quantity=total_quantity,
+            purchase_unit=resolved.unit_name,
+            unit_id=resolved.id,
+            parsed_products=parsed_products,
+            labels=generated_labels,
+        )

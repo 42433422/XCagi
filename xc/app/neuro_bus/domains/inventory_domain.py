@@ -7,7 +7,7 @@
 import logging
 
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.event_types_generated import InventoryEvents
 from app.neuro_bus.events.events_base import EventPriority
 from app.neuro_bus.neuro_trace_config import bump_domain_handler_metric
@@ -21,7 +21,7 @@ async def _observe_low_stock(event):
     bump_domain_handler_metric("inventory.low_stock")
 
 
-class InventoryNeuroDomain(NeuroDomain):
+class InventoryNeuroDomain(BuiltinDomain):
     """
     库存神经域
 
@@ -35,10 +35,6 @@ class InventoryNeuroDomain(NeuroDomain):
 
     domain_name = "inventory"
     default_channel = DomainChannel.STANDARD
-
-    def __init__(self, bus=None):
-        super().__init__(bus)
-        self._setup_handlers()
 
     def _setup_handlers(self):
         # Previously queued domain events used this name and current_quantity.
@@ -60,12 +56,6 @@ class InventoryNeuroDomain(NeuroDomain):
         )
         if subscription not in self._subscriptions:
             self._subscriptions.append(subscription)
-
-    async def initialize(self):
-        logger.info("InventoryNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("InventoryNeuroDomain shutdown")
 
     def emit_stock_changed(
         self,
@@ -104,12 +94,5 @@ class InventoryNeuroDomain(NeuroDomain):
         )
 
 
-_inventory_domain: InventoryNeuroDomain | None = None
-
-
 def get_inventory_domain() -> InventoryNeuroDomain:
-    global _inventory_domain
-    if _inventory_domain is None:
-        _inventory_domain = InventoryNeuroDomain()
-        get_domain_registry().register(_inventory_domain)
-    return _inventory_domain
+    return InventoryNeuroDomain.registered()

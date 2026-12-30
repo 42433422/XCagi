@@ -4,17 +4,14 @@
 安全审计事件：登录异常、权限变更、数据访问
 """
 
-import logging
 from typing import Any
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.domains.safety_domain_handlers import register_safety_domain_handlers
 from app.neuro_bus.events.events_base import EventPriority
 
-logger = logging.getLogger(__name__)
 
-
-class SafetyNeuroDomain(NeuroDomain):
+class SafetyNeuroDomain(BuiltinDomain):
     """
     安全神经域
 
@@ -30,19 +27,12 @@ class SafetyNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.CRITICAL
 
     def __init__(self, bus=None):
-        super().__init__(bus)
         self._threat_count = 0
         self._audit_count = 0
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         register_safety_domain_handlers(self)
-
-    async def initialize(self):
-        logger.info("SafetyNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("SafetyNeuroDomain shutdown")
 
     def emit_login_anomaly(
         self,
@@ -126,12 +116,5 @@ class SafetyNeuroDomain(NeuroDomain):
         }
 
 
-_safety_domain: SafetyNeuroDomain | None = None
-
-
 def get_safety_domain() -> SafetyNeuroDomain:
-    global _safety_domain
-    if _safety_domain is None:
-        _safety_domain = SafetyNeuroDomain()
-        get_domain_registry().register(_safety_domain)
-    return _safety_domain
+    return SafetyNeuroDomain.registered()

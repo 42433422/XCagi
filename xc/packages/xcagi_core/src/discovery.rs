@@ -5,6 +5,7 @@ pub mod dense;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use regex::{Regex, RegexSet, SetMatches};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     sync::LazyLock,
 };
@@ -104,6 +105,18 @@ fn aliases(mut text: String) -> String {
 
 // A preferred ready node outranks an incidental textual match. History may
 // resolve ties only. Preserve component ordering for names containing periods.
+pub(crate) fn priority(
+    preferred: bool,
+    score: usize,
+    rate: Option<f64>,
+) -> (bool, Reverse<usize>, Reverse<u64>) {
+    let rate = rate
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(0.5)
+        .abs();
+    (!preferred, Reverse(score), Reverse(rate.to_bits()))
+}
+
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn discovery_order(
     keys: Vec<(String, String)>,
@@ -121,19 +134,12 @@ pub fn discovery_order(
             joined = format!("{name}.{action}");
             &joined
         };
-        let rate = history
-            .get(id)
-            .copied()
-            .filter(|v| (0.0..=1.0).contains(v))
-            .unwrap_or(0.5)
-            .abs(); // positive IEEE bits sort numerically, including signed zero
-        (
-            !preferred.contains(id),
-            std::cmp::Reverse(scores.get(id).copied().unwrap_or(0)),
-            std::cmp::Reverse(rate.to_bits()),
-            name,
-            action,
-        )
+        let rank = priority(
+            preferred.contains(id),
+            scores.get(id).copied().unwrap_or(0),
+            history.get(id).copied(),
+        );
+        (rank, name, action)
     });
     indices
 }

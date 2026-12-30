@@ -109,23 +109,13 @@ def checked_read():
 def test_contract_checked_read_stays_continuation_ready_after_peer_failure(peer_state, checked_read):
     from app.domain.task_lifecycle.agent_runtime_results import read_failure_message
     from app.infrastructure.xiaox.receipt_projection import _continuation_ready
+    from tests.test_application.test_read_failure_classification import read
 
-    read_row = {
-        "call_id": "status",
-        "tool_id": "desktop_automation",
-        "action": "computer_status",
-        "state": "completed",
-        "read_only": True,
-        "receipt": {k: checked_read["receipt"][k] for k in ("status", "success", "verified", "verification")},
-    }
-    failed_row = {
-        "call_id": "observe",
-        "tool_id": "desktop_automation",
-        "action": "computer_observe",
-        "state": peer_state,
-        "read_only": True,
-        "receipt": {"status": peer_state, "success": False, "message": "需要屏幕录制权限"},
-    }
+    proof = {k: checked_read["receipt"][k] for k in ("status", "success", "verified", "verification")}
+    read_row = read("completed", **proof)
+    read_row.update(call_id="status", tool_id="desktop_automation", action="computer_status")
+    failed_row = read(peer_state, message="需要屏幕录制权限")
+    failed_row.update(call_id="observe", tool_id="desktop_automation", action="computer_observe")
     prior = [
         {**row, "state": "running", "receipt": {**row["receipt"], "status": "running"}}
         for row in (read_row, failed_row)
@@ -160,6 +150,10 @@ def test_contract_checked_read_counts_as_complete_except_desktop_observation(che
             "fingerprint": canonical_digest(operation),
         }
 
-    assert receipt_read_complete(row("enterprise_cognition", "catalog"))
+    catalog = row("enterprise_cognition", "catalog")
+    assert receipt_read_complete(catalog)
+    for changed in ({"limit": 2}, {"limit": float("nan")}, {"limit": object()}):
+        assert not receipt_read_complete({**catalog, "params": changed})
+    assert not receipt_read_complete({**catalog, "child_run_id": "another"})
     assert not receipt_read_complete(row("desktop_automation", "computer_status"))
     assert not receipt_read_complete(row("customers", "create", read_only=False))

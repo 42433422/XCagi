@@ -17,6 +17,7 @@ from app.domain.ai.tools_directory import (
     get_tool_categories_payload,
     get_tools_payload,
 )
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.fastapi_routes.domains.misc import memory_v2_agent as _memory_agent
 from app.fastapi_routes.domains.misc.persona_route_helpers import resolve_persona_user_id
@@ -47,9 +48,9 @@ _resolve_user_id_int = resolve_persona_user_id
 def fhd_db_write_token_verify(body: dict = Body(default_factory=dict)) -> dict:
     expected = configured_db_write_token()
     if not expected:
-        return {"success": True, "valid": True, "write_token_required": False}
+        return route_success(valid=True, write_token_required=False)
     tok = str(body.get("token") or "").strip()
-    return {"success": True, "valid": tok == expected, "write_token_required": True}
+    return route_success(valid=tok == expected, write_token_required=True)
 
 
 @router.post("/fhd/db-read-token/verify")
@@ -61,17 +62,16 @@ def fhd_db_read_token_verify(request: Request, body: dict = Body(default_factory
 
     expected = effective_db_read_token()
     if not expected:
-        return {"success": True, "valid": True, "read_token_required": False, "grace_seconds": 0}
+        return route_success(valid=True, read_token_required=False, grace_seconds=0)
     tok = str(body.get("token") or "").strip()
     ok = tok == expected
     if ok:
         _touch_chat_db_read_grace(request)
-    return {
-        "success": True,
-        "valid": ok,
-        "read_token_required": True,
-        "grace_seconds": _CHAT_DB_READ_GRACE_SEC if ok else 0,
-    }
+    return route_success(
+        valid=ok,
+        read_token_required=True,
+        grace_seconds=_CHAT_DB_READ_GRACE_SEC if ok else 0,
+    )
 
 
 # 行业接口由 ``app.fastapi_routes.system_routes`` 提供（须在 xcagi_compat 之前注册）。
@@ -129,16 +129,13 @@ def system_test_db_status() -> dict:
     info = get_db_status()
     mode = info["mode"]
     label = _compat_current_db_display_label(info)
-    return {
-        "success": True,
-        "data": {
-            "enabled": mode == "test",
-            "test_mode": mode == "test",
-            "test_db_enabled": mode == "test",
-            "current_db_display": label,
-            **info,
-        },
-    }
+    return route_success(data={
+        "enabled": mode == "test",
+        "test_mode": mode == "test",
+        "test_db_enabled": mode == "test",
+        "current_db_display": label,
+        **info,
+    })
 
 
 @router.post("/system/test-db/enable", dependencies=[Depends(require_admin_user)])
@@ -158,17 +155,14 @@ def system_test_db_enable(body: dict | None = Body(default=None)) -> dict:
         raise HTTPException(status_code=400, detail=result.get("message", str(result)))
     info = get_db_status()
     label = _compat_current_db_display_label(info)
-    return {
-        "success": True,
-        "data": {
-            "enabled": info["mode"] == "test",
-            "test_mode": info["mode"] == "test",
-            "test_db_enabled": info["mode"] == "test",
-            "current_db_display": label,
-            **info,
-            "switch": result,
-        },
-    }
+    return route_success(data={
+        "enabled": info["mode"] == "test",
+        "test_mode": info["mode"] == "test",
+        "test_db_enabled": info["mode"] == "test",
+        "current_db_display": label,
+        **info,
+        "switch": result,
+    })
 
 
 @router.post("/system/test-db/disable", dependencies=[Depends(require_admin_user)])
@@ -187,7 +181,7 @@ async def system_test_db_disable(body: dict | None = Body(default=None)) -> dict
 def preferences_get(request: Request) -> dict:
     owner = _prefs.session_workspace_owner_id(request)
     prefs = _prefs.get_owner_preferences(owner) if owner else {}
-    return {"success": True, "preferences": prefs, "data": {"user_id": owner, "preferences": prefs}}
+    return route_success(preferences=prefs, data={"user_id": owner, "preferences": prefs})
 
 
 @router.post("/preferences")
@@ -202,7 +196,7 @@ def preferences_post(request: Request, body: dict = Body(default_factory=dict)) 
     raw = body.get("value")
     value = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
     _prefs.set_owner_preference(owner, key, value)
-    return {"success": True, "data": {"key": key, "value": value}}
+    return route_success(data={"key": key, "value": value})
 
 
 def _memory_v2_service():
@@ -227,12 +221,7 @@ def memory_v2_list(
     try:
         svc = _memory_v2_service()
         records = svc.list_memories(user_id, status=status, memory_type=memory_type)
-        return {
-            "success": True,
-            "user_id": user_id,
-            "memories": records,
-            "summary": svc.get_memory_v2_summary(user_id),
-        }
+        return route_success(user_id=user_id, memories=records, summary=svc.get_memory_v2_summary(user_id))
     except ValueError:
         return _memory_v2_error({"success": False, "message": "记忆查询参数无效"}, 400)
 
@@ -242,12 +231,11 @@ def memory_v2_list(
 def memory_v2_summary(request: Request, user_id: str = Query(default="default")) -> dict:
     user_id = _memory_v2_user_id_from_request(request, {"user_id": user_id})
     svc = _memory_v2_service()
-    return {
-        "success": True,
-        "user_id": user_id,
-        "summary": svc.get_memory_v2_summary(user_id),
-        "planner_context": svc.format_memory_v2_for_prompt(user_id),
-    }
+    return route_success(
+        user_id=user_id,
+        summary=svc.get_memory_v2_summary(user_id),
+        planner_context=svc.format_memory_v2_for_prompt(user_id),
+    )
 
 
 @router.post("/memory/v2/candidates")
@@ -332,11 +320,11 @@ def memory_v2_delete(
 @router.get("/distillation/versions")
 @router.get("/distillation/versions/", include_in_schema=False)
 def distillation_versions() -> dict:
-    return {"success": True, "data": []}
+    return route_success(data=[])
 
 
 def _intent_packages_list_payload() -> dict:
-    return {"success": True, "data": []}
+    return route_success(data=[])
 
 
 @router.get("/intent-packages", operation_id="compat_intent_packages_hyphen")
@@ -419,13 +407,10 @@ def butler_profile_get(
     try:
         uid = _resolve_user_id_int(request, {"user_id": user_id})
         view = _persona_backed_profile_view(uid)
-        return {"success": True, "profile": view}
+        return route_success(profile=view)
     except RECOVERABLE_ERRORS:
         logger.exception("读取 butler profile 失败")
-        return JSONResponse(
-            {"success": False, "message": "读取 profile 失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="读取 profile 失败")
 
 
 @router.post("/butler/profile/infer", response_model=None)
@@ -444,23 +429,19 @@ def butler_profile_infer(
     try:
         uid = _resolve_user_id_int(request, body)
         view = _persona_backed_profile_view(uid)
-        return {
-            "success": True,
-            "profile": view,
-            "inference": {
+        return route_success(
+            profile=view,
+            inference={
                 "mbti_type": view.get("mbti_type", ""),
                 "identity_changed": False,
                 "confidence": float(view.get("mbti_confidence") or 0.0),
                 "reasons": ["人格由对话流持续学习；MBTI 为四轴展示派生，不写回"],
                 "source": "persona",
             },
-        }
+        )
     except RECOVERABLE_ERRORS:
         logger.exception("butler profile 刷新失败")
-        return JSONResponse(
-            {"success": False, "message": "刷新失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="刷新失败")
 
 
 @router.post("/butler/profile/interaction", response_model=None)
@@ -478,13 +459,10 @@ def butler_profile_record_interaction(
     """
     try:
         _resolve_user_id_int(request, body)  # 保持用户解析/错误语义
-        return {"success": True, "source": "persona"}
+        return route_success(source="persona")
     except RECOVERABLE_ERRORS:
         logger.exception("记录 butler 互动失败")
-        return JSONResponse(
-            {"success": False, "message": "记录互动失败"},
-            status_code=500,
-        )
+        return route_failure(500, message="记录互动失败")
 
 
 # /api/market/llm-catalog 仅由 app.application.market_account 提供（见 register_all_routes 中优先挂载）。

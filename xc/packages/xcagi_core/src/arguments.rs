@@ -370,11 +370,34 @@ mod python {
         unresolved: bool,
         target: Option<&str>,
     ) -> PyResult<Vec<Site<'py>>> {
+        let mut hits = Vec::new();
+        walk_arguments(value, unresolved, target.is_some(), |path, item| {
+            if let Ok(text) = item.cast::<PyString>() {
+                let text = text.to_string_lossy();
+                let found = match target {
+                    Some(token) => !path.is_empty() && text.contains(token),
+                    None => text.contains("{{") || (!unresolved && text.contains("}}")),
+                };
+                if found {
+                    hits.push((PyTuple::new(value.py(), path)?, item.clone()));
+                    return Ok(target.is_none());
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(hits)
+    }
+
+    pub(super) fn walk_arguments<'py>(
+        value: &Obj<'py>,
+        unresolved: bool,
+        destination: bool,
+        mut visit: impl FnMut(&[Obj<'py>], &Obj<'py>) -> PyResult<bool>,
+    ) -> PyResult<()> {
         let py = value.py();
         let mut stack = vec![(Some(value.clone()), None, 0)];
         let mut active = HashSet::new();
         let mut path: Vec<Obj<'py>> = Vec::new();
-        let mut hits = Vec::new();
         while let Some((item, key, depth)) = stack.pop() {
             let Some(item) = item else {
                 active.remove(&depth);
@@ -385,21 +408,13 @@ mod python {
                 path.push(key);
             }
             let start = stack.len();
-            if let Ok(text) = item.cast::<PyString>() {
-                let text = text.to_string_lossy();
-                if let Some(token) = target {
-                    if text.contains(token) && !path.is_empty() {
-                        return Ok(vec![(PyTuple::new(py, &path)?, item)]);
-                    }
-                } else if text.contains("{{") || (!unresolved && text.contains("}}")) {
-                    hits.push((PyTuple::new(py, &path)?, item));
-                }
-                continue;
+            if !visit(&path, &item)? {
+                break;
             }
             if let Ok(map) = item.cast::<PyDict>() {
                 for (key, child) in map.iter() {
                     if !unresolved || !key.eq(intern!(py, "_runtime_context"))? {
-                        let key = if target.is_some() {
+                        let key = if destination {
                             key.str()?.into_any()
                         } else {
                             key
@@ -408,7 +423,7 @@ mod python {
                     }
                 }
             } else if item.is_instance_of::<PyList>()
-                || (target.is_some() && item.is_instance_of::<PyTuple>())
+                || (destination && item.is_instance_of::<PyTuple>())
             {
                 for (i, child) in item.try_iter()?.enumerate() {
                     stack.push((
@@ -427,7 +442,7 @@ mod python {
                 stack[start..].reverse();
             }
         }
-        Ok(hits)
+        Ok(())
     }
 
     // A plan may defer an argument only when its source is a direct parent.

@@ -20,9 +20,9 @@ from app.domain.auth.ports import (
     QrIssuer,
     RouteResult,
 )
+from app.fastapi_routes._route_helpers import route_error
 from app.http.error_codes import (
     QR_NOT_FOUND,
-    error_envelope,
 )
 
 
@@ -123,7 +123,7 @@ class FederatedLogin:
     ) -> RouteResult:
         rec = self.poll_qr(qr_id, poll_secret)
         if not rec:
-            return JSONResponse(error_envelope(QR_NOT_FOUND, "二维码无效"), status_code=404)
+            return route_error(404, QR_NOT_FOUND, "二维码无效")
         status = str(rec.get("status") or "pending")
         if status == "confirmed":
             confirmed = self.consume_qr(qr_id, poll_secret)

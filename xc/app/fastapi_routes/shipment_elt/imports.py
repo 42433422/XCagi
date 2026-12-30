@@ -13,6 +13,7 @@ from app.application.shipment_elt.protocols import (
     TemplateCapture,
     TemplateIngest,
 )
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.shipment_elt.responses import EltResponses
 from app.fastapi_routes.shipment_elt.uploads import UploadStager
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -42,9 +43,7 @@ class ShipmentImports:
         try:
             async with self._uploads.open(file, file_path, prefix="elt") as staged:
                 if not staged.path:
-                    return JSONResponse(
-                        {"success": False, "message": "请上传文件或提供 file_path"}, status_code=400
-                    )
+                    return route_failure(400, message="请上传文件或提供 file_path")
                 result = self._service().preview(
                     staged.path, include_ledger=include_ledger, workspace_root=workspace_root
                 )
@@ -95,22 +94,9 @@ class ShipmentImports:
                         elif isinstance(loaded, dict) and isinstance(loaded.get("notes"), list):
                             notes = loaded["notes"]
                     except json.JSONDecodeError:
-                        return JSONResponse(
-                            {
-                                "success": False,
-                                "message": "notes_json 不是合法 JSON",
-                                "error_code": "bad_notes",
-                            },
-                            status_code=400,
-                        )
+                        return route_failure(400, message="notes_json 不是合法 JSON", error_code="bad_notes")
                 if not staged.path and notes is None:
-                    return JSONResponse(
-                        {
-                            "success": False,
-                            "message": "请上传文件、提供 file_path，或提交 notes_json",
-                        },
-                        status_code=400,
-                    )
+                    return route_failure(400, message="请上传文件、提供 file_path，或提交 notes_json")
                 result = self._service().execute(
                     staged.path,
                     import_products=import_products,
@@ -157,9 +143,7 @@ class ShipmentImports:
         try:
             root = str(directory or "").strip()
             if not root:
-                return JSONResponse(
-                    {"success": False, "message": "缺少 directory"}, status_code=400
-                )
+                return route_failure(400, message="缺少 directory")
             result = self._service().batch_preview(
                 root, include_ledger=include_ledger, workspace_root=workspace_root
             )
@@ -184,9 +168,7 @@ class ShipmentImports:
         try:
             root = str(directory or "").strip()
             if not root:
-                return JSONResponse(
-                    {"success": False, "message": "缺少 directory"}, status_code=400
-                )
+                return route_failure(400, message="缺少 directory")
             result = self._service().batch_execute(
                 root,
                 include_ledger=include_ledger,

@@ -26,6 +26,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import resolve_session_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -103,7 +104,7 @@ def kitten_business_snapshot():
         return {"success": True, "data": snap}
     except RECOVERABLE_ERRORS:
         logger.exception("kitten business-snapshot failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/financial/dashboard")
@@ -115,7 +116,7 @@ def kitten_financial_dashboard(months: int = Query(default=6, ge=1, le=24)):
         return {"success": True, "data": chart_service.get_financial_dashboard(months)}
     except RECOVERABLE_ERRORS:
         logger.exception("kitten financial dashboard failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/charts/all")
@@ -126,7 +127,7 @@ def kitten_charts_all():
         return {"success": True, "data": chart_service.get_all_charts_data()}
     except RECOVERABLE_ERRORS:
         logger.exception("kitten charts all failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/charts/revenue")
@@ -191,7 +192,7 @@ def kitten_saved_list(request: Request, type: str | None = Query(default=None)):
 
         user = resolve_session_user(request)
         if user is None:
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         is_admin = _admin_user(user)
         analyses = analysis_save_service.list_saved_analyses(
             type,
@@ -203,7 +204,7 @@ def kitten_saved_list(request: Request, type: str | None = Query(default=None)):
         return {"success": True, "analyses": analyses, "statistics": stats}
     except RECOVERABLE_ERRORS:
         logger.exception("kitten saved list failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/saved/{analysis_id}")
@@ -213,7 +214,7 @@ def kitten_saved_get(analysis_id: str, request: Request):
 
         user = resolve_session_user(request)
         if user is None:
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         is_admin = _admin_user(user)
         analysis = analysis_save_service.get_analysis(
             analysis_id,
@@ -221,11 +222,11 @@ def kitten_saved_get(analysis_id: str, request: Request):
             tenant_id=None if is_admin else getattr(user, "tenant_id", None),
         )
         if not analysis:
-            return JSONResponse({"success": False, "message": "未找到该分析记录"}, status_code=404)
+            return route_failure(404, message="未找到该分析记录")
         return {"success": True, "data": analysis}
     except RECOVERABLE_ERRORS:
         logger.exception("kitten saved get failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/saved/{analysis_id}/export")
@@ -235,7 +236,7 @@ def kitten_saved_export(analysis_id: str, request: Request):
 
         user = resolve_session_user(request)
         if user is None:
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         is_admin = _admin_user(user)
         result = analysis_save_service.export_analysis_to_xlsx(
             analysis_id,
@@ -253,7 +254,7 @@ def kitten_saved_export(analysis_id: str, request: Request):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("kitten saved export failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 def _admin_user(user: Any) -> bool:
@@ -270,7 +271,7 @@ def kitten_saved_delete(analysis_id: str, request: Request):
 
         user = resolve_session_user(request)
         if user is None:
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         result = analysis_save_service.delete_analysis(
             analysis_id,
             owner_id=getattr(user, "id", None),
@@ -284,10 +285,10 @@ def kitten_saved_delete(analysis_id: str, request: Request):
             return JSONResponse(result, status_code=status_code)
         if result:
             return {"success": True, "message": "删除成功"}
-        return JSONResponse({"success": False, "message": "Analysis not found"}, status_code=400)
+        return route_failure(400, message="Analysis not found")
     except RECOVERABLE_ERRORS:
         logger.exception("kitten saved delete failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.post("/api/ai/kitten/financial/report")
@@ -356,7 +357,7 @@ def ai_kitten_financial_report(request: Request, body: dict = Body(default_facto
         )
     except RECOVERABLE_ERRORS:
         logger.exception("kitten financial report failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.post("/api/ai/kitten/report/export")
@@ -399,7 +400,7 @@ def ai_kitten_report_export(body: dict = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("kitten report export failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.post("/api/ai/kitten/report/export-docx")
@@ -441,7 +442,7 @@ def ai_kitten_report_export_docx(body: dict = Body(default_factory=dict)):
         )
     except RECOVERABLE_ERRORS:
         logger.exception("kitten docx export failed")
-        return JSONResponse({"success": False, "message": _KITTEN_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_KITTEN_UNAVAILABLE)
 
 
 @router.post("/api/ai/kitten/document/generate")
@@ -453,9 +454,7 @@ def kitten_document_generate(request: Request, body: dict = Body(default_factory
     if fmt not in ("docx", "xlsx"):
         fmt = "docx"
     if not prompt:
-        return JSONResponse(
-            {"success": False, "message": "请提供文档需求描述（prompt）"}, status_code=400
-        )
+        return route_failure(400, message="请提供文档需求描述（prompt）")
     try:
         from app.application.facades.kitten_facade import generate_office_file
         from app.application.modstore_conversation_app import request_model_scope
@@ -497,10 +496,10 @@ def kitten_document_generate(request: Request, body: dict = Body(default_factory
         )
     except RuntimeError:
         logger.exception("kitten document service unavailable")
-        return JSONResponse({"success": False, "message": _DOCUMENT_UNAVAILABLE}, status_code=503)
+        return route_failure(503, message=_DOCUMENT_UNAVAILABLE)
     except RECOVERABLE_ERRORS:
         logger.exception("kitten document generation failed")
-        return JSONResponse({"success": False, "message": _DOCUMENT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_DOCUMENT_UNAVAILABLE)
 
 
 @router.get("/api/ai/kitten/document/pickup/{token}")
@@ -510,7 +509,7 @@ def kitten_document_pickup(token: str):
 
     item = pop_document_pickup(token)
     if not item:
-        return JSONResponse({"success": False, "message": "链接无效或已过期"}, status_code=404)
+        return route_failure(404, message="链接无效或已过期")
     content, file_name, mime = item
     ascii_name = file_name.encode("ascii", "ignore").decode("ascii") or "download.bin"
     disp = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(file_name)}"

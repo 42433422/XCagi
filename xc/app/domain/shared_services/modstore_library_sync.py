@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from app.domain.shared_services import service_success
 from app.domain.shared_services.mod_zip_normalize import normalize_package_zip_path
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -70,12 +71,7 @@ async def sync_modstore_library_to_local(
         id_list = list(mod_ids or [])
         id_list = [x for x in id_list if x and "/" not in x and "\\" not in x]
     if not id_list:
-        return {
-            "success": True,
-            "installed": [],
-            "errors": [],
-            "message": "没有可同步的 Mod（全部未通过校验或无权）",
-        }
+        return service_success(installed=[], errors=[], message="没有可同步的 Mod（全部未通过校验或无权）")
 
     from app.infrastructure.mods.mod_manager import get_mod_manager
 

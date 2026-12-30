@@ -99,6 +99,22 @@ pub fn response_terminal_status(kind: &str) -> Option<&'static str> {
     }
 }
 
+type Rejection = (String, &'static str, bool);
+
+/// Both the private gateway and its native consumer use the same terminal
+/// failure code. Text-only failures still have a billable response to retain.
+fn rejection<V: crate::context::View>(response: &V) -> Result<Option<Rejection>, V::Error> {
+    let Some((reason, withheld)) = crate::request::completion(response)? else {
+        return Ok(None);
+    };
+    let status = response.field("status")?;
+    let code = status
+        .string()
+        .filter(|s| *s != "completed")
+        .unwrap_or(reason);
+    Ok(Some((format!("model_response_{code}"), reason, withheld)))
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum End {
     Open,
@@ -480,6 +496,21 @@ mod python {
 
     type Obj<'py> = Bound<'py, PyAny>;
 
+    fn optional_response(kind: &str) -> bool {
+        let Some((event, action)) = kind.rsplit_once('.') else {
+            return false;
+        };
+        match event {
+            "response.output_item"
+            | "response.content_part"
+            | "response.reasoning_summary_part" => matches!(action, "added" | "done"),
+            "response.function_call_arguments"
+            | "response.output_text"
+            | "response.reasoning_summary_text" => matches!(action, "delta" | "done"),
+            _ => false,
+        }
+    }
+
     impl StreamError {
         fn exception(self, error: &Bound<'_, PyType>) -> PyErr {
             let args = match self {
@@ -626,6 +657,17 @@ mod python {
                         .inspect_err(|_| self.inner.phase = "event_shape")?;
                 }
                 _ => {}
+            }
+            // Only optional item/delta envelopes can omit identity. Hash the
+            // original event first, so null and absent are distinct replays.
+            let response = intern!(py, "response");
+            if payload.get_item(response)?.is_some_and(|v| v.is_none()) {
+                let kind = payload
+                    .get_item(intern!(py, "type"))?
+                    .unwrap_or(event.getattr("event")?);
+                if kind.extract::<&str>().is_ok_and(optional_response) {
+                    payload.del_item(response)?;
+                }
             }
             Ok(Some(payload))
         }
@@ -916,6 +958,52 @@ mod python {
         })
     }
 
+    /// In the run CAS, settled usage outranks both 429 and provider refusal.
+    /// Like Codex RetryOn, classify the transport separately from retry admission.
+    #[pyfunction]
+    fn provider_failure(
+        call: Option<&Row<'_>>,
+        details: &Row<'_>,
+        rate_limited: bool,
+        refusal_kind: Option<&str>,
+    ) -> PyResult<()> {
+        if (rate_limited || refusal_kind.is_some())
+            && !dict_field!(details, "outcome").eq("settled")?
+        {
+            details.set_item("outcome", "not_started")?;
+            details.set_item("retryable", refusal_kind.is_none())?;
+            if let Some(kind) = refusal_kind {
+                details.set_item("failure_kind", kind)?;
+            }
+        }
+        if let Some(call) = call {
+            if crate::request::gateway_terminal(call)? && !dict_field!(call, "usage").is_none() {
+                details.set_item("outcome", "settled")?;
+                details.set_item("retryable", false)?;
+            }
+            let reason = dict_field!(call, "termination_reason");
+            if reason.is_truthy()? {
+                details.set_item("termination_reason", reason)?;
+            }
+        }
+        // The host emits a single flat failure. Provider text is never an
+        // execution envelope and cannot supply a successful recovery receipt.
+        let row = details.as_any();
+        let (_, action, _) = crate::failure::recover(
+            row,
+            [row.clone()],
+            || Ok([Ok(row.clone())]),
+            |v, keys, default| crate::outcomes::message(v.cast()?, keys, default),
+            || Ok(false),
+        )?;
+        details.set_item("recovery_action", action)?;
+        if let Some(call) = call {
+            call.set_item("diagnostic", details)?;
+            call.set_item("duration_ms", details.as_any().get_item("elapsed_ms")?)?;
+        }
+        Ok(())
+    }
+
     /// Bind a late terminal snapshot inside the same transaction as the usage
     /// receipt. Replaying the same snapshot may fill missing identity evidence.
     #[pyfunction]
@@ -979,12 +1067,93 @@ mod python {
         Ok(true)
     }
 
+    #[pyfunction]
+    fn has_legacy_runtime_binding(run: &Obj<'_>) -> PyResult<bool> {
+        let py = run.py();
+        let intent = run.getattr(intern!(py, "intent"))?;
+        if intent.eq(intern!(py, "codex.runtime"))? {
+            return Ok(true);
+        }
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let row = meta.cast::<PyDict>()?;
+        Ok(dict_field!(row, "runtime_type").eq(intern!(py, "codex"))?
+            || row.contains(intern!(py, "codex_runtime"))?
+            || row.contains(intern!(py, "_codex_queued_request"))?
+            || row.contains(intern!(py, "_codex_system_prompt"))?
+            || row.contains(intern!(py, "_codex_input_data"))?
+            || row.contains(intern!(py, "_codex_history"))?
+            || run
+                .getattr(intern!(py, "final_output"))?
+                .contains(intern!(py, "codex_result"))?)
+    }
+
+    #[pyfunction]
+    fn runtime_binding_supported(metadata: &Row<'_>) -> PyResult<bool> {
+        use pyo3::types::PyBool;
+        let py = metadata.py();
+        if let Some(version) = metadata.get_item(intern!(metadata.py(), "version"))? {
+            return Ok(version.is_exact_instance_of::<PyInt>() && version.eq(1)?);
+        }
+        let generation = dict_field!(metadata, "generation");
+        Ok(metadata.is_empty()
+            || (generation.is_exact_instance_of::<PyInt>()
+                && generation.eq(0)?
+                && dict_field!(metadata, "runtime_status").eq("not_started")?
+                && dict_field!(metadata, "coordinator_active").is(PyBool::new(py, false))
+                && dict_field!(metadata, "revoked").is(PyBool::new(py, true))
+                && !dict_field!(metadata, "calls").is_truthy()?
+                && !dict_field!(metadata, "token_hashes").is_truthy()?
+                && !dict_field!(metadata, "thread_id").is_truthy()?
+                && !dict_field!(metadata, "model_requests").is_truthy()?
+                && !dict_field!(metadata, "active_started_at").is_truthy()?
+                && !dict_field!(metadata, "active_seconds").is_truthy()?
+                && !dict_field!(metadata, "model_reconciliation_required").is_truthy()?))
+    }
+
+    // Codex thread_processor::collect_resume_override_mismatches compares the
+    // original snapshot. XCAGI also freezes fallback order and the effective route.
+    #[pyfunction]
+    fn model_routes_match(metadata: &Row<'_>, identities: &Bound<'_, PyList>) -> PyResult<bool> {
+        let primary = identities.get_item(0)?;
+        let runtime = dict_field!(metadata, "xiaox_runtime");
+        let py = metadata.py();
+        let config = if let Ok(row) = runtime.cast_exact::<PyDict>() {
+            dict_field!(row, "runtime_config")
+        } else if runtime.is_truthy()? {
+            runtime.call_method1(intern!(py, "get"), (intern!(py, "runtime_config"),))?
+        } else {
+            py.None().into_bound(py)
+        };
+        let matches = |row: &Row<'_>, key: &Bound<'_, PyString>| match row.get_item(key)? {
+            Some(value) => value.eq(identities),
+            None => Ok(identities.len() == 1),
+        };
+        let effective = metadata.get_item(intern!(py, "runtime_effective_model_route"))?;
+        if dict_field!(metadata, "runtime_route_identity").ne(&primary)?
+            || !matches(metadata, intern!(py, "runtime_authorized_model_routes"))?
+            || !identities.contains(effective.as_ref().unwrap_or(&primary))?
+        {
+            return Ok(false);
+        }
+        match config.cast::<PyDict>() {
+            Ok(row) => Ok(dict_field!(row, "route_identity").eq(primary)?
+                && matches(row, intern!(py, "authorized_model_routes"))?),
+            Err(_) => Ok(config.is_none()),
+        }
+    }
+
+    #[pyfunction]
+    fn provider_rejection(response: &Obj<'_>) -> PyResult<Option<Rejection>> {
+        rejection(response)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::routing::python::register(m)?;
-        native_functions!(m; single_gateway_attempt)?;
+        native_functions!(m; single_gateway_attempt, provider_rejection, provider_failure)?;
         m.add_class::<PyGatewayAttempts>()?;
         native_functions!(m; provider_identity, response_terminal_status, reconcile_provider_receipt)?;
-        m.add_class::<EventSequence>()
+        m.add_class::<EventSequence>()?;
+        native_functions!(m; has_legacy_runtime_binding, runtime_binding_supported, model_routes_match)
     }
 }
 

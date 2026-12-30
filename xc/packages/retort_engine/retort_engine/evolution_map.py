@@ -1,9 +1,10 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as read_json
 from retort_engine.architecture_refactor import build_core_refactor_plan
 from retort_engine.codebase_graph import build_codebase_graph
 
@@ -103,10 +104,4 @@ def _missing_per_run_proof(
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return read_json(path) if path.is_file() else {}

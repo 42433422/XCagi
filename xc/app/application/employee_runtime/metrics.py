@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from copy import deepcopy
 from typing import Any
+
+from xcagi_core import employee_flag
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.time import utc_now_iso as _now_iso
@@ -22,18 +25,15 @@ _DEFAULT_METRICS: dict[str, Any] = {
     "last_run_at": None,
     "by_employee": {},
 }
-_metrics: dict[str, Any] = dict(_DEFAULT_METRICS)
-_metrics["by_employee"] = {}
+_metrics = deepcopy(_DEFAULT_METRICS)
 
 
 def _bump(key: str, employee_id: str | None = None, *, delta: int = 1) -> None:
     with _lock:
         _metrics[key] = int(_metrics.get(key) or 0) + delta
         if employee_id:
-            per = _metrics.setdefault("by_employee", {})
-            row = dict(per.get(employee_id) or {})
-            row[key] = int(row.get(key) or 0) + delta
-            per[employee_id] = row
+            row = _metrics["by_employee"].setdefault(employee_id, {})
+            row[key] = row.get(key, 0) + delta
 
 
 def record_employee_run(
@@ -50,18 +50,11 @@ def record_employee_run(
     pending = execution_result_pending_state({"execution_state": execution_state})
     now = _now_iso()
     _bump("runs_total", employee_id)
-    if pending:
-        _bump("runs_pending", employee_id)
-    elif blocked:
-        _bump("runs_blocked", employee_id)
-    elif success:
-        _bump("runs_success", employee_id)
-    else:
-        _bump("runs_failed", employee_id)
+    outcome = "pending" if pending else "blocked" if blocked else "success" if success else "failed"
+    _bump(f"runs_{outcome}", employee_id)
     with _lock:
         _metrics["last_run_at"] = now
-        per = _metrics.setdefault("by_employee", {})
-        row = dict(per.get(employee_id) or {})
+        row = _metrics["by_employee"].setdefault(employee_id, {})
         row["last_run_at"] = now
         row["last_execution"] = {
             "executed_at": now,
@@ -70,27 +63,15 @@ def record_employee_run(
             "execution_state": execution_state
             or ("blocked" if blocked else "completed" if success else "failed"),
         }
-        per[employee_id] = row
     if pending:
         return
     try:
-        import os
-
-        if (os.environ.get("XCAGI_DESKTOP_MODE") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        if employee_flag(os.environ.get("XCAGI_DESKTOP_MODE", "").strip().lower()):
             return
         from app.application.ai_circle_service import record_employee_activity
 
         record_employee_activity(
-            employee_id,
-            success=success,
-            blocked=blocked,
-            task=task,
-            summary=summary,
+            employee_id, success=success, blocked=blocked, task=task, summary=summary,
         )
     except RECOVERABLE_ERRORS:  # metrics must never break employee execution
         pass
@@ -99,12 +80,9 @@ def record_employee_run(
 def record_employee_trigger(employee_id: str, event_type: str) -> None:
     _bump("triggers_total", employee_id)
     with _lock:
-        per = _metrics.setdefault("by_employee", {})
-        row = dict(per.get(employee_id) or {})
-        triggers = dict(row.get("triggers_by_event") or {})
+        row = _metrics["by_employee"].setdefault(employee_id, {})
+        triggers = row.setdefault("triggers_by_event", {})
         triggers[event_type] = int(triggers.get(event_type) or 0) + 1
-        row["triggers_by_event"] = triggers
-        per[employee_id] = row
 
 
 def record_orchestration(employee_id: str) -> None:
@@ -117,25 +95,13 @@ def record_write_block(employee_id: str) -> None:
 
 def get_employee_runtime_metrics() -> dict[str, Any]:
     with _lock:
-        return {
-            "runs_total": _metrics.get("runs_total", 0),
-            "runs_success": _metrics.get("runs_success", 0),
-            "runs_failed": _metrics.get("runs_failed", 0),
-            "runs_blocked": _metrics.get("runs_blocked", 0),
-            "runs_pending": _metrics.get("runs_pending", 0),
-            "triggers_total": _metrics.get("triggers_total", 0),
-            "orchestrations_total": _metrics.get("orchestrations_total", 0),
-            "write_blocks_total": _metrics.get("write_blocks_total", 0),
-            "last_run_at": _metrics.get("last_run_at"),
-            "by_employee": deepcopy(_metrics.get("by_employee") or {}),
-        }
+        return {key: deepcopy(_metrics[key]) for key in _DEFAULT_METRICS}
 
 
 def reset_employee_runtime_metrics() -> None:
     with _lock:
         _metrics.clear()
-        _metrics.update(dict(_DEFAULT_METRICS))
-        _metrics["by_employee"] = {}
+        _metrics.update(deepcopy(_DEFAULT_METRICS))
 
 
 __all__ = [

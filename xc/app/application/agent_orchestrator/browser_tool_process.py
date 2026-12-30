@@ -15,13 +15,19 @@ import shutil
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import psutil
-from xcagi_core import worker_session_id
+from xcagi_core import (
+    worker_session_admit,
+    worker_session_id,
+    worker_session_publish,
+    worker_session_ready,
+    worker_wait,
+)
 
 from app.application.agent_orchestrator import tool_process as boundary
 from app.application.agent_orchestrator.worker_process_lifecycle import _close_all
@@ -48,12 +54,9 @@ def _worker_loop(executor_type, folder, commands, control, start, stream, scope,
     first = True
     try:
         while True:
-            raw = commands.recv_bytes(_PAYLOAD_LIMIT)
-            request = json.loads(raw)
-            payload = json.loads(request["payload"])
-            # The first boundary invocation restores the caller's SQL namespace.
-            # Its executor checks the durable parent before touching the session;
-            # consulting SQL here before initialization would use a different DB.
+            request = json.loads(commands.recv_bytes(_PAYLOAD_LIMIT))
+            payload = json.loads(request.pop("payload"))
+            # First dispatch verifies the durable parent in the authorized executor.
             if payload["step"]["tool_id"] != tool_id or (
                 not first and mcp_session_scope(payload["context"]) != scope
             ):
@@ -61,23 +64,18 @@ def _worker_loop(executor_type, folder, commands, control, start, stream, scope,
             start.clear()
             boundary._worker(
                 _BrowserReadbackExecutor if request.get("readback") is True else executor_type,
-                request["payload"],
-                folder,
-                control,
-                start,
-                request["deadline"],
-                request["llm_scope"],
+                payload, folder, control, start,
+                request["deadline"], request["llm_scope"],
                 stream_connection=stream,
                 initialize=first,
                 retain=True,
                 browser=True,
             )
+            del payload, request  # Drop credentials and large arguments before parking.
             first = False
     except BOUNDARY_ERRORS:
-        try:
+        with suppress(OSError):
             control.send_bytes(b"x")
-        except OSError:
-            pass
     finally:
         # Retain ancestry even after a protocol failure until the parent reaps it.
         start.clear()
@@ -124,15 +122,15 @@ class _BrowserWorker:
             owns_process = False
             try:
                 with _startup_resources(executor) as child_ends:
-                    commands, self.commands = ctx.Pipe(duplex=False)
-                    child_ends.callback(commands.close)
-                    unstarted.callback(self.commands.close)
-                    self.control, control = ctx.Pipe(duplex=False)
-                    unstarted.callback(self.control.close)
-                    child_ends.callback(control.close)
-                    self.stream, stream = ctx.Pipe(duplex=False)
-                    unstarted.callback(self.stream.close)
-                    child_ends.callback(stream.close)
+                    def pipe(reader, writer):
+                        rx, tx = ctx.Pipe(duplex=False)
+                        reader.callback(rx.close)
+                        writer.callback(tx.close)
+                        return rx, tx
+
+                    commands, self.commands = pipe(child_ends, unstarted)
+                    self.control, control = pipe(unstarted, child_ends)
+                    self.stream, stream = pipe(unstarted, child_ends)
                     self._owned: boundary._OwnedWorker = boundary._OwnedWorker(
                         ctx,
                         _worker_loop,
@@ -229,15 +227,13 @@ class _BrowserWorker:
 
     def _send_request(self, payload: bytes, deadline: float) -> None:
         """Bound pipe backpressure by the action deadline; never spool credentials."""
-        sent, failed = threading.Event(), threading.Event()
+        failed = threading.Event()
 
         def send() -> None:
             try:
                 self.commands.send_bytes(payload)
             except BOUNDARY_ERRORS:
                 failed.set()
-            finally:
-                sent.set()
 
         sender = threading.Thread(target=send, daemon=True, name="browser-tool-send")
         with self.cleanup_lock:
@@ -245,8 +241,6 @@ class _BrowserWorker:
                 raise RuntimeError("browser worker lifetime ended")
             self.sender = sender
             sender.start()
-        if not sent.wait(max(0, deadline - time.monotonic())):
-            raise TimeoutError("browser worker request deadline")
         sender.join(timeout=max(0, deadline - time.monotonic()))
         if sender.is_alive():
             raise TimeoutError("browser worker sender deadline")
@@ -254,6 +248,7 @@ class _BrowserWorker:
             raise OSError("browser worker request transport failed")
 
     def call(self, step, context, deadline, business_url, *, readback=False) -> dict[str, Any]:
+        from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
         from app.application.tools.mcp.registry import mcp_session_scope
         from app.infrastructure.chat_stream_lifetime import StreamLifetime, current_lifetime
         from app.infrastructure.llm.client import (
@@ -273,12 +268,12 @@ class _BrowserWorker:
             if not self._owned.wait_ready(deadline, check=self._check_memory):
                 raise TimeoutError("browser worker startup deadline or lifetime ended")
             llm_scope = capture_worker_llm_scope(context)
-            payload = boundary._payload(step, context, business_url)
+            # The native MCP port uses HostSessionLocal. Bind customer SQL only for
+            # custom executors, keeping both DB identities in the session fingerprint.
+            native = readback or type(self.executor) is AgentToolExecutor
             frame = {
-                "payload": payload,
-                "deadline": deadline,
-                "llm_scope": llm_scope,
-                "readback": readback,
+                "payload": boundary._payload(step, context, "" if native else business_url),
+                "deadline": deadline, "llm_scope": llm_scope, "readback": readback,
             }
             request = json.dumps(frame, allow_nan=False).encode("utf-8")
             if len(request) > _PAYLOAD_LIMIT:
@@ -292,9 +287,8 @@ class _BrowserWorker:
             self.start.set()
             self._wait(b"d", deadline)
             result = boundary._read_result(self.folder)
-            while not drained.wait(max(0, min(0.2, deadline - time.monotonic()))):
-                if time.monotonic() >= deadline or not self._memory_ok():
-                    raise TimeoutError("browser worker stream deadline")
+            if not worker_wait(drained.wait, deadline, time.monotonic, retained=self._memory_ok):
+                raise TimeoutError("browser worker stream deadline")
             if failed.is_set():
                 raise RuntimeError("browser worker stream receipt failed")
             record_worker_route_metadata(result.get("llm_route_metadata"), llm_scope)
@@ -308,11 +302,7 @@ class _BrowserWorker:
             return output if self.clean is not False else _failure("tool_cleanup_unresolved")
         except BOUNDARY_ERRORS as exc:
             self.close()
-            code = (
-                "tool_browser_memory_exceeded"
-                if isinstance(exc, MemoryError)
-                else self.failure_code
-            )
+            code = "tool_browser_memory_exceeded" if isinstance(exc, MemoryError) else self.failure_code
             return _failure(code if self.clean else "tool_cleanup_unresolved")
         finally:
             stopped.set()
@@ -363,68 +353,42 @@ def execute_browser_isolated(
     if original_session is None:
         return _failure("mcp_session_lost")
     key = (config.name, scope)
-    retire = False
-    reservation = None
+    worker: _BrowserWorker | _StartingWorker
     with _LOCK:
-        worker = _WORKERS.get(key)
-        if worker is None:
-            if original_session:
-                return _failure("mcp_session_lost", session_id=original_session)
-            if step.action not in config.session_start_tools:
-                return _failure("mcp_session_not_started", unknown=False)
-            if (
-                sum(
-                    server == config.name and row.clean is not True
-                    for (server, _), row in _WORKERS.items()
-                )
-                >= config.max_sessions
-                or sum(row.clean is not True for row in _WORKERS.values()) >= 32
-                or len(_WORKERS) >= 256
-            ):
-                return _failure("mcp_session_limit", unknown=False)
+        decision = worker_session_admit(_WORKERS, key, config, step, fingerprint, original_session)
+        if decision == "start":
             if time.monotonic() >= deadline:
                 return _failure("mcp_session_busy", unknown=False)
-            reservation = _StartingWorker(fingerprint, float(config.timeout_seconds))
-            _WORKERS[key] = worker = reservation
-        elif worker.fingerprint != fingerprint:
-            # Invalidate before releasing the directory lock. Keep the entry
-            # (and its capacity) until the existing cleanup protocol completes.
-            worker.lost = True
-            retire = True
-    if retire:
+            worker = _StartingWorker(fingerprint, float(config.timeout_seconds))
+            _WORKERS[key] = worker
+        elif decision in ("reuse", "retire"):
+            worker = _WORKERS[key]
+        else:
+            return _failure(decision, unknown=decision == "mcp_session_lost", session_id=original_session)
+    if decision == "retire":
         clean = worker.close()
         return _failure(
             "mcp_session_lost" if clean else "tool_cleanup_unresolved",
             session_id=original_session,
         )
-    if reservation is not None:
+    if decision == "start":
         created = None
         try:
             created = _BrowserWorker(executor, config, scope, step.tool_id, fingerprint)
         except BOUNDARY_ERRORS:
-            reservation.clean = not getattr(executor, "_tool_cleanup_failed", False)
+            worker.clean = not getattr(executor, "_tool_cleanup_failed", False)
         finally:
             with _LOCK:
-                if created is not None:
-                    if reservation.lost:
-                        created.lost = True
-                    reservation.worker = created
-                    _WORKERS[key] = created
-                elif reservation.clean is True:
-                    _WORKERS.pop(key)
-                reservation.ready.set()
+                worker_session_publish(_WORKERS, key, worker, created)
     if isinstance(worker, _StartingWorker):
-        if original_session:
-            return _failure("mcp_session_lost", session_id=original_session)
-        if not worker.ready.wait(max(0.0, deadline - time.monotonic())):
-            return _failure("mcp_session_busy", unknown=False)
-        if worker.worker is None:
-            if worker.clean is not True:
-                return _failure("tool_cleanup_unresolved")
-            return _failure("tool_worker_not_started", unknown=False)
+        error = worker_session_ready(worker, original_session, deadline, time.monotonic)
+        if error:
+            return _failure(
+                error, unknown=error in {"mcp_session_lost", "tool_cleanup_unresolved"},
+                session_id=original_session,
+            )
+        assert worker.worker is not None  # confirmed by worker_session_ready
         worker = worker.worker
-        if time.monotonic() >= deadline and not worker.lost:
-            return _failure("mcp_session_busy", unknown=False)
     result = worker.call(step, context, deadline, business_url)
     if result.get("error_code") == "mcp_session_lost" and original_session:
         result.setdefault("session_id", original_session)
@@ -462,20 +426,18 @@ class _BrowserReadbackExecutor:
         _bound_actor(context)
         run = get_agent_run_repository().get(str(context.get("run_id") or ""))
         request = context.get("_surface_readback") or {}
-        call = (
-            next((item for item in run.tool_calls if item.call_id == request.get("call_id")), None)
-            if run
-            else None
-        )
+        calls = run.tool_calls if run else ()
+        call = next((item for item in calls if item.call_id == request.get("call_id")), None)
+        if call is None:
+            return _failure("surface_readback_not_authorized", unknown=False)
         from app.domain.autonomy.browser_policy import browser_action_allowed
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
         arguments = {}
         if request.get("original_observation") is True:
-            contract = (call.metadata.get("verification_contract") or {}) if call else {}
+            contract = call.metadata.get("verification_contract") or {}
             if (
-                call is None
-                or call.action != "browser_snapshot"
+                call.action != "browser_snapshot"
                 or contract.get("read_only") is not True
                 or (contract.get("surface_acceptance") or {}).get("scope") != "live_page_observation"
                 or contract.get("input_sha256") != canonical_digest(call.params)
@@ -486,8 +448,7 @@ class _BrowserReadbackExecutor:
 
         spec = get_tool_action_spec(step.tool_id, "browser_snapshot")
         if (
-            call is None
-            or not _scope_matches(run, step, call, context)
+            not _scope_matches(run, step, call, context)
             or (call.metadata.get("verification_contract") or {}).get("contract_sha256")
             != request.get("contract_sha256")
             or call.output.get("session_id") != request.get("session_id")

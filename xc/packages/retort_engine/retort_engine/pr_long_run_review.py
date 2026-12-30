@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -5,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.pr_dry_run import complete_pr_coverage
 
 
@@ -129,11 +131,3 @@ def _publish_safety_matrix(root: Path) -> dict[str, Any]:
 def _repo_slug(url: str) -> str:
     match = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/\d+", url)
     return match.group(1) if match else ""
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.desktop_runtime.desktop_runtime_paths import get_desktop_data_dir, is_desktop_mode
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -74,16 +75,15 @@ class AnalysisSaveService(NeuroEventPublisherMixin):
 
             logger.info("Analysis saved: %s", filepath)
 
-            return {
-                "success": True,
-                "id": save_data["id"],
-                "filename": filename,
-                "filepath": filepath,
-                "created_at": save_data["created_at"],
-            }
+            return service_success(
+                id=save_data["id"],
+                filename=filename,
+                filepath=filepath,
+                created_at=save_data["created_at"],
+            )
         except RECOVERABLE_ERRORS:
             logger.exception("Failed to save analysis")
-            return {"success": False, "message": "分析保存服务暂时不可用，请稍后重试"}
+            return service_failure(message="分析保存服务暂时不可用，请稍后重试")
 
     def list_saved_analyses(
         self,
@@ -183,24 +183,12 @@ class AnalysisSaveService(NeuroEventPublisherMixin):
             if not stored_owner and not stored_tenant:
                 # 历史文件没有归属信息：默认拒绝，仅管理员可清理。
                 if not allow_unowned:
-                    return {
-                        "success": False,
-                        "code": "ANALYSIS_OWNER_UNKNOWN",
-                        "message": "该分析记录缺少归属信息，需管理员处理。",
-                    }
+                    return service_failure(code="ANALYSIS_OWNER_UNKNOWN", message="该分析记录缺少归属信息，需管理员处理。")
             else:
                 if stored_owner and str(owner_id or "").strip() != stored_owner:
-                    return {
-                        "success": False,
-                        "code": "ANALYSIS_FORBIDDEN",
-                        "message": "无权删除该分析记录。",
-                    }
+                    return service_failure(code="ANALYSIS_FORBIDDEN", message="无权删除该分析记录。")
                 if stored_tenant and str(tenant_id or "").strip() != stored_tenant:
-                    return {
-                        "success": False,
-                        "code": "ANALYSIS_FORBIDDEN",
-                        "message": "无权删除该分析记录。",
-                    }
+                    return service_failure(code="ANALYSIS_FORBIDDEN", message="无权删除该分析记录。")
 
             filepath = analysis.get("filepath")
 
@@ -226,7 +214,7 @@ class AnalysisSaveService(NeuroEventPublisherMixin):
             analysis = self.get_analysis(analysis_id, owner_id=owner_id, tenant_id=tenant_id)
 
             if not analysis:
-                return {"success": False, "message": "Analysis not found"}
+                return service_failure(message="Analysis not found")
 
             wb = Workbook()
             ws = wb.active
@@ -367,14 +355,10 @@ class AnalysisSaveService(NeuroEventPublisherMixin):
 
             file_name = f"小猫财务报告_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
-            return {
-                "success": True,
-                "file_name": file_name,
-                "content": output.read(),
-            }
+            return service_success(file_name=file_name, content=output.read())
         except RECOVERABLE_ERRORS:
             logger.exception("Export to XLSX failed")
-            return {"success": False, "message": "分析导出服务暂时不可用，请稍后重试"}
+            return service_failure(message="分析导出服务暂时不可用，请稍后重试")
 
     def get_statistics_summary(self) -> dict[str, Any]:
         try:

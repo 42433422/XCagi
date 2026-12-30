@@ -41,6 +41,7 @@ def safe_failed_result(
         "error_code": error_code,
     }
     for key in (
+        "dry_run",
         "note_count",
         "ledger_note_count",
         "shipment_created",

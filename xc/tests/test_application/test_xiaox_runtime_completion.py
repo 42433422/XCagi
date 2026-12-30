@@ -603,6 +603,13 @@ def test_roster_by_id_needs_independently_checked_active_names(unique, active, f
     row["receipt"]["tool_calls"][0].update(**operation, output=output)
     expected = "乙店 未登记电话\n甲店 123" if unique and active and type(first_id) is int else ""
     assert contact_reply(["乙店", "甲店"], [row]) == expected
+    if expected:
+        peer = copy.deepcopy(row)
+        assert contact_reply(["甲店"], [row, peer]) == "甲店 123"
+        peer["receipt"]["tool_calls"][0]["output"]["data"][0]["contact_phone"] = "456"
+        assert contact_reply(["甲店"], [peer]) == "甲店 456"
+        assert not contact_reply(["甲店"], [row, peer])
+        assert not contact_reply(["甲店"], [peer, row])
     goal = {"request": {"text": _COUNT}}
     assert ordered_reply(goal, [row], "2") == ""  # A schema check cannot prove a count.
     assert ordered_reply(goal, [receipt()], "其他业务答复") is None

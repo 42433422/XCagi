@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import and_, inspect, or_, text
 
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.tenant_scope import apply_tenant_filter, current_tenant_id, owned_tenant_id
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -45,7 +46,7 @@ def delete_customers(session, ids, *, force=False, runtime_context=None) -> dict
     from app.db.models.shipment_elt_fingerprint import ShipmentEltImportFingerprint
 
     if not valid_customer_delete_ids(ids):
-        return {"success": False, "message": "客户 ID 必须为非空正整数列表", "deleted_count": 0}
+        return service_failure(message="客户 ID 必须为非空正整数列表", deleted_count=0)
     if not runtime_context and not (owned_tenant_id() or current_tenant_id()):
         raise PermissionError("删除客户缺少可信身份或企业范围")
     tenant = cascade_tenant(runtime_context) if force else None
@@ -88,11 +89,7 @@ def delete_customers(session, ids, *, force=False, runtime_context=None) -> dict
     units = query.filter(PurchaseUnit.id.in_(ids)).order_by(PurchaseUnit.id).with_for_update().all()
     # A mixed foreign/missing batch must not silently partially delete local rows.
     if {unit.id for unit in units} != set(ids):
-        return {
-            "success": False,
-            "message": "客户不存在或不属于当前范围，未删除客户",
-            "deleted_count": 0,
-        }
+        return service_failure(message="客户不存在或不属于当前范围，未删除客户", deleted_count=0)
     inspector = inspect(session.connection())
     has_products = inspector.has_table(Product.__tablename__)
     has_shipments = inspector.has_table(ShipmentRecord.__tablename__)
@@ -172,14 +169,13 @@ def delete_customers(session, ids, *, force=False, runtime_context=None) -> dict
                     }
                 )
         if affected:
-            return {
-                "success": False,
-                "message": "客户存在关联产品或发货记录，未删除客户",
-                "deleted_count": 0,
-                "has_associations": True,
-                "affected_units": affected,
-                "association_details": affected[0],
-            }
+            return service_failure(
+                message="客户存在关联产品或发货记录，未删除客户",
+                deleted_count=0,
+                has_associations=True,
+                affected_units=affected,
+                association_details=affected[0],
+            )
         plans = [(unit, None, None) for unit in units]
     else:
         # The destructive branch retains the existing permission checks and
@@ -231,9 +227,8 @@ def delete_customers(session, ids, *, force=False, runtime_context=None) -> dict
             )
     except RECOVERABLE_ERRORS:
         logger.debug("neuro_notify_customer_changed skipped", exc_info=True)
-    return {
-        "success": True,
-        "message": f"成功删除 {len(units)} 条客户记录",
-        "deleted_count": len(units),
-        "has_associations": False,
-    }
+    return service_success(
+        message=f"成功删除 {len(units)} 条客户记录",
+        deleted_count=len(units),
+        has_associations=False,
+    )

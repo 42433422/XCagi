@@ -9,12 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
-from contextlib import suppress
-from pathlib import Path
 from typing import Any, Mapping
 
 from cryptography.fernet import Fernet, InvalidToken
+from xcagi_core import write_private
 
 from app.application.ai_chat.dialogue_memory import _lock, _memory_dir
 from app.application.group_chat.storage import GroupChatRepository
@@ -51,7 +49,6 @@ def remember_active_conversation(
         return
     key, payload = scope
     path = _memory_dir() / f"{key}-active.json"
-    temporary: Path | None = None
     try:
         from app.application.task_conversation_store import get_db
         from app.domain.conversation.storage_scope import storage_tenant
@@ -75,22 +72,10 @@ def remember_active_conversation(
                 prefix = GroupChatRepository._ENCRYPTED_MESSAGE_PREFIX
                 if stored.startswith(prefix):
                     cipher.decrypt(stored.removeprefix(prefix).encode())
-            # The temporary file must be private before its first byte is written.
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, suffix="-active.json.tmp", delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                stream.write(MessageRepository._encrypted_json_line(payload, cipher))
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(path)
+            write_private(path, MessageRepository._encrypted_json_line(payload, cipher))
             db.commit()
     except _POINTER_ERRORS:
         return
-    finally:
-        if temporary is not None:
-            with suppress(OSError):
-                temporary.unlink(missing_ok=True)
 
 
 def active_conversation_for(owner: Any, *, tenant_id: str = "", mod_id: str = "") -> str:

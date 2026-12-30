@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from xcagi_core import event_offset
+from xcagi_core import clone_contract, commit_observations, event_offset
 
 from app.application.agent_orchestrator.run_model_support import new_id, record_layout, utc_now_iso
+from app.domain.task_lifecycle.observation import PROTOCOL
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
@@ -70,7 +70,7 @@ class RunEvent:
     sequence: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return _RUNEVENT.dump(self)
+        return cast(dict[str, Any], _RUNEVENT.dump(self))
 
 
 _RUNEVENT = record_layout(RunEvent, "event_id")
@@ -81,29 +81,7 @@ def sequence_run_events(run: AgentRun) -> None:
     """Assign committed order after evidence merge, independent of source clocks."""
     # Validate before mutating anything. A loaded history gap is evidence of
     # missing events, not permission to renumber the surviving records.
-    events_after(run.run_id, run.events)
-    by_step: dict[str, list[dict[str, Any]]] = {}
-    observation_count = 0
-    for ordinal, event in enumerate(run.events, 1):
-        if not event.sequence:
-            event.sequence = ordinal
-        if (
-            event.event_type == "observation.recorded"
-            and event.data.get("protocol") == "xcagi.observation.v1"
-        ):
-            observation_count += 1
-            by_step.setdefault(str(event.data.get("step_id") or ""), []).append(
-                {**copy.deepcopy(event.data), "sequence": event.sequence}
-            )
-    # Step observations are a view of the same persisted event, not a second
-    # task ledger. A stale worker cannot discard an already committed sample.
-    for step in run.steps:
-        original = [
-            row for row in step.observations if row.get("protocol") != "xcagi.observation.v1"
-        ]
-        step.observations = original + by_step.get(step.step_id, [])
-    if observation_count:
-        run.metadata["observation_count"] = observation_count
+    commit_observations(run, events_after(run.run_id, run.events), PROTOCOL, clone_contract)
 
 
 def events_after(
@@ -112,7 +90,7 @@ def events_after(
     """Return a validated suffix; detect missing, duplicate and reordered history."""
     offset = event_offset(run_id, events, after_event_id)
     if offset is None:
-        raise EventCursorExpired(run_id, after_event_id)
+        raise EventCursorExpired(run_id, after_event_id or "")
     if offset < 0:
         raise EventCursorExpired(run_id, after_event_id or "", "event_history_gap")
     return events[offset:] if offset else events

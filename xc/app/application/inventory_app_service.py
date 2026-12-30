@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from app.application.facades.inventory_facade import InventoryService
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -31,7 +32,7 @@ class InventoryAppService:
         if type(params["source_event_log_id"]) is not int or set(params) != {
             "source_event_log_id"
         }:
-            return {"success": False, "error_code": "invalid_inventory_source_request"}
+            return service_failure(error_code="invalid_inventory_source_request")
         try:
             if "_inventory_review_duty" in runtime_context:
                 from app.application.employee_runtime.inventory_review import check_queued_duty
@@ -56,12 +57,12 @@ class InventoryAppService:
                     receipt_id = params["source_event_log_id"]
                     movement = verified_inventory_source(db, receipt_id)
                     if movement is None:
-                        return {"success": False, "error_code": "inventory_source_unavailable"}
+                        return service_failure(error_code="inventory_source_unavailable")
                     result = suggest_replenishment(product_id=movement["product_id"], session=db)
                     result["source"] = {"event_log_id": receipt_id, "transaction_id": movement["id"]}
                     return result
         except (PermissionError, AgentModAuthorizationError):
-            return {"success": False, "error_code": "inventory_source_access_denied"}
+            return service_failure(error_code="inventory_source_access_denied")
 
     def get_inventory(self, **kwargs: Any) -> dict:
         return self._facade.get_inventory(**kwargs)
@@ -77,11 +78,7 @@ class InventoryAppService:
         result = self._facade.get_inventory_export(**filters)
         if not result.get("success"):
             return result
-        return {
-            "success": True,
-            "total": result["total"],
-            "content": renderer(result["data"]),
-        }
+        return service_success(total=result["total"], content=renderer(result["data"]))
 
     def get_inventory_summary(self, warehouse_id: int | None = None) -> dict:
         return self._facade.get_inventory_summary(warehouse_id=warehouse_id)

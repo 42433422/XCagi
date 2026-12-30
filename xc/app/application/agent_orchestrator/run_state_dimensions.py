@@ -12,9 +12,12 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
-    phase_history,
+    clone_contract,
+    matches_control,
     raw_execution,
+    restore_phase_evidence,
     run_approval_status,
+    run_evidence_delta,
     run_execution,
     run_input_reason,
     run_projection,
@@ -67,65 +70,22 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 def _run_evidence_snapshot(run: AgentRun) -> dict:
     """Specialized CAS validates source facts, excluding their derived views."""
-    snapshot = run.to_dict()
-    # Only the audit delta removes a nested key. All other comparisons are read-only.
-    snapshot["metadata"] = snapshot["metadata"].copy()
-    for key in (*STATE_DIMENSION_FIELDS, "updated_at"):
-        snapshot.pop(key)
+    from app.application.agent_orchestrator.run_models import _AGENTRUN, AgentRun
+
+    # The durable read set excludes approval, execution, verification and delivery.
+    # Avoid deriving all four only to discard them. Mods own their public projection.
+    if type(run) is AgentRun:
+        snapshot = {**run._identity(), "state_protocol": STATE_DIMENSION_PROTOCOL, **_AGENTRUN.dump(run)}
+    else:
+        snapshot = run.to_dict()
+        for key in STATE_DIMENSION_FIELDS:
+            snapshot.pop(key)
+    snapshot.pop("updated_at")
     return snapshot
 
 
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
-    """The CAS seam may add an observation marker, never rewrite execution facts."""
-    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
-    if previous.status not in {"queued", "planning", "running", "retrying", "blocked", "cancelled", "paused"}:
-        return False
-    if previous.status == "blocked" and not previous.metadata.get("stream_interruption"):
-        return False
-    if run.status not in {"running", "blocked", "cancelled", "paused"}:
-        return False
-    state = run.metadata.get("stream_interruption")
-    if not isinstance(state, dict) or state.get("replay_allowed") is not False:
-        return False
-    if (
-        state.get("business_outcome") != "unknown"
-        or run.final_output.get("stream_interruption") != state
-    ):
-        return False
-    if run.status in {"cancelled", "paused"} and (
-        (previous.metadata.get("control") or {}).get("state") != run.status
-        or previous.status != run.status
-    ):
-        return False
-    if run.status not in {"cancelled", "paused"} and (run.status == "running") != bool(
-        state.get("worker_pending")
-    ):
-        return False
-    recovery = _mapping(previous.metadata.get("recovery"))
-    if run.metadata.get("non_retryable") is not True or run.metadata.get("recovery") != {
-        **recovery,
-        "state": "manual_reconciliation_required",
-        "stream_interruption": state,
-    }:
-        return False
-    for snapshot in (before, after):
-        snapshot["metadata"] = {
-            k: v for k, v in snapshot["metadata"].items()
-            if k not in {"non_retryable", "recovery", "stream_interruption"}
-        }
-        snapshot["final_output"] = {
-            k: v for k, v in snapshot["final_output"].items() if k != "stream_interruption"
-        }
-        snapshot.pop("status")
-    return _only_appended_event(before, after, "run.observation_interrupted")
-
-
-def _only_appended_event(before: dict, after: dict, event_type: str) -> bool:
-    prior, events = before.pop("events"), after.pop("events")
-    return (
-        len(events) == len(prior) + 1 and events[:-1] == prior
-        and events[-1].get("event_type") == event_type and before == after
-    )
+    return run_evidence_delta(_run_evidence_snapshot(previous), _run_evidence_snapshot(run), "interruption")
 
 
 def control_command_matches(run: AgentRun, previous: AgentRun, command: Any) -> bool:
@@ -133,11 +93,8 @@ def control_command_matches(run: AgentRun, previous: AgentRun, command: Any) -> 
     if command is None:
         # Retained paused rows can predate durable commands.
         return run is previous and run.status == "paused" and not control.get("command_id")
-    return (
-        command.command_id == control.get("command_id")
-        and command.action == ("cancel" if run.status == "cancelled" else "pause")
-        and command.status in {"requested", "applied"}
-    )
+    action = "cancel" if run.status == "cancelled" else "pause"
+    return command.command_id == control.get("command_id") and bool(matches_control(command, action))
 
 
 def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
@@ -149,32 +106,26 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         return not control or control.get("state") == "paused"
     if run.status not in {"paused", "cancelled"} or control.get("state") != run.status:
         return False
-    expected = copy.deepcopy(previous)
+    # project_run_control only reads history and appends to its own list.
+    # Keep Mod-specific copying rules for custom runs and event containers.
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    history = previous.events
+    memo = {id(history): history.copy()} if type(previous) is AgentRun and type(history) is list else {}
+    expected = copy.deepcopy(previous, memo)
     RunLifecycleMixin._mark_controlled(
         expected,
         "pause" if run.status == "paused" else "cancel",
         requested_by=control.get("requested_by", ""),
         command_id=control.get("command_id", ""),
     )
-    before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
-    events = after.pop("events")
-    before.pop("events")
-    original = [event.to_dict() for event in previous.events]
-    if events[: len(original)] != original or any(
-        event.get("event_type") not in {"run.paused", "run.cancelled"}
-        for event in events[len(original) :]
-    ):
-        return False
-    return before == after
+    return run_evidence_delta(
+        _run_evidence_snapshot(expected), _run_evidence_snapshot(run), "control", len(previous.events)
+    )
 
 
 def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
-    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
-    old = before["metadata"].pop("stream_tool_audit", [])
-    new = after["metadata"].pop("stream_tool_audit", [])
-    if len(new) != len(old) + 1 or new[:-1] != old:
-        return False
-    return _only_appended_event(before, after, "tool.receipt_observed")
+    return run_evidence_delta(_run_evidence_snapshot(previous), _run_evidence_snapshot(run), "audit")
 
 
 def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
@@ -184,65 +135,28 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     Execution and approval retain their original receipt-specific write paths.
     """
     prior, target = previous.metadata, run.metadata
-    for key in (
-        "trace_quality_contract",
-        "decomposition_quality_contract",
-        "runtime_decomposition_policy",
-        "runtime_decomposition_policy_digest",
-        "_xiaox_developer_instructions",
-        "runtime_developer_instruction_digest",
-        "runtime_replanning_strategy_digest",
-        "runtime_planning_source_sha",
-    ):
-        if key in prior:
-            if key in target and target[key] != prior[key]:
-                raise ValueError("frozen quality contract cannot change")
-            target[key] = copy.deepcopy(prior[key])
-    original = prior.get("runtime_goal_contract")
-    if original is not None:
-        current = target.get("runtime_goal_contract", original)
-        if cas and current != original:
-            if original.get("obligations") is not None or current.get("obligations") is None:
-                raise ValueError("original goal contract cannot change")
-            from app.application.agent_runtime.goal_admission import require_goal_inventory
 
-            require_goal_inventory(run)
-        elif not cas:
-            for key in ("runtime_goal_contract", "runtime_goal_digest", "runtime_goal_inventory_task"):
-                if key in prior:
-                    target[key] = copy.deepcopy(prior[key])
-                else:
-                    target.pop(key, None)
-    for key, history in phase_history(prior, target, cas):
-        target[key] = copy.deepcopy(history)
+    def require_inventory():
+        from app.application.agent_runtime.goal_admission import require_goal_inventory
+
+        require_goal_inventory(run)
+
+    restore_phase_evidence(prior, target, cas, require_inventory)
     if not cas:
-        for key in (
-            "xiaox_runtime",
-            "runtime_requests",
-            "runtime_current_request_key",
-            "runtime_goal_verification_task",
-            "runtime_goal_verification",
-            "delivery_receipts",
-            "delivery_acceptances",
-        ):
-            if key in prior:
-                target[key] = copy.deepcopy(prior[key])
-            elif key == "runtime_current_request_key":
-                target.pop(key, None)
         if "xiaox_result" in previous.final_output:
-            run.final_output["xiaox_result"] = copy.deepcopy(previous.final_output["xiaox_result"])
+            run.final_output["xiaox_result"] = clone_contract(previous.final_output["xiaox_result"])
         for key in ("approval_receipt", "approval_decision", "approval_timeout"):
             if key in prior and key not in target:
-                target[key] = copy.deepcopy(prior[key])
+                target[key] = clone_contract(prior[key])
         if "delivery_receipts" in prior:
             return  # Already restored the committed copy. Only CAS can replace it.
-    receipts = copy.deepcopy(_mapping(prior.get("delivery_receipts")))
+    receipts = clone_contract(_mapping(prior.get("delivery_receipts")))
     identity = ("result_digest", "run_id", "turn_id", "scope")
     for key, receipt in _mapping(target.get("delivery_receipts")).items():
         old, new = _mapping(receipts.get(key)), _mapping(receipt)
         if delivered_receipt(old) and all(old.get(k) == new.get(k) for k in identity):
             continue
-        receipts[key] = copy.deepcopy(receipt)
+        receipts[key] = clone_contract(receipt)
     if receipts:
         target["delivery_receipts"] = receipts
 

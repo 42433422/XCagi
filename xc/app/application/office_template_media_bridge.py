@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -171,12 +172,9 @@ def _ocr_pdf_plaintext(file_path: str) -> dict[str, Any]:
     with temporary_ocr_workbook() as output_path:
         result = ocr_source_to_workbook(file_path, output_path=output_path)
         if not result.get("success"):
-            return {
-                "success": False,
-                "text": "",
-                "message": str(result.get("message") or "OCR 失败"),
-                "engine": "ocr",
-            }
+            return service_failure(
+                text="", message=str(result.get("message") or "OCR 失败"), engine="ocr"
+            )
         # Consume the actual producer contract before releasing its owned workspace.
         lines: list[str] = []
         try:
@@ -193,21 +191,15 @@ def _ocr_pdf_plaintext(file_path: str) -> dict[str, Any]:
             finally:
                 wb.close()
         except RECOVERABLE_ERRORS as exc:
-            return {
-                "success": False,
-                "text": "",
-                "message": f"OCR 结果读取失败: {exc}",
-                "engine": "ocr",
-            }
+            return service_failure(text="", message=f"OCR 结果读取失败: {exc}", engine="ocr")
     text = "\n".join(lines)
-    return {
-        "success": True,
-        "text": text,
-        "engine": "ocr",
-        "char_count": len(text),
-        "source_sha256": result.get("source_sha256"),
-        "message": "OCR 成功",
-    }
+    return service_success(
+        text=text,
+        engine="ocr",
+        char_count=len(text),
+        source_sha256=result.get("source_sha256"),
+        message="OCR 成功",
+    )
 
 
 def _vlm_enrich_enabled() -> bool:
@@ -311,21 +303,19 @@ def build_pptx_template_analysis(
     tokens = extract_placeholder_tokens(text)
     fields = fields_from_tokens(tokens) if tokens else fields_from_text_lines(text)
     if not fields:
-        return {
-            "success": False,
-            "message": "未能从 PPTX 提取占位符或正文。请确认文件含可提取文本。",
-            "engine": meta.get("engine"),
-        }
+        return service_failure(
+            message="未能从 PPTX 提取占位符或正文。请确认文件含可提取文本。",
+            engine=meta.get("engine"),
+        )
     name = template_name or Path(original_filename or file_path).stem
     snippet = " ".join(text.split())
     if len(snippet) > 400:
         snippet = snippet[:400] + "…"
-    return {
-        "success": True,
-        "template_name": name,
-        "template_type": "pptx",
-        "fields": fields,
-        "preview_data": {
+    return service_success(
+        template_name=name,
+        template_type="pptx",
+        fields=fields,
+        preview_data={
             "file_path": file_path,
             "original_filename": original_filename or Path(file_path).name,
             "placeholders": tokens,
@@ -334,7 +324,7 @@ def build_pptx_template_analysis(
             "engine": meta.get("engine"),
             "parser": "office_template_media_bridge",
         },
-    }
+    )
 
 
 def build_pdf_template_analysis(
@@ -347,7 +337,7 @@ def build_pdf_template_analysis(
     try:
         meta = extract_pdf_document_text(file_path)
     except RECOVERABLE_ERRORS as exc:
-        return {"success": False, "message": f"PDF 文本提取失败：{exc}"}
+        return service_failure(message=f"PDF 文本提取失败：{exc}")
 
     text = str(meta.get("text") or "")
     engine = str(meta.get("engine") or "pypdf")
@@ -377,13 +367,12 @@ def build_pdf_template_analysis(
     tokens = extract_placeholder_tokens(text)
     fields = fields_from_tokens(tokens) if tokens else fields_from_text_lines(text)
     if not fields:
-        return {
-            "success": False,
-            "message": "未能从 PDF 提取可用文本（含 OCR/VLM）。请确认文件可读或启用 VLM/OCR。",
-            "warnings": warnings,
-            "engine": engine,
-            "vlm": vlm_sidecar,
-        }
+        return service_failure(
+            message="未能从 PDF 提取可用文本（含 OCR/VLM）。请确认文件可读或启用 VLM/OCR。",
+            warnings=warnings,
+            engine=engine,
+            vlm=vlm_sidecar,
+        )
 
     name = template_name or Path(original_filename or file_path).stem
     snippet = " ".join(text.split())
@@ -403,10 +392,6 @@ def build_pdf_template_analysis(
         preview["ocr"] = ocr_meta
     if vlm_sidecar:
         preview["vlm"] = vlm_sidecar
-    return {
-        "success": True,
-        "template_name": name,
-        "template_type": "pdf",
-        "fields": fields,
-        "preview_data": preview,
-    }
+    return service_success(
+        template_name=name, template_type="pdf", fields=fields, preview_data=preview
+    )

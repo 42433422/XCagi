@@ -9,6 +9,7 @@ import uuid
 from fastapi import APIRouter, Body, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.excel.agent_helpers import (
     excel_skill_response,
 )
@@ -29,14 +30,11 @@ def ai_parse_single(body: dict = Body(default_factory=dict)):
     data = body or {}
     text = data.get("text", "") or ""
     if not text.strip():
-        return JSONResponse(
-            {
-                "success": False,
-                "message": "text 不能为空",
-                "missing_fields": ["unit", "quantity", "specification", "product"],
-                "invalid_reason": "输入为空，无法解析",
-            },
-            status_code=400,
+        return route_failure(
+            400,
+            message="text 不能为空",
+            missing_fields=["unit", "quantity", "specification", "product"],
+            invalid_reason="输入为空，无法解析",
         )
     parser = get_ai_product_parser()
     result = parser.parse_single(
@@ -65,7 +63,7 @@ def ai_parse_products(body: dict = Body(default_factory=dict)):
     data = body or {}
     texts = data.get("texts") or []
     if not isinstance(texts, list) or not texts:
-        return JSONResponse({"success": False, "message": "texts 必须为非空数组"}, status_code=400)
+        return route_failure(400, message="texts 必须为非空数组")
     parser = get_ai_product_parser()
     result = parser.parse_batch(
         texts,
@@ -149,10 +147,10 @@ async def ai_analyze_post(
                 intent="excel_data_analysis",
                 runtime_context={"query": str(query or "")},
             )
-        return JSONResponse({"success": False, "message": "请提供文件或查询内容"}, status_code=400)
+        return route_failure(400, message="请提供文件或查询内容")
     except RECOVERABLE_ERRORS:
         logger.exception("ai analyze failed")
-        return JSONResponse({"success": False, "message": "分析服务暂不可用"}, status_code=500)
+        return route_failure(500, message="分析服务暂不可用")
 
 
 @router.post("/api/ai/file/analyze")
@@ -168,7 +166,7 @@ async def ai_file_analyze(
         from app.application.agent_orchestrator.chat_trace import attach_chat_trace_run
 
         if file is None or not file.filename:
-            return JSONResponse({"success": False, "message": "未选择文件"}, status_code=400)
+            return route_failure(400, message="未选择文件")
         raw = await file.read()
 
         class _UploadShim:
@@ -217,7 +215,7 @@ async def ai_file_analyze(
         return JSONResponse(result, status_code=200 if result.get("success") else 400)
     except RECOVERABLE_ERRORS:
         logger.exception("file analysis failed")
-        return JSONResponse({"success": False, "message": "文件分析失败"}, status_code=500)
+        return route_failure(500, message="文件分析失败")
 
 
 @router.post("/api/ai/sqlite/import_unit_products")
@@ -242,10 +240,10 @@ def ai_sqlite_import_unit_products(request: Request, body: dict = Body(default_f
 def skills_analyze_excel(request: Request, body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "message": "请求数据不能为空"}, status_code=400)
+        return route_failure(400, message="请求数据不能为空")
     file_path = data.get("file_path")
     if not file_path:
-        return JSONResponse({"success": False, "message": "缺少参数: file_path"}, status_code=400)
+        return route_failure(400, message="缺少参数: file_path")
     return excel_skill_response(
         request=request,
         body=data,
@@ -263,10 +261,10 @@ def skills_analyze_excel(request: Request, body: dict = Body(default_factory=dic
 def skills_view_excel(request: Request, body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "message": "请求数据不能为空"}, status_code=400)
+        return route_failure(400, message="请求数据不能为空")
     file_path = data.get("file_path")
     if not file_path:
-        return JSONResponse({"success": False, "message": "缺少参数：file_path"}, status_code=400)
+        return route_failure(400, message="缺少参数：file_path")
     action = str(data.get("action") or "view").strip().lower() or "view"
     return excel_skill_response(
         request=request,
@@ -285,10 +283,10 @@ def skills_view_excel(request: Request, body: dict = Body(default_factory=dict))
 def skills_generate_label_template(request: Request, body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "message": "请求数据不能为空"}, status_code=400)
+        return route_failure(400, message="请求数据不能为空")
     image_path = data.get("image_path")
     if not image_path:
-        return JSONResponse({"success": False, "message": "缺少参数：image_path"}, status_code=400)
+        return route_failure(400, message="缺少参数：image_path")
     return excel_skill_response(
         request=request,
         body=data,

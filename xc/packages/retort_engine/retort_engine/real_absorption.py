@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from retort_engine._evidence import line_count as _line_count
+from retort_engine._evidence import read_text as _read
 from retort_engine.architecture_memory import (
     build_architecture_record,
     update_architecture_memory,
@@ -2355,17 +2357,3 @@ def _git_revision(root: Path) -> str:
         check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def _line_count(path: Path) -> int:
-    try:
-        return len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
-    except OSError:
-        return 0
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""

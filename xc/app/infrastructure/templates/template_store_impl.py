@@ -10,6 +10,7 @@ from typing import Any, cast
 from sqlalchemy import DateTime, bindparam, text
 
 from app.db import session as db_session
+from app.domain.shared_services import service_failure, service_success
 from app.domain.template.ports import TemplateStorePort
 from app.infrastructure.templates.stored_metadata import read_stored_template_metadata
 from app.infrastructure.templates.template_discovery import (
@@ -496,16 +497,15 @@ class FileSystemTemplateStore(TemplateStorePort):
         target_path = os.path.join(self._base_dir, target_name)
 
         if not os.path.exists(source_path):
-            return {"success": False, "message": f"源模板不存在: {source_name}"}
+            return service_failure(message=f"源模板不存在: {source_name}")
 
         if os.path.exists(target_path) and not overwrite:
-            return {
-                "success": True,
-                "message": "目标模板已存在，未覆盖",
-                "saved": False,
-                "template_name": target_name,
-                "template_path": target_path,
-            }
+            return service_success(
+                message="目标模板已存在，未覆盖",
+                saved=False,
+                template_name=target_name,
+                template_path=target_path,
+            )
 
         # 复制文件（注意：测试中会对 shutil.copy2 与 os.path.exists 做 Mock，这里保持不变即可）
         shutil.copy2(source_path, target_path)
@@ -563,35 +563,31 @@ class FileSystemTemplateStore(TemplateStorePort):
             # 缺租户时忽略 DB 元数据写入，仍保持文件模式可用
             pass
 
-        return {
-            "success": True,
-            "message": "模板保存成功",
-            "saved": True,
-            "template_name": target_name,
-            "template_path": target_path,
-        }
+        return service_success(
+            message="模板保存成功", saved=True, template_name=target_name, template_path=target_path
+        )
 
     def update_template(self, template_id: int, template_data: dict[str, Any]) -> dict[str, Any]:
         """更新模板元数据（当前只支持改名，用于把机器占位名换成业务名）。"""
         name = str(template_data.get("template_name") or template_data.get("name") or "").strip()
         if not name:
-            return {"success": False, "message": "模板名称不能为空"}
+            return service_failure(message="模板名称不能为空")
         try:
             with db_session.get_db() as db:
                 updated = update_template_fields(db, int(template_id), {"template_name": name})
                 db.commit()
             if not updated:
-                return {"success": False, "message": "模板不存在或不属于当前租户"}
-            return {"success": True, "message": "模板已更新", "id": int(template_id)}
+                return service_failure(message="模板不存在或不属于当前租户")
+            return service_success(message="模板已更新", id=int(template_id))
         except RECOVERABLE_ERRORS as e:
             logger.error("update_template failed: %s", e, exc_info=True)
-            return {"success": False, "message": str(e)}
+            return service_failure(message=str(e))
 
     def save_template(self, template_data: dict[str, Any]) -> dict[str, Any]:
         """将模板元数据写入 templates 表（供 POST /api/excel/templates 等使用）。"""
         name = (template_data.get("template_name") or "").strip()
         if not name:
-            return {"success": False, "message": "模板名称不能为空"}
+            return service_failure(message="模板名称不能为空")
 
         def _dumps(obj: Any) -> str | None:
             if obj is None:
@@ -640,9 +636,9 @@ class FileSystemTemplateStore(TemplateStorePort):
                 )
                 db.commit()
                 new_id = getattr(res, "lastrowid", None)
-            return {"success": True, "message": "模板创建成功", "id": new_id}
+            return service_success(message="模板创建成功", id=new_id)
         except TenantScopeError:
-            return {"success": False, "message": "缺少租户上下文，无法创建模板"}
+            return service_failure(message="缺少租户上下文，无法创建模板")
         except RECOVERABLE_ERRORS as e:
             logger.error("save_template failed: %s", e, exc_info=True)
-            return {"success": False, "message": str(e)}
+            return service_failure(message=str(e))

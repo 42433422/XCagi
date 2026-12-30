@@ -15,8 +15,8 @@ from app.application.mobile_extensions.protocols import (
     SessionMarketTokenCall,
     VerifyJwtCall,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.infrastructure.auth.dependencies import session_id_from_request
-from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -66,9 +66,7 @@ class MobileAccess:
         self._mobile_market_authorization = _mobile_market_authorization
 
         def _mobile_unauthorized_response() -> JSONResponse:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-            )
+            return mobile_error("未授权", 401)
 
         self._mobile_unauthorized_response = _mobile_unauthorized_response
 

@@ -20,7 +20,7 @@ from xcagi_core import (
 )
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
-from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
+from app.application.agent_orchestrator.run_models import AgentRun, RunStatus, same_run_snapshot
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -530,7 +530,7 @@ def _validate_settled_child_receipts(
             .one_or_none()
         )
         child = SQLAlchemyAgentRunRepository._record_to_run(record) if record is not None else None
-        if child is None or child.to_dict() != observed.to_dict():
+        if child is None or not same_run_snapshot(child, observed):
             reject()
         if call is not None and child.status in {"failed", "blocked"}:
             if not (proven and receipt_state(call) == "failed") and safe_continuation_error(child):
@@ -643,7 +643,7 @@ def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> 
     expected.events[-1].event_id = run.events[-1].event_id
     expected.events[-1].created_at = run.events[-1].created_at
     expected.updated_at = run.updated_at
-    if run.to_dict() != expected.to_dict():
+    if not same_run_snapshot(run, expected):
         reject()
     if _closed_execution(db, previous, {"failed"}, reject) is None and previous.metadata.get(
         "_xiaox_queued_request"

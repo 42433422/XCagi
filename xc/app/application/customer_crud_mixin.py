@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.application.customer_creation_receipt import record_customer_creation
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.tenant_scope import (
     apply_tenant_filter,
     current_tenant_id,
@@ -83,13 +84,12 @@ class CustomerCrudMixin:
     ) -> dict[str, Any]:
         """获取所有购买单位（分页）；拒绝无界或非法分页参数。"""
         if type(page) is not int or type(per_page) is not int or page < 1 or not 1 <= per_page <= 100:
-            return {
-                "success": False,
-                "error_code": "invalid_pagination",
-                "message": "分页参数无效：page 必须为正整数，per_page 必须为 1～100",
-                "data": [],
-                "total": 0,
-            }
+            return service_failure(
+                error_code="invalid_pagination",
+                message="分页参数无效：page 必须为正整数，per_page 必须为 1～100",
+                data=[],
+                total=0,
+            )
         try:
             with closing(self._get_session()) as session:
                 from app.db.models.purchase_unit import PurchaseUnit as Unit
@@ -100,16 +100,15 @@ class CustomerCrudMixin:
                 total = query.count()
                 ordered = query.order_by(Unit.unit_name, Unit.id)
                 units = ordered.offset((page - 1) * per_page).limit(per_page).all()
-                return {
-                    "success": True,
-                    "data": [Unit.to_dict(unit) for unit in units],
-                    "total": total,
-                    "page": page,
-                    "per_page": per_page,
-                }
+                return service_success(
+                    data=[Unit.to_dict(unit) for unit in units],
+                    total=total,
+                    page=page,
+                    per_page=per_page,
+                )
         except RECOVERABLE_ERRORS:
             logger.exception("获取客户列表失败")
-            return {"success": False, "message": "获取客户列表失败", "data": [], "total": 0}
+            return service_failure(message="获取客户列表失败", data=[], total=0)
 
     def query_exact_names(self, params: dict[str, Any]) -> dict[str, Any]:
         """Resolve one bounded list in the current authorized customer store."""
@@ -124,9 +123,9 @@ class CustomerCrudMixin:
             or any(not isinstance(n, str) or not n.strip() or len(n) > 255 or "\0" in n for n in names)
             or len(set(names)) != len(names)
         ):
-            return {"success": False, "error_code": "invalid_customer_names", "data": []}
+            return service_failure(error_code="invalid_customer_names", data=[])
         if type(tenant) is not int or tenant <= 0:
-            return {"success": False, "error_code": "tool_scope_unavailable", "data": []}
+            return service_failure(error_code="tool_scope_unavailable", data=[])
         with closing(self._get_session()) as db:
             rows = db.query(Unit).filter(
                 Unit.tenant_id == tenant, Unit.is_active.is_(True), Unit.unit_name.in_(names)
@@ -137,18 +136,16 @@ class CustomerCrudMixin:
                 name = row.unit_name
                 if name not in by_name or by_name[name] is not None:
                     label = f"名单第 {names.index(name) + 1} 项" if name in by_name else "名单"
-                    return {
-                        "success": False,
-                        "error_code": "ambiguous_customer_name",
-                        "message": f"{label}无法唯一匹配有效档案，请按客户 ID 分别核对",
-                        "data": [],
-                    }
+                    return service_failure(
+                        error_code="ambiguous_customer_name",
+                        message=f"{label}无法唯一匹配有效档案，请按客户 ID 分别核对",
+                        data=[],
+                    )
                 by_name[name] = row.to_dict()
-        return {
-            "success": True,
-            "data": [item for item in by_name.values() if item is not None],
-            "missing_names": [name for name in names if by_name[name] is None],
-        }
+        return service_success(
+            data=[item for item in by_name.values() if item is not None],
+            missing_names=[name for name in names if by_name[name] is None],
+        )
 
     def get_by_id(self, customer_id: int) -> dict[str, Any]:
         """根据 ID 获取单个购买单位"""
@@ -159,11 +156,11 @@ class CustomerCrudMixin:
                 query = apply_tenant_filter(session.query(Unit), Unit)
                 unit = query.filter(Unit.id == customer_id).first()
                 if not unit:
-                    return {"success": False, "message": "客户不存在", "data": None}
-                return {"success": True, "data": Unit.to_dict(unit)}
+                    return service_failure(message="客户不存在", data=None)
+                return service_success(data=Unit.to_dict(unit))
         except RECOVERABLE_ERRORS:
             logger.exception("获取客户失败")
-            return {"success": False, "message": "获取客户失败", "data": None}
+            return service_failure(message="获取客户失败", data=None)
 
     def create(self, data: dict[str, Any]) -> dict[str, Any]:
         """创建购买单位"""
@@ -176,7 +173,7 @@ class CustomerCrudMixin:
 
                 customer_name = data.get("customer_name")
                 if not customer_name:
-                    return {"success": False, "message": "客户名称不能为空"}
+                    return service_failure(message="客户名称不能为空")
 
                 existing = (
                     _scoped_units(session.query(Unit), Unit)
@@ -185,11 +182,9 @@ class CustomerCrudMixin:
                 )
 
                 if existing:
-                    return {
-                        "success": False,
-                        "message": "客户名称已存在",
-                        "error_code": "customer_name_exists",
-                    }
+                    return service_failure(
+                        message="客户名称已存在", error_code="customer_name_exists"
+                    )
 
                 stamped = owned_tenant_id()
                 if stamped is None:
@@ -208,11 +203,9 @@ class CustomerCrudMixin:
                     session.flush()
                 except IntegrityError:
                     session.rollback()
-                    return {
-                        "success": False,
-                        "message": "客户名称已存在",
-                        "error_code": "customer_name_exists",
-                    }
+                    return service_failure(
+                        message="客户名称已存在", error_code="customer_name_exists"
+                    )
                 record_customer_creation(session, unit)
                 payload = Unit.to_dict(unit)
                 commit_attempted = True
@@ -229,27 +222,22 @@ class CustomerCrudMixin:
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_customer_changed skipped", exc_info=True)
 
-                return {
-                    "success": True,
-                    "message": "客户创建成功",
-                    "data": payload,
-                }
+                return service_success(message="客户创建成功", data=payload)
             finally:
                 session.close()
 
         except RECOVERABLE_ERRORS:
             logger.exception("创建客户失败")
             if commit_attempted:
-                return {
-                    "success": False,
-                    "outcome": "unknown",
-                    "retryable": False,
-                    "reconciliation_required": True,
-                    "error_code": "customer_commit_unknown",
-                    "message": "客户创建结果待核验，请勿重复提交",
-                    "data": payload,
-                }
-            return {"success": False, "message": "创建客户失败"}
+                return service_failure(
+                    outcome="unknown",
+                    retryable=False,
+                    reconciliation_required=True,
+                    error_code="customer_commit_unknown",
+                    message="客户创建结果待核验，请勿重复提交",
+                    data=payload,
+                )
+            return service_failure(message="创建客户失败")
 
     def update(self, customer_id: int, data: dict[str, Any]) -> dict[str, Any]:
         """更新购买单位；提交状态未知时禁止调用方自动重放。"""
@@ -266,7 +254,7 @@ class CustomerCrudMixin:
                 )
 
                 if not unit:
-                    return {"success": False, "message": "客户不存在"}
+                    return service_failure(message="客户不存在")
 
                 old_name, unit_tenant = unit.unit_name, unit.tenant_id
                 new_name = data.get("customer_name", old_name)
@@ -298,11 +286,9 @@ class CustomerCrudMixin:
 
                 expected_version, version_invalid = _explicit_version(data)
                 if version_invalid:
-                    return {
-                        "success": False,
-                        "error_code": "version_conflict",
-                        "message": "客户版本不正确，本次修改没有写入",
-                    }
+                    return service_failure(
+                        error_code="version_conflict", message="客户版本不正确，本次修改没有写入"
+                    )
 
                 if "customer_name" in data:
                     existing = (
@@ -314,7 +300,7 @@ class CustomerCrudMixin:
                         .first()
                     )
                     if existing:
-                        return {"success": False, "message": "客户名称已存在"}
+                        return service_failure(message="客户名称已存在")
 
                 if expected_version is not None:
                     session.expunge(unit)
@@ -323,11 +309,10 @@ class CustomerCrudMixin:
                     )
                     if matched != 1:
                         session.rollback()
-                        return {
-                            "success": False,
-                            "error_code": "version_conflict",
-                            "message": "客户版本已变化，本次修改没有写入",
-                        }
+                        return service_failure(
+                            error_code="version_conflict",
+                            message="客户版本已变化，本次修改没有写入",
+                        )
                     rename_children()
                     commit_attempted = True
                     session.commit()
@@ -372,22 +357,21 @@ class CustomerCrudMixin:
                 saved_version = getattr(unit, "version", None)
                 if isinstance(saved_version, int) and not isinstance(saved_version, bool):
                     saved["version"] = saved_version
-                return {"success": True, "message": "客户更新成功", "data": saved}
+                return service_success(message="客户更新成功", data=saved)
             finally:
                 session.close()
 
         except (SQLAlchemyError, OSError):
             logger.exception("更新客户失败")
             if commit_attempted:
-                return {
-                    "success": False,
-                    "outcome": "unknown",
-                    "retryable": False,
-                    "reconciliation_required": True,
-                    "error_code": "customer_update_commit_unknown",
-                    "message": "客户更新结果待核验，请勿重复提交",
-                }
-            return {"success": False, "message": "更新客户失败"}
+                return service_failure(
+                    outcome="unknown",
+                    retryable=False,
+                    reconciliation_required=True,
+                    error_code="customer_update_commit_unknown",
+                    message="客户更新结果待核验，请勿重复提交",
+                )
+            return service_failure(message="更新客户失败")
 
     def _check_shipment_associations(self, unit_name: str) -> dict[str, Any]:
         """查询发货关联；失败时返回未知状态。"""
@@ -455,17 +439,16 @@ class CustomerCrudMixin:
         except (PermissionError, AgentModAuthorizationError):
             if session is not None:
                 session.rollback()
-            return {
-                "success": False,
-                "error_code": "cascade_permission_denied",
-                "message": "级联删除需要有效登录及产品、发货编辑权限，未删除任何数据",
-                "deleted_count": 0,
-            }
+            return service_failure(
+                error_code="cascade_permission_denied",
+                message="级联删除需要有效登录及产品、发货编辑权限，未删除任何数据",
+                deleted_count=0,
+            )
         except RECOVERABLE_ERRORS:
             if session is not None:
                 session.rollback()
             logger.exception("删除客户失败")
-            return {"success": False, "message": "删除客户失败", "deleted_count": 0}
+            return service_failure(message="删除客户失败", deleted_count=0)
         finally:
             if session is not None:
                 session.close()

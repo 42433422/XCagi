@@ -8,6 +8,7 @@ from sqlalchemy.exc import DataError, IntegrityError
 from app.db.models import Product as ProductModel
 from app.db.session import get_db
 from app.domain.product.entities import Product
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.mappers.product_mapper import product_to_db, product_to_domain
 from app.infrastructure.repositories.product_query_helpers import (
     TRIVIAL_MEASURE_UNITS,
@@ -225,7 +226,7 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
             description = item.get("description", "")
 
             if not product_name:
-                return {"success": False, "message": "产品名称不能为空"}
+                return service_failure(message="产品名称不能为空")
 
             with get_db() as db:
                 product = ProductModel(
@@ -248,12 +249,12 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
                 db.refresh(product)
                 product_id = product.id
 
-            return {"success": True, "message": "产品创建成功", "product_id": product_id}
+            return service_success(message="产品创建成功", product_id=product_id)
 
         except TenantScopeError:
-            return {"success": False, "message": "产品写入需要已认证的企业租户上下文"}
+            return service_failure(message="产品写入需要已认证的企业租户上下文")
         except _REPOSITORY_ERRORS:
-            return {"success": False, "message": "产品创建失败，请稍后重试"}
+            return service_failure(message="产品创建失败，请稍后重试")
 
     def update(self, product_id: int, data: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -265,7 +266,7 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
                 )
 
                 if not product:
-                    return {"success": False, "message": "产品不存在"}
+                    return service_failure(message="产品不存在")
 
                 has_update = False
                 if "product_name" in data or "name" in data:
@@ -300,21 +301,21 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
                     has_update = True
 
                 if not has_update:
-                    return {"success": False, "message": "没有要更新的字段"}
+                    return service_failure(message="没有要更新的字段")
 
                 product.updated_at = datetime.now()
                 db.commit()
 
-            return {"success": True, "message": "产品更新成功"}
+            return service_success(message="产品更新成功")
 
         except _REPOSITORY_ERRORS:
-            return {"success": False, "message": "产品更新失败，请稍后重试"}
+            return service_failure(message="产品更新失败，请稍后重试")
 
     def batch_create(self, products_data: list[dict[str, Any]]) -> dict[str, Any]:
         write_attempted = False
         try:
             if not products_data:
-                return {"success": False, "message": "产品列表不能为空"}
+                return service_failure(message="产品列表不能为空")
 
             success_count = 0
             failed_products = []
@@ -416,19 +417,18 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
 
         except _REPOSITORY_ERRORS:
             if write_attempted:
-                return {
-                    "success": False,
-                    "message": "批量添加结果未确认，请核对原任务及产品记录，勿重复提交。",
-                    "execution_state": "unknown",
-                    "reconciliation_required": True,
-                    "retryable": False,
-                }
-            return {"success": False, "message": "批量添加失败，请稍后重试"}
+                return service_failure(
+                    message="批量添加结果未确认，请核对原任务及产品记录，勿重复提交。",
+                    execution_state="unknown",
+                    reconciliation_required=True,
+                    retryable=False,
+                )
+            return service_failure(message="批量添加失败，请稍后重试")
 
     def batch_delete(self, product_ids: list[int]) -> dict[str, Any]:
         try:
             if not product_ids:
-                return {"success": False, "message": "产品 ID 列表不能为空"}
+                return service_failure(message="产品 ID 列表不能为空")
 
             with get_db() as db:
                 products = (
@@ -438,21 +438,19 @@ class SQLAlchemyProductRepository(ProductRepository, ProductExportMixin):
                 )
 
                 if not products:
-                    return {"success": False, "message": "未找到要删除的产品"}
+                    return service_failure(message="未找到要删除的产品")
 
                 for product in products:
                     db.delete(product)
 
                 db.commit()
 
-                return {
-                    "success": True,
-                    "message": f"成功删除 {len(products)} 个产品",
-                    "deleted_count": len(products),
-                }
+                return service_success(
+                    message=f"成功删除 {len(products)} 个产品", deleted_count=len(products)
+                )
 
         except _REPOSITORY_ERRORS:
-            return {"success": False, "message": "批量删除失败，请稍后重试"}
+            return service_failure(message="批量删除失败，请稍后重试")
 
     def exists(self, product_id: int) -> bool:
         try:

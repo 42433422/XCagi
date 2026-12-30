@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import re
 from typing import Any
 
 import xcagi_core
 from xcagi_core import artifact_proofs, contact_coverage, receipt_agreement, verified_files
+from xcagi_core import product_records as product_records
 
 from app.domain.office_draft import DRAFT, content_digest, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -20,10 +20,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.domain.task_lifecycle.results import (
     StepOutputs,
-    execution_result_error,
     execution_result_proven_not_executed,
     navigation_read,
-    verification_supports_business_completion,
     verified_document_navigation,
 )
 
@@ -34,53 +32,33 @@ def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, s
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
-def _state(row, receipt, complete=False):
+def receipt_state(row: dict[str, Any]) -> str:
     # A late success cannot release an uncertain or superseded attempt.
+    receipt = row.get("receipt")
     if not isinstance(receipt, dict):
         return "unknown"
-    return receipt_agreement(row, receipt, complete, StepOutputs) or "unknown"
+    return receipt_agreement(row, receipt, False, StepOutputs) or "unknown"
 
 
-def receipt_state(row: dict[str, Any]) -> str:
-    return _state(row, row.get("receipt"))
+def _navigation_prerequisite(row, peers):
+    return navigation_read(row, peers, receipt_verified)
 
 
-def _completed_receipt(row: dict[str, Any]) -> dict[str, Any]:
-    receipt = row.get("receipt")
-    if not isinstance(receipt, dict) or row.get("state") != "completed":
-        return {}
-    try:
-        fingerprint = canonical_digest({k: row.get(k) for k in ("tool_id", "action", "params")})
-    except (TypeError, ValueError):
-        return {}
-    if row.get("fingerprint") == fingerprint and _state(row, receipt, True) == "completed":
-        return {} if execution_result_error(receipt) else receipt
-    return {}
+_RECEIPT_CHECKS = (StepOutputs, canonical_digest, verified_document_navigation, _navigation_prerequisite)
 
 
 def receipt_verified(row: dict[str, Any], *, peers=()) -> bool:
     """Only host-backed, settled receipts can be presented as verified operations."""
-    receipt = _completed_receipt(row)
-    if not receipt:
-        return False
-    verified = receipt.get("verified") is True
-    return (verified and verified_document_navigation(row)) or (
-        verification_supports_business_completion(receipt.get("verification"))
-        and (verified or (bool(peers) and navigation_read(row, peers, receipt_verified)))
-    )
+    return xcagi_core.receipt_completion(row, peers, False, *_RECEIPT_CHECKS)
 
 
 def receipt_read_complete(row: dict[str, Any], *, peers=()) -> bool:
     """Read-only receipts: independent verification or an accepted host contract check."""
-    if row.get("tool_id") == "desktop_automation" or row.get("read_only") is not True:
-        return receipt_verified(row, peers=peers)
-    receipt = _completed_receipt(row)
-    return bool(receipt) and verification_supports_business_completion(receipt.get("verification"))
+    return xcagi_core.receipt_completion(row, peers, True, *_RECEIPT_CHECKS)
 
 
 CONTACT_COLUMNS = '{"receipt_columns":["customer_name","contact_phone"]}'
 PRODUCT_FIELDS = ("model_number", "name", "specification", "unit", "price")
-PRODUCT_FIELDS_SET = frozenset(PRODUCT_FIELDS)
 PRODUCT_COLUMNS = json.dumps({"receipt_columns": PRODUCT_FIELDS}, separators=(",", ":"))
 
 
@@ -98,62 +76,6 @@ def _single_read(row):
         calls = row["receipt"].get("tool_calls")
         if isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict):
             return calls[0]
-
-
-def _count_reply(answer, output, count, *, products=False):
-    matches = xcagi_core.receipt_count(answer, output, count, products)
-    return None if matches is None else output if matches else ""
-
-
-def product_records(params, call):
-    """Match private lookup keys but only return fields from the public, redacted child call."""
-    if not isinstance(call, dict) or (call.get("tool_id"), call.get("action"), call.get("status")) != (
-        "products", "query", "completed"
-    ):
-        return {}
-    public, result = call.get("params"), call.get("output")
-    if not all(isinstance(p, dict) for p in (params, public, result)) or public.keys() != params.keys():
-        return {}
-    data = result.get("data")
-    if result.get("success") is not True or not isinstance(data, list):
-        return {}
-    if params.keys() == {"model_numbers"}:
-        keys, shown = params["model_numbers"], public["model_numbers"]
-        positions, absent = result.get("missing_positions"), result.get("missing_model_numbers")
-        if (not all(isinstance(v, list) for v in (keys, shown, positions, absent))
-                or len(shown) != len(keys) or not 1 <= len(keys) <= 100
-                or not all(type(i) is int and 1 <= i <= len(keys) for i in positions)
-                or positions != sorted(set(positions)) or [shown[i - 1] for i in positions] != absent
-                or len(data) + len(positions) != len(keys)):
-            return {}
-    elif params.keys() in ({"model_number"}, {"product_code"}):
-        raw = result.get("raw")
-        if (not isinstance(raw, dict) or raw.get("success") is not True or raw.get("data") != data
-                or type(raw.get("total")) is not int or raw["total"] != len(data) or len(data) > 1):
-            return {}
-        keys, shown, positions = list(params.values()), list(public.values()), [] if data else [1]
-    else:
-        return {}
-    records, found = {}, iter(data)
-    for i, (key, label) in enumerate(zip(keys, shown), 1):
-        if not isinstance(key, str) or label not in (key, "***") or key in records:
-            return {}
-        if i in positions:
-            records[key] = (label, "未找到", "", "", "", False)
-            continue
-        item = next(found)
-        if (not isinstance(item, dict) or not PRODUCT_FIELDS_SET.issubset(item)
-                or not isinstance(item["model_number"], str) or item["model_number"].strip().lower() != label.lower()
-                or not isinstance(item["name"], str) or not item["name"].strip()):
-            return {}
-        values = [item[k] for k in PRODUCT_FIELDS[1:]]
-        if any(
-            (v is not None and type(v) not in (str, int, float))
-            or (isinstance(v, float) and not math.isfinite(v)) for v in values
-        ):
-            return {}
-        records[key] = (label, *values, True)
-    return records
 
 
 def product_reply(order, rows, output="", answers=(), *, initial_count=""):
@@ -176,7 +98,7 @@ def product_reply(order, rows, output="", answers=(), *, initial_count=""):
     if answers or initial_count:
         latest = str(answers[-1].get("answer") or "").strip() if answers else initial_count
         count = sum(record[-1] for record in records.values())
-        return _count_reply(latest, output, count, products=True) or ""
+        return output if xcagi_core.receipt_count(latest, output, count, True) else ""
 
     def cell(value):
         text = "" if value is None else str(value)
@@ -252,7 +174,8 @@ def employee_numeric_conflicts(output: str) -> list[str]:
         return issues
     from markdown_it import MarkdownIt
 
-    months, quarters, table = [], [], None
+    months, quarters = [], []
+    table: list[list[str]] | None = None
     for token in MarkdownIt("commonmark").enable("table").parse(output):
         if token.type == "table_open" and token.level == 0:
             table = []
@@ -361,18 +284,9 @@ def ordered_reply(contract, rows, output="", answers=(), *, marker=None):
         if names:
             if any((row.get("tool_id"), row.get("action")) == ("products", "query") for row in rows):
                 return product_reply(names, rows, output, answers, initial_count=count)
-            if any(_customer_read(row) for row in rows):
+            if any(map(xcagi_core.customer_read, rows)):
                 return contact_reply(names, rows, output, answers, initial_count=count)
     return None
-
-
-def _customer_read(row):
-    action = row.get("tool_id"), row.get("action")
-    params = row.get("params")
-    return action == ("customers", "query") or (
-        action == ("business_db", "read")
-        and isinstance(params, dict) and params.get("entity") == "customers"
-    )
 
 
 def catalog_summary(goal, arguments, call):
@@ -402,59 +316,19 @@ def catalog_summary(goal, arguments, call):
     return summary
 
 
-def contact_reply(order, rows, output="", answers=(), *, initial_count="") -> str:
+def contact_reply(order, rows, output: str = "", answers=(), *, initial_count="") -> str:
     """Project only requested pairs, or verify a plain text or Markdown answer against them."""
-    contacts = {}
-    for row in rows:
-        call, params = _single_read(row), row.get("params")
-        if call is None or not isinstance(params, dict) or any(
-            call.get(k) != row.get(k) for k in ("tool_id", "action", "params")
-        ):
-            return ""
-        result = call.get("output")
-        if not isinstance(result, dict) or result.get("success") is not True:
-            return ""
-        data, absent = result.get("data"), result.get("missing_names", [])
-        if not _customer_read(row):
-            continue
-        if initial_count and (
-            row["receipt"]["verification"].get("status") != "verified" or call.get("status") != "completed"
-        ):
-            return ""
-        by_id = row["tool_id"] != "customers"
-        if by_id and result.get("unique_active_names") is not True:
-            return ""
-        field = "unit_name" if by_id else "customer_name"
-        keys = params.get("ids" if by_id else "customer_names")
-        if not by_id and keys is None and result.get("total") == 1:
-            keys = [params.get("keyword") or params.get("unit_name")]
-        if not contact_coverage(keys, data, absent, by_id):
-            return ""
-        for item in data:
-            name = item.get(field)
-            phone = item.get("contact_phone") or "未登记电话"
-            pair = (item.get("id"), phone)
-            if not isinstance(name, str) or not isinstance(phone, str) or not phone.isprintable():
-                return ""
-            if contacts.setdefault(name, pair) != pair:
-                return ""
-        for name in absent:
-            if contacts.setdefault(name, None) is not None:
-                return ""
-    requested = set(order)
-    if not order or not requested <= contacts.keys():
+    verified = xcagi_core.contact_pairs(order, rows, _single_read, bool(initial_count))
+    if verified is None:
         return ""
-    if initial_count and (len(requested) != len(order) or requested != contacts.keys()):
-        return ""
+    pairs, count = verified
     if answers or initial_count:
         # A changed request cannot implicitly authorize another phone list.
         latest = str(answers[-1].get("answer") or "").strip() if answers else initial_count
-        count = sum(contacts[name] is not None for name in order)
-        if (reply := _count_reply(latest, output, count)) is not None:
-            return reply
+        if (matches := xcagi_core.receipt_count(latest, output, count, False)) is not None:
+            return output if matches else ""
         if xcagi_core.receipt_roster(latest, "contacts")[1] != order:
             return ""
-    pairs = [(name, contacts[name][1] if contacts[name] else "未匹配") for name in order]
     expected = "\n".join(f"{name} {phone}" for name, phone in pairs)
     if not output or output.strip() == expected:
         return expected

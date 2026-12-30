@@ -6,6 +6,7 @@ from datetime import timedelta
 from app.db.models.user import Session as UserSession
 from app.db.session import get_db
 from app.di.registry import get_service_registry
+from app.domain.shared_services import service_success
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.time import utc_now_naive
 
@@ -31,12 +32,7 @@ class SessionService(NeuroEventPublisherMixin):
             db.add(user_session)
             db.commit()
 
-            return {
-                "success": True,
-                "session_id": session_id,
-                "expires_at": expires_at.isoformat(),
-                "user_id": user_id,
-            }
+            return service_success(session_id=session_id, expires_at=expires_at.isoformat(), user_id=user_id)
 
     def validate_session(self, session_id: str):
         return get_service_registry().session_manager.validate_session(session_id)

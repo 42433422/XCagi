@@ -10,6 +10,7 @@ from typing import Any
 
 from app.application import shipment_excel_elt_security as security
 from app.application.shipment_elt_profile import ShipmentEltProfile
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .fingerprints import FingerprintPorts
@@ -35,16 +36,15 @@ def _admit_notes(
 ) -> dict[str, Any] | None:
     ledger_notes = [note for note in notes if note.get("source_kind") == "shipment_ledger"]
     if ledger_notes and not confirm_ledger:
-        return {
-            "success": False,
-            "message": f"检测到 {len(ledger_notes)} 张出货流水分组，生产默认禁止直接入库。请传 confirm_ledger=1 并确认客户归属后再执行。",
-            "error_code": "ledger_confirm_required",
-            "ledger_note_count": len(ledger_notes),
-            "note_count": len(notes),
-            "direct": bool(direct),
-        }
+        return service_failure(
+            message=f"检测到 {len(ledger_notes)} 张出货流水分组，生产默认禁止直接入库。请传 confirm_ledger=1 并确认客户归属后再执行。",
+            error_code="ledger_confirm_required",
+            ledger_note_count=len(ledger_notes),
+            note_count=len(notes),
+            direct=bool(direct),
+        )
     if not notes:
-        return {"success": False, "message": "没有可导入的单据", "error_code": "no_delivery_notes"}
+        return service_failure(message="没有可导入的单据", error_code="no_delivery_notes")
     non_shipment = [
         note
         for note in notes
@@ -54,21 +54,20 @@ def _admit_notes(
         targets = sorted(
             {str(note.get("profile_target") or "preview_only") for note in non_shipment}
         )
-        return {
-            "success": False,
-            "message": "识别到非发货单模板（target="
+        return service_failure(
+            message="识别到非发货单模板（target="
             + ",".join(targets)
             + "）。请改用 preview，或为该 YAML 设置 target: shipment。",
-            "error_code": "unsupported_profile_target",
-            "profile_ids": sorted(
+            error_code="unsupported_profile_target",
+            profile_ids=sorted(
                 {
                     str(note.get("profile_id") or "")
                     for note in non_shipment
                     if note.get("profile_id")
                 }
             ),
-            "note_count": len(notes),
-        }
+            note_count=len(notes),
+        )
     return None
 
 
@@ -128,11 +127,10 @@ class ImportCoordinator:
         force_shipment_target: bool = False,
     ) -> dict[str, Any]:
         if direct and not dry_run and not security.direct_execute_allowed():
-            return {
-                "success": False,
-                "message": "无预览直写未开启。请设置 FHD_EXCEL_ELT_ALLOW_DIRECT=1 （或 FHD_SHIPMENT_ELT_ALLOW_DIRECT=1）并确认权限后再执行。",
-                "error_code": "direct_execute_denied",
-            }
+            return service_failure(
+                message="无预览直写未开启。请设置 FHD_EXCEL_ELT_ALLOW_DIRECT=1 （或 FHD_SHIPMENT_ELT_ALLOW_DIRECT=1）并确认权限后再执行。",
+                error_code="direct_execute_denied",
+            )
         resolved_profile = self._ports.resolve_profile(profile, profile_id)
         path: Path | None = None
         file_name = "shipment.xlsx"
@@ -143,10 +141,10 @@ class ImportCoordinator:
                 )
                 file_name = path.name
             except security.ShipmentEltPathError:
-                return {"success": False, "message": "非法文件路径", "error_code": "unsafe_path"}
+                return service_failure(message="非法文件路径", error_code="unsafe_path")
         if notes is None:
             if path is None:
-                return {"success": False, "message": "缺少 file_path", "error_code": "missing_path"}
+                return service_failure(message="缺少 file_path", error_code="missing_path")
             parsed = self._ports.parse_notes(
                 path,
                 include_ledger=include_ledger,
@@ -175,44 +173,38 @@ class ImportCoordinator:
         tenant = security.tenant_key_for_elt()
         candidates, duplicates = self._deduplicate(notes, tenant=tenant, idempotent=idempotent)
         if dry_run:
-            return {
-                "success": True,
-                "dry_run": True,
-                "direct": bool(direct),
-                "message": f"预演：将新建 {len(candidates)} 张，跳过重复 {len(duplicates)} 张；不会写库",
-                "file_name": file_name,
-                "note_count": len(notes),
-                "would_create": len(candidates),
-                "would_skip": len(duplicates),
-                "notes": candidates,
-                "skipped_duplicates": duplicates,
-                "ledger_available_count": ledger_available,
-                "closed_loop": False,
-                "kind": "shipment_delivery_elt",
-            }
+            return service_success(
+                dry_run=True,
+                direct=bool(direct),
+                message=f"预演：将新建 {len(candidates)} 张，跳过重复 {len(duplicates)} 张；不会写库",
+                file_name=file_name,
+                note_count=len(notes),
+                would_create=len(candidates),
+                would_skip=len(duplicates),
+                notes=candidates,
+                skipped_duplicates=duplicates,
+                ledger_available_count=ledger_available,
+                closed_loop=False,
+                kind="shipment_delivery_elt",
+            )
         product_result: dict[str, Any] = {"success": True, "skipped": True}
         if import_products and notes:
             # 幂等跳过的重复单据仍同步产品价格：改价重导不新增发货单，但价格要更新。
             product_result = self._ports.import_products(_notes_to_product_records(notes))
             if not bool(product_result.get("success", True)):
-                return {
-                    "success": False,
-                    "message": f"客户/产品导入失败，已中止发货单写入：{product_result.get('message') or product_result}",
-                    "error_code": "product_import_failed",
-                    "product_result": product_result,
-                    "note_count": len(notes),
-                    "closed_loop": False,
-                }
+                return service_failure(
+                    message=f"客户/产品导入失败，已中止发货单写入：{product_result.get('message') or product_result}",
+                    error_code="product_import_failed",
+                    product_result=product_result,
+                    note_count=len(notes),
+                    closed_loop=False,
+                )
         outcome = WriteOutcome()
         if import_shipments and candidates:
             try:
                 service = self._ports.shipment_service()
             except RECOVERABLE_ERRORS:
-                return {
-                    "success": False,
-                    "message": "发货单服务不可用",
-                    "product_result": product_result,
-                }
+                return service_failure(message="发货单服务不可用", product_result=product_result)
             outcome = ShipmentPersistence(service, self._fingerprints, self._logger).execute(
                 candidates,
                 tenant=tenant,

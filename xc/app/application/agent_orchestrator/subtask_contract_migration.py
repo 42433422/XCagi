@@ -16,7 +16,7 @@ from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
     unleased_queue_row,
 )
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot
 from app.application.agent_orchestrator.subtask_contracts import (
     CONTRACT_KEY,
     check_subtask_execution,
@@ -216,7 +216,7 @@ def migrate_unstarted_subtask(repository: Any, run_id: str) -> AgentRun | None:
         if current.metadata.get(CONTRACT_KEY):
             validate_contract(current.metadata[CONTRACT_KEY])
             return current
-        if current.to_dict() != snapshot.to_dict():
+        if not same_run_snapshot(current, snapshot):
             raise SubtaskContractError("subtask_migration_conflict", "原子任务快照已经变化")
         _require_pristine(current)
         _require_original_task(db, current)

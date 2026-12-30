@@ -5,13 +5,13 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.application import desktop_consent
 from app.application.agent_orchestrator.runtime_context import request_runtime_context
 from app.application.computer_use import ComputerUseService
 from app.desktop_automation.profiles import ProfileStoreUnavailable
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.tools_execute import run_tools_execute_agent
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_admin_user
 
@@ -62,7 +62,7 @@ async def desktop_control(body: DesktopConsent, request: Request):
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return {"success": True, "level": level, "challenge": challenge, "active": desktop_consent.allows(actor)}
+    return route_success(level=level, challenge=challenge, active=desktop_consent.allows(actor))
 
 
 @router.post("/reception")
@@ -180,14 +180,7 @@ _PROFILE_RESPONSES = {503: {"description": "Application profile store unavailabl
 
 
 def _profiles_unavailable():
-    return JSONResponse(
-        status_code=503,
-        content={
-            "success": False,
-            "error_code": "desktop_profiles_unavailable",
-            "message": "无法读取或保存桌面应用档案",
-        },
-    )
+    return route_failure(503, error_code="desktop_profiles_unavailable", message="无法读取或保存桌面应用档案")
 
 
 @router.get("/status", responses=_PROFILE_RESPONSES)
@@ -197,18 +190,15 @@ def automation_status():
         count = len(service.list_profiles())
     except ProfileStoreUnavailable:
         return _profiles_unavailable()
-    return {
-        "success": True,
-        "data": {
-            "scope": "application_profiles",
-            "profiles": count,
-            "drivers": {
-                "windows": False,
-                "mac": service.profile_driver_available(),
-                "mcp_wechat": False,
-            },
+    return route_success(data={
+        "scope": "application_profiles",
+        "profiles": count,
+        "drivers": {
+            "windows": False,
+            "mac": service.profile_driver_available(),
+            "mcp_wechat": False,
         },
-    }
+    })
 
 
 @router.get("/profiles", responses=_PROFILE_RESPONSES)
@@ -217,7 +207,7 @@ def list_profiles():
         profiles = ComputerUseService().list_profiles()
     except ProfileStoreUnavailable:
         return _profiles_unavailable()
-    return {"success": True, "data": {"profiles": profiles}}
+    return route_success(data={"profiles": profiles})
 
 
 @router.get("/profiles/{app_id}", responses=_PROFILE_RESPONSES)
@@ -228,7 +218,7 @@ def get_profile(app_id: str):
         return _profiles_unavailable()
     if not profile:
         raise HTTPException(status_code=404, detail="profile not found")
-    return {"success": True, "data": profile}
+    return route_success(data=profile)
 
 
 @router.post("/profiles", dependencies=[Depends(require_admin_user)], responses=_PROFILE_RESPONSES)

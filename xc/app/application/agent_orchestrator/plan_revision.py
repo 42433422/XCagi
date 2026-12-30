@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
+    latest_by_step,
     reference_sites,
     revision_calls,
     revision_effects_safe,
@@ -210,7 +211,7 @@ def frozen_verified_results(run: AgentRun) -> list[dict[str, Any]]:
 
     result = []
     compensated = set(run.metadata.get("compensated_node_ids") or [])
-    latest = {call.step_id: call for call in run.tool_calls}
+    latest = latest_by_step(run.tool_calls)
     for step in run.steps:
         call = latest.get(step.step_id)
         if step.node_id in compensated or call is None or not _verified_effect_for_call(run, step, call):

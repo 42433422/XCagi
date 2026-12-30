@@ -110,27 +110,16 @@ class ExtractLogService(NeuroEventPublisherMixin):
                 updates = ["status = :status"]
                 params = {"log_id": log_id, "status": status}
 
-                if valid_rows is not None:
-                    updates.append("valid_rows = :valid_rows")
-                    params["valid_rows"] = valid_rows
-
-                if imported_rows is not None:
-                    updates.append("imported_rows = :imported_rows")
-                    params["imported_rows"] = imported_rows
-
-                if skipped_rows is not None:
-                    updates.append("skipped_rows = :skipped_rows")
-                    params["skipped_rows"] = skipped_rows
-
-                if failed_rows is not None:
-                    updates.append("failed_rows = :failed_rows")
-                    params["failed_rows"] = failed_rows
-
-                if error_message is not None:
-                    updates.append("error_message = :error_message")
-                    params["error_message"] = error_message
-
-                params["log_id"] = log_id
+                for field, value in (
+                    ("valid_rows", valid_rows),
+                    ("imported_rows", imported_rows),
+                    ("skipped_rows", skipped_rows),
+                    ("failed_rows", failed_rows),
+                    ("error_message", error_message),
+                ):
+                    if value is not None:
+                        updates.append(f"{field} = :{field}")
+                        params[field] = value
 
                 sql = "UPDATE extract_logs SET " + ", ".join(updates) + " WHERE id = :log_id"
                 db.execute(text(sql), params)
@@ -142,6 +131,22 @@ class ExtractLogService(NeuroEventPublisherMixin):
         except RECOVERABLE_ERRORS as e:
             logger.error("更新提取日志失败：%s", e)
             return False
+
+    @staticmethod
+    def _summary(row: Any) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "file_name": row.file_name,
+            "file_path": row.file_path,
+            "data_type": row.data_type,
+            "total_rows": row.total_rows,
+            "valid_rows": row.valid_rows,
+            "imported_rows": row.imported_rows,
+            "skipped_rows": row.skipped_rows,
+            "failed_rows": row.failed_rows,
+            "status": row.status,
+            "created_at": row.created_at,
+        }
 
     def get_log(self, log_id: int) -> dict[str, Any] | None:
         """
@@ -162,25 +167,13 @@ class ExtractLogService(NeuroEventPublisherMixin):
                 )
                 row = result.fetchone()
 
-                if row:
-                    return {
-                        "id": row.id,
-                        "file_name": row.file_name,
-                        "file_path": row.file_path,
-                        "data_type": row.data_type,
-                        "total_rows": row.total_rows,
-                        "valid_rows": row.valid_rows,
-                        "imported_rows": row.imported_rows,
-                        "skipped_rows": row.skipped_rows,
-                        "failed_rows": row.failed_rows,
-                        "status": row.status,
-                        "error_message": row.error_message,
-                        "field_mapping": (
-                            json.loads(row.field_mapping) if row.field_mapping else None
-                        ),
-                        "created_at": row.created_at,
-                    }
-                return None
+                if not row:
+                    return None
+                return {
+                    **self._summary(row),
+                    "error_message": row.error_message,
+                    "field_mapping": json.loads(row.field_mapping) if row.field_mapping else None,
+                }
 
         except RECOVERABLE_ERRORS as e:
             logger.error("获取提取日志失败：%s", e)
@@ -232,25 +225,7 @@ class ExtractLogService(NeuroEventPublisherMixin):
                 result = db.execute(text(sql), params)
                 rows = result.fetchall()
 
-                logs = []
-                for row in rows:
-                    logs.append(
-                        {
-                            "id": row.id,
-                            "file_name": row.file_name,
-                            "file_path": row.file_path,
-                            "data_type": row.data_type,
-                            "total_rows": row.total_rows,
-                            "valid_rows": row.valid_rows,
-                            "imported_rows": row.imported_rows,
-                            "skipped_rows": row.skipped_rows,
-                            "failed_rows": row.failed_rows,
-                            "status": row.status,
-                            "created_at": row.created_at,
-                        }
-                    )
-
-                return logs
+                return [self._summary(row) for row in rows]
 
         except RECOVERABLE_ERRORS as e:
             logger.error("获取提取日志列表失败：%s", e)

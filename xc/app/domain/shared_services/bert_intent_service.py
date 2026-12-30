@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from app.domain.shared_services.bert_intent_labels import (  # noqa: F401
     ID_TO_LABEL,
@@ -18,26 +18,30 @@ from app.domain.shared_services.bert_intent_labels import (  # noqa: F401
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-if TYPE_CHECKING:
-    pass
-
 logger = logging.getLogger(__name__)
 
 _BertParams = ParamSpec("_BertParams")
 _BertResult = TypeVar("_BertResult")
 
 
-def _call_bert_sdk(
-    operation: Callable[_BertParams, _BertResult],
-    /,
-    *args: _BertParams.args,
-    **kwargs: _BertParams.kwargs,
-) -> _BertResult:
-    """Keep SDK runtime failures distinct from internal recognition errors."""
-    try:
-        return operation(*args, **kwargs)
-    except RuntimeError as exc:
-        raise OSError(f"BERT 运行库调用失败：{exc}") from exc
+def _intent_sdk(error_message: str):
+    """Normalize only SDK failures, retaining the caller's diagnostic prefix."""
+
+    def call(
+        operation: Callable[_BertParams, _BertResult],
+        /,
+        *args: _BertParams.args,
+        **kwargs: _BertParams.kwargs,
+    ) -> _BertResult:
+        try:
+            return operation(*args, **kwargs)
+        except RuntimeError as exc:
+            raise OSError(f"{error_message}：{exc}") from exc
+
+    return call
+
+
+_call_bert_sdk = _intent_sdk("BERT 运行库调用失败")
 
 
 def _import_ml_stack():
@@ -48,10 +52,20 @@ def _import_ml_stack():
     return torch, AutoModelForSequenceClassification, AutoTokenizer
 
 
-def bert_intent_scores(torch, tokenizer, model, texts, *, device: str, max_length: int):
+def bert_intent_scores(
+    torch,
+    tokenizer,
+    model,
+    texts,
+    *,
+    device: str | None,
+    max_length: int,
+    call=_call_bert_sdk,
+    softmax=None,
+):
     """Run a single text or a batch through the configured classification head."""
     with torch.no_grad():
-        inputs = _call_bert_sdk(
+        inputs = call(
             tokenizer,
             texts,
             max_length=max_length,
@@ -60,10 +74,11 @@ def bert_intent_scores(torch, tokenizer, model, texts, *, device: str, max_lengt
             return_tensors="pt",
         )
         # A half-precision model still takes integer token IDs and attention masks.
-        inputs = {key: _call_bert_sdk(value.to, device) for key, value in inputs.items()}
-        outputs = _call_bert_sdk(model, **inputs)
-        probabilities = _call_bert_sdk(torch.softmax, outputs.logits, dim=-1)
-        confidences, indices = _call_bert_sdk(torch.max, probabilities, dim=-1)
+        if device is not None:
+            inputs = {key: call(value.to, device) for key, value in inputs.items()}
+        outputs = call(model, **inputs)
+        probabilities = call(torch.softmax if softmax is None else softmax, outputs.logits, dim=-1)
+        confidences, indices = call(torch.max, probabilities, dim=-1)
     return probabilities, confidences, indices
 
 
@@ -106,38 +121,27 @@ class BertIntentClassifier:
             use_fp16: 是否使用半精度
             local_files_only: 是否仅使用本地文件
         """
+        self.max_length = max_length
+        self.confidence_threshold = confidence_threshold
+        self.local_files_only = local_files_only
+        self.model = None
+        self.tokenizer = None
+        self.id2label = ID_TO_LABEL.copy()
+        self.label2id = LABEL_TO_ID.copy()
         try:
             self._torch, _, _ = _import_ml_stack()
         except ImportError as exc:
             logger.warning("BERT intent ML stack unavailable (desktop/minimal build): %s", exc)
             self._torch = None
-            self.max_length = max_length
-            self.confidence_threshold = confidence_threshold
             self.use_fp16 = False
-            self.local_files_only = local_files_only
             self.device = device or "cpu"
-            self.model = None
-            self.tokenizer = None
-            self.id2label = ID_TO_LABEL.copy()
-            self.label2id = LABEL_TO_ID.copy()
             self._setup_dummy_model()
             return
 
-        torch = self._torch
-        self.max_length = max_length
-        self.confidence_threshold = confidence_threshold
-        self.use_fp16 = use_fp16 and _call_bert_sdk(torch.cuda.is_available)
-        self.local_files_only = local_files_only
-
+        self.use_fp16 = use_fp16 and _call_bert_sdk(self._torch.cuda.is_available)
         if device is None:
-            self.device = "cuda" if _call_bert_sdk(torch.cuda.is_available) else "cpu"
-        else:
-            self.device = device
-
-        self.model = None
-        self.tokenizer = None
-        self.id2label = ID_TO_LABEL.copy()
-        self.label2id = LABEL_TO_ID.copy()
+            device = "cuda" if _call_bert_sdk(self._torch.cuda.is_available) else "cpu"
+        self.device = device
 
         if model_path and os.path.exists(model_path):
             self._load_model(model_path, local_files_only=True)
@@ -146,10 +150,7 @@ class BertIntentClassifier:
             self._setup_dummy_model()
         else:
             logger.info("本地模型未找到，将尝试加载在线模型 %s", model_name)
-            if model_name in self.DEFAULT_MODELS:
-                actual_name = self.DEFAULT_MODELS[model_name]
-            else:
-                actual_name = model_name
+            actual_name = self.DEFAULT_MODELS.get(model_name, model_name)
             try:
                 self._load_model(actual_name, local_files_only=False)
             except RECOVERABLE_ERRORS as e:
@@ -183,9 +184,7 @@ class BertIntentClassifier:
                             self.label2id = LABEL_TO_ID.copy()
                         else:
                             self.id2label = loaded_id2label
-                            self.label2id = {
-                                k: int(v) for k, v in config.get("label2id", {}).items()
-                            }
+                            self.label2id = {}
                     if "label2id" in config and not is_local_distillation_model:
                         self.label2id = {k: int(v) for k, v in config["label2id"].items()}
             else:
@@ -226,67 +225,8 @@ class BertIntentClassifier:
         self.model = None
         self.tokenizer = None
 
-    def predict(self, text: str, return_probs: bool = False) -> dict[str, Any]:
-        """
-        预测单个文本的意图
-
-        Args:
-            text: 输入文本
-            return_probs: 是否返回所有类别的概率
-
-        Returns:
-            预测结果字典
-        """
-        if self.model is None or self.tokenizer is None:
-            return self._dummy_predict(text, return_probs)
-
-        probs, confidence, predicted_idx = bert_intent_scores(
-            self._torch,
-            self.tokenizer,
-            self.model,
-            text,
-            device=self.device,
-            max_length=self.max_length,
-        )
-        predicted_idx = _call_bert_sdk(predicted_idx.item)
-        confidence = _call_bert_sdk(confidence.item)
-
-        predicted_label = self.id2label.get(predicted_idx, "unk")
-
-        result: dict[str, Any] = {
-            "text": text,
-            "intent": predicted_label,
-            "confidence": round(confidence, 4),
-            "model": "bert_intent_classifier",
-        }
-
-        if return_probs:
-            prob_tensor = _call_bert_sdk(probs.squeeze)
-            prob_tensor = _call_bert_sdk(prob_tensor.cpu)
-            prob_list = _call_bert_sdk(prob_tensor.numpy).tolist()
-            result["all_probs"] = {
-                self.id2label.get(i, f"label_{i}"): round(float(p), 4)
-                for i, p in enumerate(prob_list)
-                if float(p) > 0.001
-            }
-
-        return result
-
-    def predict_batch(self, texts: list[str], return_probs: bool = False) -> list[dict[str, Any]]:
-        """
-        批量预测文本的意图
-
-        Args:
-            texts: 输入文本列表
-            return_probs: 是否返回所有类别的概率
-
-        Returns:
-            预测结果列表
-        """
-        if self.model is None or self.tokenizer is None:
-            return [self._dummy_predict(text, return_probs) for text in texts]
-
-        probs, confidences, predicted_indices = bert_intent_scores(
+    def _scores(self, texts: str | list[str]):
+        return bert_intent_scores(
             self._torch,
             self.tokenizer,
             self.model,
@@ -294,31 +234,41 @@ class BertIntentClassifier:
             device=self.device,
             max_length=self.max_length,
         )
-        results = []
-        for i, text in enumerate(texts):
-            predicted_idx = _call_bert_sdk(predicted_indices[i].item)
-            confidence = _call_bert_sdk(confidences[i].item)
-            predicted_label = self.id2label.get(predicted_idx, "unk")
 
-            result = {
-                "text": text,
-                "intent": predicted_label,
-                "confidence": round(confidence, 4),
-                "model": "bert_intent_classifier",
+    def _prediction(self, text: str, index, confidence, probs=None) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "text": text,
+            "intent": self.id2label.get(_call_bert_sdk(index.item), "unk"),
+            "confidence": round(_call_bert_sdk(confidence.item), 4),
+            "model": "bert_intent_classifier",
+        }
+        if probs is not None:
+            cpu_probs = _call_bert_sdk(probs.cpu)
+            result["all_probs"] = {
+                self.id2label.get(i, f"label_{i}"): round(float(p), 4)
+                for i, p in enumerate(_call_bert_sdk(cpu_probs.numpy).tolist())
+                if float(p) > 0.001
             }
+        return result
 
-            if return_probs:
-                prob_tensor = _call_bert_sdk(probs[i].cpu)
-                prob_list = _call_bert_sdk(prob_tensor.numpy).tolist()
-                result["all_probs"] = {
-                    self.id2label.get(j, f"label_{j}"): round(float(p), 4)
-                    for j, p in enumerate(prob_list)
-                    if float(p) > 0.001
-                }
+    def predict(self, text: str, return_probs: bool = False) -> dict[str, Any]:
+        """预测单个文本的意图，可选返回所有类别的概率。"""
+        if not self.is_available():
+            return self._dummy_predict(text, return_probs)
+        probs, confidence, index = self._scores(text)
+        return self._prediction(
+            text, index, confidence, _call_bert_sdk(probs.squeeze) if return_probs else None
+        )
 
-            results.append(result)
-
-        return results
+    def predict_batch(self, texts: list[str], return_probs: bool = False) -> list[dict[str, Any]]:
+        """一次推理整批文本，沿用单条预测的标签、舍入和概率过滤。"""
+        if not self.is_available():
+            return [self._dummy_predict(text, return_probs) for text in texts]
+        probs, confidences, indices = self._scores(texts)
+        return [
+            self._prediction(text, indices[i], confidences[i], probs[i] if return_probs else None)
+            for i, text in enumerate(texts)
+        ]
 
     def _dummy_predict(self, text: str, return_probs: bool = False) -> dict[str, Any]:
         """模型不可用时的确定性降级结果；不返回随机意图，避免污染业务决策。"""
@@ -398,8 +348,9 @@ class BertIntentService(NeuroEventPublisherMixin):
                 "message": "模型不可用且未启用回退",
             }
 
-        result = self.classifier.predict(text, return_probs=True)
+        return self._with_source(self.classifier.predict(text, return_probs=True))
 
+    def _with_source(self, result: dict[str, Any]) -> dict[str, Any]:
         if result["confidence"] < self.confidence_threshold and self.use_fallback:
             result["source"] = "bert_low_confidence"
             result["fallback_recommended"] = True
@@ -415,16 +366,10 @@ class BertIntentService(NeuroEventPublisherMixin):
         if not self.classifier.is_available() and not self.use_fallback:
             return [{"intent": None, "confidence": 0.0, "source": "unavailable"} for _ in texts]
 
-        results = self.classifier.predict_batch(texts, return_probs=True)
-
-        for result in results:
-            if result["confidence"] < self.confidence_threshold and self.use_fallback:
-                result["source"] = "bert_low_confidence"
-                result["fallback_recommended"] = True
-            else:
-                result["source"] = "bert"
-
-        return results
+        return [
+            self._with_source(result)
+            for result in self.classifier.predict_batch(texts, return_probs=True)
+        ]
 
     def get_top_intents(self, text: str, top_k: int = 3) -> list[tuple[str, float]]:
         """

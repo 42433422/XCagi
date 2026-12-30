@@ -12,16 +12,11 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.db.models.agent import AgentTaskExecutionRecord
 from app.domain.task_lifecycle.control import TaskLifecycleError
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
+from tests.fixtures.task_admission import approve_as_owner, pending_customer_approval
 
 
 def _check_isolation(sessions, field, value):
-    runs = SQLAlchemyAgentRunRepository(session_factory=sessions)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessions)
-    step = AgentStep("write", "customers", "create", status="waiting_user", risk="high")
-    old = AgentRun("owner", "old", status="waiting_user", steps=[step])
-    old.add_event("task.approval_required", data={"step_id": step.step_id})
-    old = runs.save(old)
-    waiting = queue.enqueue_waiting_approval(old, approver="owner")
+    runs, queue, old, waiting = pending_customer_approval(sessions, "old")
     body = queue.lifecycle(old.run_id)
     peer = runs.save(AgentRun("other", "你好", metadata={"runtime_context": {"tenant_id": "peer"}}))
     queue.enqueue(peer)
@@ -82,25 +77,16 @@ def test_conflict_preserves_unconsumed_decision_until_repair(admission_sessions,
         ApprovalGrantError,
         issue_approval_grant,
     )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
     from app.db.models.agent_approval import AgentApprovalConsumption
 
     monkeypatch.setenv("SECRET_KEY", secrets.token_hex(32))
     sessions = admission_sessions
-    runs = SQLAlchemyAgentRunRepository(session_factory=sessions)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessions)
-    step = AgentStep("write", "customers", "create", status="waiting_user", risk="high")
-    run = AgentRun("owner", "pending", status="waiting_user", steps=[step])
-    run.add_event("task.approval_required", data={"step_id": step.step_id})
-    run = runs.save(run)
-    queue.enqueue_waiting_approval(run, approver="owner")
+    runs, queue, run, _ = pending_customer_approval(sessions, "pending")
     AgentApprovalConsumption.__table__.create(sessions.kw["bind"], checkfirst=True)
     grant = issue_approval_grant(run, principal_id="owner")["grant"]
 
     def approve():
-        return approve_and_enqueue(
-            runs, queue, run_id=run.run_id, token=grant, principal_id="owner", runtime_context={}
-        )
+        return approve_as_owner(runs, queue, run.run_id, grant)
 
     with sessions.begin() as db:
         db.get(AgentTaskExecutionRecord, run.run_id).execution_count = -1
@@ -127,13 +113,7 @@ def test_unreadable_approval_run_does_not_create_timeout(admission_sessions, fau
     from app.db.models.agent import AgentRunRecord
 
     sessions = admission_sessions
-    runs = SQLAlchemyAgentRunRepository(session_factory=sessions)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessions, approval_timeout_seconds=0)
-    step = AgentStep("write", "customers", "create", status="waiting_user", risk="high")
-    old = AgentRun("owner", "approval", status="waiting_user", steps=[step])
-    old.add_event("task.approval_required", data={"step_id": step.step_id})
-    runs.save(old)
-    queue.enqueue_waiting_approval(old, approver="owner")
+    runs, queue, old, _ = pending_customer_approval(sessions, "approval", approval_timeout_seconds=0)
     body = queue.lifecycle(old.run_id)
     peer = runs.save(AgentRun("other", "正常任务"))
     queue.enqueue(peer)

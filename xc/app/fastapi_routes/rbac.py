@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from app.application.rbac_app_service import get_rbac_app_service
 from app.errors import AppError
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user, session_id_from_request
 from app.infrastructure.auth.tenant_context import is_platform_admin
 from app.schemas.rbac_schema import PermissionCreate, RoleCreate, RoleUpdate, UserRoleAssign
@@ -74,30 +75,27 @@ def _handle_app_error(err: AppError) -> JSONResponse:
 @router.get("/tenants")
 def rbac_tenants_list(_user=Depends(_require_platform_admin)):
     """列出活跃租户（平台管理员）。"""
-    return {"success": True, "data": get_rbac_app_service().list_tenants()}
+    return route_success(data=get_rbac_app_service().list_tenants())
 
 
 @router.get("/tenants/{tenant_id}/data-scopes")
 def rbac_tenant_data_scopes(tenant_id: int, _user=Depends(_require_platform_admin)):
-    return {"success": True, "data": get_rbac_app_service().list_data_scopes(tenant_id)}
+    return route_success(data=get_rbac_app_service().list_data_scopes(tenant_id))
 
 
 @router.get("/roles")
 def rbac_roles_list(request: Request, _user=Depends(_require_rbac_manager)):
     """列出所有角色及其权限列表。"""
     tenant_id = _tenant_scope(request, _user)
-    return {"success": True, "data": get_rbac_app_service().list_roles(tenant_id=tenant_id)}
+    return route_success(data=get_rbac_app_service().list_roles(tenant_id=tenant_id))
 
 
 @router.get("/roles/{role_id}")
 def rbac_role_get(role_id: int, request: Request, _user=Depends(_require_rbac_manager)):
     try:
-        return {
-            "success": True,
-            "data": get_rbac_app_service().get_role(
-                role_id, tenant_id=_tenant_scope(request, _user)
-            ),
-        }
+        return route_success(data=get_rbac_app_service().get_role(
+            role_id, tenant_id=_tenant_scope(request, _user)
+        ))
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -112,7 +110,7 @@ def rbac_role_create(body: RoleCreate, request: Request, _user=Depends(_require_
             body.permissions,
             tenant_id=_tenant_scope(request, _user),
         )
-        return JSONResponse({"success": True, "data": data}, status_code=201)
+        return JSONResponse(route_success(data=data), status_code=201)
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -129,7 +127,7 @@ def rbac_role_update(
             permissions=body.permissions,
             tenant_id=_tenant_scope(request, _user),
         )
-        return {"success": True, "data": data}
+        return route_success(data=data)
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -139,7 +137,7 @@ def rbac_role_delete(role_id: int, request: Request, _user=Depends(_require_rbac
     """删除自定义角色（系统角色不可删除）。"""
     try:
         get_rbac_app_service().delete_role(role_id, tenant_id=_tenant_scope(request, _user))
-        return {"success": True, "message": "角色已删除"}
+        return route_success(message="角色已删除")
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -154,12 +152,9 @@ def rbac_permissions_list(
     module: str | None = Query(default=None),
 ):
     """列出所有权限，可按模块过滤。"""
-    return {
-        "success": True,
-        "data": get_rbac_app_service().list_permissions(
-            module, tenant_id=_tenant_scope(request, _user)
-        ),
-    }
+    return route_success(data=get_rbac_app_service().list_permissions(
+        module, tenant_id=_tenant_scope(request, _user)
+    ))
 
 
 @router.post("/permissions")
@@ -169,13 +164,11 @@ def rbac_permission_create(
     """创建新权限定义（扩展系统权限集）。"""
     try:
         if _tenant_scope(request, _user) is not None:
-            return JSONResponse(
-                {"success": False, "message": "只有平台管理端可以扩展全局权限"}, status_code=403
-            )
+            return route_failure(403, message="只有平台管理端可以扩展全局权限")
         data = get_rbac_app_service().create_permission(
             body.code, body.name, body.description, body.module
         )
-        return JSONResponse({"success": True, "data": data}, status_code=201)
+        return JSONResponse(route_success(data=data), status_code=201)
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -185,11 +178,9 @@ def rbac_permission_delete(perm_id: int, request: Request, _user=Depends(_requir
     """删除权限（同时从所有角色中解除绑定）。"""
     try:
         if _tenant_scope(request, _user) is not None:
-            return JSONResponse(
-                {"success": False, "message": "只有平台管理端可以删除全局权限"}, status_code=403
-            )
+            return route_failure(403, message="只有平台管理端可以删除全局权限")
         get_rbac_app_service().delete_permission(perm_id)
-        return {"success": True, "message": "权限已删除"}
+        return route_success(message="权限已删除")
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -199,22 +190,16 @@ def rbac_permission_delete(perm_id: int, request: Request, _user=Depends(_requir
 
 @router.get("/users")
 def rbac_users_list(request: Request, _user=Depends(_require_rbac_manager)):
-    return {
-        "success": True,
-        "data": get_rbac_app_service().list_users(tenant_id=_tenant_scope(request, _user)),
-    }
+    return route_success(data=get_rbac_app_service().list_users(tenant_id=_tenant_scope(request, _user)))
 
 
 @router.get("/users/{user_id}/permissions")
 def rbac_user_permissions(user_id: int, request: Request, _user=Depends(_require_rbac_manager)):
     """查询指定用户的有效权限（通过 role 字段解析）。"""
     try:
-        return {
-            "success": True,
-            "data": get_rbac_app_service().get_user_permissions(
-                user_id, tenant_id=_tenant_scope(request, _user)
-            ),
-        }
+        return route_success(data=get_rbac_app_service().get_user_permissions(
+            user_id, tenant_id=_tenant_scope(request, _user)
+        ))
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -228,7 +213,7 @@ def rbac_user_assign_role(
         data = get_rbac_app_service().assign_user_role(
             user_id, body.role, tenant_id=_tenant_scope(request, _user)
         )
-        return {"success": True, "data": data}
+        return route_success(data=data)
     except AppError as exc:
         return _handle_app_error(exc)
 
@@ -240,11 +225,9 @@ def rbac_user_assign_role(
 def rbac_seed_permissions(request: Request, _user=Depends(_require_platform_admin)):
     """补全缺失的系统权限定义（幂等；仅新增不覆盖）。"""
     if _tenant_scope(request, _user) is not None:
-        return JSONResponse(
-            {"success": False, "message": "只有平台管理端可以补全全局权限"}, status_code=403
-        )
+        return route_failure(403, message="只有平台管理端可以补全全局权限")
     added = get_rbac_app_service().seed_missing_permissions()
-    return {"success": True, "added": added, "message": f"新增 {len(added)} 条权限定义"}
+    return route_success(added=added, message=f"新增 {len(added)} 条权限定义")
 
 
 @router.post("/invitations")
@@ -275,7 +258,7 @@ def rbac_invite_member(
             "只有已验证的企业所有者可以邀请成员": "只有已验证的企业所有者可以邀请成员",
             "不能邀请自己": "不能邀请自己",
         }.get(str(exc), "企业邀请无法完成，请核对账号权限")
-        return JSONResponse({"success": False, "message": message}, status_code=403)
+        return route_failure(403, message=message)
 
 
 @router.delete("/invitations/{invitation_id}")
@@ -298,11 +281,9 @@ def rbac_revoke_invitation(
             inviter_user_id=int(_user.id), tenant_id=tenant_id, invitation_id=invitation_id
         )
     except TenantInvitationMissing:
-        return JSONResponse({"success": False, "message": "未找到本企业的邀请"}, status_code=404)
+        return route_failure(404, message="未找到本企业的邀请")
     except TenantInvitationFinished:
-        return JSONResponse({"success": False, "message": "邀请已使用或已过期"}, status_code=409)
+        return route_failure(409, message="邀请已使用或已过期")
     except TenantIdentityError:
-        return JSONResponse(
-            {"success": False, "message": "只有已验证的企业所有者可以撤销邀请"}, status_code=403
-        )
-    return {"success": True, "data": data}
+        return route_failure(403, message="只有已验证的企业所有者可以撤销邀请")
+    return route_success(data=data)

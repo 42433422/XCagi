@@ -14,6 +14,10 @@ from app.application.agent_orchestrator.plan_revision_storage import prepare_pla
 from app.application.agent_orchestrator.resume_transaction import unresolved_effects
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.task_execution_models import (
+    AgentTaskExecution,
+    can_park_unclaimed_execution,
+)
 from app.application.agent_orchestrator.task_execution_repository import (
     InMemoryTaskExecutionRepository,
     SQLAlchemyTaskExecutionRepository,
@@ -23,6 +27,16 @@ from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
 from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
+
+
+@pytest.mark.parametrize("claim", [
+    {"state": "claimed"}, {"state": "running"}, {"lease_owner": "worker"},
+    {"lease_expires_at": "2000-01-01T00:00:00Z"},
+])
+def test_parking_defers_even_partial_or_expired_claim_to_recovery(claim):
+    row = AgentTaskExecution("run", "task", "user")
+    assert can_park_unclaimed_execution(row)
+    assert not can_park_unclaimed_execution(AgentTaskExecution("run", "task", "user", **claim))
 
 
 @pytest.fixture(params=["memory", "sql"], name="queue")

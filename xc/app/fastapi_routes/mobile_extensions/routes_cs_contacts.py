@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
-from fastapi.responses import JSONResponse
 
 from app.application.mobile_extensions.protocols import (
     DatabaseCall,
@@ -19,6 +18,7 @@ from app.application.mobile_extensions.protocols import (
     RequireMobileAdminCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -50,10 +50,7 @@ class ContactRoutes:
             客户侧展示小C与专属客服，平台管理侧展示小X与超级员工。
             """
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             _, denied = ports.require_mobile_admin(request, user)
             side = "admin" if denied is None else "enterprise"
@@ -80,10 +77,7 @@ class ContactRoutes:
         ) -> object:
             """返回当前用户的小C/智能客服信息。"""
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             return format_mobile_response(
                 data={
                     "cs_available": True,
@@ -105,34 +99,22 @@ class ContactRoutes:
         ) -> object:
             """发送消息到企业桌面端同源智能客服通道。"""
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             msg_body = str(body.get("body", "") or "").strip()
             if not msg_body:
-                return JSONResponse(
-                    format_mobile_response(None, "消息不能为空", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("消息不能为空", 400)
             # 专属客服 = 企业客户↔运营者管理端的真实 IM 通道(与桌面端同源 enterprise-cs),不再复用小C LLM。
             # 客户消息写入 IM,运营者在管理端「客服收件箱」收到并以「企业专属客服」身份回复。
             uid = ports.mobile_request_user_id(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             try:
                 with ports.database() as db:
                     svc = ports.im_service(db)
                     cs = svc._ensure_enterprise_dedicated_cs_user()
                     if cs is None or int(cs.id) == uid:
-                        return JSONResponse(
-                            format_mobile_response(None, "客服通道不可用", success=False, code=500),
-                            status_code=500,
-                        )
+                        return mobile_error("客服通道不可用", 500)
                     conv = svc.get_or_create_direct(uid, int(cs.id))
                     result = svc.send_message(int(conv["id"]), uid, msg_body, origin="customer")
                     conversation_id = int(conv["id"])
@@ -157,10 +139,7 @@ class ContactRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile cs send via IM failed")
-                return JSONResponse(
-                    format_mobile_response(None, "客服通道暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("客服通道暂不可用", 500)
 
         self.post_cs_message = post_cs_message
 
@@ -172,18 +151,12 @@ class ContactRoutes:
         ) -> object:
             """拉取小C/智能客服消息。"""
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             # 从 enterprise-cs 真实 IM 会话拉取消息(客户发的 + 运营者以「企业专属客服」回复的)。
 
             uid = ports.mobile_request_user_id(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             error = ""
             messages: list[dict[str, Any]] = []
             try:

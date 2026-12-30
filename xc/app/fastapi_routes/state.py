@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -45,21 +46,11 @@ def write_client_mods_off_state(value: bool) -> None:
 
 @router.get("/client-mods-off")
 def get_client_mods_off():
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {"client_mods_off": read_client_mods_off_state()},
-        }
-    )
+    return JSONResponse(route_success(data={"client_mods_off": read_client_mods_off_state()}))
 
 
 @router.post("/client-mods-off")
 def set_client_mods_off(body: dict[str, Any] = Body(default_factory=dict)):
     value = bool(body.get("client_mods_off", False))
     write_client_mods_off_state(value)
-    return JSONResponse(
-        {
-            "success": True,
-            "data": {"client_mods_off": value},
-        }
-    )
+    return JSONResponse(route_success(data={"client_mods_off": value}))

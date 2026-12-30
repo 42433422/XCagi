@@ -173,11 +173,17 @@ def test_task_scope_uses_listed_runs_without_refetching() -> None:
     assert orchestrator.get_run_calls == 0
 
 
-def test_task_scope_still_rejects_runs_bound_to_another_mod() -> None:
-    orchestrator = _Orchestrator([_run("r1"), _run("r2", mod_id="other-mod")])
+@pytest.mark.parametrize("user, tenant, mod, allowed", [
+    ("u1", "t1", "other-mod", False), ("u2", "t1", "", False),
+    ("u1", "t1", "my-mod", True), ("u2", "t2", "other-mod", True),
+])
+def test_task_scope_checks_same_tenant_history_in_both_readers(user, tenant, mod, allowed):
+    run = _run("r2", user_id=user, mod_id=mod)
+    run.metadata["runtime_context"]["tenant_id"] = tenant
+    orchestrator = _Orchestrator([_run("r1"), run])
     task = SimpleNamespace(user_id="u1", tenant_id="t1", task_id="task-1")
-
-    assert not route_support.task_scope_matches(orchestrator, task, _principal("my-mod"))
+    for scopes in (None, {task.task_id: [("u1", "t1", ""), (user, tenant, mod)]}):
+        assert route_support.task_scope_matches(orchestrator, task, _principal("my-mod"), scopes) is allowed
 
 
 @pytest.mark.parametrize(
@@ -369,15 +375,16 @@ def test_bounded_cache_keeps_inflight_builder_until_space_is_available(monkeypat
     assert len(cache._entries) == 1
 
 
-def _persist_run(repository, task_id, tenant="t1"):
+def _persist_run(repository, task_id, tenant="t1", *, attempt=None, **fields):
+    task = {"task_id": task_id}
+    if attempt is not None:
+        task["attempt"] = attempt
     return repository.save(
         AgentRun(
             user_id="u1",
             message=task_id,
-            metadata={
-                "task_context": {"task_id": task_id},
-                "runtime_context": {"tenant_id": tenant},
-            },
+            metadata={"task_context": task, "runtime_context": {"tenant_id": tenant}},
+            **fields,
         )
     )
 
@@ -423,17 +430,7 @@ def test_backfill_filters_tenant_before_recent_limit(legacy_store):
 def test_backfill_uses_highest_attempt_not_latest_updated_receipt(legacy_store):
     repository, clear_tasks = legacy_store
     first = _persist_run(repository, "retry-task")
-    newer = repository.save(
-        AgentRun(
-            user_id="u1",
-            message="retry-task",
-            status="running",
-            metadata={
-                "task_context": {"task_id": "retry-task", "attempt": 2},
-                "runtime_context": {"tenant_id": "t1"},
-            },
-        )
-    )
+    newer = _persist_run(repository, "retry-task", attempt=2, status="running")
     first.status = "failed"
     repository.save(first)
     assert repository.recent_task_refs(user_id="u1", tenant_id="t1")[0][0] == first.run_id
@@ -464,27 +461,8 @@ def test_repository_backfill_rejects_stale_attempt_without_route(legacy_store):
 
     repository, clear_tasks = legacy_store
     first = _persist_run(repository, "direct-retry")
-    newer = repository.save(
-        AgentRun(
-            user_id="u1",
-            message="direct-retry",
-            metadata={
-                "task_context": {"task_id": "direct-retry", "attempt": 2},
-                "runtime_context": {"tenant_id": "t1"},
-            },
-        )
-    )
-    # An unrelated tenant must not decide this task's authority.
-    repository.save(
-        AgentRun(
-            user_id="u1",
-            message="direct-retry",
-            metadata={
-                "task_context": {"task_id": "direct-retry", "attempt": 9},
-                "runtime_context": {"tenant_id": "another-tenant"},
-            },
-        )
-    )
+    newer = _persist_run(repository, "direct-retry", attempt=2)
+    _persist_run(repository, "direct-retry", "another-tenant", attempt=9)
     clear_tasks()
     with pytest.raises(ValueError, match="唯一最高执行轮次"):
         repository.save_task(task_from_run(first))

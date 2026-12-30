@@ -14,10 +14,10 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, Request
-from fastapi.responses import JSONResponse
 
 from app.application.im_app_service import ImApplicationService, ensure_im_tables
 from app.db import HostSessionLocal, get_host_engine
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.mobile_api import get_mobile_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -77,7 +77,7 @@ async def internal_employee_message(
     expected = _internal_api_key()
     provided = (request.headers.get("X-Internal-Api-Key") or "").strip()
     if not expected or provided != expected:
-        return JSONResponse({"success": False, "message": "unauthorized"}, status_code=401)
+        return route_failure(401, message="unauthorized")
     try:
         boss_user_id = int(body.get("boss_user_id") or body.get("user_id") or 0)
     except (TypeError, ValueError):
@@ -86,10 +86,7 @@ async def internal_employee_message(
     text = str(body.get("body") or body.get("text") or "").strip()
     display_name = str(body.get("display_name") or "").strip()
     if boss_user_id <= 0 or not employee_id or not text:
-        return JSONResponse(
-            {"success": False, "message": "boss_user_id/employee_id/body required"},
-            status_code=400,
-        )
+        return route_failure(400, message="boss_user_id/employee_id/body required")
     try:
         ensure_im_tables(get_host_engine())
         db = HostSessionLocal()
@@ -103,7 +100,7 @@ async def internal_employee_message(
         finally:
             db.close()
         if not result:
-            return JSONResponse({"success": False, "message": "post failed"}, status_code=400)
+            return route_failure(400, message="post failed")
         # 实时推送（best-effort，不可用也不影响：消息已落库并经 sync 投递）。
         try:
             from app.infrastructure.im.message_fanout import push_im_message_to_members
@@ -118,7 +115,7 @@ async def internal_employee_message(
         return {"success": True, **result}
     except RECOVERABLE_ERRORS:
         logger.exception("internal_employee_message")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
 
 
 # ── 手机 IM 屏所需端点（精简 router 内置，绕开 im_routes 依赖链，保证陈旧部署可用）──
@@ -128,17 +125,14 @@ async def internal_employee_message(
 def im_list_conversations(user: Any = Depends(get_mobile_user)) -> Any:
     uid = _mobile_uid(user)
     if uid <= 0:
-        return JSONResponse({"success": False, "message": "未授权"}, status_code=401)
+        return route_failure(401, message="未授权")
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "conversations": ImApplicationService(db).list_conversations(uid),
-        }
+        return route_success(conversations=ImApplicationService(db).list_conversations(uid))
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_conversations")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
     finally:
         db.close()
 
@@ -149,22 +143,19 @@ def im_create_direct(
 ) -> Any:
     uid = _mobile_uid(user)
     if uid <= 0:
-        return JSONResponse({"success": False, "message": "未授权"}, status_code=401)
+        return route_failure(401, message="未授权")
     peer = int(body.get("peer_user_id") or 0)
     if peer <= 0:
-        return JSONResponse({"success": False, "message": "peer_user_id 无效"}, status_code=400)
+        return route_failure(400, message="peer_user_id 无效")
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "conversation": ImApplicationService(db).get_or_create_direct(uid, peer),
-        }
+        return route_success(conversation=ImApplicationService(db).get_or_create_direct(uid, peer))
     except ValueError:
-        return JSONResponse({"success": False, "message": "请求参数无效"}, status_code=400)
+        return route_failure(400, message="请求参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_create_direct")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
     finally:
         db.close()
 
@@ -177,19 +168,18 @@ def im_list_messages(
 ) -> Any:
     uid = _mobile_uid(user)
     if uid <= 0:
-        return JSONResponse({"success": False, "message": "未授权"}, status_code=401)
+        return route_failure(401, message="未授权")
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
     try:
-        return {
-            "success": True,
-            "messages": ImApplicationService(db).list_messages(conversation_id, uid, limit=limit),
-        }
+        return route_success(
+            messages=ImApplicationService(db).list_messages(conversation_id, uid, limit=limit),
+        )
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except RECOVERABLE_ERRORS:
         logger.exception("im_list_messages")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
     finally:
         db.close()
 
@@ -203,7 +193,7 @@ def im_post_message(
 ) -> Any:
     uid = _mobile_uid(user)
     if uid <= 0:
-        return JSONResponse({"success": False, "message": "未授权"}, status_code=401)
+        return route_failure(401, message="未授权")
     text = str(body.get("body") or "")
     ensure_im_tables(get_host_engine())
     db = HostSessionLocal()
@@ -225,12 +215,12 @@ def im_post_message(
         )
         emp_id = svc.employee_id_for_conversation(conversation_id, uid)
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except ValueError:
-        return JSONResponse({"success": False, "message": "请求参数无效"}, status_code=400)
+        return route_failure(400, message="请求参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_post_message")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
     finally:
         db.close()
     # 入站回流：老板在某员工聊天页回复 → 回流成该员工最新 pending 问题的答案，解阻塞员工。
@@ -270,7 +260,7 @@ def im_mark_read(
     """标记会话已读（清未读角标）。不带 last_message_id 时标记到最新（全部已读）。"""
     uid = _mobile_uid(user)
     if uid <= 0:
-        return JSONResponse({"success": False, "message": "未授权"}, status_code=401)
+        return route_failure(401, message="未授权")
     try:
         last_id = int(body.get("last_message_id") or 0)
     except (TypeError, ValueError):
@@ -285,9 +275,9 @@ def im_mark_read(
             **ImApplicationService(db).mark_read(conversation_id, uid, last_id),
         }
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权访问该会话"}, status_code=403)
+        return route_failure(403, message="无权访问该会话")
     except RECOVERABLE_ERRORS:
         logger.exception("im_mark_read")
-        return JSONResponse({"success": False, "message": "服务器内部错误"}, status_code=500)
+        return route_failure(500, message="服务器内部错误")
     finally:
         db.close()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, cast
+from typing import TypedDict
+
+from app.domain.shared_services import service_failure, service_success
 
 logger = logging.getLogger(__name__)
 from app.domain.shared_services.tools_workflow_business_db import supported_read_fields
@@ -67,14 +69,14 @@ def _registered_router_customers(
         )
     if action == "query":
         if not supported_read_fields("customers", "customers", params):
-            return {"success": False, "error_code": "invalid_customer_selector", "data": []}
+            return service_failure(error_code="invalid_customer_selector", data=[])
         if "customer_names" in params:
             return svc.query_exact_names(params)
         if "id" in params or "customer_id" in params:
             raw_id = params.get("id") if params.get("id") is not None else params.get("customer_id")
             text_id = str(raw_id).strip()
             if not text_id.isdecimal() or int(text_id) <= 0:
-                return {"success": False, "message": "客户 id 须为正整数", "error_code": "invalid_id"}
+                return service_failure(message="客户 id 须为正整数", error_code="invalid_id")
             result = svc.get_by_id(int(text_id))
             fields = {"data": result.get("data")}
         else:
@@ -82,10 +84,13 @@ def _registered_router_customers(
             result = svc.get_all(keyword=keyword, page=1, per_page=20)
             fields = {"data": result.get("data", []), "total": result.get("total")}
         return {"success": bool(result.get("success")), **fields, "raw": result}
-    if action == "update":
+    if action in ("update", "delete"):
         customer_id = int(params.get("id") or params.get("customer_id") or 0)
         if customer_id <= 0:
-            return {"success": False, "message": "缺少 id"}
+            return service_failure(message="缺少 id")
+        if action == "delete":
+            result = svc.delete(customer_id, force=bool(params.get("force")), runtime_context=runtime_context)
+            return dict(result or {})
         payload = {
             key: params[key]
             for key in ("contact_person", "contact_phone", "contact_address")
@@ -99,36 +104,17 @@ def _registered_router_customers(
             payload["expected_version"] = params.get("expected_version")
         update_result = svc.update(customer_id, payload)
         if update_result.get("success"):
-            return {"success": True, "data": update_result.get("data", {})}
+            return service_success(data=update_result.get("data", {}))
         rejected = {"success": False, "message": update_result.get("message") or "更新失败"}
         if update_result.get("error_code"):
             rejected["error_code"] = update_result.get("error_code")
         return rejected
-    if action == "delete":
-        customer_id = int(params.get("id") or params.get("customer_id") or 0)
-        if customer_id <= 0:
-            return {"success": False, "message": "缺少 id"}
-        return dict(
-            svc.delete(
-                customer_id,
-                force=bool(params.get("force", False)),
-                runtime_context=runtime_context,
-            )
-            or {}
-        )
     if action == "batch_delete":
         raw_ids = params.get("ids") or params.get("customer_ids") or []
         if not isinstance(raw_ids, list) or not raw_ids:
-            return {"success": False, "message": "ids 须为非空数组"}
-        result = dict(
-            svc.batch_delete(
-                raw_ids,
-                force=bool(params.get("force", False)),
-                runtime_context=runtime_context,
-            )
-            or {}
-        )
-        return result
+            return service_failure(message="ids 须为非空数组")
+        result = svc.batch_delete(raw_ids, force=bool(params.get("force")), runtime_context=runtime_context)
+        return dict(result or {})
     if action == "clear":
         collected: list[int] = []
         page = 1
@@ -143,7 +129,7 @@ def _registered_router_customers(
                 }
             rows = listed.get("data")
             if not isinstance(rows, list):
-                return {"success": False, "message": "客户列表响应无效，未执行清理"}
+                return service_failure(message="客户列表响应无效，未执行清理")
             if not rows:
                 break
             for row in rows:
@@ -161,7 +147,7 @@ def _registered_router_customers(
             page += 1
         collected = [item for item in collected if item > 0]
         if not collected:
-            return {"success": True, "message": "客户列表为空，无需清理", "deleted_count": 0}
+            return service_success(message="客户列表为空，无需清理", deleted_count=0)
         result = dict(
             svc.batch_delete(collected, force=True, runtime_context=runtime_context) or {}
         )
@@ -170,22 +156,28 @@ def _registered_router_customers(
     if action == "add_address":
         payload = dict(params or {})
         return dict(svc.add_address(payload) or {})
-    if action == "set_credit_limit":
+    if action in ("set_credit_limit", "get_addresses"):
         customer_id = int(params.get("customer_id") or params.get("id") or 0)
         if customer_id <= 0:
-            return {"success": False, "message": "缺少 customer_id"}
-        return dict(
-            svc.set_credit_limit(
-                customer_id, params.get("credit_limit") or params.get("limit") or 0
-            )
-            or {}
-        )
-    if action == "get_addresses":
-        customer_id = int(params.get("customer_id") or params.get("id") or 0)
-        if customer_id <= 0:
-            return {"success": False, "message": "缺少 customer_id"}
-        return dict(svc.get_addresses(customer_id) or {})
-    return {"success": False, "message": f"未注册的 customers 动作: {action}"}
+            return service_failure(message="缺少 customer_id")
+        if action == "get_addresses":
+            return dict(svc.get_addresses(customer_id) or {})
+        limit = params.get("credit_limit") or params.get("limit") or 0
+        return dict(svc.set_credit_limit(customer_id, limit) or {})
+    return service_failure(message=f"未注册的 customers 动作: {action}")
+
+
+class _Page(TypedDict):
+    page: int
+    per_page: int
+
+
+def _page(params: dict) -> _Page:
+    return {"page": int(params.get("page") or 1), "per_page": int(params.get("per_page") or 20)}
+
+
+def _update_args(params: dict, key: str) -> tuple[int, dict]:
+    return int(params.get(key) or 0), {k: v for k, v in params.items() if k != key}
 
 
 def _registered_router_inventory(
@@ -197,11 +189,7 @@ def _registered_router_inventory(
 
         tenant_id = runtime_context.get("tenant_id")
         if not tenant_id:
-            return {
-                "success": False,
-                "error_code": "tool_permission_denied",
-                "http_status_code": 403,
-            }
+            return service_failure(error_code="tool_permission_denied", http_status_code=403)
         with get_db() as db:
             warehouse, created = ensure_default_warehouse(db, int(tenant_id))
             data = {
@@ -211,88 +199,45 @@ def _registered_router_inventory(
                 "status": warehouse.status,
                 "created": bool(created),
             }
-        return {
-            "success": True,
-            "data": data,
-            "message": (
-                "已创建默认仓库，请先入库再销售发货" if created else "已有可用仓库，无需初始化"
-            ),
-        }
+        return service_success(data=data, message="已创建默认仓库，请先入库再销售发货" if created else "已有可用仓库，无需初始化")
     from app.application.inventory_app_service import InventoryAppService
 
     svc = InventoryAppService()
 
-    def _float_or_none(value: object) -> float | None:
-        if value is None:
-            return None
-        return float(str(value))
-
     if action == "create_storage_location":
-        return cast("dict[Any, Any]", svc.create_storage_location(dict(params or {})))
+        return svc.create_storage_location(dict(params or {}))
     if action == "update_storage_location":
-        location_id = int(params.get("location_id") or 0)
-        payload = {k: v for k, v in params.items() if k != "location_id"}
-        return cast("dict[Any, Any]", svc.update_storage_location(location_id, payload))
+        return svc.update_storage_location(*_update_args(params, "location_id"))
     if action == "create_warehouse":
-        return cast("dict[Any, Any]", svc.create_warehouse(dict(params or {})))
+        return svc.create_warehouse(dict(params or {}))
     if action == "update_warehouse":
-        warehouse_id = int(params.get("warehouse_id") or 0)
-        payload = {k: v for k, v in params.items() if k != "warehouse_id"}
-        return cast("dict[Any, Any]", svc.update_warehouse(warehouse_id, payload))
+        return svc.update_warehouse(*_update_args(params, "warehouse_id"))
     if action == "delete_warehouse":
-        return cast("dict[Any, Any]", svc.delete_warehouse(int(params.get("warehouse_id") or 0)))
-    if action == "stock_in":
-        return cast(
-            "dict[Any, Any]",
-            svc.inventory_in(
-                product_id=params.get("product_id"),
-                warehouse_id=params.get("warehouse_id"),
-                quantity=params.get("quantity"),
-                **({"model_number": params["model_number"]} if "model_number" in params else {}),
-                **(
-                    {"warehouse_name": params["warehouse_name"]}
-                    if "warehouse_name" in params
-                    else {}
-                ),
-                batch_no=params.get("batch_no"),
-                location_id=params.get("location_id"),
-                unit_price=_float_or_none(params.get("unit_price")),
-                reference_type=params.get("reference_type"),
-                reference_id=params.get("reference_id"),
-                operator=params.get("operator"),
-                remark=params.get("remark"),
-            ),
-        )
-    if action == "stock_out":
-        return cast(
-            "dict[Any, Any]",
-            svc.inventory_out(
-                product_id=params.get("product_id"),
-                warehouse_id=params.get("warehouse_id"),
-                quantity=float(params.get("quantity", 0)),
-                batch_no=params.get("batch_no"),
-                location_id=params.get("location_id"),
-                reference_type=params.get("reference_type"),
-                reference_id=params.get("reference_id"),
-                operator=params.get("operator"),
-                remark=params.get("remark"),
-            ),
-        )
-    if action == "transfer":
-        return cast(
-            "dict[Any, Any]",
-            svc.inventory_transfer(
+        return svc.delete_warehouse(int(params.get("warehouse_id") or 0))
+    if action in ("stock_in", "stock_out", "transfer"):
+        movement = {key: params.get(key) for key in ("product_id", "batch_no", "operator", "remark")}
+        if action == "transfer":
+            return svc.inventory_transfer(
+                **movement,
                 execution_key=runtime_context.get("idempotency_key"),
-                product_id=params.get("product_id"),
                 from_warehouse_id=params.get("from_warehouse_id"),
                 to_warehouse_id=params.get("to_warehouse_id"),
                 quantity=float(params.get("quantity", 0)),
-                batch_no=params.get("batch_no"),
                 from_location_id=params.get("from_location_id"),
                 to_location_id=params.get("to_location_id"),
-                operator=params.get("operator"),
-                remark=params.get("remark"),
-            ),
+            )
+        for field in ("warehouse_id", "location_id", "reference_type", "reference_id"):
+            movement[field] = params.get(field)
+        if action == "stock_out":
+            return svc.inventory_out(**movement, quantity=float(params.get("quantity", 0)))
+        for optional in ("model_number", "warehouse_name"):
+            if optional in params:
+                movement[optional] = params[optional]
+        price = params.get("unit_price")
+        return svc.inventory_in(
+            **movement,
+            quantity=params.get("quantity"),
+            unit_price=None if price is None else float(str(price)),
         )
     if action == "low_stock_alert":
         from app.application.material_app_service import get_material_app_service
@@ -335,10 +280,9 @@ def _registered_router_inventory(
             warehouse_id=params.get("warehouse_id"),
             start_date=params.get("start_date"),
             end_date=params.get("end_date"),
-            page=int(params.get("page") or 1),
-            per_page=int(params.get("per_page") or 20),
+            **_page(params),
         )
-    return {"success": False, "message": f"未注册的 inventory 动作: {action}"}
+    return service_failure(message=f"未注册的 inventory 动作: {action}")
 
 
 def _registered_router_purchase(
@@ -356,52 +300,33 @@ def _registered_router_purchase(
             str(runtime_context.get("tenant_id") or ""),
         )
         if action == "create_inbound" and not params.get("order_id"):
-            return {"success": False, "message": "自治采购入库需要原已审批订单"}
+            return service_failure(message="自治采购入库需要原已审批订单")
         params = {**params, "inbound_no" if action == "create_inbound" else "order_no": number}
 
     svc = PurchaseService()
     if action in ("list_suppliers", "get_suppliers", "query_suppliers"):
-        return cast(
-            "dict[Any, Any]",
-            svc.get_suppliers(
-                status=params.get("status"),
-                keyword=str(params.get("keyword") or params.get("search") or "").strip() or None,
-            ),
+        return svc.get_suppliers(
+            status=params.get("status"),
+            keyword=str(params.get("keyword") or params.get("search") or "").strip() or None,
         )
     if action in ("list_orders", "get_orders", "list_purchase_orders", "query_orders"):
-        return cast(
-            "dict[Any, Any]",
-            svc.get_purchase_orders(
-                supplier_id=params.get("supplier_id"),
-                status=params.get("status"),
-                page=int(params.get("page") or 1),
-                per_page=int(params.get("per_page") or 20),
-            ),
+        return svc.get_purchase_orders(
+            supplier_id=params.get("supplier_id"), status=params.get("status"), **_page(params)
         )
     if action in ("list_inbounds", "get_inbounds", "list_purchase_inbounds", "query_inbounds"):
-        return cast(
-            "dict[Any, Any]",
-            svc.get_purchase_inbounds(
-                supplier_id=params.get("supplier_id"),
-                order_id=params.get("order_id"),
-                page=int(params.get("page") or 1),
-                per_page=int(params.get("per_page") or 20),
-            ),
+        return svc.get_purchase_inbounds(
+            supplier_id=params.get("supplier_id"), order_id=params.get("order_id"), **_page(params)
         )
     if action == "create_supplier":
-        return cast("dict[Any, Any]", svc.create_supplier(dict(params or {})))
+        return svc.create_supplier(dict(params or {}))
     if action == "update_supplier":
-        supplier_id = int(params.get("supplier_id") or 0)
-        payload = {k: v for k, v in params.items() if k != "supplier_id"}
-        return cast("dict[Any, Any]", svc.update_supplier(supplier_id, payload))
+        return svc.update_supplier(*_update_args(params, "supplier_id"))
     if action == "delete_supplier":
-        return cast("dict[Any, Any]", svc.delete_supplier(int(params.get("supplier_id") or 0)))
+        return svc.delete_supplier(int(params.get("supplier_id") or 0))
     if action == "create_order":
-        return cast("dict[Any, Any]", svc.create_purchase_order(dict(params or {})))
+        return svc.create_purchase_order(dict(params or {}))
     if action == "update_order":
-        order_id = int(params.get("order_id") or 0)
-        payload = {k: v for k, v in params.items() if k != "order_id"}
-        return cast("dict[Any, Any]", svc.update_purchase_order(order_id, payload))
+        return svc.update_purchase_order(*_update_args(params, "order_id"))
     if action == "approve_order":
         approval = runtime_context.get("_tool_approval_scope")
         if (
@@ -410,20 +335,17 @@ def _registered_router_purchase(
             or not isinstance(approval.get("approved_by"), str)
             or not approval["approved_by"].strip()
         ):
-            return {"success": False, "message": "采购审批缺少原操作的人审回执"}
-        return cast(
-            "dict[Any, Any]",
-            svc.approve_purchase_order(int(params.get("order_id") or 0), approval["approved_by"]),
-        )
+            return service_failure(message="采购审批缺少原操作的人审回执")
+        return svc.approve_purchase_order(int(params.get("order_id") or 0), approval["approved_by"])
     if action == "cancel_order":
-        return cast("dict[Any, Any]", svc.cancel_purchase_order(int(params.get("order_id") or 0)))
+        return svc.cancel_purchase_order(int(params.get("order_id") or 0))
     if action == "create_inbound":
-        return cast("dict[Any, Any]", svc.create_purchase_inbound(dict(params or {})))
+        return svc.create_purchase_inbound(dict(params or {}))
     if action == "post_return":
         # Use the same ToolSpecV2/approval/tenant execution path. The posting
         # service independently checks the original approval and frozen inputs.
-        return cast("dict[Any, Any]", svc.post_purchase_return(dict(params or {})))
-    return {"success": False, "message": f"未注册的 purchase 动作: {action}"}
+        return svc.post_purchase_return(dict(params or {}))
+    return service_failure(message=f"未注册的 purchase 动作: {action}")
 
 
 def _registered_router_sales(
@@ -442,8 +364,7 @@ def _registered_router_sales(
             customer_id=params.get("customer_id"),
             customer_name=params.get("customer_name"),
             keyword=str(params.get("keyword") or params.get("search") or "").strip() or None,
-            page=int(params.get("page") or 1),
-            per_page=int(params.get("per_page") or 20),
+            **_page(params),
             start_date=params.get("start_date"),
             end_date=params.get("end_date"),
             payment_state=params.get("payment_state"),
@@ -482,7 +403,7 @@ def _registered_router_sales(
         from app.application.sales.verification import verify_closed_loop
 
         return verify_closed_loop(dict(params.get("payload") or {}))
-    return {"success": False, "message": f"未注册的 sales 动作: {action}"}
+    return service_failure(message=f"未注册的 sales 动作: {action}")
 
 
 def _registered_router_reports(
@@ -501,22 +422,14 @@ def _registered_router_reports(
     if action == "dashboard":
         return svc.get_dashboard_summary()
     if action != "export":
-        return {"success": False, "message": f"未注册的 reports 动作: {action}"}
+        return service_failure(message=f"未注册的 reports 动作: {action}")
     if report_source_ambiguous(params):
-        return {
-            "success": False,
-            "message": "显式表格数据不能同时指定数据库报表查询条件",
-            "error_code": "report_source_ambiguous",
-        }
+        return service_failure(message="显式表格数据不能同时指定数据库报表查询条件", error_code="report_source_ambiguous")
     report_type = resolve_report_type(params, user_message)
     rows = params.get("data")
     if rows is None:
         if report_type not in REPORT_FILTERS:
-            return {
-                "success": False,
-                "message": "请指定销售、库存或采购报表类型",
-                "error_code": "missing_report_type",
-            }
+            return service_failure(message="请指定销售、库存或采购报表类型", error_code="missing_report_type")
         report = svc.query_report(report_type, params)
         if not report.get("success"):
             return report
@@ -534,13 +447,12 @@ def _registered_router_reports(
     )
     from app.application.agent_orchestrator.artifact_files import verified_spreadsheet_path
 
-    return {
-        "success": True,
-        "message": "报表文件已生成",
-        "row_count": len(rows),
-        "data": {"file_path": str(verified_spreadsheet_path(run_id, artifact))},
-        "artifacts": [artifact],
-    }
+    return service_success(
+        message="报表文件已生成",
+        row_count=len(rows),
+        data={"file_path": str(verified_spreadsheet_path(run_id, artifact))},
+        artifacts=[artifact],
+    )
 
 
 def _registered_router_finance(
@@ -550,58 +462,40 @@ def _registered_router_finance(
 
     svc = FinanceAppService()
     if action in ("list_transactions", "list", "query", "get_transactions"):
-        return cast(
-            "dict[Any, Any]",
-            svc.list_transactions(
-                transaction_type=params.get("transaction_type"),
-                status=params.get("status"),
-                page=int(params.get("page") or 1),
-                per_page=int(params.get("per_page") or 20),
-            ),
+        return svc.list_transactions(
+            transaction_type=params.get("transaction_type"),
+            status=params.get("status"),
+            **_page(params),
         )
     if action == "create_transaction":
         payload = dict(params or {})
         reference_id = payload.get("reference_id")
         if isinstance(reference_id, int) and not isinstance(reference_id, bool):
             payload["reference_id"] = str(reference_id)
-        return cast("dict[Any, Any]", svc.create_transaction(payload))
+        return svc.create_transaction(payload)
     if action == "update_transaction":
-        transaction_id = int(params.get("transaction_id") or 0)
-        payload = {k: v for k, v in params.items() if k != "transaction_id"}
-        return cast("dict[Any, Any]", svc.update_transaction(transaction_id, payload))
+        return svc.update_transaction(*_update_args(params, "transaction_id"))
     if action == "delete_transaction":
-        return cast(
-            "dict[Any, Any]", svc.delete_transaction(int(params.get("transaction_id") or 0))
-        )
+        return svc.delete_transaction(int(params.get("transaction_id") or 0))
+    from app.domain.shared_services import accounting_services as ledger
+
     if action in ("ledger_query", "query_ledger"):
-        from app.domain.shared_services.accounting_services import query_financial_ledger
-
-        return query_financial_ledger(**dict(params or {}))
+        return ledger.query_financial_ledger(**dict(params or {}))
     if action == "journal_entry_create":
-        from app.domain.shared_services.accounting_services import create_journal_entry
-
-        return create_journal_entry(dict(params or {}))
+        return ledger.create_journal_entry(dict(params or {}))
     if action == "journal_entry_reverse":
-        from app.domain.shared_services.accounting_services import journal_entry_reverse
-
         entry_id = int(params.get("entry_id") or params.get("id") or 0)
         if entry_id <= 0:
-            return {"success": False, "message": "缺少 entry_id"}
-        return journal_entry_reverse(entry_id, description=params.get("description"))
+            return service_failure(message="缺少 entry_id")
+        return ledger.journal_entry_reverse(entry_id, description=params.get("description"))
     if action == "aging_report":
-        from app.domain.shared_services.accounting_services import aging_report
-
         raw_type = str(params.get("account_type") or params.get("party_type") or "应收").strip()
-        if raw_type in ("应收", "receivable", "客户"):
-            party_type = "receivable"
-        elif raw_type in ("应付", "payable", "供应商"):
-            party_type = "payable"
-        else:
-            party_type = raw_type
+        party_type = {
+            "应收": "receivable", "客户": "receivable",
+            "应付": "payable", "供应商": "payable",
+        }.get(raw_type, raw_type)
         party_id = int(params.get("party_id") or params.get("customer_id") or 0)
-        return aging_report(party_type=party_type, party_id=party_id)
+        return ledger.aging_report(party_type=party_type, party_id=party_id)
     if action == "chart_seed":
-        from app.domain.shared_services.accounting_services import seed_default_chart_of_accounts
-
-        return seed_default_chart_of_accounts()
-    return {"success": False, "message": f"未注册的 finance 动作: {action}"}
+        return ledger.seed_default_chart_of_accounts()
+    return service_failure(message=f"未注册的 finance 动作: {action}")

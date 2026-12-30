@@ -25,6 +25,7 @@ from app.application.dataset_rag.rebuild_coordinator import (
 from app.application.dataset_rag.repository import DatasetRepository
 from app.application.dataset_rag.vector_index import _semantic_embedding_available
 from app.application.document_parsing.source_refresh import source_coordinates
+from app.domain.shared_services import service_failure, service_success
 
 
 def _document_tags(metadata: dict[str, Any]) -> list[str]:
@@ -85,15 +86,14 @@ class DatasetStatus:
                 )
                 for key, state in sorted(self._repository.datasets.items())
             }
-        return {
-            "success": True,
-            "datasets": datasets,
-            "dataset_count": len(datasets),
-            "document_count": sum(item["document_count"] for item in datasets.values()),
-            "chunk_count": sum(item["chunk_count"] for item in datasets.values()),
-            "storage_path": str(self._repository.storage_path),
-            "persistent": True,
-        }
+        return service_success(
+            datasets=datasets,
+            dataset_count=len(datasets),
+            document_count=sum(item["document_count"] for item in datasets.values()),
+            chunk_count=sum(item["chunk_count"] for item in datasets.values()),
+            storage_path=str(self._repository.storage_path),
+            persistent=True,
+        )
 
     def _status_for_state(
         self,
@@ -110,30 +110,29 @@ class DatasetStatus:
                 "semantic_embedding_available": _semantic_embedding_available(0),
                 "embedding_count": 0,
             }
-            return {
-                "success": True,
-                "dataset_id": dataset_id,
-                "document_count": 0,
-                "chunk_count": 0,
-                "qa_pair_count": 0,
-                "documents": [],
-                "tenant_ids": [],
-                "versions": [],
-                "source_sync": {
+            return service_success(
+                dataset_id=dataset_id,
+                document_count=0,
+                chunk_count=0,
+                qa_pair_count=0,
+                documents=[],
+                tenant_ids=[],
+                versions=[],
+                source_sync={
                     "refreshable_documents": 0,
                     "never_synced": 0,
                     "last_synced_at": "",
                     "checked_at": _utc_now_iso(),
                 },
-                "index": empty_index,
-                "rebuild_jobs": [],
-                "rebuild_job_count": 0,
-                "rebuild_queue": _empty_rebuild_queue_summary(
+                index=empty_index,
+                rebuild_jobs=[],
+                rebuild_job_count=0,
+                rebuild_queue=_empty_rebuild_queue_summary(
                     self._rebuild.max_concurrent_jobs, worker_enabled=self._rebuild.workers_enabled
                 ),
-                "storage_path": str(self._repository.storage_path),
-                "persistent": True,
-            }
+                storage_path=str(self._repository.storage_path),
+                persistent=True,
+            )
         if for_cleanup:
             # A source withdrawal hides user-facing reads immediately. Physical
             # cleanup still enumerates its original tenant- and ACL-bound rows.
@@ -196,25 +195,24 @@ class DatasetStatus:
         rebuild_jobs = self._rebuild._rebuild_jobs_to_dict_locked(
             state, sorted(rebuild_job_records, key=lambda item: item.created_at, reverse=True)[:10]
         )
-        return {
-            "success": True,
-            "dataset_id": dataset_id,
-            "document_count": len(documents),
-            "chunk_count": len(chunks),
-            "qa_pair_count": qa_pair_count,
-            "documents": [doc.to_dict() for doc in documents] if include_documents else [],
-            "tenant_ids": sorted({doc.tenant_id for doc in documents}),
-            "versions": sorted({doc.version_label for doc in documents}),
-            "source_sync": source_sync,
-            "index": index,
-            "rebuild_jobs": rebuild_jobs,
-            "rebuild_job_count": len(rebuild_jobs),
-            "rebuild_queue": self._rebuild._rebuild_queue_summary_locked(
+        return service_success(
+            dataset_id=dataset_id,
+            document_count=len(documents),
+            chunk_count=len(chunks),
+            qa_pair_count=qa_pair_count,
+            documents=[doc.to_dict() for doc in documents] if include_documents else [],
+            tenant_ids=sorted({doc.tenant_id for doc in documents}),
+            versions=sorted({doc.version_label for doc in documents}),
+            source_sync=source_sync,
+            index=index,
+            rebuild_jobs=rebuild_jobs,
+            rebuild_job_count=len(rebuild_jobs),
+            rebuild_queue=self._rebuild._rebuild_queue_summary_locked(
                 state, tenant_id_filter=tenant_id_filter
             ),
-            "storage_path": str(self._repository.storage_path),
-            "persistent": True,
-        }
+            storage_path=str(self._repository.storage_path),
+            persistent=True,
+        )
 
     def document_directory(
         self,
@@ -247,11 +245,7 @@ class DatasetStatus:
             or not isinstance(tag, str)
             or len(tag) > 32
         ):
-            return {
-                "success": False,
-                "http_status_code": 400,
-                "message": "资料目录分页或筛选参数无效",
-            }
+            return service_failure(http_status_code=400, message="资料目录分页或筛选参数无效")
         context = _coerce_access_context(access_context)
         visible = document_read_filter(dataset_key, context)
         needle, selected_tag = query.strip().casefold(), tag.strip()
@@ -276,12 +270,11 @@ class DatasetStatus:
             documents.sort(key=lambda doc: (doc.source.casefold(), doc.document_id))
             total = len(documents)
             rows = [doc.to_dict() for doc in documents[offset : offset + limit]]
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "documents": rows,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": offset + len(rows) < total,
-        }
+        return service_success(
+            dataset_id=dataset_key,
+            documents=rows,
+            total=total,
+            offset=offset,
+            limit=limit,
+            has_more=offset + len(rows) < total,
+        )

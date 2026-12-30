@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -5,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.devour_session import assessment_score, assessment_score_status
 
 
@@ -281,11 +283,3 @@ def _run_proof_status(
     if final_llm.get("status") == "paibi_llm_pending":
         return "bound_awaiting_llm"
     return "bound_needs_final_llm"
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}

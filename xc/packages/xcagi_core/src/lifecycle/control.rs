@@ -67,6 +67,13 @@ fn projected<V: RunData>(run: &V, command: &V) -> Result<bool, V::Error> {
             .same(&required!(command, "command_id"))?)
 }
 
+pub(super) fn terminal<V: Receipt>(status: &V) -> Result<bool, V::Error> {
+    status.hash_check()?;
+    Ok(status
+        .string()
+        .is_some_and(|s| s == "completed" || crate::task::TERMINAL.contains(&s)))
+}
+
 /// Only the worker holding uncommitted facts can flush them. Replays of an
 /// already applied command must never save an old worker snapshot.
 pub fn command_phase<V: RunData>(run: &V, command: &V) -> Result<&'static str, V::Error> {
@@ -80,18 +87,11 @@ pub fn command_phase<V: RunData>(run: &V, command: &V) -> Result<&'static str, V
             "rebase"
         });
     }
-    let status = run.attr("status")?;
-    status.hash_check()?;
-    Ok(
-        if status
-            .string()
-            .is_some_and(|s| s == "completed" || crate::task::TERMINAL.contains(&s))
-        {
-            "rebase"
-        } else {
-            "flush"
-        },
-    )
+    Ok(if terminal(&run.attr("status")?)? {
+        "rebase"
+    } else {
+        "flush"
+    })
 }
 
 /// Pause is acknowledged atomically with its projection. Cancel also has
@@ -160,6 +160,8 @@ pub fn retryable_run<V: Receipt>(status: &V) -> Result<bool, V::Error> {
     Ok(matches!(status.string(), Some("failed" | "blocked")))
 }
 
+pub(crate) const UNSETTLED: &str = "任务执行结果尚需人工核对，不能恢复执行";
+
 /// Resume is a no-op outside pause. Explicit retries must check outstanding
 /// receipts even on terminal runs, before deciding whether work can restart.
 pub fn restart<V: RunData>(
@@ -172,7 +174,7 @@ pub fn restart<V: RunData>(
         return Ok(Ok(false));
     }
     if blocked()? {
-        return Ok(Err("任务执行结果尚需人工核对，不能恢复执行"));
+        return Ok(Err(UNSETTLED));
     }
     if retry && status.equals("cancelled")? {
         return Ok(Err("已取消任务不能自动重做，请明确发起新的业务任务"));

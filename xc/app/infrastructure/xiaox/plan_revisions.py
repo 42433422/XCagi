@@ -17,7 +17,7 @@ from app.application.agent_orchestrator.redecomposition import (
     validate_redecomposition_candidate,
 )
 from app.application.agent_orchestrator.run_model_support import readable_plan_history
-from app.application.agent_orchestrator.run_models import active_plan_steps
+from app.application.agent_orchestrator.run_models import active_plan_steps, same_run_snapshot
 from app.application.agent_orchestrator.strategy_candidates import (
     StrategyCandidateError,
     find_candidate,
@@ -348,7 +348,7 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
         # Re-read after validation: revocation, consumed budget or another model
         # action must win before the child and original reservation publish.
         binding, _call, latest = bound_revision_child(bridge, binding, call_id)
-        if latest.to_dict() != child.to_dict():
+        if not same_run_snapshot(latest, child):
             raise XiaoxBindingError("revision_conflict", "原任务已有新的回执或进度")
         if selected != selection_evidence(bridge, binding, child, args, proposal):
             raise XiaoxBindingError("strategy_context_stale", "候选选择依据已变化")

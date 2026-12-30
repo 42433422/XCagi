@@ -32,6 +32,7 @@ from app.desktop_runtime import (
 )
 from app.desktop_runtime.model_downloader import ModelAsset, download_model, load_manifest
 from app.desktop_runtime.support_bundle import build_support_bundle_zip
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.runtime_integrity import merge_public_degradation, runtime_integrity_snapshot
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -225,23 +226,22 @@ def desktop_deployment_status(_user=Depends(_require_desktop_deployment_actor)):
         postgres_url="<postgres-url>",
         data_root=str(dirs["root"]),
     )
-    return {
-        "success": True,
-        "desktopMode": is_desktop_mode(),
-        "catalog": catalog,
-        "databaseStorageCatalog": database_storage_catalog,
-        "modes": catalog.get("modes") or [],
-        "currentMode": current_mode_id,
-        "currentModeDetail": current_mode,
-        "deploymentProfilePath": str(deployment_path),
-        "databaseProfilePath": str(db_profile_path),
-        "database": {
+    return route_success(
+        desktopMode=is_desktop_mode(),
+        catalog=catalog,
+        databaseStorageCatalog=database_storage_catalog,
+        modes=catalog.get("modes") or [],
+        currentMode=current_mode_id,
+        currentModeDetail=current_mode,
+        deploymentProfilePath=str(deployment_path),
+        databaseProfilePath=str(db_profile_path),
+        database={
             "storageMode": storage_mode,
             "sqlitePath": sqlite_path,
             "databaseUrlRedacted": redact_database_url(db_url),
             "postgresUrlRedacted": redact_database_url(postgres_url),
         },
-        "effective": {
+        effective={
             "mode": current_mode_id,
             "networkScope": deployment_profile["networkScope"],
             "aiMode": deployment_profile["aiMode"],
@@ -253,9 +253,9 @@ def desktop_deployment_status(_user=Depends(_require_desktop_deployment_actor)):
             "allowsOutbound": deployment_profile["networkScope"] == "public",
             "requiresPostgresql": False,
         },
-        "syncPlan": sync_plan,
-        "restartRequired": False,
-    }
+        syncPlan=sync_plan,
+        restartRequired=False,
+    )
 
 
 @router.put("/deployment", response_model=dict[str, object])
@@ -357,21 +357,20 @@ def update_desktop_deployment_settings(
     deployment_path, deployment_profile = save_deployment_profile(
         dirs["root"], mode_id, catalog, axes=axes
     )
-    return {
-        "success": True,
-        "mode": deployment_profile["mode"],
-        "modeDetail": mode,
-        "deploymentProfilePath": str(deployment_path),
-        "databaseProfilePath": str(dirs["root"] / "config" / "database.json"),
-        "database": {
+    return route_success(
+        mode=deployment_profile["mode"],
+        modeDetail=mode,
+        deploymentProfilePath=str(deployment_path),
+        databaseProfilePath=str(dirs["root"] / "config" / "database.json"),
+        database={
             "storageMode": requested_storage,
             "sqlitePath": str(dirs["data"] / "xcagi.db"),
             "postgresUrlRedacted": redact_database_url(postgres_url),
         },
-        "effective": {**axes, "databaseMode": requested_storage},
-        "syncPlan": None,
-        "restartRequired": database_changed,
-    }
+        effective={**axes, "databaseMode": requested_storage},
+        syncPlan=None,
+        restartRequired=database_changed,
+    )
 
 
 def _resolve_db_recovery_status() -> dict[str, str | None]:
@@ -439,7 +438,7 @@ def download_model_asset(request: DownloadModelRequest, _user=Depends(get_logged
         raise HTTPException(status_code=409, detail="模型下载仅在桌面模式下可写入 userData")
     asset = ModelAsset(**request.model_dump())
     target = download_model(asset, data_dir=os.environ.get("XCAGI_DATA_DIR"))
-    return {"success": True, "path": str(target)}
+    return route_success(path=str(target))
 
 
 @router.post("/models/install-manifest")
@@ -465,7 +464,7 @@ def install_manifest(path: str, _user=Depends(get_logged_in_user)):
             for asset in load_manifest(manifest_path)
         )
     ]
-    return {"success": True, "files": targets}
+    return route_success(files=targets)
 
 
 @router.post("/crash-report")

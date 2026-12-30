@@ -142,6 +142,7 @@ impl View for Obj<'_> {
             return Ok(None);
         };
         cached!(obj, get_item, key;
+            customer_name customer_names contact_phone missing_names unit_name is_active unique_active_names
             customer_id product_id material_id order_id record_id request_no order_number
             document_id doc_name created updated deleted deleted_documents deleted_chunks
             deleted_templates deleted_memories skipped_templates total row_count numeric_summary total_amount
@@ -179,7 +180,8 @@ impl View for Obj<'_> {
             business_result chat_payload execution outputs node_outputs handlers tool_records
             legacy_tool_records _tool_records handler read_only ok side_effects run_id agent_run_id
             runtime business_completed error_code error validation_scope assignment_protocol
-            business_success retryable verified receipt error_type exception_type failure_kind
+            business_success retryable verified receipt error_type exception_type failure_kind failure_stage
+            counts listed standard summary purchased_accounts completed pending_install enterprise_customers
             properties required user_id tenant_id items allOf anyOf oneOf
             success purpose verification_job_id verification_input_digest verification_version
             verification_response verification_response_digest verification_batch_id job_id
@@ -200,6 +202,9 @@ impl View for Obj<'_> {
             function_call tool_call_id errors reason failed pending backlog blocked scope_issues
             blocked_missing_routing_decision blocked_independent_result_unavailable source_error
             thread_id turn_id host_attempt callId dispatch
+            executed may_have_executed steps_completed rgb tolerance
+            created_at execution_receipt_verified contract_checked snapshot_id include_controls
+            recovery_learning evaluation branches condition next replacements output_sources
             root_run_id task_title title task_attempt workspace workspace_id worktree_path workspace_path cwd isolation workspace_isolation client_request_id
             verification_recovery next_attempt_at lease_until reason_code para_ack_checked
         )
@@ -241,7 +246,8 @@ impl View for Obj<'_> {
         }
         cached!(self, eq, text;
             clarify ask answer_confirmed specialized reserved
-            errors description goal_coverage
+            errors description goal_coverage overview dispatch worker_execution_failed
+            market_admin_catalog standard_delivery_accounts
             waiting_user rejected expired unknown pending running
             cancelled failed needs_work not_required verified delivered
             native_snapshot

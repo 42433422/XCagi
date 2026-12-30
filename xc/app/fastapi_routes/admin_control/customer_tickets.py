@@ -6,9 +6,9 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import Query, Request
-from fastapi.responses import JSONResponse
 
 from app.application.admin_control.protocols import AdminGate, ErrorPolicy, MarketProxy
+from app.fastapi_routes._route_helpers import route_failure
 
 
 class CustomerTickets:
@@ -45,10 +45,7 @@ class CustomerTickets:
         except self._errors.recoverable():
             token = ""
         if not token:
-            return JSONResponse(
-                {"success": False, "message": "当前会话未绑定可验证的市场身份，请重新登录"},
-                status_code=401,
-            )
+            return route_failure(401, message="当前会话未绑定可验证的市场身份，请重新登录")
         # Strictly use this session's identity; never fall back to another session or a browser token.
         return await self._proxy(
             request, method, path, json_body=json_body, authorization_override=token
@@ -194,7 +191,7 @@ class CustomerTickets:
         except self._errors.recoverable():
             body = None
         if not isinstance(body, dict):
-            return JSONResponse({"success": False, "message": "请求内容无效"}, status_code=422)
+            return route_failure(422, message="请求内容无效")
         return await self._customer_ticket_proxy(
             request,
             f"/api/customer-service/tickets/{ticket_id}/{command}",
@@ -210,7 +207,7 @@ class CustomerTickets:
         except self._errors.recoverable():
             body = None
         if not isinstance(body, dict):
-            return JSONResponse({"success": False, "message": "请求内容无效"}, status_code=422)
+            return route_failure(422, message="请求内容无效")
         return await self._customer_ticket_proxy(
             request,
             f"/api/customer-service/tickets/{ticket_id}/expected-completion",

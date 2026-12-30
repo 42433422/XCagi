@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ class SmartSearchApplicationService:
         svc = get_excel_vector_search_app_service()
         indexes = svc.list_indexes(runtime_context=runtime_context)
         if not isinstance(indexes, dict) or indexes.get("success") is not True:
-            failure: dict[str, Any] = {"success": False, "hits": [], "index_id": None}
+            failure: dict[str, Any] = service_failure(hits=[], index_id=None)
             if isinstance(indexes, dict):
                 for key in ("error_code", "http_status_code", "message"):
                     if key in indexes:
@@ -51,18 +52,18 @@ class SmartSearchApplicationService:
             return failure
         index_rows = indexes.get("indexes") or []
         if not index_rows:
-            return {"success": True, "query": keyword, "hits": [], "index_id": None}
+            return service_success(query=keyword, hits=[], index_id=None)
         first = index_rows[0]
         index_id = str(first.get("index_id") or first.get("id") or "")
         if not index_id:
-            return {"success": True, "query": keyword, "hits": [], "index_id": None}
+            return service_success(query=keyword, hits=[], index_id=None)
         try:
             return svc.query(
                 index_id=index_id, query_text=keyword, top_k=top_k, runtime_context=runtime_context
             )
         except RECOVERABLE_ERRORS as exc:
             logger.exception("search_excel_vector")
-            return {"success": False, "message": str(exc), "hits": [], "index_id": index_id}
+            return service_failure(message=str(exc), hits=[], index_id=index_id)
 
     def search(
         self,
@@ -73,26 +74,21 @@ class SmartSearchApplicationService:
         runtime_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         q = (keyword or "").strip()
-        out: dict[str, Any] = {
-            "success": True,
-            "query": q,
-            "scope": scope,
-            "results": {},
-        }
+        out: dict[str, Any] = service_success(query=q, scope=scope, results={})
 
         if scope in ("products", "all"):
             try:
                 out["results"]["products"] = self.search_products(q, per_page=per_page)
             except RECOVERABLE_ERRORS as exc:
                 logger.exception("smart_search products")
-                out["results"]["products"] = {"success": False, "message": str(exc), "data": []}
+                out["results"]["products"] = service_failure(message=str(exc), data=[])
 
         if scope in ("customers", "all"):
             try:
                 out["results"]["customers"] = self.search_customers(q, per_page=per_page)
             except RECOVERABLE_ERRORS as exc:
                 logger.exception("smart_search customers")
-                out["results"]["customers"] = {"success": False, "message": str(exc), "data": []}
+                out["results"]["customers"] = service_failure(message=str(exc), data=[])
 
         if scope in ("excel", "all"):
             try:
@@ -101,7 +97,7 @@ class SmartSearchApplicationService:
                 )
             except RECOVERABLE_ERRORS as exc:
                 logger.exception("smart_search excel")
-                out["results"]["excel_vector"] = {"success": False, "message": str(exc), "hits": []}
+                out["results"]["excel_vector"] = service_failure(message=str(exc), hits=[])
 
         blocks = out["results"].values()
         any_ok = any(isinstance(block, dict) and block.get("success") for block in blocks)

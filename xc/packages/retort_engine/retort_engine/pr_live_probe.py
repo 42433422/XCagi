@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -12,15 +13,9 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from retort_engine.git_status import _is_github_name
+
 Transport = Callable[[str, str, dict[str, Any] | None, str], tuple[int, dict[str, Any]]]
-
-
-def _is_github_name(value: str) -> bool:
-    return (
-        bool(value)
-        and len(value) <= 100
-        and all(char.isalnum() or char in "-_." for char in value)
-    )
 
 
 def run_live_pr_comment_probe(

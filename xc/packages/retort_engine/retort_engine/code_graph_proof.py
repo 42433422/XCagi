@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import ast
@@ -5,6 +6,9 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from retort_engine._evidence import line_count as _line_count
+from retort_engine._evidence import read_text as _read
 
 
 def code_graph_proof_path(root: Path, run_id: str) -> Path:
@@ -337,17 +341,3 @@ def _project_relative(root: Path, path: Path) -> str:
         return str(path.resolve().relative_to(root))
     except (OSError, ValueError):
         return str(path)
-
-
-def _line_count(path: Path) -> int:
-    try:
-        return len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
-    except OSError:
-        return 0
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""

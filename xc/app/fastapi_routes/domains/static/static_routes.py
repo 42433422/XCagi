@@ -10,6 +10,7 @@ import shutil
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.spa_fallback import _INDEX_CACHE_HEADERS, vue_root_file_response
 from app.infrastructure.auth.dependencies import get_logged_in_user, require_permission
 from app.traditional_mode_fs import (
@@ -54,7 +55,7 @@ def gap_batch1_index():
     legacy = os.path.join(base_dir, "templates", "ai_assistant_console.html")
     if os.path.exists(legacy):
         return FileResponse(legacy, media_type="text/html", headers=_INDEX_CACHE_HEADERS)
-    return JSONResponse({"success": False, "message": "前端模板未找到"}, status_code=404)
+    return route_failure(404, message="前端模板未找到")
 
 
 def _vue_dist_dir() -> str:
@@ -68,7 +69,7 @@ def gap_batch2_serve_static(path: str):
     static_path = resolve_path_under_root(static_dir, path)
     if static_path and os.path.isfile(static_path):  # lgtm[py/path-injection]
         return FileResponse(static_path)
-    return JSONResponse({"success": False, "message": f"静态资源不存在：{path}"}, status_code=404)
+    return route_failure(404, message=f"静态资源不存在：{path}")
 
 
 @router.get("/vite.svg")
@@ -132,17 +133,13 @@ def gap_batch2_outputs(filename: str, user=Depends(require_permission("shipment.
             resolve_path_under_root(outputs_dir, filename) if os.path.isdir(outputs_dir) else None
         )
         if not file_path or not os.path.isfile(file_path):  # lgtm[py/path-injection]
-            return JSONResponse(
-                {"success": False, "message": f"文件不存在：{filename}"}, status_code=404
-            )
+            return route_failure(404, message=f"文件不存在：{filename}")
         return FileResponse(
             file_path, filename=os.path.basename(filename)
         )  # lgtm[py/path-injection]
     except RECOVERABLE_ERRORS:
         logger.exception("输出文件下载失败")
-        return JSONResponse(
-            {"success": False, "message": "文件下载服务暂时不可用，请稍后重试"}, status_code=500
-        )
+        return route_failure(500, message="文件下载服务暂时不可用，请稍后重试")
 
 
 @router.get("/test-buttons")
@@ -150,7 +147,7 @@ def gap_batch2_test_buttons():
     p = os.path.join(get_base_dir(), "templates", "test-buttons.html")
     if os.path.exists(p):
         return FileResponse(p, media_type="text/html")
-    return JSONResponse({"success": False, "message": "test-buttons.html 未找到"}, status_code=404)
+    return route_failure(404, message="test-buttons.html 未找到")
 
 
 @router.get("/products-test")
@@ -158,7 +155,7 @@ def gap_batch2_products_test():
     p = os.path.join(get_base_dir(), "templates", "products_test.html")
     if os.path.exists(p):
         return FileResponse(p, media_type="text/html")
-    return JSONResponse({"success": False, "message": "products_test.html 未找到"}, status_code=404)
+    return route_failure(404, message="products_test.html 未找到")
 
 
 @router.get("/console")
@@ -169,7 +166,7 @@ def gap_batch2_console():
     legacy = os.path.join(get_base_dir(), "templates", "ai_assistant_console.html")
     if os.path.exists(legacy):
         return FileResponse(legacy, media_type="text/html")
-    return JSONResponse({"success": False, "message": "前端模板未找到"}, status_code=404)
+    return route_failure(404, message="前端模板未找到")
 
 
 @router.get("/api/traditional-mode/list")
@@ -247,23 +244,19 @@ def traditional_agent_copy(body: dict = Body(default_factory=dict)):
 def traditional_mode_write(body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "error": "请求体为空或格式错误"}, status_code=400)
+        return route_failure(400, error="请求体为空或格式错误")
     rel_file = data.get("file", "")
     file_data = data.get("data", {})
     file_type = data.get("type", "")
     full_path = resolve_safe_path(rel_file)
     if full_path is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     if file_type != "excel":
-        return JSONResponse(
-            {"success": False, "error": f"不支持的写入类型: {file_type}"}, status_code=400
-        )
+        return route_failure(400, error=f"不支持的写入类型: {file_type}")
     try:
         import openpyxl
     except ImportError:
-        return JSONResponse(
-            {"success": False, "error": "openpyxl 未安装，无法写入 Excel 文件"}, status_code=500
-        )
+        return route_failure(500, error="openpyxl 未安装，无法写入 Excel 文件")
     parent_dir = os.path.dirname(full_path)
     if parent_dir and not os.path.exists(parent_dir):  # lgtm[py/path-injection]
         os.makedirs(parent_dir, exist_ok=True)  # lgtm[py/path-injection]
@@ -296,21 +289,21 @@ def traditional_mode_write(body: dict = Body(default_factory=dict)):
 def traditional_mode_mkdir(body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "error": "请求体为空或格式错误"}, status_code=400)
+        return route_failure(400, error="请求体为空或格式错误")
     rel_path = data.get("path", "")
     folder_name = (data.get("name") or "").strip()
     if not folder_name:
-        return JSONResponse({"success": False, "error": "文件夹名称不能为空"}, status_code=400)
+        return route_failure(400, error="文件夹名称不能为空")
     if "/" in folder_name or "\\" in folder_name or ".." in folder_name:
-        return JSONResponse({"success": False, "error": "文件夹名称包含非法字符"}, status_code=400)
+        return route_failure(400, error="文件夹名称包含非法字符")
     full_parent = resolve_safe_path(rel_path)
     if full_parent is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     full_new_path = _resolved_child(full_parent, folder_name)
     if full_new_path is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     if os.path.exists(full_new_path):
-        return JSONResponse({"success": False, "error": "文件夹已存在"}, status_code=409)
+        return route_failure(409, error="文件夹已存在")
     os.makedirs(full_new_path, exist_ok=False)
     return {"success": True}
 
@@ -319,25 +312,25 @@ def traditional_mode_mkdir(body: dict = Body(default_factory=dict)):
 def traditional_mode_rename(body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "error": "请求体为空或格式错误"}, status_code=400)
+        return route_failure(400, error="请求体为空或格式错误")
     rel_path = data.get("path", "")
     old_name = (data.get("old_name") or "").strip()
     new_name = (data.get("new_name") or "").strip()
     if not old_name or not new_name:
-        return JSONResponse({"success": False, "error": "旧名称和新名称不能为空"}, status_code=400)
+        return route_failure(400, error="旧名称和新名称不能为空")
     if any("/" in name or "\\" in name or ".." in name for name in (old_name, new_name)):
-        return JSONResponse({"success": False, "error": "名称包含非法字符"}, status_code=400)
+        return route_failure(400, error="名称包含非法字符")
     full_parent = resolve_safe_path(rel_path)
     if full_parent is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     full_old_path = _resolved_child(full_parent, old_name)
     full_new_path = _resolved_child(full_parent, new_name)
     if full_old_path is None or full_new_path is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     if not os.path.exists(full_old_path):
-        return JSONResponse({"success": False, "error": "源文件或文件夹不存在"}, status_code=404)
+        return route_failure(404, error="源文件或文件夹不存在")
     if os.path.exists(full_new_path):
-        return JSONResponse({"success": False, "error": "目标名称已存在"}, status_code=409)
+        return route_failure(409, error="目标名称已存在")
     os.rename(full_old_path, full_new_path)
     return {"success": True}
 
@@ -346,21 +339,21 @@ def traditional_mode_rename(body: dict = Body(default_factory=dict)):
 def traditional_mode_delete(body: dict = Body(default_factory=dict)):
     data = body or {}
     if not data:
-        return JSONResponse({"success": False, "error": "请求体为空或格式错误"}, status_code=400)
+        return route_failure(400, error="请求体为空或格式错误")
     rel_path = data.get("path", "")
     name = (data.get("name") or "").strip()
     if not name:
-        return JSONResponse({"success": False, "error": "名称不能为空"}, status_code=400)
+        return route_failure(400, error="名称不能为空")
     if "/" in name or "\\" in name or ".." in name:
-        return JSONResponse({"success": False, "error": "名称包含非法字符"}, status_code=400)
+        return route_failure(400, error="名称包含非法字符")
     full_parent = resolve_safe_path(rel_path)
     if full_parent is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     full_target = _resolved_child(full_parent, name)
     if full_target is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     if not os.path.exists(full_target):
-        return JSONResponse({"success": False, "error": "文件或文件夹不存在"}, status_code=404)
+        return route_failure(404, error="文件或文件夹不存在")
     if os.path.isdir(full_target):
         shutil.rmtree(full_target)
     else:
@@ -374,10 +367,10 @@ async def traditional_mode_upload(
     path: str = Form(default=""),
 ):
     if not file.filename:
-        return JSONResponse({"success": False, "error": "文件名为空"}, status_code=400)
+        return route_failure(400, error="文件名为空")
     full_target_dir = resolve_safe_path(path)
     if full_target_dir is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     filename = secure_filename(file.filename)
     if not filename:
         filename = "uploaded_file"
@@ -385,7 +378,7 @@ async def traditional_mode_upload(
         os.makedirs(full_target_dir, exist_ok=True)
     save_path = _resolved_child(full_target_dir, filename)
     if save_path is None:
-        return JSONResponse({"success": False, "error": "路径越权访问被拒绝"}, status_code=403)
+        return route_failure(403, error="路径越权访问被拒绝")
     if os.path.exists(save_path):
         base, ext = os.path.splitext(filename)
         counter = 1
@@ -393,9 +386,7 @@ async def traditional_mode_upload(
             filename = f"{base}_{counter}{ext}"
             save_path = _resolved_child(full_target_dir, filename)
             if save_path is None:
-                return JSONResponse(
-                    {"success": False, "error": "路径越权访问被拒绝"}, status_code=403
-                )
+                return route_failure(403, error="路径越权访问被拒绝")
             counter += 1
     content = await file.read()
     with open(save_path, "wb") as f:
@@ -424,17 +415,17 @@ def customers_batch_delete_delete(
             id_list = [int(x.strip()) for x in ids.split(",") if x.strip()]
             force_b = force.lower() in ("true", "1", "yes")
         else:
-            return JSONResponse({"success": False, "message": "ID 列表不能为空"}, status_code=400)
+            return route_failure(400, message="ID 列表不能为空")
         if not id_list:
-            return JSONResponse({"success": False, "message": "ID 列表不能为空"}, status_code=400)
+            return route_failure(400, message="ID 列表不能为空")
         result = get_customer_app_service().batch_delete(id_list, force=force_b)
         code = 200 if result["success"] else (409 if result.get("has_associations") else 400)
         return JSONResponse(result, status_code=code)
     except ValueError:
-        return JSONResponse({"success": False, "message": "ID 格式错误"}, status_code=400)
+        return route_failure(400, message="ID 格式错误")
     except RECOVERABLE_ERRORS:
         logger.exception("customer batch delete failed")
-        return JSONResponse({"success": False, "message": "删除失败"}, status_code=500)
+        return route_failure(500, message="删除失败")
 
 
 @router.delete("/api/preferences/{key}")
@@ -454,4 +445,4 @@ def preferences_delete_key(key: str, request: Request, user_id: str | None = Que
         return {"success": success, "message": "偏好已删除" if success else "删除失败"}
     except RECOVERABLE_ERRORS:
         logger.exception("preference delete failed")
-        return JSONResponse({"success": False, "message": "偏好删除失败"}, status_code=500)
+        return route_failure(500, message="偏好删除失败")

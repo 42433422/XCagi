@@ -69,6 +69,7 @@ from app.application.aiopen.service import (
     seed_capability_whitelist,
 )
 from app.domain.aiopen.principal import ScreenPrincipal
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.aiopen_access_dependency import bind_aiopen_principal
 from app.fastapi_routes.aiopen_route_support import (
     DENY_STATUS as _DENY_STATUS,
@@ -221,7 +222,7 @@ async def aiopen_invoke(
     raw_args = body.get("args")
     args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
     if not tool:
-        return JSONResponse({"success": False, "message": "tool 不能为空"}, status_code=400)
+        return route_failure(400, message="tool 不能为空")
     decision = _authorize_tool_call(request.app, x_aiopen_key, tool, args)
     if not decision.get("ok"):
         return _denied_response(decision)
@@ -480,14 +481,7 @@ def aiopen_catalog_operations(
     total = len(operations)
     window = operations[offset : offset + limit]
     items = [_catalog_item(entry) for entry in window]
-    return {
-        "success": True,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "count": len(items),
-        "items": items,
-    }
+    return route_success(total=total, offset=offset, limit=limit, count=len(items), items=items)
 
 
 @router.get("/api/aiopen/catalog/operations/{operation_id}")
@@ -504,11 +498,8 @@ def aiopen_catalog_operation(
 
     entry = find_operation(get_catalog(request.app, current_execution_context()), operation_id)
     if entry is None:
-        return JSONResponse(
-            {"success": False, "code": "OPERATION_NOT_FOUND", "message": operation_id},
-            status_code=404,
-        )
-    return {"success": True, "operation": _catalog_item(entry)}
+        return route_failure(404, code="OPERATION_NOT_FOUND", message=operation_id)
+    return route_success(operation=_catalog_item(entry))
 
 
 @router.get("/api/aiopen/catalog/schema/{entity}")
@@ -523,10 +514,7 @@ def aiopen_catalog_schema(
         return denied
     payload = entity_schema(request.app, entity)
     if payload is None:
-        return JSONResponse(
-            {"success": False, "code": "ENTITY_NOT_FOUND", "message": entity},
-            status_code=404,
-        )
+        return route_failure(404, code="ENTITY_NOT_FOUND", message=entity)
     return {"success": True, **payload}
 
 
@@ -546,7 +534,7 @@ def aiopen_coverage(request: Request, x_aiopen_key: AiOpenKeyHeader = None):
 
 @router.get("/api/aiopen/keys")
 def aiopen_keys_list(_admin: Any = Depends(require_admin_user)):
-    return {"success": True, "keys": list_api_keys()}
+    return route_success(keys=list_api_keys())
 
 
 @router.post("/api/aiopen/keys")
@@ -599,11 +587,7 @@ def aiopen_usage(
     _admin: Any = Depends(require_admin_user),
 ):
     """AaaS 控制面：近 N 天调用计量与最近调用明细。"""
-    return {
-        "success": True,
-        "summary": api_key_usage_summary(days),
-        "recent": api_key_usage_recent(recent),
-    }
+    return route_success(summary=api_key_usage_summary(days), recent=api_key_usage_recent(recent))
 
 
 @router.delete("/api/aiopen/keys")
@@ -613,7 +597,7 @@ def aiopen_keys_revoke(
 ):
     key = str(body.get("key") or "").strip()
     if not key:
-        return JSONResponse({"success": False, "message": "key 不能为空"}, status_code=400)
+        return route_failure(400, message="key 不能为空")
     try:
         ok = revoke_api_key(key)
     except OSError:
@@ -662,7 +646,7 @@ def _input_management_denied(request: Request):
     from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
 
     if request.headers.get("X-AIOPEN-Key") is not None:
-        return JSONResponse({"success": False}, status_code=403)
+        return route_failure(403)
     return require_live_market_admin_session(request)
 
 
@@ -706,12 +690,9 @@ def aiopen_input_decision(body: McpInputDecision, request: Request):
 
     owner = _mcp_input_owner(request)
     if owner is None:
-        return JSONResponse({"success": False, "message": "需要当前管理端本人授权"}, status_code=403)
+        return route_failure(403, message="需要当前管理端本人授权")
     if body.active and body.employee_id and not employee_declares_input(body.employee_id):
-        return JSONResponse(
-            {"success": False, "message": "员工未安装或其原能力声明未获准此文档工具"},
-            status_code=403,
-        )
+        return route_failure(403, message="员工未安装或其原能力声明未获准此文档工具")
     try:
         with HostSessionLocal() as db:
             grant = write_grant(
@@ -720,12 +701,12 @@ def aiopen_input_decision(body: McpInputDecision, request: Request):
             )
             if _mcp_input_owner(request) != owner:
                 db.rollback()
-                return JSONResponse({"success": False}, status_code=403)
+                return route_failure(403)
             db.commit()
     except InputGrantConflict:
-        return JSONResponse({"success": False, "message": "授权已变化，请刷新"}, status_code=409)
+        return route_failure(409, message="授权已变化，请刷新")
     except ValueError:
-        return JSONResponse({"success": False, "message": "无效员工或授权范围"}, status_code=403)
+        return route_failure(403, message="无效员工或授权范围")
     return JSONResponse({"success": True, "owner_grant": asdict(grant)}, headers={"Cache-Control": "no-store"})
 
 
@@ -741,18 +722,18 @@ def aiopen_input_test(request: Request):
 
     owner = _mcp_input_owner(request)
     if owner is None or not mcp_enabled():
-        return JSONResponse({"success": False}, status_code=403)
+        return route_failure(403)
     with HostSessionLocal() as db:
         grant = read_grant(db, owner)
     if not grant.active:
-        return JSONResponse({"success": False}, status_code=403)
+        return route_failure(403)
     config = managed_config()
     if config is None:
-        return JSONResponse({"success": False}, status_code=503)
+        return route_failure(503)
     found = list_tools(config)
     with HostSessionLocal() as db:
         if _mcp_input_owner(request) != owner or read_grant(db, owner) != grant or not mcp_enabled():
-            return JSONResponse({"success": False}, status_code=403)
+            return route_failure(403)
     allowed = sorted({item.name for item in found if item.name in config.read_only_tools and item.read_only is True})
     return JSONResponse(
         {"success": bool(allowed), "tools": allowed, "operation": "discovery_only"},
@@ -765,21 +746,20 @@ def aiopen_panel(request: Request, _admin: Any = Depends(require_admin_user)):
     whitelist = AIOPEN_STATE.get("whitelist", {})
     base = str(request.base_url).rstrip("/")
     manifest = aiopen_manifest()
-    return {
-        "success": True,
-        "wechat_open": bool(AIOPEN_STATE.get("wechat_open", False)),
-        "openclaw_base": str(AIOPEN_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
-        "remote_control_enabled": bool(AIOPEN_STATE.get("remote_control_enabled", False)),
-        "routes": [{"path": p, "enabled": bool(e)} for p, e in whitelist.items()],
-        "screen_sessions": aiopen_cursor_hub.sessions_info(),
-        "recent_commands": aiopen_cursor_hub.recent_commands(30),
-        "keys": list_api_keys(),
-        "mcp": {
+    return route_success(
+        wechat_open=bool(AIOPEN_STATE.get("wechat_open", False)),
+        openclaw_base=str(AIOPEN_STATE.get("openclaw_base", "http://127.0.0.1:28789")),
+        remote_control_enabled=bool(AIOPEN_STATE.get("remote_control_enabled", False)),
+        routes=[{"path": p, "enabled": bool(e)} for p, e in whitelist.items()],
+        screen_sessions=aiopen_cursor_hub.sessions_info(),
+        recent_commands=aiopen_cursor_hub.recent_commands(30),
+        keys=list_api_keys(),
+        mcp={
             "tool_count": len(manifest["tools"]),
             "endpoint": f"{base}/api/aiopen/mcp",
             "install_url": f"{base}/api/aiopen/install",
         },
-    }
+    )
 
 
 @router.post("/api/aiopen/whitelist")
@@ -790,7 +770,7 @@ def aiopen_whitelist(
     path = str(body.get("path") or "").strip()
     enabled = bool(body.get("enabled", False))
     if not path:
-        return JSONResponse({"success": False, "message": "path 不能为空"}, status_code=400)
+        return route_failure(400, message="path 不能为空")
     AIOPEN_STATE.setdefault("whitelist", {})[path] = enabled
     return _trace_aiopen_control_result(
         {"success": True, "path": path, "enabled": enabled},
@@ -842,18 +822,14 @@ def aiopen_config(
     if "base_url" in body:
         base_url = str(body.get("base_url") or "").strip().rstrip("/")
         if not base_url:
-            return JSONResponse({"success": False, "message": "base_url 不能为空"}, status_code=400)
+            return route_failure(400, message="base_url 不能为空")
         updates["openclaw_base"] = base_url
     if "wechat_open" in body:
         if type(body["wechat_open"]) is not bool:
-            return JSONResponse(
-                {"success": False, "message": "wechat_open 必须是布尔值"}, status_code=400
-            )
+            return route_failure(400, message="wechat_open 必须是布尔值")
         updates["wechat_open"] = body["wechat_open"]
     if not updates:
-        return JSONResponse(
-            {"success": False, "message": "需要 base_url 或 wechat_open"}, status_code=400
-        )
+        return route_failure(400, message="需要 base_url 或 wechat_open")
     AIOPEN_STATE.update(updates)
     return _trace_aiopen_control_result(
         {"success": True, **updates},

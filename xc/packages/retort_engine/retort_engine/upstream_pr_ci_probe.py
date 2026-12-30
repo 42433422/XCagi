@@ -1,12 +1,14 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+
+from retort_engine.git_status import _gh_executable
 
 GitHubFetcher = Callable[[str], dict[str, Any]]
 
@@ -284,20 +286,6 @@ def _gh_api(path: str) -> dict[str, Any]:
             "stdout_tail": completed.stdout[-500:],
         }
     return payload if isinstance(payload, dict) else {"items": payload}
-
-
-def _gh_executable() -> str:
-    found = shutil.which("gh")
-    if found:
-        return found
-    for candidate in (
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        "/usr/bin/gh",
-    ):
-        if Path(candidate).is_file():
-            return candidate
-    return "gh"
 
 
 def _language_family_for_repo(repo: str) -> str:

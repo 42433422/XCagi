@@ -6,9 +6,7 @@ The existing AgentRun metadata stores these values, not a second task ledger.
 
 from __future__ import annotations
 
-import copy
 import json
-import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -18,7 +16,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from referencing import Registry, Resource
 from referencing.exceptions import CannotDetermineSpecification, Unresolvable
 from referencing.jsonschema import DRAFT202012
-from xcagi_core import dependency_order, subtask_contract_link, unique_json_object
+from xcagi_core import (
+    clone_contract,
+    coherent_subtask,
+    contract_json_shape,
+    dependency_order,
+    subtask_contract_link,
+    unique_json_object,
+)
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -48,6 +53,9 @@ _checked_schemas: ContextVar[set[bytes] | None] = ContextVar("subtask_schemas", 
 @contextmanager
 def schema_check_scope():
     """Reuse successful meta-schema checks only within one synchronous operation."""
+    if _checked_schemas.get() is not None:
+        yield
+        return
     checked: set[bytes] = set()
     token = _checked_schemas.set(checked)
     try:
@@ -59,39 +67,7 @@ def schema_check_scope():
 
 def _bounded_json(value: Any) -> bytes:
     """Check shape before recursive libraries, including cycles and nonfinite numbers."""
-    pending = [(value, 0)]
-    count = 0
-    text_bytes = 0
-    while pending:
-        item, depth = pending.pop()
-        count += 1
-        if count > _MAX_JSON_NODES or depth > _MAX_JSON_DEPTH:
-            raise SubtaskContractError("contract_json_limit", "合同 JSON 层级或节点数超限")
-        if isinstance(item, dict):
-            if len(item) > _MAX_JSON_NODES:
-                raise SubtaskContractError("contract_json_limit", "合同 JSON 节点数超限")
-            if any(type(key) is not str for key in item):
-                raise SubtaskContractError("contract_json_invalid", "合同 JSON 的键必须是字符串")
-            pending.extend((key, depth + 1) for key in item)
-            pending.extend((child, depth + 1) for child in item.values())
-        elif isinstance(item, list):
-            if len(item) > _MAX_JSON_NODES:
-                raise SubtaskContractError("contract_json_limit", "合同 JSON 节点数超限")
-            pending.extend((child, depth + 1) for child in item)
-        elif type(item) is str:
-            if len(item) > _MAX_JSON_BYTES:
-                raise SubtaskContractError("contract_json_limit", "合同 JSON 字节数超限")
-            try:
-                text_bytes += len(item.encode("utf-8"))
-            except UnicodeError as exc:
-                raise SubtaskContractError("contract_json_invalid", "合同含无效 Unicode") from exc
-            if text_bytes > _MAX_JSON_BYTES:
-                raise SubtaskContractError("contract_json_limit", "合同 JSON 字节数超限")
-        elif type(item) is float:
-            if not math.isfinite(item):
-                raise SubtaskContractError("contract_json_invalid", "合同不能包含非有限数值")
-        elif item is not None and type(item) not in (bool, int):
-            raise SubtaskContractError("contract_json_invalid", "合同必须使用 JSON 原生类型")
+    contract_json_shape(value, _MAX_JSON_BYTES, _MAX_JSON_DEPTH, _MAX_JSON_NODES, SubtaskContractError)
     try:
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
@@ -313,31 +289,7 @@ class SubtaskContract(_StrictModel):
 
     @model_validator(mode="after")
     def coherent_contract(self) -> Self:
-        if (
-            self.run_id == self.parent_run_id
-            or (self.relation == "subtask" and self.task_id == self.parent_task_id)
-            or (self.relation == "continuation" and self.task_id != self.parent_task_id)
-        ):
-            raise ValueError("child identity must differ from its parent")
-        if self.tenant_id != self.tenant_id.strip() or (
-            not self.tenant_id
-            and (
-                self.relation != "subtask"
-                or self.mod_id
-                or self.allowed_actions not in (["super_employee.develop"], ["employee.execute"])
-                or self.required_capabilities != self.allowed_actions
-            )
-        ):
-            raise ValueError("tenantless scope requires a single reserved platform management action")
-        if (self.revision == 1) != (self.previous_digest is None):
-            raise ValueError("a revision must link its previous frozen digest")
-        for values in (self.dependency_task_ids, self.allowed_actions, self.forbidden_actions):
-            if len(values) != len(set(values)):
-                raise ValueError("contract identity lists must be unique")
-        if self.task_id in self.dependency_task_ids:
-            raise ValueError("a task cannot depend on itself")
-        if set(self.allowed_actions) & set(self.forbidden_actions):
-            raise ValueError("an action cannot be both allowed and forbidden")
+        coherent_subtask(self)
         _schema(self.output_schema)
         _schema(self.delivery_schema)
         _validate_data(self.input_schema, self.input_data, "input")
@@ -353,7 +305,7 @@ def _parse(value: Any) -> SubtaskContract:
             value.pop("delivery_kind")
     _bounded_json(value)
     try:
-        return SubtaskContract.model_validate(copy.deepcopy(value))
+        return SubtaskContract.model_validate(clone_contract(value))
     except (ValidationError, ValueError) as exc:
         if isinstance(exc, SubtaskContractError):
             raise
@@ -438,7 +390,8 @@ def validate_contract_set(
     """Validate one admitted sibling batch; persistence and dispatch remain external."""
     if not isinstance(values, list) or not values or len(values) > 256:
         raise SubtaskContractError("contract_set_invalid", "子任务合同集合须包含 1 至 256 项")
-    contracts = [validate_contract(value) for value in values]
+    with schema_check_scope():
+        contracts = [validate_contract(value) for value in values]
     ids = {value.task_id for value in contracts}
     if len(ids) != len(contracts) or len({value.run_id for value in contracts}) != len(contracts):
         raise SubtaskContractError("contract_identity_duplicate", "子任务或运行身份重复")

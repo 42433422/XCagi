@@ -15,7 +15,7 @@ from contextlib import closing, suppress
 from multiprocessing.connection import wait
 
 import psutil
-from xcagi_core import worker_receipt
+from xcagi_core import worker_receipt, worker_wait
 
 
 def _close_all(connections) -> bool:
@@ -224,13 +224,7 @@ class OwnedWorker:
 
     def wait_ready(self, deadline: float, *, check: Callable[[], None] | None = None) -> bool:
         while self.worker_pid is None and not self._closed:
-            if check is not None:
-                check()
-            remaining = max(0, deadline - time.monotonic())
-            timeout = min(remaining, 0.1) if check is not None else remaining
-            if not self._wait_lifecycle(timeout):
-                if check is not None and time.monotonic() < deadline:
-                    continue
+            if not worker_wait(self._wait_lifecycle, deadline, time.monotonic, check):
                 return False
         if check is not None:
             check()

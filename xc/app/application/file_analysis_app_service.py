@@ -17,6 +17,7 @@ from zipfile import BadZipFile
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.di.registry import get_service_registry
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.db.sql_identifiers import (
     quote_sqlite_identifier,
     resolve_products_table,
@@ -51,7 +52,7 @@ class FileAnalysisService:
             分析结果字典
         """
         if not upload_file or not upload_file.filename:
-            return {"success": False, "message": "未选择文件"}
+            return service_failure(message="未选择文件")
 
         raw_filename = upload_file.filename
         ext = self._get_extension(raw_filename, upload_file.filename)
@@ -72,12 +73,11 @@ class FileAnalysisService:
                 self._analyze_excel_file(saved_path, saved_name, raw_filename, filename),
             )
 
-        return {
-            "success": False,
-            "message": f"暂不支持通过本接口解析 {ext}；当前版本支持 .db（SQLite）和 .xlsx/.xls（Excel）。",
-            "parser_used": "unsupported",
-            "extension": ext,
-        }
+        return service_failure(
+            message=f"暂不支持通过本接口解析 {ext}；当前版本支持 .db（SQLite）和 .xlsx/.xls（Excel）。",
+            parser_used="unsupported",
+            extension=ext,
+        )
 
     def _get_extension(self, raw_filename: str, fallback_filename: str) -> str:
         """获取文件扩展名"""
@@ -143,26 +143,25 @@ class FileAnalysisService:
                     f"建议下一步用途：{suggested_use}。"
                 )
 
-                return {
-                    "success": True,
-                    "parser_used": "sqlite_db",
-                    "extension": ".db",
-                    "text_preview": "",
-                    "ai_summary": ai_summary,
-                    "analyzed": True,
-                    "suggested_use": suggested_use,
-                    "saved_name": saved_name,
-                    "unit_name_guess": unit_name_guess,
-                    "unit_candidates": unit_candidates,
-                    "db_meta": {
+                return service_success(
+                    parser_used="sqlite_db",
+                    extension=".db",
+                    text_preview="",
+                    ai_summary=ai_summary,
+                    analyzed=True,
+                    suggested_use=suggested_use,
+                    saved_name=saved_name,
+                    unit_name_guess=unit_name_guess,
+                    unit_candidates=unit_candidates,
+                    db_meta={
                         "table_count": len(table_names),
                         "tables": focus_tables,
                         "table_columns": table_columns,
                     },
-                }
+                )
         except RECOVERABLE_ERRORS:
             logger.exception("SQLite 数据库分析失败")
-            return {"success": False, "message": "文件分析失败，服务暂时不可用，请稍后重试"}
+            return service_failure(message="文件分析失败，服务暂时不可用，请稍后重试")
 
     def _analyze_excel_file(
         self, saved_path: str, saved_name: str, raw_filename: str, filename: str
@@ -191,19 +190,18 @@ class FileAnalysisService:
                     }
                 )
             workbook.close()
-            return {
-                "success": True,
-                "parser_used": "openpyxl",
-                "extension": os.path.splitext(filename)[1].lower(),
-                "analyzed": True,
-                "saved_name": saved_name,
-                "original_name": raw_filename,
-                "suggested_use": "excel_import",
-                "excel_meta": {"sheet_count": len(sheets), "sheets": sheets},
-            }
+            return service_success(
+                parser_used="openpyxl",
+                extension=os.path.splitext(filename)[1].lower(),
+                analyzed=True,
+                saved_name=saved_name,
+                original_name=raw_filename,
+                suggested_use="excel_import",
+                excel_meta={"sheet_count": len(sheets), "sheets": sheets},
+            )
         except RECOVERABLE_ERRORS + (BadZipFile, InvalidFileException):
             logger.exception("Excel 文件分析失败")
-            return {"success": False, "message": "Excel 文件分析失败，请确认文件格式后重试"}
+            return service_failure(message="Excel 文件分析失败，请确认文件格式后重试")
 
     def _determine_suggested_use(self, table_names: list, table_columns: dict[str, list]) -> str:
         """根据表结构确定建议用途"""

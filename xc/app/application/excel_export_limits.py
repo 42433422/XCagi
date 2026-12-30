@@ -8,6 +8,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+from app.domain.shared_services import service_failure
+
 # Match table readback, reviewed-workbook extent and ELT cell-text budgets.
 MAX_EXPORT_ROWS = 50_000
 MAX_EXPORT_COLUMNS = 200
@@ -21,11 +23,7 @@ MAX_EXPORT_FILE_BYTES = 32 * 1024 * 1024
 
 class ExcelExportLimitError(ValueError):
     def result(self) -> dict[str, Any]:
-        return {
-            "success": False,
-            "error_code": "excel_export_limit_exceeded",
-            "message": str(self),
-        }
+        return service_failure(error_code="excel_export_limit_exceeded", message=str(self))
 
 
 def _json_size(value: Any, limit: int, depth: int = 0) -> int:
@@ -70,32 +68,22 @@ def _json_size(value: Any, limit: int, depth: int = 0) -> int:
 def export_input_error(args: dict[str, Any]) -> dict[str, Any] | None:
     rows = args.get("rows")
     if not isinstance(rows, list) or not rows:
-        return {
-            "success": False,
-            "error_code": "empty_business_result",
-            "message": "没有可写入的行",
-        }
+        return service_failure(error_code="empty_business_result", message="没有可写入的行")
     file_path = args.get("file_path")
     if not isinstance(file_path, str) or Path(file_path.strip()).suffix.lower() not in {
         ".csv",
         ".xlsx",
     }:
-        return {
-            "success": False,
-            "error_code": "invalid_excel_path",
-            "message": "导出文件名必须以 .csv 或 .xlsx 结尾",
-        }
+        return service_failure(
+            error_code="invalid_excel_path", message="导出文件名必须以 .csv 或 .xlsx 结尾"
+        )
     try:
         if len(rows) > MAX_EXPORT_ROWS:
             raise ExcelExportLimitError(f"导出行数超过 {MAX_EXPORT_ROWS}，请拆分导出")
         columns: set[str] = set()
         for row in rows:
             if not isinstance(row, dict):
-                return {
-                    "success": False,
-                    "error_code": "empty_business_result",
-                    "message": "没有可写入的行",
-                }
+                return service_failure(error_code="empty_business_result", message="没有可写入的行")
             if len(row) > MAX_EXPORT_COLUMNS:
                 raise ExcelExportLimitError(f"导出列数超过 {MAX_EXPORT_COLUMNS}")
             columns.update(row)
@@ -115,5 +103,5 @@ def export_input_error(args: dict[str, Any]) -> dict[str, Any] | None:
     except ExcelExportLimitError as exc:
         return exc.result()
     except (TypeError, ValueError):
-        return {"success": False, "error_code": "invalid_export_data", "message": "导出数据无效"}
+        return service_failure(error_code="invalid_export_data", message="导出数据无效")
     return None

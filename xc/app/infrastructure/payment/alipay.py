@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.payment import alipay_diagnostics, alipay_operations
 from app.utils.deployment import load_project_dotenv
 from app.utils.operational_errors import INFRA_TRANSIENT
@@ -309,14 +310,13 @@ def create_pay_order(
             gateway = res.get("gateway", "")
             order_string = res.get("order_string", "")
             redirect_url = f"{gateway}?{order_string}" if gateway and order_string else None
-            return {
-                "success": True,
-                "type": "wap",
-                "redirect_url": redirect_url,
-                "qr_code": None,
-                "message": None,
-                "raw": res.get("raw"),
-            }
+            return service_success(
+                type="wap",
+                redirect_url=redirect_url,
+                qr_code=None,
+                message=None,
+                raw=res.get("raw"),
+            )
         # wap 失败（如权限不足）降级到 page
         logger.warning("[alipay] wap.pay 失败，尝试 page.pay: %s", res.get("message"))
 
@@ -332,14 +332,9 @@ def create_pay_order(
         gateway = res.get("gateway", "")
         order_string = res.get("order_string", "")
         redirect_url = f"{gateway}?{order_string}" if gateway and order_string else None
-        return {
-            "success": True,
-            "type": "page",
-            "redirect_url": redirect_url,
-            "qr_code": None,
-            "message": None,
-            "raw": res.get("raw"),
-        }
+        return service_success(
+            type="page", redirect_url=redirect_url, qr_code=None, message=None, raw=res.get("raw")
+        )
 
     # page 也失败（权限不足等），最后回退尝试 precreate（订单码）
     logger.warning("[alipay] page.pay 失败，回退尝试 precreate: %s", res.get("message"))
@@ -350,24 +345,22 @@ def create_pay_order(
         notify_url=notify_url,
     )
     if pr["success"]:
-        return {
-            "success": True,
-            "type": "precreate",
-            "redirect_url": None,
-            "qr_code": pr.get("qr_code"),
-            "message": None,
-            "raw": pr.get("raw"),
-        }
+        return service_success(
+            type="precreate",
+            redirect_url=None,
+            qr_code=pr.get("qr_code"),
+            message=None,
+            raw=pr.get("raw"),
+        )
 
     # 全失败
-    return {
-        "success": False,
-        "type": "",
-        "redirect_url": None,
-        "qr_code": None,
-        "message": res.get("message") or pr.get("message") or "支付下单失败",
-        "raw": res.get("raw") or pr.get("raw"),
-    }
+    return service_failure(
+        type="",
+        redirect_url=None,
+        qr_code=None,
+        message=res.get("message") or pr.get("message") or "支付下单失败",
+        raw=res.get("raw") or pr.get("raw"),
+    )
 
 
 def verify_notify(data: dict[str, str], signature: str) -> bool:
@@ -382,11 +375,11 @@ def _standard_api_result(
 ) -> dict[str, Any]:
     """把支付宝 OpenAPI 返回统一成 {ok, message, raw}。"""
     if not isinstance(result, dict):
-        return {"success": False, "message": "支付宝返回格式异常", "raw": None}
+        return service_failure(message="支付宝返回格式异常", raw=None)
     if result.get("code") == "10000":
-        return {"success": True, "message": None, "raw": result}
+        return service_success(message=None, raw=result)
     msg = result.get("sub_msg") or result.get("msg") or default_error
-    return {"success": False, "message": str(msg), "raw": result}
+    return service_failure(message=str(msg), raw=result)
 
 
 def query_order(*, out_trade_no: str | None = None, trade_no: str | None = None) -> dict[str, Any]:

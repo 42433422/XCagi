@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import Request
 
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.constants import _MARKET_AI_EMPLOYEE_CACHE
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.modstore_catalog import (
@@ -332,22 +333,12 @@ def _has_current_mobile_admin_session(request: Request, user: Any) -> bool:
 
 
 def _require_mobile_admin(request: Request, user: Any) -> tuple[dict[str, Any], Any | None]:
-    from fastapi.responses import JSONResponse
-
-    from app.utils.device_system.mobile_api import format_mobile_response
-
     if user is None:
-        return {}, JSONResponse(
-            format_mobile_response(None, "未授权", success=False, code=401),
-            status_code=401,
-        )
+        return {}, mobile_error("未授权", 401)
     meta = _mobile_session_meta(request) or {}
     jwt_or_session_admin = _has_current_mobile_admin_session(request, user)
     if not jwt_or_session_admin:
-        return meta, JSONResponse(
-            format_mobile_response(None, "需要管理端管理员账号", success=False, code=403),
-            status_code=403,
-        )
+        return meta, mobile_error("需要管理端管理员账号", 403)
     return meta, None
 
 
@@ -355,15 +346,8 @@ def _require_mobile_admin_or_enterprise(
     request: Request, user: Any
 ) -> tuple[dict[str, Any], Any | None]:
     """企业端 + 管理端都可访问的 Codex 超级员工专用鉴权。"""
-    from fastapi.responses import JSONResponse
-
-    from app.utils.device_system.mobile_api import format_mobile_response
-
     if user is None:
-        return {}, JSONResponse(
-            format_mobile_response(None, "未授权", success=False, code=401),
-            status_code=401,
-        )
+        return {}, mobile_error("未授权", 401)
     meta = _mobile_session_meta(request) or {}
     role = str(getattr(user, "role", "") or "").strip().lower()
     account_kind = str(meta.get("account_kind") or "").strip().lower()
@@ -375,10 +359,7 @@ def _require_mobile_admin_or_enterprise(
         request, user
     ):
         return meta, None
-    return meta, JSONResponse(
-        format_mobile_response(None, "需要管理端管理员账号", success=False, code=403),
-        status_code=403,
-    )
+    return meta, mobile_error("需要管理端管理员账号", 403)
 
 
 def _mobile_request_user_id(request: Request, user: Any) -> int:

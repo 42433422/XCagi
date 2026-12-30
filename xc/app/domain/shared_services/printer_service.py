@@ -4,6 +4,7 @@ import os
 from datetime import datetime
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.path_utils import get_app_data_dir
 from app.utils.path_io.print_utils import PrinterUtils
@@ -91,14 +92,13 @@ class PrinterService:
             "label_printer": self._normalize_name(label_printer),
         }
         self._save_selection(payload)
-        return {
-            "success": True,
-            "selection": {
+        return service_success(
+            selection={
                 "document_printer": payload["document_printer"] or None,
                 "label_printer": payload["label_printer"] or None,
             },
-            "message": "打印机选择已保存",
-        }
+            message="打印机选择已保存",
+        )
 
     def classify_printers(self, printers: list[dict]) -> dict:
         selection = self.get_printer_selection()
@@ -157,7 +157,7 @@ class PrinterService:
             }
         except RECOVERABLE_ERRORS:
             logger.exception("获取打印机列表失败")
-            return {"success": False, "message": "获取打印机列表失败", "printers": []}
+            return service_failure(message="获取打印机列表失败", printers=[])
 
     def list_printers(self) -> list[dict[str, Any]]:
         return cast("list[dict[str, Any]]", self.printer_utils.get_available_printers())
@@ -166,12 +166,12 @@ class PrinterService:
         try:
             printer = self.printer_utils.get_default_printer()
             if printer:
-                return {"success": True, "printer": printer}
+                return service_success(printer=printer)
             else:
-                return {"success": False, "message": "未找到默认打印机"}
+                return service_failure(message="未找到默认打印机")
         except RECOVERABLE_ERRORS:
             logger.exception("获取默认打印机失败")
-            return {"success": False, "message": "获取默认打印机失败"}
+            return service_failure(message="获取默认打印机失败")
 
     def set_default_printer(self, printer_name: str) -> bool:
         return bool(self.enhanced_utils.set_default_printer(printer_name))
@@ -198,7 +198,7 @@ class PrinterService:
         from app.infrastructure.printing.label_pdf_printer import is_label_job_location
 
         if is_label_job_location(file_path):
-            return {"success": False, "message": "受控标签任务必须通过标签确认流程提交"}
+            return service_failure(message="受控标签任务必须通过标签确认流程提交")
         try:
             if not printer_name:
                 printer_name = (
@@ -206,7 +206,7 @@ class PrinterService:
                 )
 
             if not printer_name:
-                return {"success": False, "message": "未指定打印机且无法获取默认打印机"}
+                return service_failure(message="未指定打印机且无法获取默认打印机")
 
             if use_automation:
                 return cast(
@@ -224,7 +224,7 @@ class PrinterService:
                 )
         except RECOVERABLE_ERRORS:
             logger.exception("打印文档失败")
-            return {"success": False, "message": "打印文档失败"}
+            return service_failure(message="打印文档失败")
 
     def print_label(self, file_path: str, printer_name: str | None = None, copies: int = 1) -> dict:
         from app.infrastructure.printing.label_pdf_printer import (
@@ -234,11 +234,7 @@ class PrinterService:
 
         if owned_label_pdf_path(file_path) is not None:
             if copies != 1:
-                return {
-                    "success": False,
-                    "submission_state": "rejected",
-                    "message": "标签 PDF 已包含全部份数，不能重复扩印",
-                }
+                return service_failure(submission_state="rejected", message="标签 PDF 已包含全部份数，不能重复扩印")
             return submit_label_pdf(
                 self.printer_utils, file_path, printer_name or self.get_label_printer()
             )
@@ -247,7 +243,7 @@ class PrinterService:
                 printer_name = self.get_label_printer()
 
             if not printer_name:
-                return {"success": False, "message": "未找到标签打印机"}
+                return service_failure(message="未找到标签打印机")
 
             results = []
             for i in range(copies):
@@ -266,7 +262,7 @@ class PrinterService:
             }
         except RECOVERABLE_ERRORS:
             logger.exception("打印标签失败")
-            return {"success": False, "message": "打印标签失败"}
+            return service_failure(message="打印标签失败")
 
     def print_labels(self, label_data: list[dict[str, Any]]) -> dict[str, Any]:
         """Fail closed when callers provide label data without a rendered label file.
@@ -276,12 +272,8 @@ class PrinterService:
         making the missing render step explicit to the caller.
         """
         if not label_data:
-            return {"success": False, "message": "没有要打印的标签", "count": 0}
-        return {
-            "success": False,
-            "message": "标签数据尚未渲染为打印文件，请先选择标签模板并生成标签",
-            "count": len(label_data),
-        }
+            return service_failure(message="没有要打印的标签", count=0)
+        return service_failure(message="标签数据尚未渲染为打印文件，请先选择标签模板并生成标签", count=len(label_data))
 
     def generate_label(
         self,
@@ -308,14 +300,9 @@ class PrinterService:
             order_number=f"LABEL-{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
         )
         if not filename:
-            return {"success": False, "message": "标签生成失败", "file_path": None}
+            return service_failure(message="标签生成失败", file_path=None)
         file_path = os.path.join(output_dir, filename)
-        return {
-            "success": True,
-            "message": "标签生成成功",
-            "filename": filename,
-            "file_path": file_path,
-        }
+        return service_success(message="标签生成成功", filename=filename, file_path=file_path)
 
     def get_printer_status(self) -> dict[str, Any]:
         """Compatibility status API used by the printing application service."""
@@ -332,12 +319,7 @@ class PrinterService:
             return cast("dict[Any, Any]", self.printer_utils.test_printer(printer_name))
         except RECOVERABLE_ERRORS as e:
             logger.error("测试打印机失败: %s", e)
-            return {
-                "success": False,
-                "available": False,
-                "printer": printer_name,
-                "message": "打印机可用性检查失败",
-            }
+            return service_failure(available=False, printer=printer_name, message="打印机可用性检查失败")
 
     def validate_printer_separation(self) -> dict:
         try:

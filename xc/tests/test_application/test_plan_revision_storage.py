@@ -264,21 +264,26 @@ def test_conflicting_late_receipt_is_retained_without_activating_old_successors(
     assert stored.metadata["recovery"]["state"] == "manual_reconciliation_required"
 
 
-def test_parent_cas_conflict_rolls_back_child_and_queue(sql):
-    repo, queue, _factory = sql
-    parent = AgentRun(
-        "owner",
-        "parent goal",
-        status="running",
-        metadata={"runtime_context": {"tenant_id": "tenant"}},
-    )
-    parent = repo.save(parent)
-    original = _failed_run(repo, parent=parent)
+def _parent(repo, message="parent"):
+    return repo.save(AgentRun(
+        "owner", message, status="running", metadata={"runtime_context": {"tenant_id": "tenant"}}
+    ))
+
+
+def _reserved_parent(parent):
     parent_candidate = copy.deepcopy(parent)
     parent_candidate.metadata["reserved_cost_units"] = 5
     parent_candidate.metadata["xiaox_runtime"]["calls"]["original-call"].update(
         state="queued", reservation_units=5, reservation_state="held"
     )
+    return parent_candidate
+
+
+def test_parent_cas_conflict_rolls_back_child_and_queue(sql):
+    repo, queue, _factory = sql
+    parent = _parent(repo, "parent goal")
+    original = _failed_run(repo, parent=parent)
+    parent_candidate = _reserved_parent(parent)
     competing = copy.deepcopy(parent)
     competing.status = "cancelled"
     repo.save(competing)
@@ -295,20 +300,9 @@ def test_parent_cas_conflict_rolls_back_child_and_queue(sql):
 
 def test_child_cas_conflict_rolls_back_parent_reservation(sql):
     repo, queue, _factory = sql
-    parent = repo.save(
-        AgentRun(
-            "owner",
-            "parent",
-            status="running",
-            metadata={"runtime_context": {"tenant_id": "tenant"}},
-        )
-    )
+    parent = _parent(repo)
     original = _failed_run(repo, parent=parent)
-    parent_candidate = copy.deepcopy(parent)
-    parent_candidate.metadata["reserved_cost_units"] = 5
-    parent_candidate.metadata["xiaox_runtime"]["calls"]["original-call"].update(
-        state="queued", reservation_units=5, reservation_state="held"
-    )
+    parent_candidate = _reserved_parent(parent)
     changed = copy.deepcopy(original)
     changed.add_event("independent.progress", "new authoritative evidence")
     repo.save(changed)
@@ -333,23 +327,12 @@ def test_revision_does_not_override_control_or_unknown_outcomes(sql, state):
 
 def test_delegated_revision_requires_original_parent_and_narrow_budget_change(sql):
     repo, queue, _factory = sql
-    parent = repo.save(
-        AgentRun(
-            "owner",
-            "parent",
-            status="running",
-            metadata={"runtime_context": {"tenant_id": "tenant"}},
-        )
-    )
+    parent = _parent(repo)
     original = _failed_run(repo, parent=parent)
     candidate = prepare_plan_revision(original, _proposal(original))
     with pytest.raises(ValueError, match="parent budget CAS"):
         repo.commit_plan_revision(candidate, original)
-    changed = copy.deepcopy(parent)
-    changed.metadata["reserved_cost_units"] = 5
-    changed.metadata["xiaox_runtime"]["calls"]["original-call"].update(
-        state="queued", reservation_units=5, reservation_state="held"
-    )
+    changed = _reserved_parent(parent)
     broadened = copy.deepcopy(changed)
     broadened.metadata["runtime_context"]["allowed_tools"] = ["payments"]
     with pytest.raises(ValueError, match="only reserve"):
@@ -460,21 +443,10 @@ def test_revision_acquires_child_queue_then_child_then_parent_locks(sql, queued)
     from sqlalchemy import event
 
     repo, queue, factory = sql
-    parent = repo.save(
-        AgentRun(
-            "owner",
-            "parent",
-            status="running",
-            metadata={"runtime_context": {"tenant_id": "tenant"}},
-        )
-    )
+    parent = _parent(repo)
     original = _failed_run(repo, parent=parent)
     candidate = prepare_plan_revision(original, _proposal(original))
-    changed = copy.deepcopy(parent)
-    changed.metadata["reserved_cost_units"] = 5
-    changed.metadata["xiaox_runtime"]["calls"]["original-call"].update(
-        state="queued", reservation_units=5, reservation_state="held"
-    )
+    changed = _reserved_parent(parent)
     if queued:
         queue.enqueue(original)
         queue.transition(original.run_id, "failed", error_code="permanent_failure")
@@ -501,10 +473,7 @@ def test_revision_acquires_child_queue_then_child_then_parent_locks(sql, queued)
     assert acquired.index("queue") < acquired.index(original.run_id) < acquired.index(parent.run_id)
 
 
-@pytest.mark.parametrize("original_read_only,replacement_has_write", [(True, True), (False, False)])
-def test_revision_cannot_change_original_frozen_effect_class(
-    sql, monkeypatch, original_read_only, replacement_has_write
-):
+def _frozen_effect(repo, monkeypatch, original_read_only):
     from dataclasses import replace
 
     from app.application.agent_orchestrator import tool_spec
@@ -513,7 +482,6 @@ def test_revision_cannot_change_original_frozen_effect_class(
         freeze_verification_contract,
     )
 
-    repo, queue, _factory = sql
     original = _failed_run(repo)
     spec = tool_spec.get_tool_action_spec("customers", "query")
     old_call, old_step = original.tool_calls[0], original.steps[0]
@@ -526,19 +494,28 @@ def test_revision_cannot_change_original_frozen_effect_class(
         original.metadata["runtime_context"],
     )
     bind_execution_receipt(old_call)
+
+    def install_write():
+        resolve_spec = tool_spec.get_tool_action_spec
+        monkeypatch.setattr(
+            tool_spec, "get_tool_action_spec",
+            lambda tool_id, action: replace(spec, action="write", read_only=False)
+            if action == "write" else resolve_spec(tool_id, action),
+        )
+
+    return original, install_write
+
+
+@pytest.mark.parametrize("original_read_only,replacement_has_write", [(True, True), (False, False)])
+def test_revision_cannot_change_original_frozen_effect_class(
+    sql, monkeypatch, original_read_only, replacement_has_write
+):
+    repo, queue, _factory = sql
+    original, install_write = _frozen_effect(repo, monkeypatch, original_read_only)
     revision = _proposal(original)
-    resolve_spec = tool_spec.get_tool_action_spec
     if replacement_has_write:
         revision.nodes[0].action = "write"
-        monkeypatch.setattr(
-            tool_spec,
-            "get_tool_action_spec",
-            lambda tool_id, action: (
-                replace(spec, action="write", read_only=False)
-                if action == "write"
-                else resolve_spec(tool_id, action)
-            ),
-        )
+        install_write()
     with pytest.raises(PlanRevisionError) as raised:
         prepare_plan_revision(original, revision)
     assert raised.value.code == "revision_effect_contract_changed"
@@ -546,27 +523,8 @@ def test_revision_cannot_change_original_frozen_effect_class(
 
 
 def test_original_write_may_be_split_into_read_write_and_read(sql, monkeypatch):
-    from dataclasses import replace
-
-    from app.application.agent_orchestrator import tool_spec
-    from app.application.agent_orchestrator.result_verification import (
-        bind_execution_receipt,
-        freeze_verification_contract,
-    )
-
     repo, _queue, _factory = sql
-    original = _failed_run(repo)
-    spec = tool_spec.get_tool_action_spec("customers", "query")
-    old_call, old_step = original.tool_calls[0], original.steps[0]
-    old_call.output["execution"] = {"outcome": "not_executed", "committed": False, "effect": "none"}
-    freeze_verification_contract(
-        original,
-        old_step,
-        old_call,
-        replace(spec, read_only=False),
-        original.metadata["runtime_context"],
-    )
-    bind_execution_receipt(old_call)
+    original, install_write = _frozen_effect(repo, monkeypatch, False)
     revision = _proposal(original)
     write = copy.deepcopy(revision.nodes[0])
     write.node_id, write.action, write.depends_on = "write", "write", [revision.nodes[0].node_id]
@@ -574,16 +532,7 @@ def test_original_write_may_be_split_into_read_write_and_read(sql, monkeypatch):
     revision.nodes.insert(1, write)
     revision.replacements["broken"].insert(1, "write")
     revision.contracts["write"] = copy.deepcopy(revision.contracts["replacement"])
-    resolve_spec = tool_spec.get_tool_action_spec
-    monkeypatch.setattr(
-        tool_spec,
-        "get_tool_action_spec",
-        lambda tool_id, action: (
-            replace(spec, action="write", read_only=False)
-            if action == "write"
-            else resolve_spec(tool_id, action)
-        ),
-    )
+    install_write()
     candidate = prepare_plan_revision(original, revision)
     assert candidate.run_id == original.run_id
     assert candidate.metadata["plan_revision"]["version"] == 1
@@ -641,24 +590,13 @@ def test_late_conflict_returns_unknown_and_fences_current_version_admission(sql)
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
     repo, _queue, _factory = sql
-    parent = repo.save(
-        AgentRun(
-            "owner",
-            "original parent",
-            status="running",
-            metadata={"runtime_context": {"tenant_id": "tenant"}},
-        )
-    )
+    parent = _parent(repo, "original parent")
     original = _failed_run(repo, parent=parent, native=True)
     parent.metadata["xiaox_runtime"]["version"] = 1
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     parent = repo.save(parent)
-    changed = copy.deepcopy(parent)
-    changed.metadata["reserved_cost_units"] = 5
-    changed.metadata["xiaox_runtime"]["calls"]["original-call"].update(
-        state="queued", reservation_units=5, reservation_state="held"
-    )
+    changed = _reserved_parent(parent)
     assert repo.commit_plan_revision(
         prepare_plan_revision(original, _proposal(original)),
         original,

@@ -9,6 +9,19 @@ from app.application.agent_orchestrator.run_models import AgentStep
 from app.db.models.agent import AgentRunRecord
 
 
+def revision_snapshot(previous, original, proposal, **history):
+    """Freeze a single replacement with the original step's actual failure."""
+    failure = classify_local_failure(previous, original).model_dump(mode="json")
+    return {
+        "version": 1, "superseded_step_ids": [original.step_id],
+        "history": [{
+            "version": 1, "base_version": 0, "proposal": proposal,
+            "local_failure": {"failures": [failure], "preserved_results": []},
+            **history,
+        }],
+    }
+
+
 def pending_adoption(facts, source, previous, *, rename=False):
     """Run the real host binder against original SQL facts; execute no new effect."""
     candidate = copy.deepcopy(previous)
@@ -31,24 +44,9 @@ def pending_adoption(facts, source, previous, *, rename=False):
             node["params"] = copy.deepcopy(original.params)
     proposal["replacements"] = {original.node_id: [identities[identity] for identity in old_group]}
     proposal["output_sources"] = {original.node_id: identities[old_output]}
-    candidate.metadata["plan_revision"] = {
-        "version": 1,
-        "superseded_step_ids": [original.step_id],
-        "history": [
-            {
-                "base_version": 0,
-                "version": 1,
-                "plan": copy.deepcopy(previous.metadata["plan"]),
-                "proposal": proposal,
-                "local_failure": {
-                    "failures": [
-                        classify_local_failure(previous, previous.steps[0]).model_dump(mode="json")
-                    ],
-                    "preserved_results": [],
-                },
-            }
-        ],
-    }
+    candidate.metadata["plan_revision"] = revision_snapshot(
+        previous, previous.steps[0], proposal, plan=copy.deepcopy(previous.metadata["plan"])
+    )
     candidate.metadata["plan"] = {
         **copy.deepcopy(previous.metadata["plan"]),
         "nodes": copy.deepcopy(proposal["nodes"]),

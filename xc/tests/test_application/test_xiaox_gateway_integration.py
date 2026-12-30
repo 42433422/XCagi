@@ -10,6 +10,8 @@ import json
 import re
 import shlex
 import subprocess
+from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
 from fastapi import FastAPI, Request
@@ -25,6 +27,30 @@ from app.infrastructure.xiaox.policy import CLI_TRANSPORT, NATIVE_TRANSPORT
 from tests.fixtures import xiaox_http_runtime as fixture
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
+
+
+@contextmanager
+def _initial_rollout(monkeypatch, settings, native):
+    """Generate a real historical SQL grant and rollout, then remove the fixture before resume."""
+    if native:
+        yield
+        return
+    execute = gateway.run_xiaox_agent
+
+    async def legacy(**kwargs):
+        config = kwargs["config"]
+        assert config.sampling_limits and config.codex_bin is None
+        kwargs["binding_store"].update(
+            kwargs["run_id"], lambda run, _: run.metadata.update(runtime_transport=CLI_TRANSPORT)
+        )
+        kwargs["config"] = replace(
+            config, sampling_limits=None, request_fits_context=None, codex_bin=settings.codex_bin
+        )
+        return await execute(**kwargs)
+
+    with monkeypatch.context() as setup:
+        setup.setattr(gateway, "run_xiaox_agent", legacy)
+        yield
 
 
 def _diagnostic_fields(row, *keys):
@@ -109,9 +135,10 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             "completion_mode": "reply",
             "on_event": events.append,
         }
-        first = gateway.run_runtime_task(
-            task="请记录我选择的月份并回复收到", runtime_context=context, **options
-        )
+        with _initial_rollout(monkeypatch, settings, native):
+            first = gateway.run_runtime_task(
+                task="请记录我选择的月份并回复收到", runtime_context=context, **options
+            )
         assert first.get("needs_user_input") is True, json.dumps(
             {
                 "result": _diagnostic_fields(first, "ok", "exit_status", "error", "error_code"),
@@ -128,7 +155,12 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         parent = repository.get(first["run_id"])
         thread_id = parent.metadata["xiaox_runtime"]["thread_id"]
         assert thread_id.startswith("xcagi-") is native
-        assert parent.metadata["runtime_transport"] == settings.runtime_transport
+        assert parent.metadata["runtime_transport"] == (NATIVE_TRANSPORT if native else CLI_TRANSPORT)
+        if not native and pre_receipt:
+            # Pre-transport records still carry the signed-in runtime's pinned versions.
+            gateway.XiaoxBindingStore(repository).update(
+                first["run_id"], lambda run, _: run.metadata.pop("runtime_transport")
+            )
         [claims] = parent.metadata["xiaox_runtime"]["model_tool_claims"].values()
         assert claims == {canonical_digest(["call-fixture-1"]): True}
         assert (
@@ -208,6 +240,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     assert runtime["model_requests"][measured["request_id"]]["purpose"] == "execution"
     assert second["business_completed"] is False and second["output"] == "已收到月份回答"
     assert runtime["thread_id"] == thread_id
+    assert metadata["runtime_transport"] == (NATIVE_TRANSPORT if native else CLI_TRANSPORT)
     assert "waiting_input" not in runtime
     assert runtime["revoked"] is True
     assert runtime["coordinator_active"] is False
@@ -264,8 +297,9 @@ def _assert_single_dispatcher(requests):
 
 
 @pytest.mark.skipif(gateway.sys.platform not in {"darwin", "linux"}, reason="Requires native POSIX sandbox")
-@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
-def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch, native):
+@pytest.mark.parametrize("mode", ["rust", "cli", "configured"])
+def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monkeypatch, mode):
+    native = mode != "cli"
     if native:
         _forbid_app_server(monkeypatch)
     actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
@@ -332,7 +366,10 @@ def test_native_workspace_shell_patch_and_readback(trusted_actor, tmp_path, monk
     with LocalRuntimeServer(upstream) as server:
         options = {"model": "fixture-model", "provider_id": "local-files"}
         settings = fixture.cli_settings(tmp_path, server.url, native=native, **options)
-        first = invoke("local-edit", "在本任务目录创建草稿，修改、回读后向我确认内容", _interactive_chat=True)
+        if mode == "configured":
+            settings = replace(settings, codex_bin=str(tmp_path / "not-an-executable"))
+        with _initial_rollout(monkeypatch, settings, native):
+            first = invoke("local-edit", "在本任务目录创建草稿，修改、回读后向我确认内容", _interactive_chat=True)
         assert len(requests) == 5
         thread_id = first.metadata["xiaox_runtime"]["thread_id"]
         assert thread_id.startswith("xcagi-") is native

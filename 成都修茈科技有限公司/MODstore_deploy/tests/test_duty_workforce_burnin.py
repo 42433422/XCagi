@@ -469,6 +469,7 @@ def test_run_defaults_to_dry_run_when_runtime_switch_is_off(monkeypatch) -> None
 
 def test_management_refusal_rotates_reviewed_roster_without_executing(monkeypatch, tmp_path):
     from modstore_server import models
+    from modstore_server.duty_workforce_contracts import workforce_contract_map
 
     monkeypatch.setenv("MODSTORE_DB_PATH", str(tmp_path / "burnin.sqlite"))
     monkeypatch.setattr(models, "_engine", None)
@@ -483,7 +484,9 @@ def test_management_refusal_rotates_reviewed_roster_without_executing(monkeypatc
         pytest.fail("a management roster employee reached the store executor")
 
     plan = burnin.build_burn_in_plan(limit=8)
-    assert plan["management_required_count"] == 11
+    excluded = {"deploy-release-officer", "site-content-editor"}
+    expected = set(workforce_contract_map()) - excluded
+    assert plan["management_required_count"] == len(expected) == 10
     assert plan["selected_management_required_count"] == 8
     assert plan["estimated_new_receipts"] == plan["max_eventual_new_receipts"] == 0
     assert all(
@@ -492,7 +495,7 @@ def test_management_refusal_rotates_reviewed_roster_without_executing(monkeypatc
     )
     first = burnin.run_burn_in(dry_run=False, limit=8, _executor=must_not_dispatch)
     second = burnin.run_burn_in(dry_run=False, limit=8, _executor=must_not_dispatch)
-    assert [first["management_blocked_count"], second["management_blocked_count"]] == [8, 3]
+    assert [first["management_blocked_count"], second["management_blocked_count"]] == [8, 2]
     ids = []
     for wave in (first, second):
         assert wave["ok"] is False and wave["executed"] is False
@@ -505,7 +508,7 @@ def test_management_refusal_rotates_reviewed_roster_without_executing(monkeypatc
             assert row["status"] == "blocked" and row["receipt_accepted"] is False
             assert row["management_dispatch"]["employee_id"] == row["employee_id"]
             assert row["management_dispatch"]["management_endpoint"] == "/api/agent/tasks"
-    assert len(set(ids)) == 11
+    assert set(ids) == expected
     with models.get_session_factory()() as session:
         assert session.query(models.EmployeeExecutionMetric).count() == 0
 
@@ -513,13 +516,14 @@ def test_management_refusal_rotates_reviewed_roster_without_executing(monkeypatc
     assert cooled["selected_count"] == cooled["fresh_proven_count"] == 0
     skip = {row["employee_id"]: row["reason"] for row in cooled["skipped"]}
     assert all(skip[owner] == "attempt_cooldown" for owner in ids)
+    assert skip["site-content-editor"] == "prohibited_semantics:发布"
     assert skip["deploy-release-officer"].startswith("dangerous_handler:")
     idle = burnin.run_burn_in(dry_run=False, limit=8, _executor=must_not_dispatch)
     assert idle["status"] == "idle" and idle["reason"] == "no_candidates"
     assert idle["executed"] is False and idle["accepted_receipt_count"] == 0
-    assert idle["skip_reason_counts"]["attempt_cooldown"] == 11
+    assert idle["skip_reason_counts"]["attempt_cooldown"] == len(expected)
     later = burnin.build_burn_in_plan(limit=8, now=datetime.now(timezone.utc) + timedelta(hours=7))
-    assert later["candidate_count_before_limit"] == 11
+    assert later["candidate_count_before_limit"] == len(expected)
     assert later["fresh_proven_count"] == 0
 
 

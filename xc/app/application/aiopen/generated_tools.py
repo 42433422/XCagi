@@ -6,6 +6,7 @@ import hashlib
 import json
 from typing import Any
 
+from app.domain.shared_services import service_failure
 from app.infrastructure.aiopen.principal_context import current_execution_context
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 
@@ -41,24 +42,19 @@ def operation_call(app: Any, args: dict[str, Any]) -> dict[str, Any]:
     try:
         context = _context(args)
     except ValueError as error:
-        return {"success": False, "code": "INVALID_ARGUMENT", "message": str(error)}
+        return service_failure(code="INVALID_ARGUMENT", message=str(error))
     if denial := validate_actor_context(context):
         return denial
     operation_id = str(args.get("operation_id") or "").strip()
     entry = find_operation(get_catalog(app, context), operation_id)
     if entry is None or entry.get("kind") != "capability":
-        return {
-            "success": False,
-            "code": "OPERATION_NOT_FOUND",
-            "message": "请选择当前账号可用的 capability，HTTP 资源描述不能作为执行契约。",
-        }
+        return service_failure(
+            code="OPERATION_NOT_FOUND",
+            message="请选择当前账号可用的 capability，HTTP 资源描述不能作为执行契约。",
+        )
     params = args.get("params", {})
     if not isinstance(params, dict) or args.get("body"):
-        return {
-            "success": False,
-            "code": "INVALID_ARGUMENT",
-            "message": "业务参数必须放在 params 对象中",
-        }
+        return service_failure(code="INVALID_ARGUMENT", message="业务参数必须放在 params 对象中")
     result: dict[str, Any] = json.loads(
         execute_registered_capability(
             {"tool_id": entry["tool_id"], "action": entry["action"], "params": params},
@@ -78,17 +74,15 @@ def execute_message(args: dict[str, Any]) -> dict[str, Any]:
     try:
         context = _context(args)
     except ValueError as error:
-        return {"success": False, "code": "INVALID_ARGUMENT", "message": str(error)}
+        return service_failure(code="INVALID_ARGUMENT", message=str(error))
     if denial := validate_actor_context(context):
         return denial
     message = str(args.get("message") or "").strip()
     key = str(context.get("idempotency_key") or "")
     if not message or not key:
-        return {
-            "success": False,
-            "code": "INVALID_ARGUMENT",
-            "message": "chat 需要 message 和稳定 request_id",
-        }
+        return service_failure(
+            code="INVALID_ARGUMENT", message="chat 需要 message 和稳定 request_id"
+        )
     identity = [str(context.get("tenant_id") or ""), str(context["user_id"]), "aiopen.chat", key]
     task_id = "task_goal_" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:40]
     context.update(task_id=task_id, turn_id=task_id, client_request_id=key)

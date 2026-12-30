@@ -17,7 +17,7 @@
 - 保留：上述三类模式的判定逻辑、`_event_eq` 比较语义、阈值与窗口。
 - 替换：OpenHands 的 `ConversationState`/`Event` 模型，改由本宿主的三类事件
   （工具调用、业务观测、工具错误）表达，见
-  `xc/app/infrastructure/xiaox/stuck_detection.py` 与 `xc/packages/xcagi_core/src/stuck.rs`。
+  `xc/packages/xcagi_core/src/stuck/ledger.rs` 与 `xc/packages/xcagi_core/src/stuck.rs`。
 - 未迁移：monologue 检测（本宿主流没有 agent message 事件），以及
   `_action_error_pairs` 的并行调用窗口扩张、`_tool_has_summary_param` 等
   依赖 OpenHands 工具模型的辅助逻辑。

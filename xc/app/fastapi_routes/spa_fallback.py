@@ -14,6 +14,7 @@ import os
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.path_utils import get_base_dir
 
@@ -81,7 +82,7 @@ def vue_root_file_response(
     for path in candidates:
         if os.path.isfile(path):
             return FileResponse(path, media_type=media_type)
-    return JSONResponse({"success": False, "message": f"{filename} 不存在"}, status_code=404)
+    return route_failure(404, message=f"{filename} 不存在")
 
 
 def register_spa_history_fallback(app: FastAPI) -> None:
@@ -95,22 +96,17 @@ def register_spa_history_fallback(app: FastAPI) -> None:
                 from app.utils.deployment import is_desktop_mode
 
                 if is_desktop_mode():
-                    return JSONResponse(
-                        {
-                            "success": False,
-                            "message": "桌面端不提供管理端，请使用网页版管理端",
-                            "error": {"code": "ADMIN_DESKTOP_FORBIDDEN"},
-                        },
-                        status_code=404,
+                    return route_failure(
+                        404,
+                        message="桌面端不提供管理端，请使用网页版管理端",
+                        error={"code": "ADMIN_DESKTOP_FORBIDDEN"},
                     )
             except RECOVERABLE_ERRORS:
                 pass
         if fallback in _VUE_DIST_ROOT_FILES:
             return vue_root_file_response(fallback, get_base_dir())
         if any(fallback.startswith(p) for p in _EXCLUDED_PREFIXES):
-            return JSONResponse(
-                {"success": False, "message": f"资源不存在：/{fallback}"}, status_code=404
-            )
+            return route_failure(404, message=f"资源不存在：/{fallback}")
         vue_index = os.path.join(get_base_dir(), "templates", "vue-dist", "index.html")
         if os.path.exists(vue_index):
             return FileResponse(
@@ -118,9 +114,7 @@ def register_spa_history_fallback(app: FastAPI) -> None:
                 media_type="text/html",
                 headers=_INDEX_CACHE_HEADERS,
             )
-        return JSONResponse(
-            {"success": False, "message": f"页面不存在：/{fallback}"}, status_code=404
-        )
+        return route_failure(404, message=f"页面不存在：/{fallback}")
 
 
 __all__ = ["register_spa_history_fallback", "ensure_spa_fallback_last", "vue_root_file_response"]

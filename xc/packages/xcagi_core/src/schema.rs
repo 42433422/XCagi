@@ -200,6 +200,11 @@ fn contract_tree<const JSON: bool>(
     false
 }
 
+#[cfg(feature = "python")]
+fn null_or_integer(v: &Bound<'_, PyAny>) -> bool {
+    v.is_none() || v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyBool>()
+}
+
 // Preserve aliases within a schema but never share mutable data across tools.
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -210,10 +215,8 @@ pub fn clone_contract<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyA
         memo: &mut std::collections::HashMap<usize, Item<'py>>,
         depth: u8,
     ) -> PyResult<Option<Item<'py>>> {
-        if v.is_none()
+        if null_or_integer(v)
             || v.is_exact_instance_of::<PyString>()
-            || v.is_exact_instance_of::<PyInt>()
-            || v.is_exact_instance_of::<PyBool>()
             || v.is_exact_instance_of::<PyFloat>()
         {
             return Ok(Some(v.clone()));
@@ -258,4 +261,82 @@ pub fn clone_contract<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyA
     // Mod-defined classes and copy hooks require CPython's full object protocol.
     static COPY: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
     COPY.import(value.py(), "copy", "deepcopy")?.call1((value,))
+}
+
+// Codex tui/src/ui_tree/decode.rs uses an explicit stack and separate node
+// and UTF-8 budgets. Check before encoding here: Mod inputs may be cyclic.
+#[cfg(feature = "python")]
+#[pyfunction]
+pub fn contract_json_shape(
+    value: &Bound<'_, PyAny>,
+    max_bytes: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    error: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let py = value.py();
+    let reject = |code: &str, msg: &str| error.call1((code, msg)).map(PyErr::from_value);
+    let invalid = |msg| reject("contract_json_invalid", msg);
+    let limit = |msg| reject("contract_json_limit", msg);
+    let mut pending = vec![(value.clone(), 0)];
+    let mut nodes = 0;
+    let mut text_bytes = 0;
+    while let Some((v, depth)) = pending.pop() {
+        nodes += 1;
+        if nodes > max_nodes || depth > max_depth {
+            return Err(limit("合同 JSON 层级或节点数超限")?);
+        }
+        if null_or_integer(&v) {
+            continue;
+        }
+        if let Ok(s) = v.cast_exact::<PyString>() {
+            let too_long = || limit("合同 JSON 字节数超限");
+            if v.len()? > max_bytes {
+                return Err(too_long()?);
+            }
+            text_bytes += match s.to_str() {
+                Ok(text) => text.len(),
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyUnicodeError>(py) => {
+                    let err = invalid("合同含无效 Unicode")?;
+                    err.set_cause(py, Some(e));
+                    return Err(err);
+                }
+                Err(e) => return Err(e),
+            };
+            if text_bytes > max_bytes {
+                return Err(too_long()?);
+            }
+        } else if let Ok(n) = v.cast_exact::<PyFloat>() {
+            if !n.value().is_finite() {
+                return Err(invalid("合同不能包含非有限数值")?);
+            }
+        } else {
+            let dict = v.is_instance(py.get_type::<PyDict>().as_any())?;
+            if !dict && !v.is_instance(py.get_type::<PyList>().as_any())? {
+                return Err(invalid("合同必须使用 JSON 原生类型")?);
+            }
+            if v.len()? > max_nodes {
+                return Err(limit("合同 JSON 节点数超限")?);
+            }
+            // Honor subclass iteration hooks. Check keys first, visit values
+            // before counting keys (LIFO), and count repeated references.
+            let children = if dict {
+                for key in v.try_iter()? {
+                    if !key?.is_exact_instance_of::<PyString>() {
+                        return Err(invalid("合同 JSON 的键必须是字符串")?);
+                    }
+                }
+                for key in v.try_iter()? {
+                    pending.push((key?, depth + 1));
+                }
+                v.call_method0(pyo3::intern!(py, "values"))?
+            } else {
+                v
+            };
+            for child in children.try_iter()? {
+                pending.push((child?, depth + 1));
+            }
+        }
+    }
+    Ok(())
 }

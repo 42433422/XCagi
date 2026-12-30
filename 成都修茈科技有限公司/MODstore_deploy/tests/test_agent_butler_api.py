@@ -2186,9 +2186,7 @@ def test_public_cooperation_selector_is_not_identity_or_authorization(messages, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["answer", "planner"])
-async def test_public_model_retries_require_measured_attempt_budget(
-    monkeypatch, mock_db, stage
-):
+async def test_public_model_retries_require_measured_attempt_budget(monkeypatch, mock_db, stage):
     from fastapi import Request
 
     from modstore_server import agent_butler_api as butler

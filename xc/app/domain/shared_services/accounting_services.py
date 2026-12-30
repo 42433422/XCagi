@@ -15,6 +15,7 @@ from typing import Any, cast
 from app.db.models import ChartOfAccount, JournalEntry, JournalEntryLine
 from app.db.session import get_db
 from app.domain.context.current_request import current_tenant_id, owned_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.accounting_values import (
     AGING_BUCKETS as _AGING_BUCKETS,
 )
@@ -71,7 +72,7 @@ def query_financial_ledger(
                 .first()
             )
             if account is None:
-                return {"success": False, "message": "科目不存在", "data": []}
+                return service_failure(message="科目不存在", data=[])
             matches = q.add_entity(JournalEntryLine).join(JournalEntry.lines)
             if account_id is not None:
                 matches = matches.filter(JournalEntryLine.account_id == account_id)
@@ -99,24 +100,17 @@ def query_financial_ledger(
                 }
                 for entry, line in page_rows
             ]
-            return {
-                "success": True,
-                "data": lines,
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-                "account": account.to_dict(),
-            }
+            return service_success(
+                data=lines,
+                total=total,
+                page=page,
+                per_page=per_page,
+                account=account.to_dict(),
+            )
 
         total = q.count()
         entries = q.order_by(*entry_order).offset((page - 1) * per_page).limit(per_page).all()
-        return {
-            "success": True,
-            "data": [e.to_dict() for e in entries],
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-        }
+        return service_success(data=[e.to_dict() for e in entries], total=total, page=page, per_page=per_page)
 
 
 def create_journal_entry(data: dict[str, Any], *, db: Any = None) -> dict[str, Any]:
@@ -136,7 +130,7 @@ def create_journal_entry(data: dict[str, Any], *, db: Any = None) -> dict[str, A
 def _create_journal_entry(data: dict[str, Any], db: Any) -> dict[str, Any]:
     lines_data = data.get("lines") or []
     if not isinstance(lines_data, list) or not lines_data:
-        return {"success": False, "message": "缺少 lines 分录行"}
+        return service_failure(message="缺少 lines 分录行")
 
     status = data.get("status") or "posted"
     parsed_lines = []
@@ -144,14 +138,14 @@ def _create_journal_entry(data: dict[str, Any], db: Any) -> dict[str, Any]:
     credit_total = Decimal("0")
     for item in lines_data:
         if not isinstance(item, dict):
-            return {"success": False, "message": "分录行格式无效"}
+            return service_failure(message="分录行格式无效")
         account_id = item.get("account_id")
         account_code = str(item.get("account_code") or "").strip() or None
         account = None
         if account_id is not None and account_id != "":
             account = _find_account(db, account_id)
             if account is None or (account_code is not None and account_code != account.code):
-                return {"success": False, "message": "会计科目 ID 与编码不一致或科目不存在"}
+                return service_failure(message="会计科目 ID 与编码不一致或科目不存在")
         elif account_code:
             account = _find_account_by_code(db, account_code)
         try:
@@ -161,11 +155,11 @@ def _create_journal_entry(data: dict[str, Any], db: Any) -> dict[str, Any]:
                 if not valid_journal_amount(amount):
                     raise ValueError("金额超出可精确表示的范围")
         except (ValueError, TypeError, InvalidOperation):
-            return {"success": False, "message": "会计金额须为非负整分且在可精确表示的范围内"}
+            return service_failure(message="会计金额须为非负整分且在可精确表示的范围内")
         if (debit > 0) == (credit > 0):
-            return {"success": False, "message": "分录行必须且只能有一侧借贷金额"}
+            return service_failure(message="分录行必须且只能有一侧借贷金额")
         if status == "posted" and not (account_code or account):
-            return {"success": False, "message": "过账分录必须指定会计科目"}
+            return service_failure(message="过账分录必须指定会计科目")
         debit_total += debit
         credit_total += credit
         parsed_lines.append(
@@ -182,13 +176,10 @@ def _create_journal_entry(data: dict[str, Any], db: Any) -> dict[str, Any]:
         )
 
     if debit_total != credit_total:
-        return {
-            "success": False,
-            "message": f"借贷不平衡: 借 {debit_total} vs 贷 {credit_total}",
-        }
+        return service_failure(message=f"借贷不平衡: 借 {debit_total} vs 贷 {credit_total}")
 
     if not valid_journal_amount(debit_total):
-        return {"success": False, "message": "凭证合计超出可精确表示的金额范围"}
+        return service_failure(message="凭证合计超出可精确表示的金额范围")
 
     entry_no = data.get("entry_no") or _generate_entry_no()
     entry = JournalEntry(
@@ -222,11 +213,7 @@ def _create_journal_entry(data: dict[str, Any], db: Any) -> dict[str, Any]:
         )
     db.flush()
     entry.refresh_totals()
-    return {
-        "success": True,
-        "message": f"记账凭证已创建: {entry.entry_no}",
-        "data": entry.to_dict(),
-    }
+    return service_success(message=f"记账凭证已创建: {entry.entry_no}", data=entry.to_dict())
 
 
 def _find_account(db: Any, account_id: Any) -> ChartOfAccount | None:
@@ -262,7 +249,7 @@ def get_chart_of_accounts() -> dict[str, Any]:
             .order_by(ChartOfAccount.code)
             .all()
         )
-        return {"success": True, "data": [a.to_dict() for a in accounts]}
+        return service_success(data=[a.to_dict() for a in accounts])
 
 
 def _generate_entry_no() -> str:
@@ -281,11 +268,7 @@ def seed_default_chart_of_accounts() -> dict[str, Any]:
             db.add(ChartOfAccount(**spec))
             created += 1
         db.commit()
-    return {
-        "success": True,
-        "message": f"默认科目已初始化，新增 {created} 个",
-        "created": created,
-    }
+    return service_success(message=f"默认科目已初始化，新增 {created} 个", created=created)
 
 
 def _claim_posted_reversal(db, entry: JournalEntry, *source_conditions: Any) -> bool:
@@ -317,20 +300,17 @@ def journal_entry_reverse(entry_id: int, *, description: str | None = None) -> d
     with get_db() as db:
         entry = db.query(JournalEntry).filter(JournalEntry.id == int(entry_id)).first()
         if entry is None:
-            return {"success": False, "message": f"原凭证不存在: id={entry_id}"}
+            return service_failure(message=f"原凭证不存在: id={entry_id}")
         if entry.status != "posted":
-            return {"success": False, "message": "仅已过账凭证可以冲销"}
+            return service_failure(message="仅已过账凭证可以冲销")
         if entry.reversed_of_id is not None or entry.reversed_at is not None:
-            return {
-                "success": False,
-                "message": f"凭证 {entry.entry_no} 已冲销，不能重复冲销",
-            }
+            return service_failure(message=f"凭证 {entry.entry_no} 已冲销，不能重复冲销")
 
         # Atomic claim: concurrent reversals must not each create a second
         # counter-entry. This fences SQLite writers and PostgreSQL row updates.
         if not _claim_posted_reversal(db, entry):
             db.rollback()
-            return {"success": False, "message": "原凭证状态已变化或已被其他请求冲销，请核对原回执"}
+            return service_failure(message="原凭证状态已变化或已被其他请求冲销，请核对原回执")
         db.refresh(entry)
         new_entry = JournalEntry(
             entry_no=_generate_entry_no(),
@@ -363,11 +343,7 @@ def journal_entry_reverse(entry_id: int, *, description: str | None = None) -> d
         db.flush()
         db.commit()
         db.refresh(new_entry)
-        return {
-            "success": True,
-            "message": f"冲销凭证已生成: {new_entry.entry_no}",
-            "data": new_entry.to_dict(),
-        }
+        return service_success(message=f"冲销凭证已生成: {new_entry.entry_no}", data=new_entry.to_dict())
 
 
 def aging_report(party_type: str, party_id: int, as_of_date: date | None = None) -> dict[str, Any]:
@@ -379,10 +355,7 @@ def aging_report(party_type: str, party_id: int, as_of_date: date | None = None)
     - receivable: 借↗应收、贷抵减；payable: 贷↗应付、借抵减。
     """
     if party_type not in ("receivable", "payable"):
-        return {
-            "success": False,
-            "message": "party_type 必须为 receivable(应收) 或 payable(应付)",
-        }
+        return service_failure(message="party_type 必须为 receivable(应收) 或 payable(应付)")
     as_of = as_of_date or date.today()
     account_code = "1122" if party_type == "receivable" else "2201"
     bucket_amounts = {name: Decimal("0") for name, _, _ in _AGING_BUCKETS}
@@ -418,14 +391,13 @@ def aging_report(party_type: str, party_id: int, as_of_date: date | None = None)
         for name, _, _ in _AGING_BUCKETS
     ]
     total = float(round(sum(bucket_amounts.values()), 2))
-    return {
-        "success": True,
-        "party_type": party_type,
-        "party_id": int(party_id),
-        "as_of_date": as_of.isoformat(),
-        "data": data,
-        "total_outstanding": total,
-    }
+    return service_success(
+        party_type=party_type,
+        party_id=int(party_id),
+        as_of_date=as_of.isoformat(),
+        data=data,
+        total_outstanding=total,
+    )
 
 
 def create_sale_invoice_entry(
@@ -526,14 +498,11 @@ def _create_credit_note_entry(
         .first()
     )
     if original is None:
-        return {"success": False, "message": f"原销售凭证不存在: id={original_entry_id}"}
+        return service_failure(message=f"原销售凭证不存在: id={original_entry_id}")
     if original.status != "posted":
-        return {"success": False, "message": "仅已过账凭证可以生成贷项通知单"}
+        return service_failure(message="仅已过账凭证可以生成贷项通知单")
     if original.reversed_of_id is not None or original.reversed_at is not None:
-        return {
-            "success": False,
-            "message": f"凭证 {original.entry_no} 已冲销，不能重复生成贷项通知单",
-        }
+        return service_failure(message=f"凭证 {original.entry_no} 已冲销，不能重复生成贷项通知单")
     reversed_lines = []
     for line in original.lines:
         reversed_lines.append(
@@ -555,7 +524,7 @@ def _create_credit_note_entry(
         sale_conditions.append(JournalEntry.reference_id == original.reference_id)
     with db.begin_nested() as write:
         if not _claim_posted_reversal(db, original, *sale_conditions):
-            return {"success": False, "message": "原凭证状态已变化或已被其他请求冲销，请核对原回执"}
+            return service_failure(message="原凭证状态已变化或已被其他请求冲销，请核对原回执")
         result = create_journal_entry(
             {
                 "journal_date": journal_date or date.today(),

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from modstore_server.api.deps import get_current_user
@@ -48,9 +51,7 @@ def trial_identity(
             and user.enterprise_verification_sha256
         ):
             local = now.astimezone(_BEIJING)
-            reset = (local + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
+            reset = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
             material = f"enterprise:{user.id}:{local.date().isoformat()}"
             return (
                 hashlib.sha256(material.encode()).hexdigest(),
@@ -72,19 +73,16 @@ def _now(now: datetime | None) -> datetime:
 
 def _lock_bucket(db: Session, bucket: str) -> None:
     dialect = db.get_bind().dialect.name
+    statement: sqlite.Insert | postgresql.Insert
     if dialect == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert
+        statement = sqlite.insert(EmployeeTrialBucket)
     elif dialect == "postgresql":
-        from sqlalchemy.dialects.postgresql import insert
+        statement = postgresql.insert(EmployeeTrialBucket)
     else:
         raise HTTPException(503, "在线体验额度暂不可用")
+    db.execute(statement.values(bucket_id=bucket).on_conflict_do_nothing())
     db.execute(
-        insert(EmployeeTrialBucket).values(bucket_id=bucket).on_conflict_do_nothing()
-    )
-    db.execute(
-        select(EmployeeTrialBucket)
-        .where(EmployeeTrialBucket.bucket_id == bucket)
-        .with_for_update()
+        select(EmployeeTrialBucket).where(EmployeeTrialBucket.bucket_id == bucket).with_for_update()
     ).scalar_one()
 
 
@@ -124,9 +122,7 @@ def quota_status(bind, identity, *, now: datetime | None = None) -> dict:
     }
 
 
-def reserve_trial(
-    bind, identity, operation_id: str | None, *, now: datetime | None = None
-) -> str:
+def reserve_trial(bind, identity, operation_id: str | None, *, now: datetime | None = None) -> str:
     bucket, limit, _, _ = identity
     moment = _now(now)
     try:
@@ -177,5 +173,5 @@ def finish_trial(
             )
             .values(state="success" if success else "failed")
         )
-        if success and result.rowcount != 1:
+        if success and cast(CursorResult[Any], result).rowcount != 1:
             raise HTTPException(503, "本轮体验未能确认完成")

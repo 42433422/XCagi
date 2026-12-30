@@ -9,11 +9,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
-    DATASET_WRITE_PERMISSION,
     _coerce_access_context,
-    _ensure_dataset_permission,
     _ensure_tenant_allowed,
-    _resolve_tenant_for_access,
+    _write_tenant,
 )
 from app.application.dataset_rag.document_lifecycle import DocumentLifecycle
 from app.application.dataset_rag.document_parser import normalize_chunk_config
@@ -25,6 +23,7 @@ from app.application.dataset_rag.models import (
 )
 from app.application.dataset_rag.repository import DatasetRepository
 from app.application.document_parsing.source_refresh import fetch_source_text, source_coordinates
+from app.domain.shared_services import service_failure, service_success
 
 
 def _refresh_chunk_config(metadata: dict[str, Any]) -> tuple[str, int, int]:
@@ -88,18 +87,7 @@ class DatasetSourceRefresh:
         dataset_key = _clean_key(dataset_id, default="default")
         doc_key = str(document_id or "").strip()
         context = _coerce_access_context(access_context)
-        denied = _ensure_dataset_permission(
-            context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
-        )
-        if denied is not None:
-            return denied
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         with self._repository.lock:
@@ -107,13 +95,12 @@ class DatasetSourceRefresh:
             document = state.documents.get(doc_key) if state is not None else None
             snapshot = deepcopy(document.to_dict()) if document is not None else None
         if snapshot is None or not document_visible_to(snapshot.get("metadata"), context):
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_document_not_found",
-                "message": "document not found",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_document_not_found",
+                message="document not found",
+            )
         denied = _ensure_tenant_allowed(
             context,
             str(snapshot.get("tenant_id") or ""),
@@ -124,18 +111,17 @@ class DatasetSourceRefresh:
             denied["document_id"] = doc_key
             return denied
         if tenant_key and tenant_key != str(snapshot.get("tenant_id") or ""):
-            return {"success": False, "error_code": "dataset_source_scope_changed"}
+            return service_failure(error_code="dataset_source_scope_changed")
         tenant_key = str(snapshot.get("tenant_id") or "")
         metadata = dict(snapshot.get("metadata") or {})
         coordinates = source_coordinates(metadata)
         if coordinates is None:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_refresh_unsupported",
-                "message": "该文档没有可刷新的外部来源（支持 url / confluence / feishu / notion）",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_refresh_unsupported",
+                message="该文档没有可刷新的外部来源（支持 url / confluence / feishu / notion）",
+            )
         kind, ref = coordinates
         authority_unavailable = {
             "success": False,
@@ -150,26 +136,24 @@ class DatasetSourceRefresh:
                 snapshot, storage_path=self._repository.storage_path, dataset_id=dataset_key
             )
             if context is None or not document_visible_to(metadata, context):
-                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
+                return service_failure(error_code="dataset_source_authority_unavailable")
             access_context = context
         try:
             text, source_label, extra_metadata = fetch_source_text(kind, ref)
         except ValueError as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_refresh_failed",
-                "message": str(exc),
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_refresh_failed",
+                message=str(exc),
+            )
         if not str(text or "").strip():
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_refresh_failed",
-                "message": "来源返回空正文",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_refresh_failed",
+                message="来源返回空正文",
+            )
         from app.infrastructure.document_parsing.request_budget import request_timeout
 
         request_timeout(15)
@@ -178,7 +162,7 @@ class DatasetSourceRefresh:
                 snapshot, storage_path=self._repository.storage_path, dataset_id=dataset_key
             )
             if context is None or not document_visible_to(metadata, context):
-                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
+                return service_failure(error_code="dataset_source_authority_unavailable")
             access_context = context
         elif not _manual_refresh_access_valid(context, refresh_access):
             return authority_unavailable
@@ -219,27 +203,25 @@ class DatasetSourceRefresh:
                     return authority_unavailable
                 raise
             if not marked:
-                return {"success": False, "error_code": "dataset_source_changed_during_refresh"}
-            return {
-                "success": True,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "changed": False,
-                "version": int(snapshot.get("version") or 1),
-                "document": snapshot,
-                "last_source_sync_at": synced_at,
-            }
+                return service_failure(error_code="dataset_source_changed_during_refresh")
+            return service_success(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                changed=False,
+                version=int(snapshot.get("version") or 1),
+                document=snapshot,
+                last_source_sync_at=synced_at,
+            )
         try:
             chunk_strategy, chunk_size, chunk_overlap = _refresh_chunk_config(metadata)
         except ValueError:
             # A corrupt historical document must not abort the rest of the batch.
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_refresh_invalid_chunk_config",
-                "message": "来源分块配置无效，请修复原文档配置后重试",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_refresh_invalid_chunk_config",
+                message="来源分块配置无效，请修复原文档配置后重试",
+            )
         for key in (
             "document_content_hash",
             "document_version",
@@ -325,18 +307,7 @@ class DatasetSourceRefresh:
 
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
-        denied = _ensure_dataset_permission(
-            context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
-        )
-        if denied is not None:
-            return denied
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         with self._repository.lock:

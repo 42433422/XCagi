@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from app.fastapi_routes.tools_execute import run_tools_execute_agent
+from app.fastapi_routes.tools_execute import run_tools_execute_agent, tool_route_response
 from app.schemas.finance_schema import FinanceTransactionCreate, FinanceTransactionUpdate
 
 logger = logging.getLogger(__name__)
@@ -37,18 +37,9 @@ def _parse_dt(s: str | None) -> datetime | None:
 
 
 def _run_finance_agent(
-    *,
-    request: Request,
-    action: str,
-    params: dict[str, Any],
-    route_path: str,
+    request: Request, action: str, params: dict[str, Any], route_path: str
 ) -> JSONResponse:
-    result, status = run_tools_execute_agent(
-        request=request,
-        body={"tool_id": "finance", "action": action, "params": params},
-        route_path=route_path,
-    )
-    return JSONResponse(result, status_code=status)
+    return tool_route_response(run_tools_execute_agent, "finance", request, action, params, route_path)
 
 
 # ── 财务看板 ─────────────────────────────────────────────────────
@@ -146,30 +137,21 @@ def finance_transaction_get(txn_id: int):
 def finance_transaction_create(request: Request, body: FinanceTransactionCreate):
     """新建财务凭证。必填：transaction_type, amount。"""
     return _run_finance_agent(
-        request=request,
-        action="create_transaction",
-        params=body.model_dump(exclude_none=True),
-        route_path="/api/finance/transactions",
+        request, "create_transaction", body.model_dump(exclude_none=True), "/api/finance/transactions"
     )
 
 
 @router.put("/transactions/{txn_id}")
 def finance_transaction_update(request: Request, txn_id: int, body: FinanceTransactionUpdate):
     return _run_finance_agent(
-        request=request,
-        action="update_transaction",
-        params={"transaction_id": txn_id, **body.model_dump(exclude_none=True)},
-        route_path="/api/finance/transactions/{txn_id}",
+        request, "update_transaction", {"transaction_id": txn_id, **body.model_dump(exclude_none=True)}, "/api/finance/transactions/{txn_id}"
     )
 
 
 @router.delete("/transactions/{txn_id}")
 def finance_transaction_delete(request: Request, txn_id: int):
     return _run_finance_agent(
-        request=request,
-        action="delete_transaction",
-        params={"transaction_id": txn_id},
-        route_path="/api/finance/transactions/{txn_id}",
+        request, "delete_transaction", {"transaction_id": txn_id}, "/api/finance/transactions/{txn_id}"
     )
 
 

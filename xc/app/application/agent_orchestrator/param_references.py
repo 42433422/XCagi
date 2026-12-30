@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import re
 import sys
-from copy import deepcopy
 from typing import Any
 
-from xcagi_core import plan_reference_error, reference_sites, reference_tokens, reference_value
+from xcagi_core import apply_reference_values as apply_reference_values
+from xcagi_core import (
+    employee_reference_params,
+    plan_reference_error,
+    reference_projections,
+    reference_sites,
+    render_references,
+    select_reference,
+)
 
-_FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
 _TOKEN = re.compile(r"\[(\d+)\]|\.?([A-Za-z_\u4e00-\u9fff][\w\-\u4e00-\u9fff]*)|([\s\S]+)")
-_NO_SELECTION = object()
+_SYNTAX = (_EMBEDDED.split, _TOKEN.findall, sys.int_info.str_digits_check_threshold)
 
 
 class UnresolvedReference(ValueError):
@@ -33,86 +39,22 @@ def validate_plan_references(
     value: Any, allowed_sources: set[str] | frozenset[str], *, paths: set[tuple] | None = None
 ) -> str | None:
     """Reject malformed or undeclared plan references before any tool can run."""
-    return plan_reference_error(
-        value, allowed_sources, paths, _EMBEDDED.split, _TOKEN.findall, sys.int_info.str_digits_check_threshold
-    )
-
-
-def apply_reference_values(payload, replacements):
-    """Apply admitted sites to a private copy, including restored employee inputs."""
-    for path, value in replacements:
-        if not path:
-            return value
-        target = payload
-        for key in path[:-1]:
-            target = target[key]
-        target[path[-1]] = value
-    return payload
+    return plan_reference_error(value, allowed_sources, paths, *_SYNTAX)
 
 
 def host_reference_params(
     tool_id: str, action: str, params: dict[str, Any]
 ) -> tuple[dict[str, Any], list[tuple[tuple[Any, ...], dict[str, Any]]]]:
     """Defer only valid employee-local dependencies until each child's own approval gates."""
-    if (tool_id, action) != ("employee", "execute"):
-        return params, []
-    input_params = params.get("input")
-    nested = input_params if isinstance(input_params, dict) else {}
-    if nested.get("continuity_action", params.get("continuity_action")) != "chain":
-        return params, []
-    location = ("input", "steps") if "steps" in nested else ("steps",)
-    steps = nested.get("steps", params.get("steps"))
-    if not isinstance(steps, list) or len(steps) != 4:
-        return params, []
-    host = deepcopy(params)
-    host_steps = host["input"]["steps"] if len(location) == 2 else host["steps"]
-    if not isinstance(host_steps, list):
-        return params, []
-    allowed: set[str] = set()
-    deferred = []
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict) or not isinstance(step.get("params"), dict):
-            return params, []
-        identity = str(step.get("step_id") or f"s{index + 1}")
-        if identity in allowed or validate_plan_references(step["params"], allowed):
-            return params, []
-        allowed.add(identity)
-        deferred.append(((*location, index, "params"), deepcopy(step["params"])))
-        host_steps[index]["params"] = {}
-    return host, deferred
-
-
-def _tokens(path: str) -> list[str | None]:
-    # Keep the host's Unicode word and decimal tables, including unsupported characters.
-    try:
-        return reference_tokens(_TOKEN.findall(path), sys.int_info.str_digits_check_threshold)
-    except ValueError as exc:
-        raise UnresolvedReference(str(exc) or f"无法识别的引用 {{{{{path}}}}}") from exc
-
-
-def _lookup(
-    outputs: dict[str, Any], path: str, expected_type: str = "", *, selected_row: Any = _NO_SELECTION,
-) -> Any:
-    value, reason = reference_value(outputs, _tokens(path.strip()), expected_type, selected_row)
-    if not reason:
-        return deepcopy(value) if isinstance(value, (dict, list)) else value
-    message = f"{{{{{path}}}}} {reason}"
-    if value is not None:
-        raise AmbiguousReference(message, rows=value, path=path)
-    raise UnresolvedReference(message)
+    return employee_reference_params(tool_id, action, params, validate_plan_references)
 
 
 def substitute_selected_reference(value: str, path: str, selected: Any) -> Any:
     """Replace only the answered reference, preserving other text and placeholders."""
-    full = _FULL.match(value)
-    if full and full.group(1).strip() == path.strip():
-        return deepcopy(selected)
-    if not any(match.group(1).strip() == path.strip() for match in _EMBEDDED.finditer(value)):
+    result, found = select_reference(value, path, selected, _SYNTAX[0])
+    if not found:
         raise UnresolvedReference("澄清目标引用已变化，请重新规划任务")
-    return _EMBEDDED.sub(
-        lambda match: str(selected) if match.group(1).strip() == path.strip() else match.group(0),
-        value,
-    )
+    return result
 
 
 def resolve_references(
@@ -120,28 +62,18 @@ def resolve_references(
     ambiguities: list[AmbiguousReference] | None = None,
 ) -> Any:
     """Return ``value`` with references substituted; unresolved ones go to ``problems``."""
-    schema = schema or {}
-    if isinstance(value, dict):
-        properties = schema.get("properties") or {}
-        return {
-            k: resolve_references(v, outputs, problems, properties.get(k), ambiguities)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [resolve_references(v, outputs, problems, schema.get("items"), ambiguities) for v in value]
-    if not isinstance(value, str) or "{{" not in value:
-        return value
-    full = _FULL.match(value)
-    try:
-        if full:
-            return _lookup(outputs, full.group(1), str(schema.get("type") or ""))
-        return _EMBEDDED.sub(lambda m: str(_lookup(outputs, m.group(1))), value)
-    except UnresolvedReference as exc:
-        if isinstance(exc, AmbiguousReference) and ambiguities is not None:
-            exc.expected_type = str(schema.get("type") or "")
+    def reject(path, rule, reason, rows, invalid):
+        if invalid:
+            problems.append(reason or f"无法识别的引用 {{{{{path.strip()}}}}}")
+            return
+        message = f"{{{{{path}}}}} {reason}"
+        if rows is not None and ambiguities is not None:
+            exc = AmbiguousReference(message, rows=rows, path=path)
+            exc.expected_type = str((rule or {}).get("type") or "")
             ambiguities.append(exc)
-        problems.append(str(exc))
-        return value
+        problems.append(message)
+
+    return render_references(value, schema, outputs, _SYNTAX, reject)
 
 
 def unresolved_placeholders(value: Any) -> list[str]:
@@ -187,13 +119,9 @@ def refuse_unresolved_step(run: Any, step: Any, node_outputs: dict[str, Any]) ->
         ambiguity = ambiguities[0]
         sites = reference_sites(step.params, False, "{{" + ambiguity.path + "}}")
         destination = list(sites[0][0]) if sites else []
-        try:
-            projections = [
-                _lookup(node_outputs, ambiguity.path, ambiguity.expected_type, selected_row=row)
-                for row in ambiguity.rows[:20]
-            ]
-        except UnresolvedReference:
-            projections = []
+        projections = reference_projections(
+            node_outputs, ambiguity.path, ambiguity.expected_type, ambiguity.rows, _SYNTAX[1], _SYNTAX[2]
+        )
         if destination and projections and pause_for_ambiguous_target(
             run, step, ambiguity.rows, field=str(destination[-1]), field_path=destination,
             reference=ambiguity.path, projections=projections,

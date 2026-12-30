@@ -21,125 +21,104 @@ from tests.test_application.test_subtask_contract_group_dispatch import super_gr
 from tests.test_application.test_super_employee_canonical import core as core
 
 
+def _queue_work_order(svc, group, work_order_id, title, task, reports):
+    common = {
+        "user_id": 1,
+        "group_id": group["id"],
+        "role": "ai",
+        "sender_avatar": "",
+        "work_order_id": work_order_id,
+    }
+    names = [f"超级员工-{name}" for name, _, _ in reports]
+    order = svc._message_row(
+        **common,
+        sender_id="ai-group-dispatcher",
+        sender_name="工作流调度",
+        body=svc._format_work_order_message(title, names),
+        kind="work_order",
+        status="assigned",
+        payload={"task": task},
+    )
+    queued = [
+        svc._message_row(
+            **common,
+            sender_id=f"{name.lower()}-super-employee",
+            sender_name=f"超级员工-{name}",
+            body=body,
+            kind="work_report",
+            status="queued",
+            payload={"raw": {"task_id": task_id}},
+        )
+        for name, task_id, body in reports
+    ]
+    svc._append_messages([order, *queued])
+
+
 def _shared_setup_acceptance_0(
     svc, work_order_id, group, case_value_1, case_value_2, case_value_3, case_value_4
 ):
-    svc._append_messages(
-        [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(
-                    case_value_2,
-                    ["超级员工-Codex"],
-                ),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": case_value_3},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="codex-super-employee",
-                sender_name="超级员工-Codex",
-                sender_avatar="",
-                body=case_value_1,
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": case_value_4}},
-            ),
-        ]
+    _queue_work_order(
+        svc, group, work_order_id, case_value_2, case_value_3,
+        [("Codex", case_value_4, case_value_1)],
     )
-    return None
 
 
-def _assert_shared_append_relay_work_report_marks_acceptance_needs_review_on_blocked_body_0(
-    tmp_path,
-    _shared_literal_0,
-    _shared_literal_1,
-    _shared_literal_2,
-    _shared_literal_3,
-    _shared_literal_4,
-    _shared_literal_5,
-    _shared_literal_6,
-):
+def _cli_result(provider, dispatcher, body):
+    return {
+        "ok": True,
+        provider: {
+            "dispatch": {"dispatcher": dispatcher, "status": "completed"},
+            "assistant_message": {"body": body},
+        },
+    }
+
+
+def _relay_messages(tmp_path, work_order_id, task, reports):
     svc = make_service(tmp_path)
     group = svc.create_group(user_id=1, name="超级开发部")
-    svc.add_member(
-        user_id=1,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "超级员工-Codex"},
-    )
-    work_order_id = _shared_literal_0
-    svc._append_messages(
-        [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(_shared_literal_3, ["超级员工-Codex"]),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": _shared_literal_4},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="codex-super-employee",
-                sender_name="超级员工-Codex",
-                sender_avatar="",
-                body="Codex 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": _shared_literal_5}},
-            ),
-        ]
-    )
-    svc.append_relay_work_report(
-        task={
-            "task_id": _shared_literal_1,
-            "relay_id": "relay-1",
-            "kind": "codex.invoke",
-            "status": "completed",
-            "created_by_user_id": 1,
-            "payload": {
-                "message": _shared_literal_2,
-                "context": {
-                    "source": "mobile_ai_group",
-                    "group_id": group["id"],
-                    "work_order_id": work_order_id,
-                    "employee_id": "codex-super-employee",
+    queued = []
+    for name, task_id, _, _ in reports:
+        svc.add_member(
+            user_id=1,
+            group_id=group["id"],
+            member={"employee_id": f"{name.lower()}-super-employee", "name": f"超级员工-{name}"},
+        )
+        queued.append((name, task_id, f"{name} 已接单"))
+    _queue_work_order(svc, group, work_order_id, task, task, queued)
+    for name, task_id, kind, result in reports:
+        svc.append_relay_work_report(
+            task={
+                "task_id": task_id,
+                "relay_id": "relay-1",
+                "kind": kind,
+                "status": "completed",
+                "created_by_user_id": 1,
+                "payload": {
+                    "message": task,
+                    "context": {
+                        "source": "mobile_ai_group",
+                        "group_id": group["id"],
+                        "work_order_id": work_order_id,
+                        "employee_id": f"{name.lower()}-super-employee",
+                    },
                 },
-            },
-            "result": {
-                "ok": True,
-                "codex": {
-                    "dispatch": {"dispatcher": "codex_cli", "status": "completed"},
-                    "assistant_message": {"body": _shared_literal_6},
-                },
-            },
-        }
+                "result": result,
+            }
+        )
+    return svc.get_messages(user_id=1, group_id=group["id"])
+
+
+def _assert_blocked_relay(tmp_path, work_order_id, task_id, task, result, *, employee="Codex"):
+    messages = _relay_messages(
+        tmp_path, work_order_id, task, [(employee, task_id, f"{employee.lower()}.invoke", result)]
     )
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
     relay_report = next(m for m in messages if m.get("kind") == "relay_work_report")
     acceptance = next(m for m in messages if m.get("kind") == "work_acceptance")
     assert relay_report["status"] == "blocked"
     assert acceptance["status"] == "needs_review"
     assert "需要复核" in acceptance["body"]
     assert "可以验收" not in acceptance["body"]
+    return relay_report
 
 
 def make_completion(seen: list[dict] | None = None):
@@ -1052,97 +1031,20 @@ def test_public_chat_body_removes_broken_markdown_links():
 
 
 def test_append_relay_work_report_adds_acceptance_when_work_order_done(tmp_path: Path):
-    svc = make_service(tmp_path)
-    group = svc.create_group(user_id=1, name="超级开发部")
-    for member in [
-        {"employee_id": "codex-super-employee", "name": "超级员工-Codex"},
-        {"employee_id": "cursor-super-employee", "name": "超级员工-Cursor"},
-    ]:
-        svc.add_member(user_id=1, group_id=group["id"], member=member)
-    work_order_id = "work-order-1"
-    svc._append_messages(
-        [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(
-                    "移动端派工验收测试",
-                    ["超级员工-Codex", "超级员工-Cursor"],
-                ),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": "移动端派工验收测试"},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="codex-super-employee",
-                sender_name="超级员工-Codex",
-                sender_avatar="",
-                body="Codex 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": "relay-task-1"}},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="cursor-super-employee",
-                sender_name="超级员工-Cursor",
-                sender_avatar="",
-                body="Cursor 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": "relay-task-2"}},
-            ),
-        ]
+    # Both employees intentionally report through the same Codex relay.
+    body = (
+        "已完成验收测试。改动文件：mobile-android/app/src/main/java/ChatScreen.kt；"
+        "验证：pytest tests/test_application/test_ai_group_chat_service.py 通过。"
     )
-
-    for task_id, employee_id in [
-        ("relay-task-1", "codex-super-employee"),
-        ("relay-task-2", "cursor-super-employee"),
-    ]:
-        svc.append_relay_work_report(
-            task={
-                "task_id": task_id,
-                "relay_id": "relay-1",
-                "kind": "codex.invoke",
-                "status": "completed",
-                "created_by_user_id": 1,
-                "payload": {
-                    "message": "移动端派工验收测试",
-                    "context": {
-                        "source": "mobile_ai_group",
-                        "group_id": group["id"],
-                        "work_order_id": work_order_id,
-                        "employee_id": employee_id,
-                    },
-                },
-                "result": {
-                    "ok": True,
-                    "codex": {
-                        "dispatch": {"dispatcher": "codex_cli", "status": "completed"},
-                        "assistant_message": {
-                            "body": (
-                                "已完成验收测试。改动文件：mobile-android/app/src/main/java/ChatScreen.kt；"
-                                "验证：pytest tests/test_application/test_ai_group_chat_service.py 通过。"
-                            )
-                        },
-                    },
-                },
-            }
-        )
-
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
+    messages = _relay_messages(
+        tmp_path,
+        "work-order-1",
+        "移动端派工验收测试",
+        [
+            ("Codex", "relay-task-1", "codex.invoke", _cli_result("codex", "codex_cli", body)),
+            ("Cursor", "relay-task-2", "codex.invoke", _cli_result("codex", "codex_cli", body)),
+        ],
+    )
     acceptance = [m for m in messages if m.get("kind") == "work_acceptance"]
     assert len(acceptance) == 1
     assert acceptance[0]["sender_id"] == "xcagi-assistant"
@@ -1153,115 +1055,32 @@ def test_append_relay_work_report_adds_acceptance_when_work_order_done(tmp_path:
 
 
 def test_append_relay_work_report_marks_acceptance_needs_review_on_blocked_body(tmp_path: Path):
-    return _assert_shared_append_relay_work_report_marks_acceptance_needs_review_on_blocked_body_0(
+    _assert_blocked_relay(
         tmp_path,
         "work-order-blocked",
         "relay-task-blocked",
         "修复手机端消息长按复制删除",
-        "修复手机端消息长按复制删除",
-        "修复手机端消息长按复制删除",
-        "relay-task-blocked",
-        "BLOCKED: 未完成；当前只给出执行方案，未修改文件。",
+        _cli_result("codex", "codex_cli", "BLOCKED: 未完成；当前只给出执行方案，未修改文件。"),
     )
 
 
 def test_acceptance_rejects_read_only_patch_not_applied_report(tmp_path: Path):
-    svc = make_service(tmp_path)
-    group = svc.create_group(user_id=1, name="超级开发部")
-    svc.add_member(
-        user_id=1,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "超级员工-Codex"},
+    _assert_blocked_relay(
+        tmp_path,
+        "work-order-read-only",
+        "relay-task-read-only",
+        "任务1：解决软件老是闪退的问题",
+        {
+            "ok": True,
+            "summary": (
+                "已按负责人定位完成，但代码写入被当前只读沙盒拦截，"
+                "apply_patch 没能落盘；复现路径：xc/desktop/main.ts:190。"
+            ),
+        },
     )
-    work_order_id = "work-order-read-only"
-    _shared_setup_acceptance_0(
-        svc,
-        work_order_id,
-        group,
-        case_value_1="Codex 已接单",
-        case_value_2="任务1：解决软件老是闪退的问题",
-        case_value_3="任务1：解决软件老是闪退的问题",
-        case_value_4="relay-task-read-only",
-    )
-
-    svc.append_relay_work_report(
-        task={
-            "task_id": "relay-task-read-only",
-            "relay_id": "relay-1",
-            "kind": "codex.invoke",
-            "status": "completed",
-            "created_by_user_id": 1,
-            "payload": {
-                "message": "任务1：解决软件老是闪退的问题",
-                "context": {
-                    "source": "mobile_ai_group",
-                    "group_id": group["id"],
-                    "work_order_id": work_order_id,
-                    "employee_id": "codex-super-employee",
-                },
-            },
-            "result": {
-                "ok": True,
-                "summary": (
-                    "已按负责人定位完成，但代码写入被当前只读沙盒拦截，"
-                    "apply_patch 没能落盘；复现路径：xc/desktop/main.ts:190。"
-                ),
-            },
-        }
-    )
-
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
-    relay_report = next(m for m in messages if m.get("kind") == "relay_work_report")
-    acceptance = next(m for m in messages if m.get("kind") == "work_acceptance")
-    assert relay_report["status"] == "blocked"
-    assert acceptance["status"] == "needs_review"
-    assert "需要复核" in acceptance["body"]
-    assert "可以验收" not in acceptance["body"]
 
 
 def test_acceptance_rejects_long_nested_read_only_report(tmp_path: Path):
-    svc = make_service(tmp_path)
-    group = svc.create_group(user_id=1, name="超级开发部")
-    svc.add_member(
-        user_id=1,
-        group_id=group["id"],
-        member={"employee_id": "codex-super-employee", "name": "超级员工-Codex"},
-    )
-    work_order_id = "work-order-long-read-only"
-    task_id = "relay-task-long-read-only"
-    svc._append_messages(
-        [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(
-                    "任务2：解决自动分支没法选择分支的问题",
-                    ["超级员工-Codex"],
-                ),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": "任务2：解决自动分支没法选择分支的问题"},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="codex-super-employee",
-                sender_name="超级员工-Codex",
-                sender_avatar="",
-                body="Codex 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": task_id}},
-            ),
-        ]
-    )
     long_prefix = "职责结论：" + ("服务端分支参数说明。" * 120)
     nested_body = (
         long_prefix
@@ -1270,231 +1089,66 @@ def test_acceptance_rejects_long_nested_read_only_report(tmp_path: Path):
         "\n\n闭环结果：无文件改动，推送：无改动可提交。"
     )
 
-    svc.append_relay_work_report(
-        task={
-            "task_id": task_id,
-            "relay_id": "relay-1",
-            "kind": "codex.invoke",
-            "status": "completed",
-            "created_by_user_id": 1,
-            "payload": {
-                "message": "任务2：解决自动分支没法选择分支的问题",
-                "context": {
-                    "source": "mobile_ai_group",
-                    "group_id": group["id"],
-                    "work_order_id": work_order_id,
-                    "employee_id": "codex-super-employee",
-                },
-            },
-            "result": {
-                "ok": True,
-                "codex": {
-                    "dispatch": {"dispatcher": "codex_cli", "status": "completed"},
-                    "assistant_message": {"body": nested_body},
-                },
-            },
-        }
+    _assert_blocked_relay(
+        tmp_path,
+        "work-order-long-read-only",
+        "relay-task-long-read-only",
+        "任务2：解决自动分支没法选择分支的问题",
+        _cli_result("codex", "codex_cli", nested_body),
     )
-
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
-    relay_report = next(m for m in messages if m.get("kind") == "relay_work_report")
-    acceptance = next(m for m in messages if m.get("kind") == "work_acceptance")
-    assert relay_report["status"] == "blocked"
-    assert acceptance["status"] == "needs_review"
-    assert "需要复核" in acceptance["body"]
-    assert "可以验收" not in acceptance["body"]
 
 
 def test_acceptance_rejects_cannot_execute_without_evidence(tmp_path: Path):
-    return _assert_shared_append_relay_work_report_marks_acceptance_needs_review_on_blocked_body_0(
+    _assert_blocked_relay(
         tmp_path,
         "work-order-no-evidence",
         "relay-task-no-evidence",
         "提供改动文件、测试和 APK 安装证据",
-        "提供改动文件、测试和 APK 安装证据",
-        "提供改动文件、测试和 APK 安装证据",
-        "relay-task-no-evidence",
-        "当前这个普通对话通道里我不能执行命令、读工作区、跑测试、安装 APK，所以不能给你伪造 changed files / tests / install result。",
+        _cli_result(
+            "codex", "codex_cli",
+            "当前这个普通对话通道里我不能执行命令、读工作区、跑测试、安装 APK，"
+            "所以不能给你伪造 changed files / tests / install result。",
+        ),
     )
 
 
 def test_acceptance_rejects_research_only_completion_for_dev_task(tmp_path: Path):
-    svc = make_service(tmp_path)
-    group = svc.create_group(user_id=1, name="超级开发部")
-    svc.add_member(
-        user_id=1,
-        group_id=group["id"],
-        member={"employee_id": "claude-super-employee", "name": "超级员工-Claude"},
+    report = _assert_blocked_relay(
+        tmp_path,
+        "work-order-research-only",
+        "relay-task-research-only",
+        "修复超级开发部先讨论再派工，并完成手机端验收测试",
+        _cli_result(
+            "claude", "claude_cli",
+            "已调研问题原因：讨论阶段内容偏空，建议后续增加证据校验和负责人选择规则。",
+        ),
+        employee="Claude",
     )
-    work_order_id = "work-order-research-only"
-    svc._append_messages(
-        [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(
-                    "修复超级开发部先讨论再派工，并完成手机端验收测试",
-                    ["超级员工-Claude"],
-                ),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": "修复超级开发部先讨论再派工，并完成手机端验收测试"},
-            ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="claude-super-employee",
-                sender_name="超级员工-Claude",
-                sender_avatar="",
-                body="Claude 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": "relay-task-research-only"}},
-            ),
-        ]
-    )
-
-    svc.append_relay_work_report(
-        task={
-            "task_id": "relay-task-research-only",
-            "relay_id": "relay-1",
-            "kind": "claude.invoke",
-            "status": "completed",
-            "created_by_user_id": 1,
-            "payload": {
-                "message": "修复超级开发部先讨论再派工，并完成手机端验收测试",
-                "context": {
-                    "source": "mobile_ai_group",
-                    "group_id": group["id"],
-                    "work_order_id": work_order_id,
-                    "employee_id": "claude-super-employee",
-                },
-            },
-            "result": {
-                "ok": True,
-                "claude": {
-                    "dispatch": {"dispatcher": "claude_cli", "status": "completed"},
-                    "assistant_message": {
-                        "body": "已调研问题原因：讨论阶段内容偏空，建议后续增加证据校验和负责人选择规则。"
-                    },
-                },
-            },
-        }
-    )
-
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
-    relay_report = next(m for m in messages if m.get("kind") == "relay_work_report")
-    acceptance = next(m for m in messages if m.get("kind") == "work_acceptance")
-    assert relay_report["status"] == "blocked"
-    assert "缺少改动文件" in relay_report["body"]
-    assert acceptance["status"] == "needs_review"
-    assert "需要复核" in acceptance["body"]
-    assert "可以验收" not in acceptance["body"]
+    assert "缺少改动文件" in report["body"]
 
 
 def test_acceptance_rejects_phone_observed_progress_and_review_only_reports(tmp_path: Path):
-    svc = make_service(tmp_path)
-    group = svc.create_group(user_id=1, name="超级开发部")
-    for member in [
-        {"employee_id": "cursor-super-employee", "name": "超级员工-Cursor"},
-        {"employee_id": "claude-super-employee", "name": "超级员工-Claude"},
-    ]:
-        svc.add_member(user_id=1, group_id=group["id"], member=member)
-    work_order_id = "work-order-phone-observed"
-    task_text = "修复超级开发部任务讨论假讨论、执行假完成、小C验收假阳性"
-    svc._append_messages(
+    messages = _relay_messages(
+        tmp_path,
+        "work-order-phone-observed",
+        "修复超级开发部任务讨论假讨论、执行假完成、小C验收假阳性",
         [
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="ai-group-dispatcher",
-                sender_name="工作流调度",
-                sender_avatar="",
-                body=svc._format_work_order_message(
-                    task_text,
-                    ["超级员工-Cursor", "超级员工-Claude"],
-                ),
-                kind="work_order",
-                status="assigned",
-                work_order_id=work_order_id,
-                payload={"task": task_text},
+            (
+                "Cursor", "relay-task-cursor-progress", "cursor.invoke",
+                _cli_result("agent", "cli", (
+                    "正在搜索代码库中与群组任务讨论、负责人优先相关的移动端/前端实现；"
+                    "正在实现移动端与 Web 前端的群消息类型展示。"
+                )),
             ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="cursor-super-employee",
-                sender_name="超级员工-Cursor",
-                sender_avatar="",
-                body="Cursor 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": "relay-task-cursor-progress"}},
+            (
+                "Claude", "relay-task-claude-review", "claude.invoke",
+                _cli_result("agent", "cli", (
+                    "【SuperDevelopment 群 · 角色:验收/风险/收口 owner】我只出验收口径、风险、收口。"
+                    "实现/测试运行/构建/E2E 分给其他负责人。"
+                )),
             ),
-            svc._message_row(
-                user_id=1,
-                group_id=group["id"],
-                role="ai",
-                sender_id="claude-super-employee",
-                sender_name="超级员工-Claude",
-                sender_avatar="",
-                body="Claude 已接单",
-                kind="work_report",
-                status="queued",
-                work_order_id=work_order_id,
-                payload={"raw": {"task_id": "relay-task-claude-review"}},
-            ),
-        ]
+        ],
     )
-
-    for task_id, employee_id, body in [
-        (
-            "relay-task-cursor-progress",
-            "cursor-super-employee",
-            "正在搜索代码库中与群组任务讨论、负责人优先相关的移动端/前端实现；正在实现移动端与 Web 前端的群消息类型展示。",
-        ),
-        (
-            "relay-task-claude-review",
-            "claude-super-employee",
-            "【SuperDevelopment 群 · 角色:验收/风险/收口 owner】我只出验收口径、风险、收口。实现/测试运行/构建/E2E 分给其他负责人。",
-        ),
-    ]:
-        svc.append_relay_work_report(
-            task={
-                "task_id": task_id,
-                "relay_id": "relay-1",
-                "kind": "cursor.invoke" if "cursor" in employee_id else "claude.invoke",
-                "status": "completed",
-                "created_by_user_id": 1,
-                "payload": {
-                    "message": task_text,
-                    "context": {
-                        "source": "mobile_ai_group",
-                        "group_id": group["id"],
-                        "work_order_id": work_order_id,
-                        "employee_id": employee_id,
-                    },
-                },
-                "result": {
-                    "ok": True,
-                    "agent": {
-                        "dispatch": {"dispatcher": "cli", "status": "completed"},
-                        "assistant_message": {"body": body},
-                    },
-                },
-            }
-        )
-
-    messages = svc.get_messages(user_id=1, group_id=group["id"])
     reports = [m for m in messages if m.get("kind") == "relay_work_report"]
     acceptance = next(m for m in messages if m.get("kind") == "work_acceptance")
     assert {m["sender_id"]: m["status"] for m in reports} == {

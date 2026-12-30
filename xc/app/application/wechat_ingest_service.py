@@ -22,6 +22,7 @@ from sqlalchemy import Select, func, or_, select
 
 from app.db.models.customer import Customer
 from app.db.models.wechat_sync import WechatContact, WechatMessage
+from app.domain.shared_services import service_failure, service_success
 from app.utils.deployment import env_flag
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -186,32 +187,23 @@ def _insert_message(
 def ingest_wechat_payload(payload: dict[str, Any], *, session: Any = None) -> dict[str, Any]:
     """处理本机上行：联系人 upsert + 身份解析 + 消息幂等入库 + 上下文回流。"""
     if not isinstance(payload, dict):
-        return {
-            "success": False,
-            "message": "payload must be an object",
-            "error_code": "bad_payload",
-        }
+        return service_failure(message="payload must be an object", error_code="bad_payload")
     tenant_raw = payload.get("tenant_id")
     try:
         tenant_id = int(tenant_raw) if tenant_raw not in (None, "") else None
     except (TypeError, ValueError):
-        return {"success": False, "message": "tenant_id must be int", "error_code": "bad_tenant"}
+        return service_failure(message="tenant_id must be int", error_code="bad_tenant")
     allow_unscoped = env_flag("XCAGI_TENANT_ALLOW_UNSCOPED_WRITE")
     raw_contacts = payload.get("contacts") or []
     raw_messages = payload.get("messages") or []
     if not isinstance(raw_contacts, list) or not isinstance(raw_messages, list):
-        return {
-            "success": False,
-            "message": "contacts/messages must be lists",
-            "error_code": "bad_payload",
-        }
+        return service_failure(message="contacts/messages must be lists", error_code="bad_payload")
     # 有实际内容才要求租户；空心跳载荷（连接性探测）直接放行
     if tenant_id is None and not allow_unscoped and (raw_contacts or raw_messages):
-        return {
-            "success": False,
-            "message": "tenant_id required (or set XCAGI_TENANT_ALLOW_UNSCOPED_WRITE=1)",
-            "error_code": "tenant_required",
-        }
+        return service_failure(
+            message="tenant_id required (or set XCAGI_TENANT_ALLOW_UNSCOPED_WRITE=1)",
+            error_code="tenant_required",
+        )
 
     owned = session is None
     if owned:
@@ -296,13 +288,12 @@ def ingest_wechat_payload(payload: dict[str, Any], *, session: Any = None) -> di
             context[key] = build_contact_context(
                 key, tenant_id=tenant_id, session=session, include_messages=True
             )
-        return {
-            "success": True,
-            "contacts_upserted": contacts_upserted,
-            "messages_inserted": messages_inserted,
-            "messages_skipped": messages_skipped,
-            "context": context,
-        }
+        return service_success(
+            contacts_upserted=contacts_upserted,
+            messages_inserted=messages_inserted,
+            messages_skipped=messages_skipped,
+            context=context,
+        )
     except RECOVERABLE_ERRORS:
         session.rollback()
         raise
@@ -322,7 +313,7 @@ def build_contact_context(
     """聚合单个联系人的客户情报（身份绑定 + 档案 + 最近消息），供回流与 AI 注入。"""
     key = _normalize_contact_key(contact_key)
     if not key:
-        return {"success": False, "message": "contact_key required", "error_code": "bad_contact"}
+        return service_failure(message="contact_key required", error_code="bad_contact")
 
     owned = session is None
     if owned:
@@ -335,7 +326,7 @@ def build_contact_context(
         )
         contact = session.scalars(stmt.limit(1)).first()
         if contact is None:
-            return {"success": True, "known": False, "contact_key": key}
+            return service_success(known=False, contact_key=key)
 
         customer_payload: dict[str, Any] | None = None
         if contact.customer_id:
@@ -395,11 +386,10 @@ def build_contact_context(
             )
             or 0
         )
-        return {
-            "success": True,
-            "known": True,
-            "contact_key": key,
-            "contact": {
+        return service_success(
+            known=True,
+            contact_key=key,
+            contact={
                 "display_name": contact.display_name,
                 "wxid": contact.wxid,
                 "customer_id": contact.customer_id,
@@ -408,10 +398,10 @@ def build_contact_context(
                     contact.last_message_at.isoformat() if contact.last_message_at else None
                 ),
             },
-            "customer": customer_payload,
-            "recent_messages": recent,
-            "message_count": message_count,
-        }
+            customer=customer_payload,
+            recent_messages=recent,
+            message_count=message_count,
+        )
     finally:
         if owned:
             session.close()
@@ -441,7 +431,7 @@ def list_wechat_contacts(
             }
             for row in rows
         ]
-        return {"success": True, "items": items, "count": len(items)}
+        return service_success(items=items, count=len(items))
     finally:
         if owned:
             session.close()
@@ -457,7 +447,7 @@ def link_wechat_contact(
     """管理端人工绑定：联系人 → customers.id。"""
     key = _normalize_contact_key(contact_key)
     if not key:
-        return {"success": False, "message": "contact_key required", "error_code": "bad_contact"}
+        return service_failure(message="contact_key required", error_code="bad_contact")
     owned = session is None
     if owned:
         session = _open_session()
@@ -467,13 +457,11 @@ def link_wechat_contact(
             stmt = stmt.where(WechatContact.tenant_id == tenant_id)
         contacts = session.scalars(stmt.limit(2)).all()
         if len(contacts) > 1:
-            return {
-                "success": False,
-                "message": "tenant_id required for ambiguous contact",
-                "error_code": "ambiguous_tenant",
-            }
+            return service_failure(
+                message="tenant_id required for ambiguous contact", error_code="ambiguous_tenant"
+            )
         if not contacts:
-            return {"success": False, "message": "contact not found", "error_code": "not_found"}
+            return service_failure(message="contact not found", error_code="not_found")
         contact = contacts[0]
         customer = session.scalars(
             _sys(
@@ -485,16 +473,13 @@ def link_wechat_contact(
             )
         ).first()
         if customer is None:
-            return {"success": False, "message": "customer not found", "error_code": "not_found"}
+            return service_failure(message="customer not found", error_code="not_found")
         contact.customer_id = customer.id
         contact.match_status = "manual_linked"
         session.commit()
-        return {
-            "success": True,
-            "contact_key": key,
-            "customer_id": customer.id,
-            "match_status": contact.match_status,
-        }
+        return service_success(
+            contact_key=key, customer_id=customer.id, match_status=contact.match_status
+        )
     except RECOVERABLE_ERRORS:
         session.rollback()
         raise

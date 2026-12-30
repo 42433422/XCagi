@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.system.admin_llm_handlers import reload_llm_registry_payload
 from app.fastapi_routes.domains.system.agent_handlers import (
     run_document_template_agent as _run_document_template_agent,
@@ -34,6 +35,13 @@ _SYSTEM_UNAVAILABLE = "系统服务暂时不可用，请稍后重试"
 router = APIRouter(tags=["legacy-system"], deprecated=True)
 
 
+def _maintenance(request: Request, action: str, path: str, params: dict) -> JSONResponse:
+    data, code = _run_system_maintenance_agent(
+        request=request, action=action, params=params, route_path=path
+    )
+    return JSONResponse(data, status_code=code)
+
+
 def _system_failure(**extra: object) -> JSONResponse:
     return JSONResponse(
         {"success": False, "message": _SYSTEM_UNAVAILABLE, **extra}, status_code=500
@@ -45,24 +53,18 @@ def system_config_get():
     try:
         from resources.config import industry_config as ic
 
-        return {
-            "success": True,
-            "data": {
-                "current_industry": ic.get_current_industry(),
-                "available_industries": ic.get_available_industries(),
-            },
-        }
+        return route_success(data={
+            "current_industry": ic.get_current_industry(),
+            "available_industries": ic.get_available_industries(),
+        })
     except RECOVERABLE_ERRORS:
         logger.exception("system config unavailable")
-        return {
-            "success": True,
-            "data": {
-                "current_industry": "涂料",
-                "available_industries": [{"id": "涂料", "name": "涂料/油漆行业"}],
-                "degraded": True,
-                "hint": _SYSTEM_UNAVAILABLE,
-            },
-        }
+        return route_success(data={
+            "current_industry": "涂料",
+            "available_industries": [{"id": "涂料", "name": "涂料/油漆行业"}],
+            "degraded": True,
+            "hint": _SYSTEM_UNAVAILABLE,
+        })
 
 
 @router.get("/api/system/info")
@@ -70,7 +72,7 @@ def system_info_get():
     try:
         from app.application.facades.session_facade import get_system_service
 
-        return {"success": True, "data": get_system_service().get_system_info()}
+        return route_success(data=get_system_service().get_system_info())
     except RECOVERABLE_ERRORS:
         logger.exception("system info unavailable")
         return _system_failure()
@@ -81,7 +83,7 @@ def system_printer_get():
     try:
         from app.application.facades.session_facade import get_system_service
 
-        return {"success": True, "data": get_system_service().get_printer_config()}
+        return route_success(data=get_system_service().get_printer_config())
     except RECOVERABLE_ERRORS:
         logger.exception("system printer config unavailable")
         return _system_failure()
@@ -89,13 +91,7 @@ def system_printer_get():
 
 @router.post("/api/system/printer")
 def system_printer_post(request: Request, body: dict = Body(default_factory=dict)):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="set_default_printer",
-        params=dict(body or {}),
-        route_path="/api/system/printer",
-    )
-    return JSONResponse(data, status_code=code)
+    return _maintenance(request, "set_default_printer", "/api/system/printer", dict(body or {}))
 
 
 @router.get("/api/system/startup")
@@ -103,7 +99,7 @@ def system_startup_get():
     try:
         from app.application.facades.session_facade import get_system_service
 
-        return {"success": True, "data": get_system_service().get_startup_config()}
+        return route_success(data=get_system_service().get_startup_config())
     except RECOVERABLE_ERRORS:
         logger.exception("system startup config unavailable")
         return _system_failure()
@@ -111,24 +107,12 @@ def system_startup_get():
 
 @router.post("/api/system/startup")
 def system_startup_post(request: Request):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="enable_startup",
-        params={},
-        route_path="/api/system/startup",
-    )
-    return JSONResponse(data, status_code=code)
+    return _maintenance(request, "enable_startup", "/api/system/startup", {})
 
 
 @router.delete("/api/system/startup")
 def system_startup_delete(request: Request):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="disable_startup",
-        params={},
-        route_path="/api/system/startup",
-    )
-    return JSONResponse(data, status_code=code)
+    return _maintenance(request, "disable_startup", "/api/system/startup", {})
 
 
 @router.get("/api/database/backups")
@@ -144,35 +128,19 @@ def database_backups_list():
 
 @router.delete("/api/database/backup/{backup_file:path}")
 def database_backup_delete(request: Request, backup_file: str):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="delete_database_backup",
-        params={"backup_file": backup_file},
-        route_path="/api/database/backup/{backup_file}",
+    return _maintenance(
+        request, "delete_database_backup", "/api/database/backup/{backup_file}", {"backup_file": backup_file}
     )
-    return JSONResponse(data, status_code=code)
 
 
 @router.post("/api/database/backup")
 def database_backup(request: Request):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="backup_database",
-        params={},
-        route_path="/api/database/backup",
-    )
-    return JSONResponse(data, status_code=code)
+    return _maintenance(request, "backup_database", "/api/database/backup", {})
 
 
 @router.post("/api/database/restore")
 def database_restore(request: Request, body: dict = Body(default_factory=dict)):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="restore_database",
-        params=dict(body or {}),
-        route_path="/api/database/restore",
-    )
-    return JSONResponse(data, status_code=code)
+    return _maintenance(request, "restore_database", "/api/database/restore", dict(body or {}))
 
 
 @router.get("/api/performance/status")
@@ -184,11 +152,8 @@ def performance_status():
 
         optimizer = get_performance_optimizer()
         if not optimizer._initialized:
-            return JSONResponse(
-                {"success": False, "message": "性能优化系统未初始化", "data": None},
-                status_code=503,
-            )
-        return {"success": True, "data": optimizer.get_status(), "timestamp": _time.time()}
+            return route_failure(503, message="性能优化系统未初始化", data=None)
+        return route_success(data=optimizer.get_status(), timestamp=_time.time())
     except RECOVERABLE_ERRORS:
         logger.exception("performance status unavailable")
         return _system_failure(data=None)
@@ -232,12 +197,9 @@ def performance_metrics_summary(minutes: int = Query(default=5)):
 
         optimizer = get_performance_optimizer()
         if not optimizer.performance_monitor:
-            return JSONResponse(
-                {"success": False, "message": "性能监控未启用", "data": None},
-                status_code=503,
-            )
+            return route_failure(503, message="性能监控未启用", data=None)
         summary = optimizer.performance_monitor.get_metrics_summary(minutes=minutes)
-        return {"success": True, "data": summary}
+        return route_success(data=summary)
     except RECOVERABLE_ERRORS:
         logger.exception("performance metrics summary unavailable")
         return _system_failure(data=None)
@@ -267,11 +229,8 @@ def performance_cache_stats():
 
         optimizer = get_performance_optimizer()
         if not optimizer.redis_cache:
-            return JSONResponse(
-                {"success": False, "message": "Redis 缓存未初始化", "data": None},
-                status_code=503,
-            )
-        return {"success": True, "data": optimizer.redis_cache.stats}
+            return route_failure(503, message="Redis 缓存未初始化", data=None)
+        return route_success(data=optimizer.redis_cache.stats)
     except RECOVERABLE_ERRORS:
         logger.exception("performance cache stats unavailable")
         return _system_failure(data=None)
@@ -279,24 +238,16 @@ def performance_cache_stats():
 
 @router.post("/api/performance/cache/clear")
 def performance_cache_clear(request: Request, pattern: str | None = Query(default=None)):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="clear_performance_cache",
-        params={"pattern": pattern} if pattern else {},
-        route_path="/api/performance/cache/clear",
+    return _maintenance(
+        request, "clear_performance_cache", "/api/performance/cache/clear", {"pattern": pattern} if pattern else {}
     )
-    return JSONResponse(data, status_code=code)
 
 
 @router.post("/api/performance/cache/invalidate")
 def performance_cache_invalidate(request: Request, body: dict = Body(default_factory=dict)):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="invalidate_performance_cache",
-        params=dict(body or {}),
-        route_path="/api/performance/cache/invalidate",
+    return _maintenance(
+        request, "invalidate_performance_cache", "/api/performance/cache/invalidate", dict(body or {})
     )
-    return JSONResponse(data, status_code=code)
 
 
 @router.get("/api/performance/tasks/status")
@@ -311,12 +262,9 @@ def performance_alerts(level: str | None = Query(default=None), limit: int = Que
 
         optimizer = get_performance_optimizer()
         if not optimizer.performance_monitor:
-            return JSONResponse(
-                {"success": False, "message": "性能监控未启用", "data": []},
-                status_code=503,
-            )
+            return route_failure(503, message="性能监控未启用", data=[])
         alerts = optimizer.performance_monitor.get_alerts(level=level, limit=limit)
-        return {"success": True, "data": alerts, "count": len(alerts)}
+        return route_success(data=alerts, count=len(alerts))
     except RECOVERABLE_ERRORS:
         logger.exception("performance alerts unavailable")
         return _system_failure(data=[])
@@ -329,12 +277,9 @@ def performance_slow_queries(limit: int = Query(default=20)):
 
         optimizer = get_performance_optimizer()
         if not optimizer.query_optimizer:
-            return JSONResponse(
-                {"success": False, "message": "查询优化器未启用", "data": []},
-                status_code=503,
-            )
+            return route_failure(503, message="查询优化器未启用", data=[])
         slow = optimizer.query_optimizer.get_slow_queries(limit=limit)
-        return {"success": True, "data": slow, "count": len(slow)}
+        return route_success(data=slow, count=len(slow))
     except RECOVERABLE_ERRORS:
         logger.exception("slow query diagnostics unavailable")
         return _system_failure(data=[])
@@ -342,13 +287,9 @@ def performance_slow_queries(limit: int = Query(default=20)):
 
 @router.post("/api/performance/optimize/reinitialize")
 def performance_optimize_reinitialize(request: Request):
-    data, code = _run_system_maintenance_agent(
-        request=request,
-        action="reinitialize_performance",
-        params={},
-        route_path="/api/performance/optimize/reinitialize",
+    return _maintenance(
+        request, "reinitialize_performance", "/api/performance/optimize/reinitialize", {}
     )
-    return JSONResponse(data, status_code=code)
 
 
 @router.get("/api/templates/progress/{task_id}")
@@ -362,14 +303,7 @@ def templates_delete(request: Request, body: dict = Body(default_factory=dict)):
     if not data.get("id") and request.query_params.get("id"):
         data["id"] = request.query_params.get("id")
     if not str(data.get("id") or "").strip():
-        return JSONResponse(
-            {
-                "success": False,
-                "error_code": "schema_validation_failed",
-                "message": "模板 ID 不能为空",
-            },
-            status_code=400,
-        )
+        return route_failure(400, error_code="schema_validation_failed", message="模板 ID 不能为空")
     payload, code = _run_document_template_agent(
         request=request,
         body=data,
@@ -468,7 +402,7 @@ def skills_list():
         from app.infrastructure.skills import get_skill_registry
 
         registry = get_skill_registry()
-        return {"success": True, "skills": registry.list_all()}
+        return route_success(skills=registry.list_all())
     except RECOVERABLE_ERRORS:
         logger.exception("skill registry unavailable")
         return _system_failure()
@@ -482,17 +416,14 @@ def skills_info(skill_id: str):
         registry = get_skill_registry()
         skill_info = registry.get(skill_id)
         if skill_info:
-            return {
-                "success": True,
-                "skill": {
-                    "id": skill_id,
-                    "name": skill_info.get("name", ""),
-                    "description": skill_info.get("description", ""),
-                    "keywords": skill_info.get("keywords", []),
-                    "category": skill_info.get("category", "general"),
-                },
-            }
-        return JSONResponse({"success": False, "message": "技能不存在"}, status_code=404)
+            return route_success(skill={
+                "id": skill_id,
+                "name": skill_info.get("name", ""),
+                "description": skill_info.get("description", ""),
+                "keywords": skill_info.get("keywords", []),
+                "category": skill_info.get("category", "general"),
+            })
+        return route_failure(404, message="技能不存在")
     except RECOVERABLE_ERRORS:
         logger.exception("skill info unavailable")
         return _system_failure()

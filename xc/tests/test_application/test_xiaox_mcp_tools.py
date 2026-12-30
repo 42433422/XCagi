@@ -13,11 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
+from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.mcp_server import MCP_PATH, router
-from app.infrastructure.xiaox.tools import XiaoxToolBridge
+from app.infrastructure.xiaox.tool_schemas import project_task_tool_definitions
+from app.infrastructure.xiaox.tools import XiaoxToolBridge, mcp_tool_definitions
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_tools import _make_bridge, _new_goal
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
@@ -77,8 +79,6 @@ def test_unbound_employee_reference_does_not_dispatch(bridge_setup):
 
 
 def test_mcp_wire_order_and_schema_isolation():
-    from app.infrastructure.xiaox.tools import mcp_tool_definitions
-
     tools = {tool.name: tool.input_schema for tool in mcp_tool_definitions()}
     assert list(tools)[:2] == ["assess_task", "capability_search"]
     assert list(tools)[-2:] == ["task_plan_read", "task_plan_revise"]
@@ -90,9 +90,6 @@ def test_mcp_wire_order_and_schema_isolation():
 
 
 def test_employee_mcp_action_uses_canonical_nested_contract():
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.infrastructure.xiaox.tools import mcp_tool_definitions
-
     generic = next(tool for tool in mcp_tool_definitions() if tool.name == "execute_action")
     assert "allOf" not in generic.input_schema
     assert "execute_employee" not in {tool.name for tool in mcp_tool_definitions()}
@@ -115,12 +112,6 @@ def test_employee_mcp_action_uses_canonical_nested_contract():
 
 
 def test_projected_workbook_reader_exposes_required_source_to_model():
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.infrastructure.xiaox.tool_schemas import (
-        mcp_tool_definitions,
-        project_task_tool_definitions,
-    )
-
     spec = get_tool_action_spec("excel_analysis", "read")
     tools = project_task_tool_definitions(mcp_tool_definitions(), [spec])
     assert not {"execute_excel_read", "execute_excel_structure"} & {tool.name for tool in tools}
@@ -145,14 +136,16 @@ def _mcp_app(setup, run_id=None, token=None):
     }
 
 
+def _rpc(client, headers, request_id, method, *, path=MCP_PATH, **fields):
+    body = {"jsonrpc": "2.0", "id": request_id, "method": method, **fields}
+    return client.post(path, headers=headers, json=body)
+
+
 def _initialize_mcp(client, path, headers):
-    response = client.post(
-        path, headers=headers,
-        json={"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "xcagi-test", "version": "1"},
-        }},
-    )
+    response = _rpc(client, headers, 0, "initialize", path=path, params={
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "xcagi-test", "version": "1"},
+    })
     assert response.status_code == 200, response.text
     session_id = response.headers["mcp-session-id"]
     headers.update({"Mcp-Session-Id": session_id, "MCP-Protocol-Version": response.json()["result"]["protocolVersion"]})
@@ -170,18 +163,13 @@ def _mcp_client(setup, run_id=None, token=None):
 
 
 def _list_tools(client, headers, request_id):
-    response = client.post(
-        MCP_PATH, headers=headers, json={"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}
-    )
+    response = _rpc(client, headers, request_id, "tools/list")
     assert response.status_code == 200, response.text
     return response.json()["result"]["tools"]
 
 
 def _tool_call(client, headers, request_id, name, *, private=(), sizes=None, **arguments):
-    response = client.post(MCP_PATH, headers=headers, json={
-        "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    })
+    response = _rpc(client, headers, request_id, "tools/call", params={"name": name, "arguments": arguments})
     assert response.status_code == 200, response.text
     assert all(value not in response.text for value in private)
     payload = response.json()
@@ -417,11 +405,8 @@ def test_official_sdk_mcp_endpoint_rejects_wrong_audience_and_lists_tools(bridge
     app, headers = _mcp_app(setup)
     headers["MCP-Protocol-Version"] = "2025-06-18"
     with TestClient(app) as client:
-        denied = client.post(
-            MCP_PATH,
-            headers={**headers, "Authorization": f"Bearer {setup.grant.model_token}"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        )
+        wrong_audience = {**headers, "Authorization": f"Bearer {setup.grant.model_token}"}
+        denied = _rpc(client, wrong_audience, 1, "tools/list")
         assert denied.status_code == 403
         _initialize_mcp(client, MCP_PATH, headers)
         advertised = {tool["name"] for tool in _list_tools(client, headers, 2)}
@@ -453,9 +438,7 @@ def test_official_sdk_mcp_endpoint_rejects_wrong_audience_and_lists_tools(bridge
             },
         }
         assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
-        spec = setup.bridge.invoke(setup.grant.mcp_token, "capability_describe", action)[
-            "capability"
-        ]
+        spec = setup.bridge.invoke(setup.grant.mcp_token, "capability_describe", action)["capability"]
         repaired = _tool_call(
             client, headers, 5, "execute_action", **args, schema_digest=spec["schema_digest"]
         )["structuredContent"]
@@ -502,9 +485,7 @@ def test_mcp_advertises_only_live_run_actions_and_uniform_discovery(bridge_setup
         assert found["employees"] == []
         assert found["employee_total"] == 0
         assert "employee_execution_contract" not in found
-        assert [
-            f"{row['tool_id']}.{row['action']}" for row in found["capabilities"]
-        ] == allowed_actions
+        assert [f"{row['tool_id']}.{row['action']}" for row in found["capabilities"]] == allowed_actions
         assert found["next_offset"] is None
         if allowed_actions:
             for name in ("capability_describe", "execute_action"):
@@ -516,9 +497,8 @@ def test_mcp_advertises_only_live_run_actions_and_uniform_discovery(bridge_setup
             assert found["capabilities"][0]["input_schema"]
             assert found["capabilities"][0]["schema_digest"]
         else:
-            assert call("capability_describe", tool_id="customers", action="query")[
-                "error_code"
-            ] == "permission_denied"
+            denied = call("capability_describe", tool_id="customers", action="query")
+            assert denied["error_code"] == "permission_denied"
         # Discovery and execution must agree without manufacturing a child or a retry.
         for method in ("capability_describe", "execute_action"):
             for tool_id, action, code in (
@@ -542,15 +522,11 @@ def test_private_mcp_initialize_and_list_cannot_borrow_another_run_token(bridge_
     app, headers = _mcp_app(setup, setup.run.run_id, other.mcp_token)
     with TestClient(app) as client:
         for method in ("initialize", "tools/list"):
-            response = client.post(
-                MCP_PATH, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": method}
-            )
+            response = _rpc(client, headers, 1, method)
             assert response.status_code == 403
             assert response.json()["error_code"] == "scope_conflict"
         del app.state.xiaox_run_id
-        response = client.post(
-            MCP_PATH, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
-        )
+        response = _rpc(client, headers, 1, "tools/list")
         assert response.status_code == 503
 
 
@@ -561,13 +537,13 @@ def test_mcp_session_survives_concurrent_posts_and_rejects_foreign_session(bridg
         session_id = _initialize_mcp(client, MCP_PATH, headers)
 
         def ping(request_id):
-            return client.post(MCP_PATH, headers=headers, json={"jsonrpc": "2.0", "id": request_id, "method": "ping"})
+            return _rpc(client, headers, request_id, "ping")
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             responses = list(pool.map(ping, range(1, 9)))
         assert all(row.status_code == 200 and "result" in row.json() for row in responses)
         assert app.state.xiaox_mcp_manager is manager
-        foreign = client.post(MCP_PATH, headers={**headers, "Mcp-Session-Id": "foreign"}, json={"jsonrpc": "2.0", "id": 9, "method": "ping"})
+        foreign = _rpc(client, {**headers, "Mcp-Session-Id": "foreign"}, 9, "ping")
         assert foreign.status_code in {400, 404}
         assert ping(10).status_code == 200
         assert headers["Mcp-Session-Id"] == session_id
@@ -630,11 +606,7 @@ def test_mcp_concurrent_initialization_and_tool_calls_keep_sessions_isolated(bri
 
         closed = client.delete(MCP_PATH, headers=second)
         assert closed.status_code in {200, 204}, closed.text
-        stale = client.post(
-            MCP_PATH,
-            headers=second,
-            json={"jsonrpc": "2.0", "id": 11, "method": "ping"},
-        )
+        stale = _rpc(client, second, 11, "ping")
         assert stale.status_code == 404
         # All sessions share the run's observation budget. Read its durable plan
         # after repeated schema observations, using the two surviving sessions.

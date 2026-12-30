@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.db.db_base import Base
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
@@ -50,8 +51,6 @@ def _iso(offset_seconds: float = 0.0) -> str:
 
 
 def _backdate_run(factory, run_id: str, *, status: str, updated_at: str) -> None:
-    from app.db.models.agent import AgentRunRecord
-
     with factory.begin() as db:
         record = db.get(AgentRunRecord, run_id)
         payload = json.loads(record.payload_json or "{}")
@@ -64,9 +63,6 @@ def _backdate_run(factory, run_id: str, *, status: str, updated_at: str) -> None
 
 def _make_repo(tmp_path, name: str):
     engine = create_engine(f"sqlite:///{tmp_path / name}")
-    # 显式注册模型，并补齐启动对账所需的队列租约表。
-    import app.db.models.agent
-
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
     return engine, factory, SQLAlchemyAgentRunRepository(session_factory=factory)
@@ -82,39 +78,33 @@ def _active_repo(engine, repo):
         engine.dispose()
 
 
-@pytest.fixture
-def safe_checkpoint(tmp_path, monkeypatch):
+def _read_run(plan_id, message, reads):
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
-    from app.db.models.agent import AgentTaskExecutionRecord
 
+    nodes = [
+        WorkflowNode(node, "business_db", "read", {"entity": "customers", **params}, idempotent=True)
+        for node, params in reads
+    ]
+    run = AgentRun("owner", message, status="running", plan_id=plan_id)
+    run.steps = [AgentOrchestrator._step_from_node(node) for node in nodes]
+    run.metadata.update(
+        plan=plan_to_dict(PlanGraph(plan_id, "query", nodes=nodes)), runtime_context={"tenant_id": "7"}
+    )
+    return run
+
+
+@pytest.fixture
+def safe_checkpoint(tmp_path, monkeypatch):
     monkeypatch.delenv("XCAGI_DESKTOP_MODE", raising=False)
     engine, factory, repo = _make_repo(tmp_path, "safe-checkpoint.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    plan = PlanGraph(
-        plan_id="original-plan",
-        intent="query",
-        nodes=[
-            WorkflowNode(
-                node_id=f"read-{index}",
-                tool_id="business_db",
-                action="read",
-                params={"entity": "customers", "id": index},
-                risk="low",
-                idempotent=True,
-            )
-            for index in (1, 2)
-        ],
+    run = _read_run(
+        "original-plan", "resume original reads", [(f"read-{i}", {"id": i}) for i in (1, 2)]
     )
-    run = AgentRun(
-        user_id="owner", message="resume original reads", status="running", plan_id=plan.plan_id
-    )
-    run.steps = [AgentOrchestrator._step_from_node(node) for node in plan.nodes]
     run.steps[0].status, run.steps[0].output = "completed", {"success": True, "count": 7}
     run.steps[1].status = "running"
     run.metadata.update(
-        plan=plan_to_dict(plan),
-        runtime_context={"tenant_id": "7"},
         task_context={"task_id": "original-task"},
         ai_budget={"used": 2, "maximum": 3},
     )
@@ -129,8 +119,6 @@ def safe_checkpoint(tmp_path, monkeypatch):
 
 
 def test_safe_checkpoint_validates_original_lease_before_requeue(safe_checkpoint, monkeypatch):
-    from app.db.models.agent import AgentTaskExecutionRecord
-
     state = safe_checkpoint
     before = state.repo.get(state.run_id)
     validate = reconciler.validate_checkpoint_recovery
@@ -157,13 +145,14 @@ def test_safe_checkpoint_validates_original_lease_before_requeue(safe_checkpoint
     assert state.queue.claim("new-worker", run_id=state.run_id, lease_seconds=30) is not None
 
 
+def _queue_snapshot(state):
+    return state.queue.get(state.run_id).to_dict(), state.queue.lifecycle(state.run_id)
+
+
 def test_checkpoint_run_and_queue_roll_back_together(safe_checkpoint, monkeypatch):
     state = safe_checkpoint
     run_before = state.repo.get(state.run_id).to_dict()
-    queue_before, history = (
-        state.queue.get(state.run_id).to_dict(),
-        state.queue.lifecycle(state.run_id),
-    )
+    queue_before = _queue_snapshot(state)
     enqueue = SQLAlchemyTaskExecutionRepository.enqueue_in_session
 
     def interrupted_enqueue(self, db, run, **kwargs):
@@ -176,8 +165,7 @@ def test_checkpoint_run_and_queue_roll_back_together(safe_checkpoint, monkeypatc
     with pytest.raises(RuntimeError, match="injected interruption"):
         reconciler.reconcile_stale_running_runs()
     assert state.repo.get(state.run_id).to_dict() == run_before
-    assert state.queue.get(state.run_id).to_dict() == queue_before
-    assert state.queue.lifecycle(state.run_id) == history
+    assert _queue_snapshot(state) == queue_before
 
 
 @pytest.mark.parametrize(
@@ -188,7 +176,6 @@ def test_checkpoint_recovery_seam_rejects_missing_or_changed_evidence(safe_check
     import copy
 
     from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
-    from app.db.models.agent import AgentTaskExecutionRecord
     from app.domain.task_lifecycle.control import SessionBook
 
     state = safe_checkpoint
@@ -204,10 +191,7 @@ def test_checkpoint_recovery_seam_rejects_missing_or_changed_evidence(safe_check
     elif fault == "cancel":
         state.repo.request_task_control(state.run_id, "cancel", requested_by="owner")
     before = state.repo.get(state.run_id)
-    queue_before, history = (
-        state.queue.get(state.run_id).to_dict(),
-        state.queue.lifecycle(state.run_id),
-    )
+    queue_before = _queue_snapshot(state)
     candidate = copy.deepcopy(before)
     prepare_safe_continuation(candidate, requested_by="startup", reason="process_restart")
     if fault == "receipt":
@@ -216,16 +200,11 @@ def test_checkpoint_recovery_seam_rejects_missing_or_changed_evidence(safe_check
         candidate.metadata["approval_receipt"] = {"approved_by": "invented"}
     elif fault == "budget":
         candidate.metadata["ai_budget"]["used"] = 0
-    with pytest.raises(ValueError):
-        with state.repo.transaction() as db:
-            state.repo.save_in_session(
-                db,
-                candidate,
-                **({} if fault == "ordinary_save" else {"checkpoint_recovery_at": _iso()}),
-            )
+    kwargs = {} if fault == "ordinary_save" else {"checkpoint_recovery_at": _iso()}
+    with pytest.raises(ValueError), state.repo.transaction() as db:
+        state.repo.save_in_session(db, candidate, **kwargs)
     assert state.repo.get(state.run_id).to_dict() == before.to_dict()
-    assert state.queue.get(state.run_id).to_dict() == queue_before
-    assert state.queue.lifecycle(state.run_id) == history
+    assert _queue_snapshot(state) == queue_before
 
 
 def test_interrupted_running_run_and_task_are_converged(tmp_path, monkeypatch) -> None:
@@ -275,8 +254,6 @@ def test_interrupted_running_run_and_task_are_converged(tmp_path, monkeypatch) -
 
 
 def test_restore_keeps_completed_backup_receipt_and_later_tasks(tmp_path, monkeypatch):
-    import sqlite3
-
     from app.domain.shared_services.database_service import DatabaseService
 
     engine, factory, repo = _make_repo(tmp_path, "restore-audit.db")
@@ -541,45 +518,33 @@ def test_long_xiaox_child_wait_is_not_an_expired_human_approval(tmp_path):
         engine.dispose()
 
 
+def _start_dispatcher(monkeypatch, *, unavailable=False):
+    calls = []
+    dispatcher = types.SimpleNamespace(start=lambda: calls.append("start"))
+
+    def reconcile(**kwargs):
+        if unavailable:
+            raise sqlite3.OperationalError("database unavailable")
+        calls.append("reconcile")
+        return 2
+
+    if unavailable:
+        dispatcher.remember_startup_handoff_retry = lambda cutoff: calls.append(("retry", cutoff))
+        monkeypatch.setattr(task_dispatcher, "utc_now_iso", lambda: "2026-12-08T00:00:00+00:00")
+    monkeypatch.setattr(reconciler, "reconcile_stale_running_runs", reconcile)
+    monkeypatch.setattr(task_dispatcher, "get_agent_task_dispatcher", lambda: dispatcher)
+    task_dispatcher.start_agent_task_dispatcher()
+    return calls
+
+
 def test_dispatcher_reconciles_before_it_starts_dispatching(monkeypatch) -> None:
     """对账必须发生在 dispatcher 开始认领执行之前，否则中断任务会被并发改写。"""
-    calls: list[str] = []
-    monkeypatch.setattr(
-        reconciler,
-        "reconcile_stale_running_runs",
-        lambda **kwargs: calls.append("reconcile") or 2,
-    )
-    monkeypatch.setattr(
-        task_dispatcher,
-        "get_agent_task_dispatcher",
-        lambda: types.SimpleNamespace(start=lambda: calls.append("start")),
-    )
-
-    task_dispatcher.start_agent_task_dispatcher()
-
-    assert calls == ["reconcile", "start"]
+    assert _start_dispatcher(monkeypatch) == ["reconcile", "start"]
 
 
 def test_reconcile_failure_does_not_block_dispatcher_start(monkeypatch) -> None:
     """对账本身出错时只告警，不得让 dispatcher 起不来。"""
-    calls: list[str] = []
-
-    def _boom(**kwargs):
-        raise sqlite3.OperationalError("database unavailable")
-
-    monkeypatch.setattr(reconciler, "reconcile_stale_running_runs", _boom)
-    monkeypatch.setattr(
-        task_dispatcher,
-        "get_agent_task_dispatcher",
-        lambda: types.SimpleNamespace(
-            start=lambda: calls.append("start"),
-            remember_startup_handoff_retry=lambda cutoff: calls.append(("retry", cutoff)),
-        ),
-    )
-    monkeypatch.setattr(task_dispatcher, "utc_now_iso", lambda: "2026-12-08T00:00:00+00:00")
-
-    task_dispatcher.start_agent_task_dispatcher()
-
+    calls = _start_dispatcher(monkeypatch, unavailable=True)
     assert calls == [("retry", "2026-12-08T00:00:00+00:00"), "start"]
 
 
@@ -758,36 +723,13 @@ def test_committed_write_process_exit_startup_dispatch_and_retry_never_reexecute
 
 
 def test_safe_old_attempt_cannot_requeue_beside_the_current_task_worker(tmp_path):
-    from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
     engine, factory, repo = _make_repo(tmp_path, "superseded-safe-attempt.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
     with _active_repo(engine, repo):
-        plan = PlanGraph(
-            plan_id="original-safe-plan",
-            intent="query",
-            nodes=[
-                WorkflowNode(
-                    node_id="read-customers",
-                    tool_id="business_db",
-                    action="read",
-                    params={"entity": "customers"},
-                    risk="low",
-                    idempotent=True,
-                )
-            ],
-        )
-        old = AgentRun(
-            user_id="owner", message="original read", status="running", plan_id=plan.plan_id
-        )
-        old.steps = [AgentOrchestrator._step_from_node(node) for node in plan.nodes]
-        old.metadata.update(
-            plan=plan_to_dict(plan),
-            runtime_context={"tenant_id": "7"},
-            task_context={"task_id": "same-task", "attempt": 1},
-        )
+        old = _read_run("original-safe-plan", "original read", [("read-customers", {})])
+        old.metadata["task_context"] = {"task_id": "same-task", "attempt": 1}
         assert safe_continuation_error(old) == ""
         repo.save(old)
         _backdate_run(factory, old.run_id, status="running", updated_at=_iso(-300))
@@ -817,8 +759,6 @@ def test_safe_old_attempt_cannot_requeue_beside_the_current_task_worker(tmp_path
 
 def test_expiry_snapshot_cannot_overwrite_a_concurrent_approval_and_claim(tmp_path, monkeypatch):
     from sqlalchemy.orm import Query
-
-    from app.db.models.agent import AgentTaskExecutionRecord
 
     engine, factory, repo = _make_repo(tmp_path, "approval-expiry-race.db")
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory, approval_timeout_seconds=1)

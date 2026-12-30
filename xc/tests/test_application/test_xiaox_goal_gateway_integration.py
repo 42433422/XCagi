@@ -1,6 +1,6 @@
-"""Rust and CLI -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
+"""XCAGI sampling -> scoped HTTP/MCP -> dynamic actions -> independent corrective review.
 
-Only the upstream model and business data are synthetic. The pinned CLI,
+Only the upstream model and business data are synthetic. The native loop,
 authorization, LangGraph action execution, SQL, original thread and billing run
 normally. This is protocol acceptance, not real-provider qualification or a
 measurement of the user's original exam.
@@ -71,7 +71,7 @@ def _queued_host(actor, tmp_path, monkeypatch):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
+@pytest.mark.parametrize("native", [True, False], ids=["rust", "configured-cli"])
 @pytest.mark.parametrize("queued", [False, True])
 def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     trusted_actor, tmp_path, monkeypatch, local_tools, queued, native
@@ -81,7 +81,9 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     from app.db.models import Product
     from app.infrastructure.billing import model_usage as ledger
     from app.infrastructure.tenant_scope import tenant_scope
+    from app.infrastructure.xiaox import transport
 
+    monkeypatch.setattr(transport, "_RuntimeClient", lambda *_: pytest.fail("CLI spawned"))
     fixture.seed_pre_receipt_job(monkeypatch)  # Restore an in-flight independent review.
     actor = trusted_actor(permissions=["product.view"])
     with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
@@ -168,7 +170,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         elif index in {2, 4}:
             if index == 2:
                 outputs = _tool_outputs(body)
-                assert "schema_digest" in json.dumps(outputs), "CLI must return the actual ToolSpec"
+                assert "schema_digest" in json.dumps(outputs), "The runtime must return the actual ToolSpec"
             else:
                 assert "还缺少 second 产品查询" in json.dumps(body["input"], ensure_ascii=False)
                 assert dispatched == [("products", "query", "first")]
@@ -186,7 +188,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         else:
             assert index in {3, 5}, "Unexpected model call or retired planner fallback"
             outputs = _tool_outputs(body)
-            assert outputs, "CLI must return original action receipts to the model"
+            assert outputs, "The runtime must return original action receipts to the model"
             expected = [("products", "query", "first")]
             if index == 5:
                 expected.append(("products", "query", "second"))
@@ -235,7 +237,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     assert observed_parents == [result["run_id"]]
     parent = repository.get(result["run_id"])
     metadata = parent.metadata["xiaox_runtime"]
-    assert metadata["thread_id"].startswith("xcagi-") is native
+    assert metadata["thread_id"].startswith("xcagi-")
     assert len([event for event in parent.events if event.event_type == "runtime.goal.bound"]) == 1
     assert set(metadata["calls"]) == {"first-product", "second-product"}
     children = []

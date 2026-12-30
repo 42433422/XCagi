@@ -1,57 +1,25 @@
-"""Read executed receipts through a separate connection before sibling tools finish."""
+"""Check the visible result against the original recovery state and retained receipts."""
 
-import json
-import sqlite3
-import threading
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
-from types import SimpleNamespace
+import copy
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
-from app.application.agent_orchestrator.chat_trace import record_legacy_stream_tool_receipt
 from app.application.agent_orchestrator.run_models import AgentRun
-from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.db.db_base import Base
-from app.infrastructure.chat_stream_lifetime import (
-    StreamLifetime,
-    StreamReceiptPersistenceError,
-    current_lifetime,
-)
+from app.application.agent_orchestrator.run_sql_repository import preserve_run_evidence
 
 
-@pytest.fixture
-def audit_store(tmp_path):
-    path = tmp_path / "receipts.sqlite"
-    engine = create_engine(f"sqlite:///{path}")
-    Base.metadata.create_all(engine)
-    repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
-    run = AgentRun(user_id="receipt-owner", message="isolated tool receipt", status="running")
-    run.metadata["runtime_context"] = {"tenant_id": 7}
-    repository.save(run)
-    set_agent_run_repository_for_tests(repository)
-    with sqlite3.connect(path) as db:
-        db.execute("create table receipt_probe(value text)")
-    try:
-        yield path, run
-    finally:
-        set_agent_run_repository_for_tests(None)
-        engine.dispose()
-
-
-def read_audit(path, run):
-    with sqlite3.connect(path) as db:
-        row = db.execute(
-            "select payload_json from agent_runs where run_id=?", (run.run_id,)
-        ).fetchone()
-        return json.loads(row[0])["metadata"].get("stream_tool_audit", [])
-
-
-def tool(name):
-    return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments="{}"))
+def test_late_snapshot_cannot_replace_or_alias_committed_stream_receipts():
+    original = AgentRun("owner", "read", status="running")
+    original.metadata["stream_tool_audit"] = [{"sequence": 2, "record": {"rows": []}}]
+    incoming = copy.deepcopy(original)
+    incoming.metadata["stream_tool_audit"] = [{"sequence": 1, "record": {}}]
+    preserve_run_evidence(incoming, original)
+    rows = incoming.metadata["stream_tool_audit"]
+    assert [r["sequence"] for r in rows] == [1, 2]
+    rows[1]["record"]["rows"].append("changed")
+    assert not original.metadata["stream_tool_audit"][0]["record"]["rows"]
+    with pytest.raises(ValueError, match="sequence already has different evidence"):
+        preserve_run_evidence(incoming, original)
 
 
 @pytest.mark.parametrize("status", ["cancelled", "failed", "blocked", "paused"])

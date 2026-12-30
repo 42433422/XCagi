@@ -2,6 +2,7 @@
 
 import json
 import sys
+from unittest.mock import Mock
 
 import pytest
 from xcagi_core import strict_receipt_json_safe
@@ -22,6 +23,7 @@ from tests.fixtures.task_admission import admission_sessions as admission_sessio
         '{"effects":["甲"],"history":[{"code":"正常","execution_count":0}]}',
         '{"history":[],"effects":[],"text":"\\ud83d\\ude00"}',
         '{"history":[],"effects":[],"a":18446744073709551615,"b":-9223372036854775808}',
+        json.dumps({"history": [True, False, None, 0, -7], "effects": ["𐐷"], "nul": "a\0b"}),
         json.dumps({"history": [], "effects": [], "wide": {str(i): i for i in range(25)}}),
     ],
 )
@@ -48,11 +50,10 @@ def test_qualified_original_json_uses_existing_native_decoder(monkeypatch, paylo
 def test_unsupported_but_valid_history_keeps_original_compatibility(monkeypatch, payload):
     assert not strict_receipt_json_safe(payload)
 
-    def reject_native(*_args, **_kwargs):
-        raise AssertionError("unsupported legacy input must not take the native decode path")
-
-    monkeypatch.setattr(control, "from_json", reject_native)
+    legacy = Mock(wraps=control._legacy_receipt)
+    monkeypatch.setattr(control, "_legacy_receipt", legacy)
     assert SessionBook.decode_body(payload, strict=True) == json.loads(payload)
+    legacy.assert_called_once_with(payload)
 
 
 @pytest.mark.parametrize(
@@ -92,7 +93,9 @@ def test_deep_historical_receipt_retains_cpython_recursion_contract(limit, monke
         # of falsely treating our native depth boundary as a rejection gate.
         sys.setrecursionlimit(limit)
         with monkeypatch.context() as legacy:
-            legacy.setattr(control, "strict_receipt_json_safe", lambda _: False)
+            legacy.setattr(
+                control, "queue_checked_receipt", lambda raw, native, decode, error: decode(raw)
+            )
             expected = observe()
         assert observe() == expected
     finally:

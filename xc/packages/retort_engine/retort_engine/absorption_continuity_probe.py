@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -5,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import _is_behavior_source, _is_behavior_test, _project_relative
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.real_absorption_run_proof import per_run_code_graph_proof_missing
 
 
@@ -268,38 +271,3 @@ def _run_time(run_id: str) -> datetime | None:
         )
     except ValueError:
         return None
-
-
-def _is_behavior_source(root: Path, item: str) -> bool:
-    rel = _project_relative(root, item)
-    path = Path(rel)
-    return (
-        path.suffix == ".py"
-        and "tests" not in path.parts
-        and path.name
-        not in {"absorbed_external_patterns.py", "absorbed_capabilities.py"}
-    )
-
-
-def _is_behavior_test(root: Path, item: str) -> bool:
-    rel = _project_relative(root, item)
-    path = Path(rel)
-    return path.suffix == ".py" and (
-        "tests" in path.parts or path.name.startswith("test_")
-    )
-
-
-def _project_relative(root: Path, item: str) -> str:
-    path = Path(item)
-    try:
-        return str(path.expanduser().resolve().relative_to(root))
-    except (OSError, ValueError):
-        return str(path)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

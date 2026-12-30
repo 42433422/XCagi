@@ -15,19 +15,13 @@ from app.application.mobile_extensions.protocols import (
     MobilePrincipal,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.read_models import MobileReadModels
 from app.utils.device_system.mobile_api import format_mobile_response, paginate_list
 
 
-def _error(message: str, status: int) -> JSONResponse:
-    return JSONResponse(
-        format_mobile_response(None, message, success=False, code=status),
-        status_code=status,
-    )
-
-
 def _forbidden() -> JSONResponse:
-    return _error("当前账号无权查看此工作清单", 403)
+    return mobile_error("当前账号无权查看此工作清单", 403)
 
 
 def _approval_box_page(
@@ -125,10 +119,7 @@ class WorklistRoutes:
         ) -> object:
             def read_page():
                 if user is None:
-                    return JSONResponse(
-                        format_mobile_response(None, "未授权", success=False, code=401),
-                        status_code=401,
-                    )
+                    return mobile_error("未授权", 401)
                 scope = ports.read_models.worklist_scope(user)
                 if scope is None:
                     return _forbidden()
@@ -153,10 +144,7 @@ class WorklistRoutes:
         ) -> object:
             def read_page():
                 if user is None:
-                    return JSONResponse(
-                        format_mobile_response(None, "未授权", success=False, code=401),
-                        status_code=401,
-                    )
+                    return mobile_error("未授权", 401)
                 from app.bootstrap import get_customer_app_service
                 from app.infrastructure.tenant_scope import owned_tenant_scope
 
@@ -166,10 +154,7 @@ class WorklistRoutes:
                 with owned_tenant_scope(scope[1]):
                     result = get_customer_app_service().get_all(page=page, per_page=per_page)
                 if not result["success"]:
-                    return JSONResponse(
-                        format_mobile_response(None, result["message"], success=False, code=503),
-                        status_code=503,
-                    )
+                    return mobile_error(result["message"], 503)
                 items = [
                     {"id": row["id"], "name": row["customer_name"], "phone": row["contact_phone"]}
                     for row in result["data"]
@@ -189,10 +174,7 @@ class WorklistRoutes:
         ) -> object:
             def read_page():
                 if user is None:
-                    return JSONResponse(
-                        format_mobile_response(None, "未授权", success=False, code=401),
-                        status_code=401,
-                    )
+                    return mobile_error("未授权", 401)
                 scope = ports.read_models.worklist_scope(user, "shipment.view")
                 if scope is None:
                     return _forbidden()
@@ -212,10 +194,7 @@ class WorklistRoutes:
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             response.headers["Cache-Control"] = "private, no-store"
             return format_mobile_response(data=ports.employee_ssot_payload(request, user))
 
@@ -227,7 +206,7 @@ class WorklistRoutes:
         ) -> object:
             def read_detail():
                 if user is None:
-                    return _error("未授权", 401)
+                    return mobile_error("未授权", 401)
                 scope = ports.read_models.worklist_scope(user)
                 if scope is None:
                     return _forbidden()
@@ -261,7 +240,7 @@ class WorklistRoutes:
                             .first()
                         )
                         if row is None:
-                            return _error("审批请求不存在或无权查看", 404)
+                            return mobile_error("审批请求不存在或无权查看", 404)
                         active = row.status in (
                             ApprovalStatus.PENDING.value,
                             ApprovalStatus.IN_PROGRESS.value,
@@ -286,7 +265,7 @@ class WorklistRoutes:
                                 )
                             )
                         ):
-                            return _error("审批请求不存在或无权查看", 404)
+                            return mobile_error("审批请求不存在或无权查看", 404)
                     result = svc.get_request_detail(request_id)
                 if isinstance(result, dict) and result.get("success") is True:
                     return format_mobile_response(data=result.get("data"))
@@ -301,7 +280,7 @@ class WorklistRoutes:
         ) -> object:
             def run_decision():
                 if user is None:
-                    return _error("未授权", 401)
+                    return mobile_error("未授权", 401)
                 scope = ports.read_models.worklist_scope(user)
                 if scope is None:
                     return _forbidden()
@@ -314,7 +293,7 @@ class WorklistRoutes:
                 if not sid or (
                     ports.session_owner is not None and ports.session_owner(sid) != uid
                 ):
-                    return _error("登录会话未绑定当前账号，请重新登录后再审批", 401)
+                    return mobile_error("登录会话未绑定当前账号，请重新登录后再审批", 401)
                 from app.application import approval_workspace_app_service as svc
                 from app.infrastructure.tenant_scope import owned_tenant_scope
 
@@ -367,7 +346,7 @@ class WorklistRoutes:
         ) -> object:
             def read_page():
                 if user is None:
-                    return _error("未授权", 401)
+                    return mobile_error("未授权", 401)
                 scope = ports.read_models.worklist_scope(user, "shipment.view")
                 if scope is None:
                     return _forbidden()

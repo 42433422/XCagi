@@ -306,6 +306,402 @@ mod python {
             confidence:review.confidence, evidence:evidence))
     }
 
+    /// Reuse plan order for the frozen recipe. Like Codex agent/control/resume,
+    /// reject cycles and restore ancestors before their descendants. References
+    /// within one layer must not see their siblings' signatures.
+    #[pyfunction]
+    fn recovery_signatures<'p>(
+        nodes: &Dict<'p>,
+        shape: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Option<(Dict<'p>, Dict<'p>)>> {
+        let py = nodes.py();
+        let positions = PyDict::new(py);
+        let rows = nodes.iter().collect::<Vec<_>>();
+        for (i, (id, _)) in rows.iter().enumerate() {
+            positions.set_item(id, i)?;
+        }
+        let mut graph = crate::plan::PlanGraph::new(rows.len());
+        let mut parents = vec![Vec::new(); rows.len()];
+        for (i, (_, node)) in rows.iter().enumerate() {
+            let deps = node.field("depends_on")?;
+            if deps.is_truthy()? {
+                for dep in deps.try_iter()? {
+                    if let Some(index) = positions.get_item(dep?)? {
+                        let j = index.extract()?;
+                        graph.depend(i, j);
+                        parents[i].push(Some(j));
+                    } else {
+                        parents[i].push(None);
+                    }
+                }
+            }
+        }
+        let Ok(order) = graph.order() else {
+            return Ok(None);
+        };
+        let descriptions = PyDict::new(py);
+        let signatures = PyDict::new(py);
+        let staged = PyDict::new(py);
+        let mut depths = vec![0usize; rows.len()];
+        let mut layer = 0;
+        for i in order {
+            let (id, node) = &rows[i];
+            let prior = parents[i].iter().flatten().map(|&j| depths[j] + 1);
+            depths[i] = prior.max().unwrap_or(0);
+            if depths[i] > layer {
+                signatures.update(staged.as_mapping())?;
+                staged.clear();
+                layer = depths[i];
+            }
+            let dependencies = PyList::empty(py);
+            for parent in &parents[i] {
+                match *parent {
+                    Some(j) => dependencies.append(signatures.as_any().get_item(&rows[j].0)?)?,
+                    None => dependencies.append(intern!(py, "external"))?,
+                }
+            }
+            dependencies.sort()?;
+            let mut params = node.field("params")?;
+            if !params.is_truthy()? {
+                params = PyDict::new(py).into_any();
+            }
+            let description = object!(py;
+                node_position: i,
+                tool_id: node.field("tool_id")?, action: node.field("action")?,
+                params: shape.call1((params, &signatures))?,
+                depends_on: dependencies,
+            );
+            staged.set_item(id, digest.call1((&description,))?)?;
+            descriptions.set_item(id, description)?;
+        }
+        signatures.update(staged.as_mapping())?;
+        Ok(Some((signatures, descriptions)))
+    }
+
+    // A recipe retains graph roles, not business values or generated task IDs.
+    // Resolve edges only after the dependency layers have been signed.
+    #[pyfunction]
+    fn recovery_method<'p>(
+        proposal: &Value<'p>,
+        original: &Value<'p>,
+        shape: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Option<Dict<'p>>> {
+        let py = proposal.py();
+        let nodes = proposal.call_method1(intern!(py, "get"), (intern!(py, "nodes"),))?;
+        let Some(items) = nodes.list() else {
+            return Ok(None);
+        };
+        let indexed = PyDict::new(py);
+        for node in items {
+            let id = node.field("node_id")?;
+            if !id.is_truthy()? {
+                return Ok(None);
+            }
+            indexed.set_item(id.str()?, node)?;
+        }
+        if indexed.is_empty() || indexed.len() != nodes.len()? || indexed.contains("")? {
+            return Ok(None);
+        }
+        let Some((signatures, descriptions)) = recovery_signatures(&indexed, shape, digest)? else {
+            return Ok(None);
+        };
+        let target = |id: Value<'p>| -> PyResult<Value<'p>> {
+            Ok(signatures
+                .get_item(id.str()?)?
+                .unwrap_or_else(|| intern!(py, "external").clone().into_any()))
+        };
+        let blank = PyDict::new(py).into_any();
+        let fields = |row: &Value<'p>, key| -> PyResult<Value<'p>> {
+            let v = field(row, key)?;
+            Ok(if v.is_truthy()? { v } else { blank.clone() })
+        };
+        let literal = object!(py; literal: true);
+        for (id, node) in indexed.iter() {
+            let description = descriptions.as_any().get_item(id)?;
+            let next = node.field("next")?;
+            description.set_item(
+                intern!(py, "next"),
+                if next.is_truthy()? {
+                    target(next)?
+                } else {
+                    intern!(py, "").clone().into_any()
+                },
+            )?;
+            let branches = PyList::empty(py);
+            let edges = node.field("branches")?;
+            if edges.is_truthy()? {
+                for branch in edges.try_iter()? {
+                    let branch = branch?;
+                    let to = branch.call_method1(intern!(py, "get"), ("target",))?;
+                    let condition =
+                        shape.call((fields(&branch, "condition")?, &signatures), Some(&literal))?;
+                    branches.append(
+                    object!(py; target:target(to)?, condition_sha256:digest.call1((condition,))?),
+                )?;
+                }
+            }
+            description.set_item(intern!(py, "branches"), branches)?;
+        }
+        let groups = fields(proposal, "replacements")?;
+        let outputs = fields(proposal, "output_sources")?;
+        let slots = PyList::empty(py);
+        for node in original.try_iter()? {
+            let id = node?.call_method1(intern!(py, "get"), ("node_id",))?;
+            if groups.contains(&id)? {
+                slots.append(if id.is_truthy()? {
+                    id.str()?
+                } else {
+                    intern!(py, "").clone()
+                })?;
+            }
+        }
+        let set = py.get_type::<PySet>();
+        let keys = set.call1((&slots,))?;
+        if slots.len() != groups.len()?
+            || !keys.eq(set.call1((&groups,))?)?
+            || !keys.eq(set.call1((&outputs,))?)?
+        {
+            return Ok(None);
+        }
+        let replacements = PyList::empty(py);
+        for (slot, id) in slots.iter().enumerate() {
+            let nodes = PyList::empty(py);
+            for value in groups.get_item(&id)?.try_iter()? {
+                nodes.append(target(value?)?)?
+            }
+            nodes.sort()?;
+            replacements.append(
+                object!(py; slot:slot, nodes:nodes, output_source:target(outputs.get_item(id)?)?),
+            )?;
+        }
+        let ordered = descriptions.values();
+        ordered.call_method("sort", (), Some(&object!(py; key:digest)))?;
+        Ok(Some(object!(py; nodes:ordered, replacements:replacements)))
+    }
+
+    // A legacy child may name itself as root. Its original parent still
+    // belongs to the training family, never to an independent holdout.
+    #[pyfunction]
+    fn recovery_family<'p>(run: &Value<'p>) -> PyResult<Value<'p>> {
+        let py = run.py();
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let meta = meta.cast::<PyDict>()?;
+        let task = dict_field!(meta, "task_context");
+        let context = dict_field!(meta, "runtime_context");
+        let id = run.getattr(intern!(py, "run_id"))?;
+        let root = identity(&[(&task, "root_run_id"), (&context, "root_run_id")])?;
+        if root.is_truthy()? && root.ne(&id)? {
+            return Ok(root);
+        }
+        let parent = identity(&[(&context, "parent_run_id"), (&task, "parent_run_id")])?;
+        Ok(if parent.is_truthy()? {
+            parent
+        } else if root.is_truthy()? {
+            root
+        } else {
+            id.str()?.into_any()
+        })
+    }
+
+    // Malformed nonempty historical bindings must fail lookup instead of
+    // silently degrading to an unscoped identity.
+    #[inline(always)]
+    fn field<'p>(row: &Value<'p>, key: &'static str) -> PyResult<Value<'p>> {
+        if row.is_exact_instance_of::<PyDict>() || !row.is_truthy()? {
+            row.field(key)
+        } else {
+            row.call_method1(intern!(row.py(), "get"), (key,))
+        }
+    }
+
+    #[inline(always)]
+    fn identity<'p, const N: usize>(
+        fields: &[(&Value<'p>, &'static str); N],
+    ) -> PyResult<Value<'p>> {
+        for (row, key) in fields {
+            let value = field(row, key)?;
+            if value.is_truthy()? {
+                return Ok(if value.is_exact_instance_of::<PyString>() {
+                    value
+                } else {
+                    value.str()?.into_any()
+                });
+            }
+        }
+        Ok(intern!(fields[0].0.py(), "").clone().into_any())
+    }
+
+    #[pyfunction]
+    fn recovery_scope<'p>(run: &Value<'p>) -> PyResult<crate::audit::Scope<Value<'p>>> {
+        let py = run.py();
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let context = dict_field!(meta.cast::<PyDict>()?, "runtime_context");
+        let binding = field(&context, "_mod_authorization")?;
+        let user = run.getattr(intern!(py, "user_id"))?;
+        let tenant = identity(&[(&context, "tenant_id")])?;
+        let module = identity(&[
+            (&binding, "mod_id"),
+            (&context, "mod_id"),
+            (&context, "active_mod_id"),
+        ])?;
+        Ok((user, tenant, module))
+    }
+
+    #[pyfunction]
+    fn recovery_history<'p>(run: &Value<'p>) -> PyResult<Bound<'p, PyList>> {
+        let py = run.py();
+        let history = run
+            .getattr(intern!(py, "metadata"))?
+            .field("plan_revision")?
+            .field("history")?;
+        if let Ok(items) = history.cast_into::<PyList>() {
+            if items.iter().all(|r| r.is_instance_of::<PyDict>()) {
+                return Ok(items);
+            }
+        }
+        Ok(PyList::empty(py))
+    }
+
+    #[pyfunction]
+    fn recovery_status<'p>(run: &Value<'p>) -> PyResult<Dict<'p>> {
+        let py = run.py();
+        let data = run
+            .getattr(intern!(py, "metadata"))?
+            .field("recovery_learning")?
+            .field("evaluation")?;
+        Ok(data
+            .cast_into::<PyDict>()
+            .unwrap_or_else(|_| PyDict::new(py)))
+    }
+
+    // Codex Guardian scans newest evidence first. Keep the recorded time
+    // authoritative even when the stored event payload has its own timestamp.
+    #[pyfunction(signature=(run, candidate_id=None))]
+    fn recovery_promotion<'p>(
+        run: &Value<'p>,
+        candidate_id: Option<&Value<'p>>,
+    ) -> PyResult<Dict<'p>> {
+        let py = run.py();
+        let events = run.getattr(intern!(py, "events"))?;
+        for event in events.cast::<PyList>()?.iter().rev() {
+            if !event
+                .getattr(intern!(py, "event_type"))?
+                .eq(intern!(py, "recovery.strategy_promoted"))?
+            {
+                continue;
+            }
+            let data = event.getattr(intern!(py, "data"))?;
+            if let Some(id) = candidate_id {
+                if id.is_truthy()? && !data.field("candidate_id")?.eq(id)? {
+                    continue;
+                }
+            }
+            let copy = data.cast::<PyDict>()?.copy()?;
+            copy.set_item(
+                intern!(py, "promoted_at"),
+                event.getattr(intern!(py, "created_at"))?,
+            )?;
+            return Ok(copy);
+        }
+        Ok(PyDict::new(py))
+    }
+
+    #[pyfunction]
+    fn recovery_withdrawn(run: &Value<'_>, candidate_id: &Value<'_>) -> PyResult<bool> {
+        let py = run.py();
+        let events = run.getattr(intern!(py, "events"))?;
+        for event in events.cast::<PyList>()?.iter() {
+            if event
+                .getattr(intern!(py, "event_type"))?
+                .eq(intern!(py, "recovery.strategy_withdrawn"))?
+                && event
+                    .getattr(intern!(py, "data"))?
+                    .field("candidate_id")?
+                    .eq(candidate_id)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[pyfunction]
+    fn recovery_signal(run: &Value<'_>) -> PyResult<bool> {
+        let py = run.py();
+        if !recovery_history(run)?.is_empty() || !recovery_status(run)?.is_empty() {
+            return Ok(true);
+        }
+        let events = run.getattr(intern!(py, "events"))?;
+        for event in events.cast::<PyList>()?.iter() {
+            let kind = event.getattr(intern!(py, "event_type"))?;
+            if kind.eq(intern!(py, "recovery.strategy_promoted"))?
+                || kind.eq(intern!(py, "recovery.strategy_adopted"))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Like Codex Guardian feedback, retain proofs only inside the selected
+    // scope. A matching method alone cannot cross tenants or failure contexts.
+    #[pyfunction]
+    fn recovery_evaluation<'p>(
+        sample: &Dict<'p>,
+        samples: &Dict<'p>,
+        parse: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let py = sample.py();
+        let rows = PyList::empty(py);
+        let proofs = PyList::empty(py);
+        let scope = sample.as_any().get_item(intern!(py, "scope"))?;
+        let basis = sample.as_any().get_item(intern!(py, "basis_digest"))?;
+        let strategy = sample.as_any().get_item(intern!(py, "strategy_digest"))?;
+        for (_, row) in samples.iter() {
+            if row.get_item(intern!(py, "scope"))?.eq(&scope)?
+                && row.get_item(intern!(py, "basis_digest"))?.eq(&basis)?
+                && row
+                    .get_item(intern!(py, "strategy_digest"))?
+                    .eq(&strategy)?
+            {
+                proofs.append((
+                    row.get_item(intern!(py, "run_id"))?,
+                    row.get_item(intern!(py, "proof_digest"))?,
+                ))?;
+                rows.append(row)?;
+            }
+        }
+        let score = recovery_metrics(
+            rows.as_any(),
+            &sample.as_any().get_item(intern!(py, "root_family"))?,
+            &sample.as_any().get_item(intern!(py, "finished_at"))?,
+            parse,
+        )?;
+        proofs.sort()?;
+        let proof = object!(py; candidate_id: sample.as_any().get_item(intern!(py, "candidate"))?.get_item(intern!(py, "candidate_id"))?,
+            training_proof: sample.as_any().get_item(intern!(py, "proof_digest"))?, score:&score, proofs: proofs);
+        score.set_item(intern!(py, "evaluation_digest"), digest.call1((proof,))?)?;
+        Ok(score)
+    }
+
+    #[pyfunction]
+    fn recovery_metrics<'p>(
+        rows: &Value<'p>,
+        training: &Value<'p>,
+        finished: &Value<'p>,
+        parse: &Value<'p>,
+    ) -> PyResult<Dict<'p>> {
+        let (qualified, rate, accepted) =
+            recovery_score(rows, training, &parse.call1((finished,))?, parse)?;
+        Ok(
+            object!(rows.py(); qualified:qualified, independent_sample_count:accepted.len(), recovery_success_rate:rate,
+            baseline_success_rate:0.0, improvement:rate, holdout_families:accepted),
+        )
+    }
+
     #[pyfunction]
     fn recovery_score<'py>(
         rows: &Value<'py>,
@@ -333,10 +729,12 @@ mod python {
                 {
                     return Ok(None);
                 }
-                indices
-                    .call_method1(intern!(py, "setdefault"), (key, indices.len()))?
-                    .extract::<usize>()
-                    .map(Some)
+                if let Some(i) = indices.get_item(&key)? {
+                    return i.extract::<usize>().map(Some);
+                }
+                let index = indices.len();
+                indices.set_item(key, index)?;
+                Ok(Some(index))
             },
             |row| {
                 let success = dict_field!(row, "success");
@@ -353,12 +751,27 @@ mod python {
             let Some(family) = score.families.get(&index) else {
                 continue;
             };
-            let ids = PySet::empty(py)?;
+            // Most holdouts have one parent and at most one sibling.
+            // Retain Python string order and deduplicate repeated run IDs.
+            let ids = PyList::empty(py);
+            let seen = (family.confirmed.len() > 2)
+                .then(|| PySet::empty(py))
+                .transpose()?;
             for row in &family.confirmed {
-                ids.add(row.as_any().get_item(intern!(py, "run_id"))?.str()?)?;
+                let id = row.as_any().get_item(intern!(py, "run_id"))?.str()?;
+                if let Some(set) = &seen {
+                    if set.contains(&id)? {
+                        continue;
+                    }
+                    set.add(&id)?;
+                } else if !ids.is_empty() && ids.get_item(0)?.eq(&id)? {
+                    continue;
+                }
+                ids.append(id)?;
             }
-            let ids = PyList::new(py, ids.iter())?;
-            ids.sort()?;
+            if ids.len() > 1 {
+                ids.sort()?;
+            }
             accepted.push(object!(py; root_family: root, success: !family.failed, run_ids: ids));
         }
         Ok((score.qualified, score.rate, accepted))
@@ -522,7 +935,10 @@ mod python {
         native_functions!(m;
             intent_processor, valid_features, valid_learning_reward, logged_propensity,
             supported_propensities, memory_source_review, recovery_evidence, recovery_decision,
-            recovery_score, recovery_rank, recovery_lineage, recovery_baseline,
+            recovery_score, recovery_rank, recovery_lineage, recovery_baseline, recovery_signatures,
+            recovery_method, recovery_metrics, recovery_evaluation,
+            recovery_family, recovery_scope, recovery_history, recovery_status,
+            recovery_promotion, recovery_withdrawn, recovery_signal,
         )
     }
 }

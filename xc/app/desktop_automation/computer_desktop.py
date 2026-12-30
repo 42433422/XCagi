@@ -18,6 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from xcagi_core import desktop_pixel_checks
+
 from app.desktop_automation import (
     control_grounding,
     macos_capture,
@@ -298,7 +300,7 @@ class PyAutoGuiComputer:
             if action == "click_visual":
                 binding = expected.get("visual_target") or {}
                 try:
-                    digest = control_grounding.query_digest(step.get("query"))
+                    digest = control_grounding.query_digest(step.get("query", ""))
                 except ValueError as exc:
                     raise _DesktopError("invalid_input", "视觉目标描述无效") from exc
                 if (
@@ -310,7 +312,7 @@ class PyAutoGuiComputer:
             if action == "click_text":
                 binding = expected.get("text_target") or {}
                 try:
-                    digest = control_grounding.query_digest(step.get("text"))
+                    digest = control_grounding.query_digest(step.get("text", ""))
                 except ValueError as exc:
                     raise _DesktopError("invalid_input", "文字目标无效") from exc
                 if len(steps) != 1 or binding.get("query_sha256") != digest:
@@ -743,13 +745,7 @@ class PyAutoGuiComputer:
                     completed=completed,
                 )
             actual_pixels = [list(image.getpixel((pixel["x"], pixel["y"]))) for pixel in pixels]
-            checks = [
-                all(
-                    abs(actual - wanted) <= pixel.get("tolerance", 0)
-                    for actual, wanted in zip(observed, pixel["rgb"])
-                )
-                for pixel, observed in zip(pixels, actual_pixels)
-            ]
+            checks = desktop_pixel_checks(pixels, actual_pixels)
             verified = bool(checks) and all(checks)
             return {
                 "success": verified,

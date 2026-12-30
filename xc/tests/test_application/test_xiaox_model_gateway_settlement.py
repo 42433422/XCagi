@@ -61,16 +61,19 @@ def test_unissued_attempts_share_route_deadline_and_charge_once(gateway, failure
     assert not {"runtime_failure_kind", "runtime_failure_stage", "runtime_failure_reason"} & store.run.metadata.keys()
 
 
+def _failed_reply(failure, message):
+    def respond(request):
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout(message, request=request)
+        return httpx.Response(403 if failure == "forbidden" else 503)
+    return respond
+
+
 @pytest.mark.parametrize("failure", ["read_timeout", "http_503"])
 def test_uncertain_provider_failure_never_replays_request(gateway, failure):
     client, store, calls, _, app = gateway
 
-    def uncertain(request):
-        if failure == "read_timeout":
-            raise httpx.ReadTimeout("receipt lost", request=request)
-        return httpx.Response(503)
-
-    provider.mock(app, calls, uncertain)
+    provider.mock(app, calls, _failed_reply(failure, "receipt lost"))
     assert post(client).status_code == 502 and len(calls) == 1
     provider.assert_replay_blocked(gateway)
     assert store.run.metadata["runtime_failure_kind"] in {
@@ -162,18 +165,10 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
 
 def _platform_receipt(key, usage, *, model, request_id, hold_no):
     return {
-        "schema": "xcmax.responses-billing.v1",
-        "provider": "enterprise",
-        "model": model,
-        "key_source": "platform",
-        "config_revision": "rev-1",
-        "client_request_id": key,
-        "request_id": request_id,
-        "hold_no": hold_no,
-        "billed": True,
-        "charge_amount": "0.02",
-        "billing_status": "settled",
-        "usage": usage,
+        "schema": "xcmax.responses-billing.v1", "provider": "enterprise", "model": model,
+        "key_source": "platform", "config_revision": "rev-1", "client_request_id": key,
+        "request_id": request_id, "hold_no": hold_no, "billed": True, "charge_amount": "0.02",
+        "billing_status": "settled", "usage": usage,
     }
 
 
@@ -186,14 +181,8 @@ def _attempt_headers(*, upper=False):
 def market_gateway(gateway, monkeypatch):
     client, store, calls, response, app = gateway
     provider.set_route(
-        app,
-        store,
-        model="enterprise/local-agent",
-        gateway_kind="market",
-        credential="account-secret",
-        route_token="snapshot-secret",
-        config_revision="rev-1",
-        key_source="platform",
+        app, store, model="enterprise/local-agent", gateway_kind="market", credential="account-secret",
+        route_token="snapshot-secret", config_revision="rev-1", key_source="platform",
     )
     control = {"status": 200, "receipt": True, "attempts": True}
     monkeypatch.setattr(
@@ -211,19 +200,17 @@ def market_gateway(gateway, monkeypatch):
         if control["status"] != 200:
             extra = {"json": control["body"]} if control.get("body") else {}
             return httpx.Response(control["status"], **extra)
-        headers = _attempt_headers() if control["attempts"] else {}
+        headers = list(_attempt_headers().items()) if control["attempts"] else []
         payload = dict(response)
         if control["receipt"]:
             payload["xcagi"] = _platform_receipt(
-                request_id,
-                response["usage"],
-                model=json.loads(request.content)["model"].removeprefix("enterprise/"),
-                request_id="platform-" + request_id,
-                hold_no="hold-" + request_id,
+                request_id, response["usage"], model=json.loads(request.content)["model"].removeprefix("enterprise/"),
+                request_id="platform-" + request_id, hold_no="hold-" + request_id,
             )
-        if control.get("stream_frames") is not None:
-            return provider.sse(control["stream_frames"](payload), list(headers.items()))
-        return provider.reply(b'"stream":true' in request.content, payload, list(headers.items()))
+        frames = control.get("stream_frames")
+        if frames is not None:
+            return provider.sse(frames(payload), headers)
+        return provider.reply(b'"stream":true' in request.content, payload, headers)
 
     provider.mock(app, calls, handler)
     return client, store, calls, response, app, control
@@ -258,9 +245,7 @@ def test_account_gateway_uses_platform_settlement_once_and_preserves_task_budget
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("zero_usage", [False, True])
 def test_account_missing_settlement_blocks_tools_and_requires_reconciliation(
-    market_gateway,
-    stream,
-    zero_usage,
+    market_gateway, stream, zero_usage,
 ):
     client, store, calls, response, _, control = market_gateway
     control["receipt"] = False
@@ -276,9 +261,7 @@ def test_account_missing_settlement_blocks_tools_and_requires_reconciliation(
 
 @pytest.mark.parametrize("status,unknown", [(401, False), (409, True), (502, True)])
 def test_account_gateway_distinguishes_nonstarted_rejection_from_pending_receipt(
-    market_gateway,
-    status,
-    unknown,
+    market_gateway, status, unknown,
 ):
     client, store, calls, _, _, control = market_gateway
     control["status"] = status
@@ -306,13 +289,15 @@ def test_market_409_records_bounded_upstream_error_for_reconciliation(market_gat
     provider.assert_replay_blocked(market_gateway, model="enterprise/local-agent")
 
 
-def test_model_request_deadline_is_one_clock_for_headers_retries_and_reads(monkeypatch):
+def _deadline_binding(monkeypatch, remaining):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180")
+    return SimpleNamespace(run=SimpleNamespace(metadata={}), metadata={"deadline_at": time.time() + remaining})
+
+
+def test_model_request_deadline_is_one_clock_for_headers_retries_and_reads(monkeypatch):
     now = [1_000.0]
     monkeypatch.setattr("app.infrastructure.xiaox.model_gateway.time.monotonic", lambda: now[0])
-    binding = SimpleNamespace(
-        run=SimpleNamespace(metadata={}), metadata={"deadline_at": time.time() + 90}
-    )
+    binding = _deadline_binding(monkeypatch, 90)
     deadline = model_request_deadline(binding)
     assert deadline == pytest.approx(1_090.0)
     now[0] = 1_089.0
@@ -323,10 +308,7 @@ def test_model_request_deadline_is_one_clock_for_headers_retries_and_reads(monke
 
 
 def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
-    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180")
-    binding = SimpleNamespace(
-        run=SimpleNamespace(metadata={}), metadata={"deadline_at": time.time() - 1}
-    )
+    binding = _deadline_binding(monkeypatch, -1)
     with pytest.raises(HTTPException) as caught:
         model_request_deadline(binding)
     assert caught.value.status_code == 408
@@ -440,10 +422,7 @@ def authorize_backup(app, store, *, backup=None, **limits):
         primary, model="backup-agent", response_model="backup-agent", provider_id="backup", **limits
     )
     app.state.xiaox_model_routes = (primary, backup)
-    store.binding.metadata["runtime_config"]["authorized_model_routes"] = [
-        primary.identity,
-        backup.identity,
-    ]
+    store.binding.metadata["runtime_config"]["authorized_model_routes"] = [primary.identity, backup.identity]
     return primary, backup
 
 
@@ -454,9 +433,7 @@ def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_ro
     client, store, calls, response, app = gateway
     primary, backup = authorize_backup(app, store)
     prepare = mocker.spy(model_gateway, "_prepare_body")
-    history = [
-        {"role": "user", "content": "continue original task; do not repeat its completed tool"}
-    ]
+    history = [{"role": "user", "content": "continue original task; do not repeat its completed tool"}]
 
     def respond(request):
         if calls[-1]["model"] == primary.model:
@@ -493,13 +470,7 @@ def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_ro
         [{"type": "reasoning", "summary": []}],
         [{"type": "compaction", "encrypted_content": "state"}],
         [{"type": "message", "role": "user", "content": [{"type": "input_file", "file_id": "f1"}]}],
-        [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_image", "image_url": "data:image/png;base64,eA=="}],
-            }
-        ],
+        [{"type": "message", "role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,eA=="}]}],
         [{"type": "function_call_output", "call_id": "missing-original-call", "output": "done"}],
     ],
 )
@@ -524,12 +495,7 @@ def test_authorized_backup_does_not_permit_replaying_an_unknown_or_denied_reques
     client, store, calls, _, app = gateway
     primary, _ = authorize_backup(app, store)
 
-    def fail(request):
-        if failure == "read_timeout":
-            raise httpx.ReadTimeout("unknown", request=request)
-        return httpx.Response(503 if failure == "server_error" else 403)
-
-    provider.mock(app, calls, fail, decode=True)
+    provider.mock(app, calls, _failed_reply(failure, "unknown"), decode=True)
     assert post(client).status_code == (403 if failure == "forbidden" else 502)
     assert [item["model"] for item in calls] == [primary.model]
 
@@ -571,11 +537,7 @@ def test_plain_business_file_identifiers_do_not_block_a_self_contained_tool_hist
         "tools": [{"parameters": {"properties": {"file_id": {"type": "string"}}}}],
         "input": [
             provider.tool_call("c1", "mcp__xcmax__task_evidence", arguments='{"file_id":"business-id"}'),
-            {
-                "type": "function_call_output",
-                "call_id": "c1",
-                "output": '{"file_id":"business-id","done":true}',
-            },
+            {"type": "function_call_output", "call_id": "c1", "output": '{"file_id":"business-id","done":true}'},
         ],
     }
     assert _portable_fallback_body(body)

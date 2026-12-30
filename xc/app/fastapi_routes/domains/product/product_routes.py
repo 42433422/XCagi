@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.xcagi_compat_product_actions import submit_product_action
 from app.infrastructure.auth.business_scope_gate import require_scoped_business_permission
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -53,23 +54,20 @@ async def products_import_price_list_template(
     context = request_runtime_context(request)
 
     if template_file is None or not template_file.filename:
-        return JSONResponse({"success": False, "message": "请上传 .docx 模板文件"}, status_code=400)
+        return route_failure(400, message="请上传 .docx 模板文件")
     if not str(template_file.filename).lower().endswith(".docx"):
-        return JSONResponse({"success": False, "message": "只支持 .docx 格式"}, status_code=400)
+        return route_failure(400, message="只支持 .docx 格式")
     try:
         body = await template_file.read(8 * 1024 * 1024 + 1)
     except RECOVERABLE_ERRORS:
         logger.exception("price list template read failed")
-        return JSONResponse({"success": False, "message": "模板文件读取失败"}, status_code=500)
+        return route_failure(500, message="模板文件读取失败")
     if len(body) < 64:
-        return JSONResponse({"success": False, "message": "文件过小或已损坏"}, status_code=400)
+        return route_failure(400, message="文件过小或已损坏")
     if len(body) > 8 * 1024 * 1024:
-        return JSONResponse({"success": False, "message": "模板文件不能超过 8 MB"}, status_code=413)
+        return route_failure(413, message="模板文件不能超过 8 MB")
     if not body.startswith(b"PK"):
-        return JSONResponse(
-            {"success": False, "message": "不是有效的 Office Open XML（.docx）文件"},
-            status_code=400,
-        )
+        return route_failure(400, message="不是有效的 Office Open XML（.docx）文件")
     try:
         params = stage_capability_upload(
             body,
@@ -80,7 +78,7 @@ async def products_import_price_list_template(
         )
     except RECOVERABLE_ERRORS:
         logger.exception("price list template staging failed")
-        return JSONResponse({"success": False, "message": "模板输入保存失败"}, status_code=500)
+        return route_failure(500, message="模板输入保存失败")
     result, status = submit_product_action(
         request=request,
         action="import_price_list_template",
@@ -111,14 +109,14 @@ def products_export_xlsx(
     try:
         safe_file_path = resolve_under_allowed_dirs(str(file_path or ""), [Path(get_data_dir())])
     except UnsafeDownloadPathError:
-        return JSONResponse({"success": False, "message": "导出文件路径无效"}, status_code=500)
+        return route_failure(500, message="导出文件路径无效")
     if safe_file_path.is_file():  # lgtm[py/path-injection] -- resolved under application data
         return FileResponse(
             safe_file_path,
             filename=filename,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-    return JSONResponse({"success": False, "message": "导出文件不存在"}, status_code=500)
+    return route_failure(500, message="导出文件不存在")
 
 
 @router.get("/api/products/product_names")
@@ -141,9 +139,7 @@ def products_batch(request: Request, body: dict = Body(default_factory=dict)):
     data = body or {}
     products = data.get("products") or []
     if not isinstance(products, list) or not products:
-        return JSONResponse(
-            {"success": False, "message": "products 必须为非空数组"}, status_code=400
-        )
+        return route_failure(400, message="products 必须为非空数组")
     result, status = submit_product_action(
         request=request,
         action="batch_create",

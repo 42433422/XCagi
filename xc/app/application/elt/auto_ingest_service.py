@@ -39,6 +39,7 @@ from app.application.shipment_excel_elt_security import (
     open_elt_input_file,
     resolve_elt_path,
 )
+from app.domain.shared_services import service_success
 from app.infrastructure.tenant_scope import tenant_id_for_write
 from app.request_active_mod_ctx import get_request_active_mod_id
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -861,12 +862,7 @@ class AutoIngestService:
             "completed_empty",
             "awaiting_confirmation",
         }:
-            return {
-                "success": True,
-                "batch_id": batch_id,
-                "status": status,
-                "already_released": True,
-            }
+            return service_success(batch_id=batch_id, status=status, already_released=True)
         if status != "awaiting_approval":
             raise EltError("ELT_AUTO_INGEST_NOT_PENDING", "该批次不在待审批写入", status_code=409)
         guard = liveness.acquire(_ledger_path(tenant_id), batch_id)
@@ -893,12 +889,7 @@ class AutoIngestService:
                     "completed_empty",
                     "awaiting_confirmation",
                 }:
-                    return {
-                        "success": True,
-                        "batch_id": batch_id,
-                        "status": status,
-                        "already_released": True,
-                    }
+                    return service_success(batch_id=batch_id, status=status, already_released=True)
                 if status != "awaiting_approval" or batch != expected:
                     raise EltError(
                         "ELT_AUTO_INGEST_NOT_PENDING", "批次已变化，未重复提交", status_code=409

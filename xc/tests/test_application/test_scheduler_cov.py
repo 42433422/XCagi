@@ -124,14 +124,7 @@ def test_discovery_skips_invalid_or_unscheduled_pack(tmp_path, content):
 def test_discover_manifest_jobs_per_emp_env_flag_disabled(tmp_path: Path):
     emp_dir = tmp_path / "myworker"
     emp_dir.mkdir()
-    manifest = {
-        "id": "myworker",
-        "employee_config_v2": {
-            "metadata": {
-                "schedule": {"enabled": True, "hour": 8, "minute": 0},
-            }
-        },
-    }
+    manifest = {**_manifest({"enabled": True, "hour": 8, "minute": 0}), "id": "myworker"}
     (emp_dir / "manifest.json").write_text(json.dumps(manifest))
 
     env_key = "MODSTORE_EMPLOYEE_CRON_MYWORKER_ENABLED"
@@ -234,48 +227,31 @@ def test_ensure_jobs_locked_manifest_job_already_in_jobs(discovery):
     assert mod._jobs[key].source == "env"
 
 
-def test_job_next_due_no_retry_no_run():
-    assert mod._job_next_due(_timed_job()) is None
+@pytest.mark.parametrize("field", [None, "next_run_at", "next_retry_at"])
+def test_job_next_due_uses_frozen_deadline(field):
+    deadline = datetime(2099 if field == "next_run_at" else 2025, 1, 1, tzinfo=ZoneInfo("UTC"))
+    job = _timed_job(**({field: deadline} if field else {}))
+    assert mod._job_next_due(job) == (deadline if field else None)
 
 
-def test_job_next_due_only_next_run_at():
-    t = datetime(2099, 1, 1, tzinfo=ZoneInfo("UTC"))
-    assert mod._job_next_due(_timed_job(next_run_at=t)) == t
-
-
-def test_job_next_due_only_next_retry_at():
-    t = datetime(2025, 6, 22, tzinfo=ZoneInfo("UTC"))
-    assert mod._job_next_due(_timed_job(next_retry_at=t)) == t
-
-
-def test_seconds_until_next_due_disabled_job_skipped(deadlines):
-    deadlines._jobs["d1"] = _timed_job("d1", enabled=False, next_run_at=datetime.now(UTC))
-    assert deadlines._seconds_until_next_due() == 60.0
-
-
-def test_seconds_until_next_due_running_job_skipped(deadlines):
-    deadlines._jobs["r1"] = _timed_job("r1", running=True, next_run_at=datetime.now(UTC))
-    assert deadlines._seconds_until_next_due() == 60.0
-
-
-def test_seconds_until_next_due_nxt_none(deadlines):
-    deadlines._jobs["nn1"] = _timed_job("nn1")
-    assert deadlines._seconds_until_next_due() == 60.0
+@pytest.mark.parametrize("case", ["disabled", "running", "unscheduled", "future", "pending"])
+@pytest.mark.parametrize("query", ["delay", "ids"])
+def test_ineligible_jobs_neither_wake_nor_dispatch(deadlines, case, query):
+    job = _timed_job(enabled=case != "disabled", running=case == "running")
+    if case != "unscheduled":
+        job.next_run_at = datetime.now(UTC) + timedelta(hours=int(case == "future"))
+    if case == "pending":
+        job.pending_execution = {"run_id": "open"}
+    deadlines._jobs[job.job_id] = job
+    if query == "delay":
+        assert deadlines._seconds_until_next_due() == 60.0
+    else:
+        assert deadlines._due_job_ids() == []
 
 
 def test_seconds_until_next_due_due_times_empty(deadlines):
     # An empty mapping first discovers configured jobs.
     assert 1.0 <= deadlines._seconds_until_next_due() <= 60.0
-
-
-def test_due_job_ids_disabled_job_skipped(deadlines):
-    deadlines._jobs["dd"] = _timed_job("dd", enabled=False, next_run_at=datetime.now(UTC))
-    assert deadlines._due_job_ids() == []
-
-
-def test_due_job_ids_running_job_skipped(deadlines):
-    deadlines._jobs["rr"] = _timed_job("rr", running=True, next_run_at=datetime.now(UTC))
-    assert deadlines._due_job_ids() == []
 
 
 def test_due_job_ids_tz_cache_hit(deadlines):
@@ -306,17 +282,6 @@ def test_due_job_ids_invalid_timezone_falls_back_to_utc(deadlines):
     past = datetime.now(UTC) - timedelta(seconds=10)
     deadlines._jobs["bad_tz"] = _timed_job("bad_tz", timezone="Invalid/Timezone", next_run_at=past)
     assert deadlines._due_job_ids() == ["bad_tz"]
-
-
-def test_due_job_ids_nxt_not_yet_due(deadlines):
-    future = datetime.now(UTC) + timedelta(hours=1)
-    deadlines._jobs["future_job"] = _timed_job("future_job", next_run_at=future)
-    assert deadlines._due_job_ids() == []
-
-
-def test_due_job_ids_nxt_none_not_added(deadlines):
-    deadlines._jobs["no_time_job"] = _timed_job("no_time_job")
-    assert deadlines._due_job_ids() == []
 
 
 def test_deadline_window_preserves_microsecond_boundary_and_frozen_slot(deadlines, monkeypatch):
@@ -537,3 +502,13 @@ def test_slot_receipt_requires_original_or_later_admitted_run():
     assert _slot_admitted({"result": {
         "run_id": "original", "scheduled_for": slot.isoformat(), "execution_state": "queued",
     }}, slot)
+
+
+def test_same_slot_in_another_zone_cannot_change_input():
+    from app.application.employee_runtime import scheduler_canonical as cron
+
+    original, other = MagicMock(), MagicMock()
+    original.metadata = {"cron_occurrence": {"scheduled_for": "2026-11-01T05:30:00+00:00"}, "task_request_fingerprint": "a"}
+    other.metadata = {"cron_occurrence": {"scheduled_for": "2026-11-01T01:30:00-04:00"}, "task_request_fingerprint": "b"}
+    with pytest.raises(cron.UnifiedTaskConflictError, match="不同输入"):
+        cron._slot_decision(original, other, automatic=False, locked=True)

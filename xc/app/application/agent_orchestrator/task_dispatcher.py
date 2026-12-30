@@ -20,7 +20,7 @@ from sqlalchemy.exc import InterfaceError as SQLAlchemyInterfaceError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_models import utc_now_iso
+from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import (
     AgentRunRepository,
     get_agent_run_repository,
@@ -65,9 +65,8 @@ def note_open_effect(run_id: str, effect_id: str) -> None:
     """Record a side effect only while a worker is inside a real tool call."""
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
 
-    worker = capture_worker_claim()
     claim = _open_effect.get()
-    if claim is None and worker is not None:
+    if claim is None and (worker := capture_worker_claim()) is not None:
         from app.application.agent_orchestrator.task_execution_sql_repository import (
             SQLAlchemyTaskExecutionRepository,
         )
@@ -261,75 +260,22 @@ class AgentTaskDispatcher:
         }
 
     def _run_loop(self) -> None:
-        while True:
-            # Drain and restart the same coordinator so there is never a second claim loop.
-            with self._active_lock:
-                restart = self._active.after_drain(self._stop.is_set())
-                if restart is False:
-                    self._coordinator = None
-                    return
-                if restart:
-                    self._stop = threading.Event()  # Old observers keep their cancelled event.
-            failed = False
-            try:
-                if self._stop.is_set():
-                    self._prune_and_heartbeat()
-                else:
-                    self._dispatch_available()
-            except _DISPATCH_CYCLE_ERRORS:
-                logger.exception("agent task dispatcher cycle failed; retrying")
-                failed = True
-            with self._active_lock:
-                delay = self._active.wait_delay(self._stop.is_set(), self._poll_seconds, failed, time.monotonic())
-            if delay is not None:
-                self._wake.wait(timeout=delay)
-                self._wake.clear()
+        core.run_coordinator(self, time.monotonic, threading.Event, _DISPATCH_CYCLE_ERRORS, logger)
 
     def _dispatch_available(self) -> None:
-        generation = self._stop
-        assert_shared_task_storage(self._run_repo, self._execution_repo)
-        self._prune_and_heartbeat()
-        self._recover_outcomes()
-        self._diagnose_runs()
-        admitted = 0
-        while True:
-            with self._active_lock:
-                action = self._active.admission(
-                    generation.is_set(), self._max_workers, admitted, time.monotonic()
-                )
-            if action not in {"claim", "renew"}:
-                if action == "wake":
-                    self._wake.set()
-                return
-            if action == "renew":
-                self._prune_and_heartbeat()
-            assert_shared_task_storage(self._run_repo, self._execution_repo)
-            # Codex admit_start rechecks cancellation after slow admission work.
-            if generation.is_set():
-                return
-            owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
-            execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
-            if execution is None:
-                break
-            worker = threading.Thread(
-                target=self._execute_claim, args=(execution, owner_id),
-                name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
-            )
-            with self._active_lock:
-                if generation.is_set():
-                    break
-                claim = (execution.run_id, owner_id, execution.execution_count)
-                item = _ActiveWorker(execution, owner_id, worker, time.monotonic() + self._heartbeat_seconds)
-                if not self._active.register(claim, item, self._max_workers):
-                    break
-                try:
-                    # Publish and start under one lock so stop() can safely join.
-                    worker.start()
-                except (RuntimeError, OSError):
-                    self._active.release(claim)
-                    logger.exception("agent task worker could not start for %s", execution.run_id)
-                    break
-            admitted += 1
+        core.dispatch_workers(self, time.monotonic, assert_shared_task_storage, logger)
+
+    def _claim_worker(self) -> _ActiveWorker | None:
+        """Claim once outside the directory lock. The native coordinator publishes and starts it."""
+        owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
+        execution = self._execution_repo.claim(owner_id, lease_seconds=self._lease_seconds)
+        if execution is None:
+            return None
+        worker = threading.Thread(
+            target=self._execute_claim, args=(execution, owner_id),
+            name=f"agent-task-{execution.run_id[-10:]}", daemon=True,
+        )
+        return _ActiveWorker(execution, owner_id, worker, 0.0)
 
     def _diagnose_runs(self) -> None:
         """Observe independently; a slow support service cannot delay heartbeats or QC."""
@@ -389,7 +335,7 @@ class AgentTaskDispatcher:
         durable = self._durable_repository is not None
         with self._active_lock:
             scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
-            for kind, module, function, mode in scans:
+            for kind, _, _, mode in scans:
                 observer = self._outcome_workers[kind]
                 if not observer.begin(
                     time.monotonic(), self._stop.is_set(), _live(observer.thread),
@@ -397,7 +343,7 @@ class AgentTaskDispatcher:
                 ):
                     continue
                 observer.thread = self._thread(
-                    f"recover-{kind}", self._recover_outcome, kind, module, function, mode, observer, self._stop
+                    f"recover-{kind}", self._recover_outcome, kind, observer, self._stop
                 )
                 try:
                     observer.thread.start()
@@ -446,38 +392,21 @@ class AgentTaskDispatcher:
                 if not stopped() and not pending:
                     deferred.settle(*claim)
 
-    def _recover_outcome(
-        self,
-        kind: str,
-        module: str | None,
-        function: str,
-        mode: str,
-        observer: _RecoveryObserver,
-        stopped: threading.Event,
-    ) -> None:
+    def _recover_outcome(self, kind: str, observer: _RecoveryObserver, stopped: threading.Event) -> None:
         completed, error_type = False, None
         deadline = observer.started_at + self._recovery_timeout_seconds
 
         def cancelled() -> bool:
             return stopped.is_set() or time.monotonic() >= deadline
 
+        def load(module, function):
+            return getattr(self if module is None else importlib.import_module(module), function)
+
         try:
-            if cancelled():
-                return
-            callback = getattr(self if module is None else importlib.import_module(module), function)
-            if cancelled():
-                return
-            kwargs: dict[str, object] = {} if mode == "standalone" else {"stopped": cancelled}
-            if mode not in {"standalone", "stopped"}:
-                kwargs["repository"] = self._run_repo
-            if mode == "cursor":
-                kwargs["cursor"] = observer.cursor
-            if mode == "submit":
-                kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
-                    kind, run_id, operation, stopped
-                )
-            callback(**kwargs)
-            completed = not stopped.is_set()
+            completed = core.run_recovery_scan(
+                kind, load, cancelled, self._run_repo, observer.cursor,
+                lambda run_id, operation: self._submit_recovery_read(kind, run_id, operation, stopped),
+            ) and not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
             # Observer failure must never retry work or change business state.
             error_type = type(exc).__name__
@@ -605,22 +534,20 @@ class AgentTaskDispatcher:
             return self._active.occupied()
 
     def _prune_and_heartbeat(self) -> None:
-        now = time.monotonic()
-        with self._active_lock:
-            due = self._active.due(now)
-        for run_id, item in due:
-            started = time.monotonic()
-            try:
-                renewed = self._execution_repo.heartbeat(
-                    run_id, item.owner_id, execution_count=item.execution.execution_count,
-                    lease_seconds=self._lease_seconds,
-                )
-            except _HEARTBEAT_ERRORS:
-                logger.warning("worker heartbeat unavailable for %s", run_id, exc_info=True)
-                renewed = False
-            retry = None if renewed else time.monotonic()
-            with self._active_lock:
-                self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
+        self._active.renew(self._active_lock, time.monotonic, self._renew_worker, self._heartbeat_seconds)
+
+    def _renew_worker(self, run_id: str, owner: str, generation: int) -> bool:
+        try:
+            return self._execution_repo.heartbeat(
+                run_id, owner, execution_count=generation, lease_seconds=self._lease_seconds
+            )
+        except _HEARTBEAT_ERRORS:
+            logger.warning("worker heartbeat unavailable for %s", run_id, exc_info=True)
+            return False
+
+    def _run_for_execution(self, row: AgentTaskExecution) -> AgentRun | None:
+        run = self._run_repo.get(row.run_id)
+        return run if same_execution_run(run, row) else None
 
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
         from app.application.agent_orchestrator import cross_module_chain as chain
@@ -639,8 +566,7 @@ class AgentTaskDispatcher:
             from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
             from app.node_role import company_platform_host
 
-            preview = self._run_repo.get(execution.run_id)
-            if preview is None or not same_execution_run(preview, execution):
+            if (preview := self._run_for_execution(execution)) is None:
                 outcome = core.worker_outcome(None, failed=False, unverified=True)
                 return
             if company_platform_host():
@@ -720,38 +646,21 @@ class AgentTaskDispatcher:
         finally:
             _open_effect.reset(effect_token)
             try:
-                if not abandon and (finished := self._finish_claim(execution, owner_id, *outcome)) is not None:
+                if not abandon and (finished := core.settle_worker(
+                    self._execution_repo, claim, outcome, _HEARTBEAT_ERRORS, logger.warning
+                )) is not None:
                     self._observe_settled(finished)
             finally:
                 with self._active_lock:
                     self._active.release(claim)
                 self._wake.set()
 
-    def _finish_claim(
-        self, execution: AgentTaskExecution, owner_id: str, state: str, error_code: str
-    ) -> AgentTaskExecution | None:
-        # Retry only the fenced queue transition. A lost commit acknowledgement,
-        # cancellation or replaced lease makes finish return None on the retry.
-        for attempt in range(2):
-            try:
-                return self._execution_repo.finish(
-                    execution.run_id, owner_id, state, execution_count=execution.execution_count, error_code=error_code
-                )
-            except _HEARTBEAT_ERRORS as exc:
-                logger.warning(
-                    "queue settlement unavailable for %s (attempt %d, %s)",
-                    execution.run_id, attempt + 1, type(exc).__name__,
-                )
-        # Leave the original lease for recovery against the durable run receipt.
-        return None
-
     def _observe_settled(self, finished: AgentTaskExecution) -> None:
         """Observe committed receipts in readback slots. Periodic scans cover saturation."""
         def learn() -> None:
             from app.application.agent_orchestrator import recovery_learning
 
-            committed = self._run_repo.get(finished.run_id)
-            if committed is not None and same_execution_run(committed, finished):
+            if (committed := self._run_for_execution(finished)) is not None:
                 if self._coordinator is not None and (
                     committed.metadata.get("runtime_context") or {}
                 ).get("parent_run_id"):

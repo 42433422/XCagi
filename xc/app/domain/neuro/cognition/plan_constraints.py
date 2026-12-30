@@ -11,12 +11,13 @@ import json
 import logging
 import math
 import os
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from xcagi_core import write_private
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.process_lock import exclusive_file_lock
@@ -185,21 +186,7 @@ def _replace_soft_constraints(constraints: SoftConstraints, p: Path) -> Path:
     payload = (
         json.dumps(constraints.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     )
-    fd, name = tempfile.mkstemp(prefix=".soft-constraints-", dir=p.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, p)
-        if hasattr(os, "O_DIRECTORY"):
-            directory = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    write_private(p, payload)
     return p
 
 

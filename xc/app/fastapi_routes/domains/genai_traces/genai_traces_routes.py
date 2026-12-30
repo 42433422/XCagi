@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.infrastructure.auth.dependencies import get_logged_in_user
 
 router = APIRouter(prefix="/api/admin/genai", tags=["admin-genai"])
@@ -47,21 +48,16 @@ def list_genai_traces(
     # Only platform administrators can read traces without a tenant filter.
     if tenant is None and not is_platform_admin(_admin):
         if cursor is not None:
-            return JSONResponse({"success": False, "code": "invalid_trace_cursor"}, status_code=400)
-        return JSONResponse(
-            {
-                "success": True,
-                "data": {
-                    "items": [],
-                    "total": 0,
-                    "returned_count": 0,
-                    "has_more": False,
-                    "next_cursor": None,
-                    "local_read_status": "no_scope",
-                    "execution_completeness": "unknown",
-                },
-            }
-        )
+            return route_failure(400, code="invalid_trace_cursor")
+        return JSONResponse(route_success(data={
+            "items": [],
+            "total": 0,
+            "returned_count": 0,
+            "has_more": False,
+            "next_cursor": None,
+            "local_read_status": "no_scope",
+            "execution_completeness": "unknown",
+        }))
     try:
         page = get_trace_store().query_page(
             trace_id=trace_id,
@@ -75,7 +71,7 @@ def list_genai_traces(
             cursor=cursor,
         )
     except InvalidTraceCursor:
-        return JSONResponse({"success": False, "code": "invalid_trace_cursor"}, status_code=400)
+        return route_failure(400, code="invalid_trace_cursor")
     except TraceSnapshotChanged:
-        return JSONResponse({"success": False, "code": "trace_snapshot_changed"}, status_code=409)
-    return JSONResponse({"success": True, "data": page})
+        return route_failure(409, code="trace_snapshot_changed")
+    return JSONResponse(route_success(data=page))

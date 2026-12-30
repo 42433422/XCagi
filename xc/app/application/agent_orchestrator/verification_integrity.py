@@ -9,6 +9,8 @@ from xcagi_core import (
     VERIFICATION_PROTOCOL as PROTOCOL,
 )
 from xcagi_core import (
+    clone_contract,
+    latest_by_step,
     verification_binding,
     verification_observation,
 )
@@ -51,7 +53,7 @@ def _catalog_observation_proof(call, report) -> str | None:
 
 def unchanged_receipt_observation(previous, current) -> dict | None:
     """Retain bound observations while every execution fact stays frozen."""
-    before, after = copy.deepcopy(previous.to_dict()), copy.deepcopy(current.to_dict())
+    before, after = clone_contract(previous.to_dict()), clone_contract(current.to_dict())
     before["metadata"].pop("verification", None)
     report = after["metadata"].pop("verification", None)
     contract = previous.metadata.get("verification_contract") or {}
@@ -79,7 +81,7 @@ def unchanged_receipt_observation(previous, current) -> dict | None:
             )
     except (TypeError, ValueError):
         return None
-    return copy.deepcopy(report) if valid else None
+    return clone_contract(report) if valid else None
 
 
 def preserve_verification_receipts(
@@ -206,7 +208,7 @@ def preserve_verification_receipts(
                 old.metadata[key]
             ):
                 raise ValueError("frozen verification contract or attempt cannot change")
-            call.metadata[key] = copy.deepcopy(old.metadata[key])
+            call.metadata[key] = clone_contract(old.metadata[key])
         if not successful:
             continue
         digest = old.metadata["verification_output_sha256"]
@@ -219,7 +221,7 @@ def preserve_verification_receipts(
             raise ValueError("successful verification receipt digest cannot change")
         # A stale worker snapshot may omit the receipt; retain the already
         # committed fact without repeating its producing action.
-        call.output = copy.deepcopy(old.output)
+        call.output = clone_contract(old.output)
         call.status, call.error = old.status, old.error
         call.finished_at, call.duration_ms = old.finished_at, old.duration_ms
         call.metadata["verification_output_sha256"] = digest
@@ -235,7 +237,7 @@ def verified_execution_frontier(run: AgentRun) -> bool:
     )
     from app.application.super_employee.para_recovery import verified_original
 
-    latest = {call.step_id: call for call in run.tool_calls}
+    latest = latest_by_step(run.tool_calls)
     step_ids = {step.step_id for step in run.steps}
     if not run.steps or len(step_ids) != len(run.steps) or set(latest) - step_ids:
         return False

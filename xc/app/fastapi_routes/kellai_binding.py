@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.application import kellai_binding_app_service as kellai_binding_app
 from app.domain.shared_services.kellai_credentials import KellaiCredentialError
+from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.kellai_owner_contact_routes import register_owner_contact_routes
 
 
@@ -198,7 +199,7 @@ def _kellai_scoped_request(
 @router.get("/status")
 def get_binding_status(request: Request):
     _require_xcmax_client(request)
-    return {"success": True, "data": kellai_binding_app.binding_status()}
+    return route_success(data=kellai_binding_app.binding_status())
 
 
 @router.post("/start")
@@ -216,13 +217,13 @@ def start_binding(request: Request, body: StartBindingBody | None = None):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @router.get("/pending")
 def get_pending_binding(request: Request):
     _require_pairing_request(request)
-    return {"success": True, "data": kellai_binding_app.pending_for_kellai()}
+    return route_success(data=kellai_binding_app.pending_for_kellai())
 
 
 @router.post("/approve")
@@ -238,7 +239,7 @@ def approve_binding(body: ApproveBindingBody, request: Request):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"success": True, "data": connection}
+    return route_success(data=connection)
 
 
 @router.post("/cancel")
@@ -251,7 +252,7 @@ def cancel_binding(body: CancelBindingBody, request: Request):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"success": True}
+    return route_success()
 
 
 @router.post("/disconnect")
@@ -266,14 +267,14 @@ def disconnect_binding(request: Request):
     result = kellai_binding_app.disconnect()
     if result["system_credential"] != "deleted" or not result["audit_persisted"]:
         raise HTTPException(status_code=503, detail=result)
-    return {"success": True, "data": result}
+    return route_success(data=result)
 
 
 @router.get("/data-status")
 def get_data_status(request: Request):
     _require_xcmax_client(request)
     payload = _read_kellai_capability(request, "data_status", {})
-    return {"success": True, "data": payload.get("data") or {}}
+    return route_success(data=payload.get("data") or {})
 
 
 @router.get("/channels")
@@ -304,7 +305,7 @@ def get_send_receipt(
 def get_customers(request: Request, limit: int = 12):
     _require_xcmax_client(request)
     payload = _read_kellai_capability(request, "customers", {"limit": max(1, min(limit, 50))})
-    return {"success": True, "data": payload.get("data") or {}}
+    return route_success(data=payload.get("data") or {})
 
 
 @router.get("/customers/{customer_id}/conversations")
@@ -317,7 +318,7 @@ def get_customer_conversations(
     payload = _read_kellai_capability(
         request, "conversations", {"customer_id": customer_id, "limit": max(1, min(limit, 100))}
     )
-    return {"success": True, "data": payload.get("data") or {}}
+    return route_success(data=payload.get("data") or {})
 
 
 @router.get("/customers/{customer_id}/copilot-drafts/latest")
@@ -326,7 +327,7 @@ def get_latest_copilot_draft(
     customer_id: int = Path(ge=1),
 ):
     _require_xcmax_client(request)
-    return {"success": True, "data": kellai_binding_app.latest_draft(customer_id)}
+    return route_success(data=kellai_binding_app.latest_draft(customer_id))
 
 
 @router.get("/customers/{customer_id}/follow-up-tasks")
@@ -335,13 +336,10 @@ def get_customer_follow_up_tasks(
     customer_id: int = Path(ge=1),
 ):
     _require_xcmax_client(request)
-    return {
-        "success": True,
-        "data": {
-            "tasks": kellai_binding_app.list_follow_up_tasks(customer_id),
-            "metrics": kellai_binding_app.follow_up_metrics(customer_id),
-        },
-    }
+    return route_success(data={
+        "tasks": kellai_binding_app.list_follow_up_tasks(customer_id),
+        "metrics": kellai_binding_app.follow_up_metrics(customer_id),
+    })
 
 
 @router.post("/customers/{customer_id}/copilot-drafts")
@@ -378,7 +376,7 @@ async def create_copilot_draft(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": draft}
+    return route_success(data=draft)
 
 
 @router.post("/copilot-drafts/{draft_id}/approve")
@@ -399,7 +397,7 @@ def approve_copilot_draft(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": draft}
+    return route_success(data=draft)
 
 
 @router.post("/copilot-drafts/{draft_id}/reject")
@@ -420,7 +418,7 @@ def reject_copilot_draft(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": draft}
+    return route_success(data=draft)
 
 
 @router.post("/copilot-drafts/{draft_id}/follow-up-task")
@@ -437,7 +435,7 @@ def create_copilot_follow_up_task(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": task}
+    return route_success(data=task)
 
 
 @router.post("/follow-up-tasks/{task_id}/complete")
@@ -458,7 +456,7 @@ def complete_customer_follow_up_task(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": task}
+    return route_success(data=task)
 
 
 @router.post("/follow-up-tasks/{task_id}/cancel")
@@ -477,7 +475,7 @@ def cancel_customer_follow_up_task(
         )
     except kellai_binding_app.KellaiCopilotError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"success": True, "data": task}
+    return route_success(data=task)
 
 
 def _owner_context(request, *, mutation=False):

@@ -69,7 +69,8 @@ def test_work_contracts_cover_the_roster_exactly() -> None:
     } == roster["management_skill_owners"]
     shared = payload["defaults"]["acceptance"][0]
     assert all(shared in row["acceptance"] for row in assignments)
-    assert sum(bool(row["trigger"].get("cron")) for row in assignments) == 22
+    assert contracts["site-content-editor"]["trigger"]["cron"] == "0 9 * * *"
+    assert sum(bool(row["trigger"].get("cron")) for row in assignments) == 23
     assert len(workforce_event_bindings()) == 52
 
 
@@ -319,26 +320,33 @@ def test_scheduler_registers_contract_cron_jobs(monkeypatch) -> None:
     workflow_scheduler._register_employee_cron_jobs()
 
     employee_jobs = [job for job in jobs if str(job.get("id") or "").startswith("emp_cron_")]
+    scheduled = {
+        ".".join(filter(None, (row["employee_id"], row.get("management_skill_id")))): row
+        for row in workforce_assignments()
+        if row["trigger"].get("cron")
+    }
     high_risk_cron_ids = {
-        ".".join(filter(None, (contract["employee_id"], contract.get("management_skill_id"))))
-        for contract in workforce_assignments()
-        if contract.get("trigger", {}).get("cron")
-        and contract.get("risk_level") not in {"", "low", "medium"}
+        key for key, row in scheduled.items() if row.get("risk_level") not in {"", "low", "medium"}
     }
-    # Reviewed high-risk contracts remain visible in the registration ledger
-    # as deferred, but must never be queued for unattended execution.
-    assert len(employee_jobs) == 22 - len(high_risk_cron_ids)
-    assert {job["id"] for job in employee_jobs} >= {
-        "emp_cron_site-content-editor.seo-sitemap-curator",
-        "emp_cron_payment-billing-reconciler",
-        "emp_cron_employee-interview-assistant",
-        "emp_cron_daily-orchestrator.llm-ops-engineer",
-        "emp_cron_top-architect",
+    assert high_risk_cron_ids == {
+        "daily-orchestrator.dbops-engineer",
+        "security-secrets-guard",
+        "top-architect.java-payment-bridge-officer",
     }
-    assert {f"emp_cron_{employee_id}" for employee_id in high_risk_cron_ids}.isdisjoint(
-        {job["id"] for job in employee_jobs}
-    )
-    assert len(registration_rows) == 23
+    # The marketing manager prepares a draft. Approval-only jobs stay deferred.
+    assert {
+        "site-content-editor",
+        "site-content-editor.seo-sitemap-curator",
+        "payment-billing-reconciler",
+        "employee-interview-assistant",
+        "daily-orchestrator.llm-ops-engineer",
+        "top-architect",
+    } <= scheduled.keys() - high_risk_cron_ids
+    assert len(employee_jobs) == 20
+    assert {job["id"] for job in employee_jobs} == {
+        f"emp_cron_{key}" for key in scheduled.keys() - high_risk_cron_ids
+    }
+    assert len(registration_rows) == len(scheduled) + 1
     retired = [row for row in registration_rows if row["status"] == "retired"]
     assert len(retired) == 1
     assert retired[0]["job_id"] == "employee_cron_registered:ecosystem-delivery-reporter"
@@ -359,9 +367,8 @@ def test_scheduler_registers_contract_cron_jobs(monkeypatch) -> None:
         if row["job_id"].removeprefix("employee_cron_registered:") not in high_risk_cron_ids
         and row["status"] != "retired"
     )
-    assert {row["job_id"] for row in registration_rows} >= {
-        "employee_cron_registered:site-content-editor.seo-sitemap-curator",
-        "employee_cron_registered:payment-billing-reconciler",
+    assert {row["job_id"] for row in registration_rows if row["status"] != "retired"} == {
+        f"employee_cron_registered:{key}" for key in scheduled
     }
 
     from modstore_server.scheduler_runtime import DeferredJobRun

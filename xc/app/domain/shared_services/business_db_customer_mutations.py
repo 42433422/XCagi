@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol
 
+from app.domain.shared_services import service_failure, service_success
+
 
 class CustomerMutationService(Protocol):
     def create(self, data: dict[str, Any]) -> dict[str, Any]: ...
@@ -47,15 +49,14 @@ def _customer_selector(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _unverified_customer(data: dict[str, Any] | None) -> dict[str, Any]:
-    return {
-        "success": False,
-        "outcome": "unknown",
-        "retryable": False,
-        "reconciliation_required": True,
-        "error_code": "customer_receipt_unverified",
-        "message": "客户结果未独立确认，请核对原操作，勿自动重试",
-        "data": data or {},
-    }
+    return service_failure(
+        outcome="unknown",
+        retryable=False,
+        reconciliation_required=True,
+        error_code="customer_receipt_unverified",
+        message="客户结果未独立确认，请核对原操作，勿自动重试",
+        data=data or {},
+    )
 
 
 def _read_back_customer(
@@ -87,10 +88,10 @@ def _read_back_customer(
 def _create_customer(params: dict[str, Any], svc: CustomerMutationService) -> dict[str, Any]:
     data = _customer_data(params)
     if not data["customer_name"]:
-        return {"success": False, "message": "缺少 unit_name"}
+        return service_failure(message="缺少 unit_name")
     result = svc.create(data)
     if not isinstance(result, dict):
-        return {"success": False, "message": "创建失败"}
+        return service_failure(message="创建失败")
     if result.get("success") is not True:
         return {**result, "success": False, "message": result.get("message") or "创建失败"}
     raw_payload = result.get("data")
@@ -98,13 +99,13 @@ def _create_customer(params: dict[str, Any], svc: CustomerMutationService) -> di
     row = _read_back_customer(svc, payload.get("id"), data["customer_name"])
     if row is None:
         return _unverified_customer(payload)
-    return {"success": True, "created": True, "id": row["id"], "data": row}
+    return service_success(created=True, id=row["id"], data=row)
 
 
 def _ensure_customer(params: dict[str, Any], svc: CustomerMutationService) -> dict[str, Any]:
     unit_name: str | None = _customer_name(params)
     if not unit_name:
-        return {"success": False, "message": "缺少 unit_name"}
+        return service_failure(message="缺少 unit_name")
     uncertain = {
         "success": False,
         "outcome": "unknown",
@@ -177,27 +178,20 @@ def _upsert_customer(
 ) -> dict[str, Any]:
     candidates, selector_field = resolve_targets("customers", _customer_selector(params))
     if not selector_field:
-        return {
-            "success": False,
-            "reason": "missing_target",
-            "message": "customers.upsert 必须提供当前租户内的客户名称或 ID。",
-            "candidates": [],
-        }
+        return service_failure(
+            reason="missing_target",
+            message="customers.upsert 必须提供当前租户内的客户名称或 ID。",
+            candidates=[],
+        )
     if len(candidates) > 1:
-        return {
-            "success": False,
-            "reason": "ambiguous_target",
-            "message": "精确条件匹配到多条客户记录，请选择唯一 ID。",
-            "candidates": candidates,
-        }
+        return service_failure(
+            reason="ambiguous_target",
+            message="精确条件匹配到多条客户记录，请选择唯一 ID。",
+            candidates=candidates,
+        )
     if not candidates:
         if any(params.get(key) not in (None, "") for key in ("id", "customer_id")):
-            return {
-                "success": False,
-                "reason": "target_not_found",
-                "message": "当前租户内未找到指定客户 ID，未执行写入。",
-                "candidates": [],
-            }
+            return service_failure(reason="target_not_found", message="当前租户内未找到指定客户 ID，未执行写入。", candidates=[])
         return _create_customer(params, svc)
 
     data = {
@@ -207,8 +201,8 @@ def _upsert_customer(
     }
     result = svc.update(int(candidates[0]["id"]), data)
     if result.get("success"):
-        return {"success": True, "data": result.get("data", {})}
-    return {"success": False, "message": result.get("message") or "更新失败"}
+        return service_success(data=result.get("data", {}))
+    return service_failure(message=result.get("message") or "更新失败")
 
 
 def execute_customer_create_like(

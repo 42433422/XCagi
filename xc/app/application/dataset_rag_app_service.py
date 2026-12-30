@@ -94,10 +94,11 @@ from app.application.dataset_rag.rebuild_coordinator import (
     REBUILD_TERMINAL_STATUSES as REBUILD_TERMINAL_STATUSES,
 )
 from app.application.dataset_rag.rebuild_coordinator import (
-    _empty_rebuild_queue_summary as _empty_rebuild_queue_summary,
+    RebuildCoordinator,
+    read_rebuild_job,
 )
 from app.application.dataset_rag.rebuild_coordinator import (
-    read_rebuild_job,
+    _empty_rebuild_queue_summary as _empty_rebuild_queue_summary,
 )
 from app.application.dataset_rag.repository import DatasetRepository
 from app.application.dataset_rag.retrieval import DatasetRetrieval
@@ -129,6 +130,7 @@ from app.application.dataset_rag.vector_index import _embedding_metadata as _emb
 from app.application.dataset_rag.vector_index import (
     _semantic_embedding_available as _semantic_embedding_available,
 )
+from app.domain.ports import component_method
 from app.infrastructure.rag import (
     HybridRetriever,
     RetrievedChunk,
@@ -298,88 +300,12 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             access_context=access_context,
         )
 
-    def delete_document(
-        self,
-        dataset_id: str,
-        document_id: str,
-        *,
-        expected_version: int | None = None,
-        expected_metadata: dict[str, Any] | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._documents.delete_document(
-            dataset_id,
-            document_id,
-            expected_version=expected_version,
-            expected_metadata=expected_metadata,
-            access_context=access_context,
-        )
+    delete_document = component_method("_documents", DocumentLifecycle.delete_document)
+    update_document_acl = component_method("_documents", DocumentLifecycle.update_document_acl)
 
-    def update_document_acl(
-        self,
-        dataset_id: str,
-        document_id: str,
-        *,
-        acl: dict[str, Any] | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._documents.update_document_acl(
-            dataset_id,
-            document_id,
-            acl=acl,
-            access_context=access_context,
-        )
-
-    def refresh_document(
-        self,
-        dataset_id: str,
-        document_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        automatic: bool = False,
-        refresh_access: Callable[[], DatasetAccessContext | None] | None = None,
-    ) -> dict[str, Any]:
-        return self._sources.refresh_document(
-            dataset_id,
-            document_id,
-            tenant_id=tenant_id,
-            access_context=access_context,
-            automatic=automatic,
-            refresh_access=refresh_access,
-        )
-
-    def _mark_source_synced(
-        self,
-        dataset_id: str,
-        document_id: str,
-        synced_at: str,
-        *,
-        expected: dict,
-        guard: Callable[[], None] | None = None,
-    ) -> bool:
-        return self._sources._mark_source_synced(
-            dataset_id, document_id, synced_at, expected=expected, guard=guard
-        )
-
-    def refresh_documents(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        limit: int = 50,
-        max_age_hours: float | None = None,
-        refresh_access: Callable[[], DatasetAccessContext | None] | None = None,
-    ) -> dict[str, Any]:
-        return self._sources.refresh_documents(
-            dataset_id,
-            tenant_id=tenant_id,
-            access_context=access_context,
-            limit=limit,
-            max_age_hours=max_age_hours,
-            refresh_access=refresh_access,
-        )
+    refresh_document = component_method("_sources", DatasetSourceRefresh.refresh_document)
+    _mark_source_synced = component_method("_sources", DatasetSourceRefresh._mark_source_synced)
+    refresh_documents = component_method("_sources", DatasetSourceRefresh.refresh_documents)
 
     def refresh_all_due_sources(
         self,
@@ -501,83 +427,13 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             }
         return {**receipt, "success": True}
 
-    def diff_versions(
-        self,
-        *,
-        dataset_id: str,
-        source: str,
-        from_version: str | int,
-        to_version: str | int = "latest",
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._documents.diff_versions(
-            dataset_id=dataset_id,
-            source=source,
-            from_version=from_version,
-            to_version=to_version,
-            tenant_id=tenant_id,
-            access_context=access_context,
-        )
+    diff_versions = component_method("_documents", DocumentLifecycle.diff_versions)
+    rollback_document_version = component_method("_documents", DocumentLifecycle.rollback_document_version)
 
-    def rollback_document_version(
-        self,
-        *,
-        dataset_id: str,
-        source: str,
-        target_version: str | int,
-        tenant_id: str = "",
-        metadata: dict[str, Any] | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._documents.rollback_document_version(
-            dataset_id=dataset_id,
-            source=source,
-            target_version=target_version,
-            tenant_id=tenant_id,
-            metadata=metadata,
-            access_context=access_context,
-        )
-
-    def start_rebuild_index(
-        self,
-        *,
-        dataset_id: str,
-        tenant_id: str = "",
-        metadata_filter: dict[str, Any] | None = None,
-        background: bool = True,
-        max_attempts: int = 1,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.start_rebuild_index(
-            dataset_id=dataset_id,
-            tenant_id=tenant_id,
-            metadata_filter=metadata_filter,
-            background=background,
-            max_attempts=max_attempts,
-            access_context=access_context,
-        )
-
-    def cancel_rebuild_job(
-        self,
-        dataset_id: str,
-        job_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.cancel_rebuild_job(dataset_id, job_id, access_context=access_context)
-
-    def drain_rebuild_queue(self, *, max_jobs: int | None = None) -> dict[str, Any]:
-        return self._rebuild.drain_rebuild_queue(max_jobs=max_jobs)
-
-    def get_rebuild_job(
-        self,
-        dataset_id: str,
-        job_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.get_rebuild_job(dataset_id, job_id, access_context=access_context)
+    start_rebuild_index = component_method("_rebuild", RebuildCoordinator.start_rebuild_index)
+    cancel_rebuild_job = component_method("_rebuild", RebuildCoordinator.cancel_rebuild_job)
+    drain_rebuild_queue = component_method("_rebuild", RebuildCoordinator.drain_rebuild_queue)
+    get_rebuild_job = component_method("_rebuild", RebuildCoordinator.get_rebuild_job)
 
     def status(
         self,
@@ -681,267 +537,32 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
                 result["query_gap_recording_unconfirmed"] = True
         return result
 
-    def set_chunk_enabled(
-        self,
-        dataset_id: str,
-        document_id: str,
-        key: str,
-        *,
-        version: int,
-        enabled: bool,
-        access_context: DatasetAccessContext | dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        return self._documents.set_chunk_enabled(
-            dataset_id,
-            document_id,
-            key,
-            version=version,
-            enabled=enabled,
-            access_context=access_context,
-        )
+    set_chunk_enabled = component_method("_documents", DocumentLifecycle.set_chunk_enabled)
 
-    def document_directory(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        offset: int = 0,
-        limit: int = 50,
-        query: str = "",
-        tag: str = "",
-    ) -> dict[str, Any]:
-        return self._status.document_directory(
-            dataset_id,
-            tenant_id=tenant_id,
-            access_context=access_context,
-            offset=offset,
-            limit=limit,
-            query=query,
-            tag=tag,
-        )
+    document_directory = component_method("_status", DatasetStatus.document_directory)
 
-    def document_chunks(
-        self,
-        dataset_id: str,
-        document_id: str,
-        *,
-        tenant_id: str = "",
-        offset: int = 0,
-        limit: int = 50,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.document_chunks(
-            dataset_id,
-            document_id,
-            tenant_id=tenant_id,
-            offset=offset,
-            limit=limit,
-            access_context=access_context,
-        )
+    document_chunks = component_method("_retrieval", DatasetRetrieval.document_chunks)
+    knowledge_graph = component_method("_retrieval", DatasetRetrieval.knowledge_graph)
 
-    def knowledge_graph(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        limit: int = 120,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.knowledge_graph(
-            dataset_id, tenant_id=tenant_id, limit=limit, access_context=access_context
-        )
+    record_feedback = component_method("_quality", DatasetQualityReview.record_feedback)
+    feedback_summary = component_method("_quality", DatasetQualityReview.feedback_summary)
+    query_gaps = component_method("_quality", DatasetQualityReview.query_gaps)
+    clear_query_gaps = component_method("_quality", DatasetQualityReview.clear_query_gaps)
+    _record_query_gap = component_method("_quality", DatasetQualityReview._record_query_gap)
 
-    def record_feedback(
-        self,
-        *,
-        dataset_id: str,
-        rating: str,
-        query: str = "",
-        answer: str = "",
-        comment: str = "",
-        citations: list[dict[str, Any]] | None = None,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._quality.record_feedback(
-            dataset_id=dataset_id,
-            rating=rating,
-            query=query,
-            answer=answer,
-            comment=comment,
-            citations=citations,
-            tenant_id=tenant_id,
-            access_context=access_context,
-        )
+    synonyms = component_method("_retrieval", DatasetRetrieval.synonyms)
+    set_synonyms = component_method("_retrieval", DatasetRetrieval.set_synonyms)
+    qa_pairs = component_method("_retrieval", DatasetRetrieval.qa_pairs)
+    set_qa_pairs = component_method("_retrieval", DatasetRetrieval.set_qa_pairs)
+    delete_qa_pairs = component_method("_retrieval", DatasetRetrieval.delete_qa_pairs)
 
-    def feedback_summary(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        limit: int = 20,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._quality.feedback_summary(
-            dataset_id, tenant_id=tenant_id, limit=limit, access_context=access_context
-        )
+    export_dataset = component_method("_transfer", DatasetTransfer.export_dataset)
+    import_dataset = component_method("_transfer", DatasetTransfer.import_dataset)
 
-    def query_gaps(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        limit: int = 20,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._quality.query_gaps(
-            dataset_id, tenant_id=tenant_id, limit=limit, access_context=access_context
-        )
-
-    def clear_query_gaps(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._quality.clear_query_gaps(
-            dataset_id, tenant_id=tenant_id, access_context=access_context
-        )
-
-    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool:
-        return self._quality._record_query_gap(dataset_id, query, tenant_id)
-
-    def synonyms(
-        self,
-        dataset_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.synonyms(dataset_id, access_context=access_context)
-
-    def set_synonyms(
-        self,
-        dataset_id: str,
-        synonyms: Any,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.set_synonyms(dataset_id, synonyms, access_context=access_context)
-
-    def qa_pairs(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.qa_pairs(
-            dataset_id, tenant_id=tenant_id, access_context=access_context
-        )
-
-    def set_qa_pairs(
-        self,
-        dataset_id: str,
-        payload: Any,
-        *,
-        tenant_id: str = "",
-        replace: bool = True,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.set_qa_pairs(
-            dataset_id,
-            payload,
-            tenant_id=tenant_id,
-            replace=replace,
-            access_context=access_context,
-        )
-
-    def delete_qa_pairs(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._retrieval.delete_qa_pairs(
-            dataset_id, tenant_id=tenant_id, access_context=access_context
-        )
-
-    def export_dataset(
-        self,
-        dataset_id: str,
-        *,
-        tenant_id: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._transfer.export_dataset(
-            dataset_id, tenant_id=tenant_id, access_context=access_context
-        )
-
-    def import_dataset(
-        self,
-        dataset_id: str,
-        payload: Any,
-        *,
-        overwrite: bool = False,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._transfer.import_dataset(
-            dataset_id, payload, overwrite=overwrite, access_context=access_context
-        )
-
-    def create_api_key(
-        self,
-        dataset_id: str,
-        *,
-        label: str = "",
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._public_access.create_api_key(
-            dataset_id, label=label, access_context=access_context
-        )
-
-    def list_api_keys(
-        self,
-        dataset_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._public_access.list_api_keys(dataset_id, access_context=access_context)
-
-    def revoke_api_key(
-        self,
-        dataset_id: str,
-        token_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._public_access.revoke_api_key(
-            dataset_id, token_id, access_context=access_context
-        )
-
-    def public_query(
-        self,
-        *,
-        api_key: str,
-        query: str,
-        top_k: int = 5,
-        metadata_filter: dict[str, Any] | None = None,
-        retrieval_mode: str = "hybrid",
-        mmr_lambda: float = 0.0,
-        expand_section: bool = False,
-    ) -> dict[str, Any]:
-        return self._public_access.public_query(
-            api_key=api_key,
-            query=query,
-            top_k=top_k,
-            metadata_filter=metadata_filter,
-            retrieval_mode=retrieval_mode,
-            mmr_lambda=mmr_lambda,
-            expand_section=expand_section,
-        )
+    create_api_key = component_method("_public_access", DatasetPublicAccess.create_api_key)
+    list_api_keys = component_method("_public_access", DatasetPublicAccess.list_api_keys)
+    revoke_api_key = component_method("_public_access", DatasetPublicAccess.revoke_api_key)
+    public_query = component_method("_public_access", DatasetPublicAccess.public_query)
 
     def _compute_sheet_evidence(
         self,
@@ -1061,93 +682,8 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             return "", []
         return sheet_calc.compute_sheet_evidence(query, grids)
 
-    def answer(
-        self,
-        *,
-        dataset_id: str,
-        query: str,
-        top_k: int = 5,
-        llm_call: Callable[[str, str], str] | None = None,
-        tenant_id: str = "",
-        version: str | int = "",
-        metadata_filter: dict[str, Any] | None = None,
-        rerank: bool = False,
-        rerank_score_threshold: float | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        history: list[dict[str, Any]] | None = None,
-        min_relevance: float | None = None,
-        max_context_chars: int | None = None,
-        mmr_lambda: float | None = None,
-        retrieval_mode: str = "hybrid",
-        vector_weight: float = 1.0,
-        keyword_weight: float = 1.0,
-        expand_section: bool = False,
-    ) -> dict[str, Any]:
-        return self._answers.answer(
-            dataset_id=dataset_id,
-            query=query,
-            top_k=top_k,
-            llm_call=llm_call,
-            tenant_id=tenant_id,
-            version=version,
-            metadata_filter=metadata_filter,
-            rerank=rerank,
-            rerank_score_threshold=rerank_score_threshold,
-            access_context=access_context,
-            history=history,
-            min_relevance=min_relevance,
-            max_context_chars=max_context_chars,
-            mmr_lambda=mmr_lambda,
-            retrieval_mode=retrieval_mode,
-            vector_weight=vector_weight,
-            keyword_weight=keyword_weight,
-            expand_section=expand_section,
-        )
-
-    def multi_query(
-        self,
-        *,
-        dataset_ids: list[str],
-        query: str,
-        top_k: int = 5,
-        tenant_id: str = "",
-        version: str | int = "",
-        metadata_filter: dict[str, Any] | None = None,
-        rerank: bool = False,
-        rerank_score_threshold: float | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        context_window: int = 0,
-        history: list[dict[str, Any]] | None = None,
-        min_relevance: float | None = None,
-        mmr_lambda: float | None = None,
-        retrieval_mode: str = "hybrid",
-        vector_weight: float = 1.0,
-        keyword_weight: float = 1.0,
-        expand_section: bool = False,
-        _answer_gap_scopes: list[tuple[str, str]] | None = None,
-        _gap_original_query: str | None = None,
-    ) -> dict[str, Any]:
-        return self._answers.multi_query(
-            dataset_ids=dataset_ids,
-            query=query,
-            top_k=top_k,
-            tenant_id=tenant_id,
-            version=version,
-            metadata_filter=metadata_filter,
-            rerank=rerank,
-            rerank_score_threshold=rerank_score_threshold,
-            access_context=access_context,
-            context_window=context_window,
-            history=history,
-            min_relevance=min_relevance,
-            mmr_lambda=mmr_lambda,
-            retrieval_mode=retrieval_mode,
-            vector_weight=vector_weight,
-            keyword_weight=keyword_weight,
-            expand_section=expand_section,
-            _answer_gap_scopes=_answer_gap_scopes,
-            _gap_original_query=_gap_original_query,
-        )
+    answer = component_method("_answers", DatasetAnswers.answer)
+    multi_query = component_method("_answers", DatasetAnswers.multi_query)
 
     def _pool_retrieve(
         self,
@@ -1172,48 +708,7 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             keyword_weight=keyword_weight,
         )
 
-    def multi_answer(
-        self,
-        *,
-        dataset_ids: list[str],
-        query: str,
-        top_k: int = 5,
-        llm_call: Callable[[str, str], str] | None = None,
-        tenant_id: str = "",
-        version: str | int = "",
-        metadata_filter: dict[str, Any] | None = None,
-        rerank: bool = False,
-        rerank_score_threshold: float | None = None,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-        history: list[dict[str, Any]] | None = None,
-        min_relevance: float | None = None,
-        max_context_chars: int | None = None,
-        mmr_lambda: float | None = None,
-        retrieval_mode: str = "hybrid",
-        vector_weight: float = 1.0,
-        keyword_weight: float = 1.0,
-        expand_section: bool = False,
-    ) -> dict[str, Any]:
-        return self._answers.multi_answer(
-            dataset_ids=dataset_ids,
-            query=query,
-            top_k=top_k,
-            llm_call=llm_call,
-            tenant_id=tenant_id,
-            version=version,
-            metadata_filter=metadata_filter,
-            rerank=rerank,
-            rerank_score_threshold=rerank_score_threshold,
-            access_context=access_context,
-            history=history,
-            min_relevance=min_relevance,
-            max_context_chars=max_context_chars,
-            mmr_lambda=mmr_lambda,
-            retrieval_mode=retrieval_mode,
-            vector_weight=vector_weight,
-            keyword_weight=keyword_weight,
-            expand_section=expand_section,
-        )
+    multi_answer = component_method("_answers", DatasetAnswers.multi_answer)
 
     def _prepare_answer_prompt(
         self,

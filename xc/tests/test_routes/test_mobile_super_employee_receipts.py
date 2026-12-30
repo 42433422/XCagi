@@ -21,10 +21,13 @@ from app.fastapi_routes.mobile_extensions.routes_super_employee import (
 )
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.employee_test_identity import (
+    installed_super_employee_gate as installed_super_employee_gate,
+)
 
 
 @pytest.fixture
-def bound_super(trusted_actor, monkeypatch, tmp_path):
+def bound_super(trusted_actor, monkeypatch, tmp_path, installed_super_employee_gate):
     monkeypatch.setenv("XCAGI_DIALOGUE_MEMORY_DIR", str(tmp_path / "dialogue"))
     actor = trusted_actor(user_id=71, role="admin")
     service = SimpleNamespace(

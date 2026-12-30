@@ -10,6 +10,7 @@ from typing import Any, cast
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.domains.customer.agent_helpers import (
     agent_node_output as _agent_node_output,
 )
@@ -136,16 +137,10 @@ def customers_match(
     field = (customer_name or "").strip()
     ctx = (context or "").strip()
     if not field and not ctx:
-        return {"success": True, "matched": None, "input": "", "extracted": None, "display": None}
+        return route_success(matched=None, input="", extracted=None, display=None)
 
     if _business_mod_json_block():
-        return {
-            "success": True,
-            "matched": None,
-            "input": field or ctx,
-            "extracted": None,
-            "display": None,
-        }
+        return route_success(matched=None, input=field or ctx, extracted=None, display=None)
 
     extracted = extract_customer_name(field) or extract_customer_name(ctx)
     if extracted:
@@ -156,13 +151,7 @@ def customers_match(
     chosen = (matched or "").strip()
     base = field or ctx
     display = chosen or base
-    return {
-        "success": True,
-        "input": base,
-        "extracted": extracted,
-        "matched": chosen or None,
-        "display": display,
-    }
+    return route_success(input=base, extracted=extracted, matched=chosen or None, display=display)
 
 
 @router.get("/customers/list")
@@ -267,7 +256,7 @@ def customers_get_one(request: Request, customer_id: int) -> dict | JSONResponse
     row = _customer_find_by_id(customer_id)
     if not row:
         raise HTTPException(status_code=404, detail="客户不存在")
-    return {"success": True, "data": _customer_row_for_api(row)}
+    return route_success(data=_customer_row_for_api(row))
 
 
 @router.post("/customers")

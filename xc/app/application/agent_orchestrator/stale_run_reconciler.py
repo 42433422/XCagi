@@ -33,7 +33,12 @@ from xcagi_core import (
 )
 
 from app.application.agent_orchestrator.queue_claim_filters import queue_snapshot
-from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    agent_run_from_dict,
+    same_run_snapshot,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.stale_handoff_authority import (
     _declares_handoff,
     _handoff_actor_grant,
@@ -349,7 +354,7 @@ def validate_checkpoint_recovery(
     ):
         if old.status == "running":
             resumed.finished_at = supplied.finished_at
-    if expected.to_dict() != candidate.to_dict():
+    if not same_run_snapshot(expected, candidate):
         raise ValueError("启动检查点恢复只能排队原计划，不能改写身份、审批或回执")
 
 

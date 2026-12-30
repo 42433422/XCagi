@@ -755,7 +755,8 @@ def _execute_closed_loop(loop: Acceptance) -> None:
         task_id=cancelled_id,
     )
 
-    restart = observe_scheduler_restart(engine, loop.tmp, loop.context("e30"))
+    restart = observe_scheduler_restart(engine, loop.context("e30"))
+    assert not (loop.tmp / "e30-crash.json").exists()
     e30_verdict = judge_restart(
         **{
             key: restart[key]

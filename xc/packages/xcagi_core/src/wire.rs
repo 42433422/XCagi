@@ -7,6 +7,31 @@ use serde_json::{json, Value};
 mod history;
 pub use history::History;
 
+// Codex 0.171.0 core-plugins/remote/share/local_paths + rollout/recorder.
+// A new binding must win the filesystem claim before it can own any turns.
+#[cfg(feature = "python")]
+#[pyfunction(signature = (path, text, *, create_only=false))]
+fn write_private(path: std::path::PathBuf, text: &str, create_only: bool) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(text.as_bytes())?;
+    // Match os.fsync on Unix. sync_all requests a full device flush on macOS.
+    #[cfg(unix)]
+    rustix::fs::fsync(tmp.as_file())?;
+    #[cfg(not(unix))]
+    tmp.as_file().sync_all()?;
+    if create_only {
+        tmp.persist_noclobber(&path)
+    } else {
+        tmp.persist(&path)
+    }
+    .map_err(|err| err.error)?;
+    #[cfg(unix)]
+    rustix::fs::fsync(std::fs::File::open(parent)?)?;
+    Ok(())
+}
+
 // Codex tools/orchestrator checks the effective workspace profile for each
 // attempt. A resumed XCAGI turn must also retain exactly its original grant.
 #[cfg(feature = "python")]
@@ -428,6 +453,74 @@ fn wire_thread_id(
 
 const PROVIDER: &str = "xcmax_gateway";
 pub const PROTOCOL: &str = "0.171.0";
+pub const NATIVE: &str = "xcagi-responses-v1";
+pub const LEGACY: &str = "codex-app-server";
+
+// Codex thread_manager resumes from stored history, not a fresh launch
+// preference. Only an already frozen CLI grant can require the old rollout.
+// A queued task that has never acquired a runtime starts in XCAGI.
+pub fn transport<V: crate::context::View>(metadata: V) -> Result<Option<&'static str>, V::Error> {
+    let label = metadata.get("runtime_transport")?;
+    let explicit = match label.as_ref() {
+        None => None,
+        Some(v) => match v.string() {
+            Some(NATIVE) => Some(NATIVE),
+            Some(LEGACY) => Some(LEGACY),
+            _ => return Ok(None),
+        },
+    };
+    let state = metadata.field("xiaox_runtime")?;
+    let config = state.field("runtime_config")?;
+    if !state.is_object() || (!config.is_null() && !config.is_object()) {
+        return Ok(None);
+    }
+    let version = config.get("runtime_version")?;
+    let sdk = config.field("sdk_version")?;
+    let thread = state.field("thread_id")?;
+    let bound = match version.as_ref().and_then(V::string) {
+        Some(PROTOCOL) if sdk.string() == Some(PROTOCOL) => LEGACY,
+        Some(NATIVE) if sdk.is_null() => NATIVE,
+        None if version.is_none() && sdk.is_null() => {
+            if explicit == Some(NATIVE) {
+                return Ok(Some(NATIVE));
+            }
+            let fresh =
+                !config.truthy()? && !thread.truthy()? && !state.field("generation")?.truthy()?;
+            return Ok(fresh.then_some(NATIVE));
+        }
+        _ => return Ok(None),
+    };
+    if explicit.is_some_and(|name| name != bound)
+        || (bound == LEGACY && thread.string().is_some_and(|id| id.starts_with("xcagi-")))
+    {
+        return Ok(None);
+    }
+    Ok(Some(bound))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn wire_transport(metadata: &Bound<'_, PyDict>) -> PyResult<Option<&'static str>> {
+    transport(metadata.as_any().clone())
+}
+
+#[test]
+fn only_a_matching_frozen_cli_grant_can_resume_a_cli_rollout() {
+    let mut meta = json!({"runtime_transport":LEGACY,"xiaox_runtime":{"generation":0}});
+    assert_eq!(transport(&meta).unwrap(), Some(NATIVE));
+    meta["xiaox_runtime"]["thread_id"] = json!("old");
+    assert_eq!(transport(&meta).unwrap(), None);
+    meta["xiaox_runtime"]["runtime_config"] =
+        json!({"runtime_version":PROTOCOL,"sdk_version":PROTOCOL});
+    assert_eq!(transport(&meta).unwrap(), Some(LEGACY));
+    meta.as_object_mut().unwrap().remove("runtime_transport");
+    assert_eq!(transport(&meta).unwrap(), Some(LEGACY));
+    for name in [json!(NATIVE), json!("unknown"), Value::Null] {
+        meta["runtime_transport"] = name;
+        assert_eq!(transport(&meta).unwrap(), None);
+    }
+}
+
 const APPROVAL: &str = "never";
 pub const WORKSPACE: &str = "xcagi-task";
 const ISOLATED: &str = r#"default_permissions = "xcagi-task"
@@ -610,8 +703,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
     native_functions!(m;
         wire_workspace, py_wire_config, py_linux_reexec, thread_binding, wire_thread,
-        wire_thread_id,
+        wire_thread_id, write_private,
     )?;
     m.add("CODEX_PROTOCOL_VERSION", PROTOCOL)?;
-    native_functions!(m; wire_history, wire_turn)
+    m.add("NATIVE_TRANSPORT", NATIVE)?;
+    m.add("CLI_TRANSPORT", LEGACY)?;
+    native_functions!(m; wire_history, wire_turn, wire_transport)
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from app.domain.conversation.services.chinese_number import _CN_DIGITS
 from app.domain.conversation.services.chinese_number import cn_to_number as parse_chinese_number
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -49,27 +50,13 @@ def parse_intent_quantity(cn: str) -> int | None:
     """Decode positional numerals and preserve the legacy digit-string fallbacks."""
     if any(unit in cn for unit in "十百千万亿"):
         return parse_chinese_number(cn)
-    cn_map = {
-        "零": 0,
-        "〇": 0,
-        "一": 1,
-        "二": 2,
-        "两": 2,
-        "三": 3,
-        "四": 4,
-        "五": 5,
-        "六": 6,
-        "七": 7,
-        "八": 8,
-        "九": 9,
-    }
     try:
-        if cn in cn_map:
-            return cn_map[cn]
+        if cn in _CN_DIGITS:
+            return _CN_DIGITS[cn]
         result = 0
         for char in cn:
-            if char in cn_map:
-                result = result * 10 + cn_map[char]
+            if char in _CN_DIGITS:
+                result = result * 10 + _CN_DIGITS[char]
         return result if result > 0 else int(cn)
     except RECOVERABLE_ERRORS:
         digits = re.search(r"\d+", cn)

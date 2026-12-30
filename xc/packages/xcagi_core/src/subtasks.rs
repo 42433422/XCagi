@@ -694,6 +694,211 @@ mod python {
         )
     }
 
+    // Check the child against its declared parent before linking revisions.
+    // As in Codex agent/control/resume, identity validation grants no authority.
+    #[pyfunction]
+    fn coherent_subtask<'p>(contract: &Value<'p>) -> PyResult<()> {
+        use pyo3::{exceptions::PyValueError, types::PySet};
+        let invalid = |reason: &'static str| Err(PyValueError::new_err(reason));
+        let task = contract.getattr("task_id")?;
+        let relation = contract.getattr("relation")?;
+        let same_task = task.eq(contract.getattr("parent_task_id")?)?;
+        if contract
+            .getattr("run_id")?
+            .eq(contract.getattr("parent_run_id")?)?
+            || (same_task && relation.eq("subtask")?)
+            || (!same_task && relation.eq("continuation")?)
+        {
+            return invalid("child identity must differ from its parent");
+        }
+        let tenant = contract.getattr("tenant_id")?;
+        let allowed = contract.getattr("allowed_actions")?;
+        if tenant.ne(tenant.call_method0("strip")?)?
+            || (!tenant.is_truthy()?
+                && (relation.ne("subtask")?
+                    || contract.getattr("mod_id")?.is_truthy()?
+                    || allowed.len()? != 1
+                    || !matches!(
+                        allowed.get_item(0)?.string(),
+                        Some("super_employee.develop" | "employee.execute")
+                    )
+                    || contract.getattr("required_capabilities")?.ne(&allowed)?))
+        {
+            return invalid(
+                "tenantless scope requires a single reserved platform management action",
+            );
+        }
+        if contract.getattr("revision")?.eq(1)? != contract.getattr("previous_digest")?.is_none() {
+            return invalid("a revision must link its previous frozen digest");
+        }
+        let set = contract.py().get_type::<PySet>();
+        let unique = |items: &Value<'p>| {
+            let keys = set.call1((items,))?;
+            if keys.len()? != items.len()? {
+                return Err(PyValueError::new_err(
+                    "contract identity lists must be unique",
+                ));
+            }
+            Ok(keys)
+        };
+        let dependencies = unique(&contract.getattr("dependency_task_ids")?)?;
+        let permitted = unique(&allowed)?;
+        let forbidden = unique(&contract.getattr("forbidden_actions")?)?;
+        if dependencies.contains(task)? {
+            return invalid("a task cannot depend on itself");
+        }
+        if !permitted
+            .call_method1("isdisjoint", (forbidden,))?
+            .is_truthy()?
+        {
+            return invalid("an action cannot be both allowed and forbidden");
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn subtask_delivery_kind(run: &Value<'_>, schema: &Value<'_>) -> PyResult<&'static str> {
+        if !schema.is_truthy()? {
+            return Ok("envelope");
+        }
+        let kind = run.getattr("metadata")?.field("runtime_type")?;
+        Ok(if kind.eq("xiaox")? {
+            "json_text"
+        } else {
+            "node_outputs"
+        })
+    }
+
+    #[pyfunction]
+    fn subtask_next_attempt(
+        task: &Value<'_>,
+        prior: &Value<'_>,
+        parent: &Value<'_>,
+        current: bool,
+    ) -> PyResult<bool> {
+        let next = prior.get_item("attempt")?.add(1)?;
+        if task.get_item("attempt")?.ne(next)? {
+            return Ok(false);
+        }
+        if !current {
+            return Ok(true);
+        }
+        let status = parent.getattr("status")?;
+        Ok(matches!(
+            status.string(),
+            Some("completed" | "failed" | "blocked")
+        ))
+    }
+
+    type Readers<'p> = (Value<'p>, Value<'p>, Value<'p>, Value<'p>);
+    type Checks<'p> = (Value<'p>, Value<'p>, Value<'p>);
+
+    // Codex resume::load_suspended_child rechecks stored parent edges. Validate the
+    // frozen SQL assignment before any child can use the parent's authority.
+    #[pyfunction]
+    fn subtask_binding<'p>(
+        run: &Value<'p>,
+        parent: &Value<'p>,
+        contract: &Value<'p>,
+        current: bool,
+        readers: Readers<'p>,
+        checks: Checks<'p>,
+    ) -> PyResult<Option<super::Refusal>> {
+        use pyo3::{intern, types::PySet};
+        let py = run.py();
+        let (identity, scope, workspace, goal) = readers;
+        let (inputs, assignment, validate) = checks;
+        let fallback =
+            |v: Value<'p>, default| -> PyResult<_> { Ok(if v.is_truthy()? { v } else { default }) };
+        let empty = PyDict::new(py).into_any();
+        let runtime = run.getattr("metadata")?.field("runtime_context")?;
+        let context = fallback(runtime, empty.clone())?;
+        let task = identity.call1((run,))?;
+        let prior = identity.call1((parent,))?;
+        let actor = scope.call1((run,))?;
+        let parent_id = parent.getattr("run_id")?;
+        let attr = |key: &str| contract.getattr(key);
+        let get = |key| context.call_method1(intern!(py, "get"), (key,));
+        let invalid = Some(super::INVALID);
+        if attr("run_id")?.ne(run.getattr("run_id")?)?
+            || attr("task_id")?.ne(task.get_item("task_id")?)?
+            || attr("parent_run_id")?.ne(&parent_id)?
+            || attr("parent_task_id")?.ne(prior.get_item("task_id")?)?
+            || actor.ne((attr("owner_id")?, attr("tenant_id")?, attr("mod_id")?))?
+            || actor.ne(scope.call1((parent,))?)?
+            || attr("root_run_id")?.ne(fallback(prior.field("root_run_id")?, parent_id)?.str()?)?
+        {
+            return Ok(invalid);
+        }
+        for key in ["parent_run_id", "parent_task_id", "task_id", "root_run_id"] {
+            if get(key)?.ne(attr(key)?)? {
+                return Ok(invalid);
+            }
+        }
+        let employee = fallback(get("employee_id")?, intern!(py, "").clone().into_any())?;
+        if task.field("root_run_id")?.ne(attr("root_run_id")?)?
+            || employee.str()?.as_any().ne(attr("employee_id")?)?
+            || attr("workspace")?
+                .call_method0("model_dump")?
+                .ne(workspace.call1((run,))?)?
+            || (current && attr("parent_goal_digest")?.ne(goal.call1((parent,))?)?)
+        {
+            return Ok(invalid);
+        }
+        let deny = |code, reason| Ok(Some((code, reason)));
+        if !inputs.call1((run, contract))?.is_truthy()?
+            || attr("objective")?.ne(run.getattr("message")?)?
+        {
+            return deny("subtask_input_changed", "子任务冻结目标或输入已改变");
+        }
+        if attr("relation")?.eq("continuation")?
+            && !subtask_next_attempt(&task, &prior, parent, current)?
+        {
+            return deny(
+                "subtask_continuation_invalid",
+                "原任务续办身份或前次执行状态已变化",
+            );
+        }
+        let row = assignment.call1((parent, context))?;
+        let field = |key| row.call_method1(intern!(py, "get"), (key,));
+        let schema = fallback(field("output_schema")?, empty)?;
+        let kind = subtask_delivery_kind(run, &schema)?;
+        if attr("delivery_schema")?.ne(schema)? || attr("delivery_kind")?.ne(kind)? {
+            return deny("subtask_delivery_changed", "子任务交付协议与原父派工不一致");
+        }
+        let changed = || {
+            deny(
+                "subtask_assignment_changed",
+                "子任务与原父派工的身份或依赖不一致",
+            )
+        };
+        let required = field("required_capabilities")?;
+        let deps = fallback(field("dependency_task_ids")?, PyList::empty(py).into_any())?;
+        if attr("dependency_task_ids")?.ne(deps)? {
+            return changed();
+        }
+        if row.is_truthy()? {
+            for key in ["task_id", "employee_id", "objective"] {
+                if field(key)?.ne(attr(key)?)? {
+                    return changed();
+                }
+            }
+            if required.is_truthy()? {
+                let unique = py.get_type::<PySet>().call1((required,))?;
+                let sorted = py.get_type::<PyList>().call1((unique,))?;
+                sorted.call_method0("sort")?;
+                if sorted.ne(attr("required_capabilities")?)? {
+                    return changed();
+                }
+            }
+        }
+        validate.call1((contract,))?;
+        if attr("cancel_policy")?.ne("propagate")? {
+            return deny("subtask_detach_unsupported", "子任务必须服从原父任务控制");
+        }
+        Ok(None)
+    }
+
     #[pyfunction]
     fn subtask_contract_link<'p>(
         prior: &Value<'p>,
@@ -810,6 +1015,69 @@ mod python {
             || bounded.call0()?.is_truthy(),
             |row, key| posted.call1((row, key)),
         )
+    }
+
+    /// Codex control/budget accounts for a shared parent once. Index original
+    /// aliases before SQL reads, then stop at the first unknown commitment.
+    #[pyfunction]
+    fn child_commitments<'p>(
+        parent: &Value<'p>,
+        calls: &Value<'p>,
+        snapshot: &Value<'p>,
+        reconcile: &Value<'p>,
+        bounded: &Value<'p>,
+        posted: &Value<'p>,
+    ) -> PyResult<Option<Value<'p>>> {
+        use pyo3::intern;
+        let py = calls.py();
+        let groups = PyDict::new(py);
+        let key = intern!(py, "child_task_id");
+        for row in calls.try_iter()? {
+            let row = row?;
+            let task = if let Ok(data) = row.cast_exact::<PyDict>() {
+                let Some(id) = data.get_item(key)? else {
+                    continue;
+                };
+                id
+            } else {
+                row.call_method1(intern!(py, "get"), (key,))?
+            };
+            if !task.is_string() {
+                continue;
+            }
+            if let Some(rows) = groups.get_item(&task)? {
+                rows.cast::<PyList>()?.append(row)?;
+            } else {
+                // Appending leaves room for aliases without immediately resizing.
+                let rows = PyList::empty(py);
+                rows.append(row)?;
+                groups.set_item(task, rows)?;
+            }
+        }
+        let mut total = 0i32.into_pyobject(py)?.into_any();
+        let meta = parent.getattr(intern!(py, "metadata"))?;
+        let children = if let Ok(data) = meta.cast_exact::<PyDict>() {
+            dict_field!(data, "child_results")
+        } else {
+            meta.call_method1(intern!(py, "get"), (intern!(py, "child_results"),))?
+        };
+        if !children.is_truthy()? {
+            return Ok(Some(total));
+        }
+        let empty = PyList::empty(py);
+        for item in children.try_iter()? {
+            let (child, spent, limit, task): (Value, Value, Option<Value>, Value) =
+                snapshot.call1((item?,))?.extract()?;
+            let group = groups.get_item(task)?;
+            let aliases = group.as_ref().map_or(Ok(&empty), |v| v.cast::<PyList>())?;
+            let Some(amount) =
+                child_commitment(&child, spent, limit, aliases, reconcile, bounded, posted)?
+            else {
+                return Ok(None);
+            };
+            total = total.add(amount)?;
+        }
+        Ok(Some(total))
     }
 
     #[pyfunction]
@@ -1012,10 +1280,11 @@ mod python {
 
     native_functions!(pub(crate) register;
         super::authority::hierarchy_authority, subtask_input_changes, subtask_answer_valid,
-        subtask_contract_link, subtask_context_matches, independent_handoff_read,
+        coherent_subtask, subtask_contract_link, subtask_context_matches, independent_handoff_read,
         hierarchy_bound_receipt, super::subtask_actions, subtask_limit, super::subtask_stopped,
         subtask_execution, child_commitment, native_employee_child, employee_call_matches, native_employee_receipt, employee_runtime_events,
-        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence,
+        employee_authority_matches, employee_projection_matches, employee_plan_matches, employee_step_evidence, child_commitments,
+        subtask_binding, subtask_delivery_kind, subtask_next_attempt,
     );
 }
 #[test]

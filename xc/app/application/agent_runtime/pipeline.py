@@ -20,6 +20,7 @@ from typing import Any
 
 from xcagi_core import prior_observation
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.deployment import env_flag
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.scalars import coerce_int
@@ -191,19 +192,14 @@ def _terminal_candidate(
         record, corrected = prior_observation(authority.list_memories(owner), key)
         if record is not None:
             if record.get("source") != "workflow_observation":
-                return {"success": False, "error_code": "memory_source_conflict"}
+                return service_failure(error_code="memory_source_conflict")
             if record.get("status") == "deleted" or corrected:
-                return {"success": True, "created": False}
-            return {"success": True, "created": False, "candidate": record}
+                return service_success(created=False)
+            return service_success(created=False, candidate=record)
 
         calls = [pair for pair in dict.fromkeys(tool_calls) if pair not in _EPHEMERAL_MEMORY_TOOL_CALLS]
         if tool_calls and not calls:
-            return {
-                "success": True,
-                "created": False,
-                "skipped": True,
-                "reason": "observation_only_run",
-            }
+            return service_success(created=False, skipped=True, reason="observation_only_run")
         tools = {tool for tool, _ in calls}
         # One native tool can use its exact registry slice. MCP still refreshes providers.
         single_tool = next(iter(tools)) if len(tools) == 1 else None

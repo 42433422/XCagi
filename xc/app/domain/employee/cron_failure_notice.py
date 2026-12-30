@@ -2,21 +2,10 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
-
 from xcagi_core import employee_notice_event
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.results import execution_result_outcome_unknown
-
-
-def registration_notice_grant(*, enabled, same_enrollment, previous, requested):
-    """A new enrollment or a revoked preference cannot notify about an older slot."""
-    if not enabled or requested is False:
-        return None
-    if same_enrollment and isinstance(previous, str) and previous:
-        return previous
-    return uuid4().hex if requested is True else None
 
 
 def notice_receipt_key(

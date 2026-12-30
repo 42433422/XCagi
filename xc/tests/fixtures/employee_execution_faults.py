@@ -152,7 +152,6 @@ class CrashAfterCustomerCommit(AgentToolExecutor):
         # Crash the scheduler process after its real tool committed but before
         # StepExecution can replace the persisted running tool-call checkpoint.
         output = self.execute(step, runtime_context=runtime_context)
-        Path(runtime_context["fault_receipt"]).write_text(json.dumps(output), encoding="utf-8")
         os._exit(30 if output.get("success") is True else 31)
 
 
@@ -177,12 +176,10 @@ def _crash_scheduler(db_url: str, run_id: str) -> None:
     dispatcher._execute_claim(execution, "e30-scheduler")
 
 
-def observe_scheduler_restart(engine, root: Path, context: dict) -> dict:
+def observe_scheduler_restart(engine, context: dict) -> dict:
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     runs = SQLAlchemyAgentRunRepository(session_factory=factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    fault_receipt = root / "e30-crash.json"
-    context = {**context, "fault_receipt": str(fault_receipt)}
     orchestrator = AgentOrchestrator(repository=runs)
     created = create_unified_task(
         orchestrator=orchestrator,
@@ -210,8 +207,7 @@ def observe_scheduler_restart(engine, root: Path, context: dict) -> dict:
     worker.start()
     try:
         worker.join(timeout=30)
-        failure = fault_receipt.read_text() if fault_receipt.is_file() else "no commit receipt"
-        assert worker.exitcode == 30, (worker.exitcode, failure)
+        assert worker.exitcode == 30, f"customer commit worker exit: {worker.exitcode}"
         queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
         restored = queue.get(run.run_id)
         restored_run = SQLAlchemyAgentRunRepository(session_factory=factory).get(run.run_id)

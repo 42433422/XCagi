@@ -10,6 +10,7 @@ import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from itertools import product
 
 import pytest
 from sqlalchemy.orm import object_session
@@ -18,6 +19,7 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.subtask_contracts import (
     CONTRACT_KEY,
     check_subtask_execution,
+    validate_subtask_binding,
 )
 from app.application.agent_orchestrator.task_context import task_context_of
 from app.application.agent_orchestrator.task_execution_sql_repository import (
@@ -25,7 +27,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord, AgentTaskRecord
 from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.domain.task_lifecycle.subtask_contract import (
     SubtaskContractError,
@@ -42,21 +44,20 @@ env = admission_env
 
 def _plan(key, *, metadata=None):
     spec = get_tool_action_spec("finance", "ledger_query")
-    return PlanGraph(
-        plan_id="contract-" + key,
-        intent="读取原始财务记录",
-        nodes=[
-            WorkflowNode(
-                node_id="read_ledger",
-                tool_id=spec.tool_id,
-                action=spec.action,
-                params={},
-                risk=spec.risk,
-                idempotent=spec.idempotent,
-            )
-        ],
-        metadata=metadata or {},
+    step = WorkflowNode(
+        node_id="read_ledger", tool_id=spec.tool_id, action=spec.action,
+        params={}, risk=spec.risk, idempotent=spec.idempotent,
     )
+    return PlanGraph(plan_id="contract-" + key, intent="读取原始财务记录", nodes=[step], metadata=metadata or {})
+
+
+def _step_context(run, step):
+    from app.application.agent_orchestrator.task_background import task_execution_context
+
+    return {
+        **run.metadata["runtime_context"], **task_execution_context(run, step),
+        "run_id": run.run_id, "step_id": step.step_id, "node_id": step.node_id,
+    }
 
 
 def _start(
@@ -97,6 +98,10 @@ def _three_generations(env, middle_key, leaf_key):
     root = _parent(env)
     middle = _start(env, middle_key, parent=root)
     return root, middle, _start(env, leaf_key, parent=middle)
+
+
+def _assert_child_digest(parent, run_id, digest):
+    assert parent.metadata["child_results"][run_id]["contract_digest"] == digest
 
 
 def _counts(env):
@@ -150,7 +155,6 @@ def test_admission_returns_receipt_if_worker_starts_before_response(env, monkeyp
 
 
 def test_background_admission_rolls_back_task_run_parent_link_and_queue(env, monkeypatch):
-    from app.db.models.agent import AgentTaskExecutionRecord
 
     parent = _parent(env)
     original_parent = env.repository.get(parent.run_id).to_dict()
@@ -203,10 +207,8 @@ def test_original_queue_claim_requires_the_actual_contracted_descendant(env, dam
         subtask_write_scope,
         worker_claim_scope,
     )
-    from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_permission import begin_idempotent_replay
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
-    from app.db.models.agent import AgentTaskExecutionRecord
 
     root, middle, leaf = _three_generations(env, "queue-middle", "queue-leaf")
     leaf.status = leaf.steps[0].status = "running"
@@ -215,13 +217,7 @@ def test_original_queue_claim_requires_the_actual_contracted_descendant(env, dam
     claim = env.queue.claim("original-worker", lease_seconds=60)
     assert claim.run_id == root.run_id
     step = leaf.steps[0]
-    context = {
-        **leaf.metadata["runtime_context"],
-        **task_execution_context(leaf, step),
-        "run_id": leaf.run_id,
-        "step_id": step.step_id,
-        "node_id": step.node_id,
-    }
+    context = _step_context(leaf, step)
     scope = nullcontext() if damage == "host_scope" else subtask_write_scope(env.repository, leaf)
     with worker_claim_scope(env.repository, claim, "original-worker"), scope:
         if damage == "ancestor_pause":
@@ -244,12 +240,10 @@ def test_original_queue_claim_requires_the_actual_contracted_descendant(env, dam
                     else:
                         payload["metadata"]["child_results"] = {}
                     record.payload_json = json.dumps(payload, ensure_ascii=False)
-        if damage == "none":
+        guard = nullcontext() if damage == "none" else pytest.raises(WorkerLeaseLost)
+        with guard:
             owner, result = begin_idempotent_replay(context, step.tool_id, step.action, step.params)
             assert owner and result is None
-        else:
-            with pytest.raises(WorkerLeaseLost):
-                begin_idempotent_replay(context, step.tool_id, step.action, step.params)
     assert not env.invocations
 
 
@@ -277,6 +271,11 @@ def test_next_attempt_keeps_original_task_and_contract_without_duplicate_effect(
         _next_attempt(env, parent, "continuation-competing", 2)
     assert rejected.value.code == "subtask_identity_conflict"
     assert _counts(env) == (2, 1) and len(env.invocations) == count
+    parent.status = "cancelled"
+    assert validate_subtask_binding(continuation, parent, current_goal=False).digest == contract.digest
+    continuation.metadata["task_context"]["attempt"] += 1
+    with pytest.raises(SubtaskContractError, match="原任务续办身份或前次执行状态已变化"):
+        validate_subtask_binding(continuation, parent, current_goal=False)
 
 
 @pytest.mark.parametrize("execute_parent,attempt", [(False, 2), (True, 3)])
@@ -289,25 +288,26 @@ def test_continuation_cannot_overlap_or_skip_original_attempt(env, execute_paren
     assert (_counts(env), len(env.invocations)) == before
 
 
+def _parent_snapshot(env, parent):
+    return env.repository.get(parent.run_id).to_dict(), _counts(env)
+
+
 def test_unpublished_candidate_freezes_without_reserving_parent_or_persisting(env):
     parent = _parent(env, ai_cost_budget_units=100)
-    before = env.repository.get(parent.run_id).to_dict()
-    before_counts = _counts(env)
+    before = _parent_snapshot(env, parent)
     candidate = _start(env, "candidate", parent=parent, persist=False)
     assert candidate.status == "queued", candidate.error
     contract = validate_contract(candidate.metadata[CONTRACT_KEY])
     assert contract.budget.cost_units == 100
     assert env.repository.get(candidate.run_id) is None
-    assert env.repository.get(parent.run_id).to_dict() == before
-    assert _counts(env) == before_counts
+    assert _parent_snapshot(env, parent) == before
     assert env.invocations == []
 
 
 def test_child_and_parent_link_rollback_together_after_publication_failure(env, monkeypatch):
     parent = _parent(env)
     candidate = _start(env, "rollback", parent=parent, persist=False)
-    before = env.repository.get(parent.run_id).to_dict()
-    before_counts = _counts(env)
+    before = _parent_snapshot(env, parent)
     original = env.repository._save_task_record
     reached = []
 
@@ -325,8 +325,7 @@ def test_child_and_parent_link_rollback_together_after_publication_failure(env, 
         env.repository.create_task_run(candidate, initial_only=False)
     assert reached == [candidate.run_id]
     assert env.repository.get(candidate.run_id) is None
-    assert env.repository.get(parent.run_id).to_dict() == before
-    assert _counts(env) == before_counts
+    assert _parent_snapshot(env, parent) == before
 
 
 def test_same_employee_has_distinct_tasks_and_original_contract_survives_reopen(env):
@@ -345,9 +344,7 @@ def test_same_employee_has_distinct_tasks_and_original_contract_survives_reopen(
     assert set(stored_parent.metadata["child_results"]) == {first.run_id, second.run_id}
     for run_id, snapshot in snapshots.items():
         assert reopened.get(run_id).metadata[CONTRACT_KEY] == snapshot
-        assert (
-            stored_parent.metadata["child_results"][run_id]["contract_digest"] == snapshot["digest"]
-        )
+        _assert_child_digest(stored_parent, run_id, snapshot["digest"])
 
 
 def test_inherited_task_id_is_separated_and_grandchild_keeps_original_root(env):
@@ -415,10 +412,9 @@ def test_ordinary_save_cannot_mutate_or_erase_a_frozen_contract(env, mutation):
 def test_current_parent_controls_goal_and_scope_are_rechecked_at_publication(env, mutation):
     parent = _parent(env)
     candidate = _start(env, "late", parent=parent, persist=False)
-    if mutation == "cancel":
-        env.runner.cancel_run(parent.run_id, requested_by=str(env.actor.user_id))
-    elif mutation == "pause":
-        env.runner.pause_run(parent.run_id, requested_by=str(env.actor.user_id))
+    if mutation in {"cancel", "pause"}:
+        control = env.runner.cancel_run if mutation == "cancel" else env.runner.pause_run
+        control(parent.run_id, requested_by=str(env.actor.user_id))
     elif mutation == "goal":
         changed = env.repository.get(parent.run_id)
         changed.message = "替换父任务目标"
@@ -434,9 +430,12 @@ def test_current_parent_controls_goal_and_scope_are_rechecked_at_publication(env
         env.repository.create_task_run(candidate, initial_only=False)
     assert env.repository.get(candidate.run_id) is None
     assert _counts(env) == before_counts
-    assert candidate.run_id not in env.repository.get(parent.run_id).metadata.get(
-        "child_results", {}
-    )
+    stored = env.repository.get(parent.run_id)
+    assert candidate.run_id not in stored.metadata.get("child_results", {})
+
+
+def _budget(child):
+    return validate_contract(child.metadata[CONTRACT_KEY]).budget.cost_units
 
 
 def test_parallel_sibling_admission_cannot_double_reserve_parent_budget(env):
@@ -445,9 +444,7 @@ def test_parallel_sibling_admission_cannot_double_reserve_parent_budget(env):
         _start(env, key, parent=parent, persist=False, context={"ai_cost_budget_units": 60})
         for key in ("budget-a", "budget-b")
     ]
-    assert [
-        validate_contract(run.metadata[CONTRACT_KEY]).budget.cost_units for run in candidates
-    ] == [60, 60]
+    assert [_budget(run) for run in candidates] == [60, 60]
     barrier = threading.Barrier(2)
 
     def publish(run):
@@ -464,13 +461,12 @@ def test_parallel_sibling_admission_cannot_double_reserve_parent_budget(env):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(publish, candidates))
     assert sum(admitted for _run_id, admitted, _code in results) == 1, results
-    assert {code for _run_id, admitted, code in results if not admitted} == {
-        "subtask_budget_exceeded"
-    }
+    errors = {code for _run_id, admitted, code in results if not admitted}
+    assert errors == {"subtask_budget_exceeded"}
     parent = env.repository.get(parent.run_id)
     assert len(parent.metadata["child_results"]) == 1
     admitted_child = env.repository.get(next(iter(parent.metadata["child_results"])))
-    assert validate_contract(admitted_child.metadata[CONTRACT_KEY]).budget.cost_units == 60
+    assert _budget(admitted_child) == 60
     assert _counts(env) == (2, 2)
 
 
@@ -559,10 +555,7 @@ def test_native_reservation_and_other_child_share_one_parent_budget(env, existin
         _run, admitted = env.repository.create_task_run(candidate, initial_only=False)
         assert admitted
         stored = env.repository.get(parent.run_id)
-        allocation = sum(
-            validate_contract(env.repository.get(identity).metadata[CONTRACT_KEY]).budget.cost_units
-            for identity in stored.metadata["child_results"]
-        )
+        allocation = sum(_budget(env.repository.get(key)) for key in stored.metadata["child_results"])
         assert allocation <= 100
 
 
@@ -570,8 +563,8 @@ def test_zero_budget_sibling_does_not_consume_other_task_allocation(env):
     parent = _parent(env, ai_cost_budget_units=100)
     zero = _start(env, "zero-credit", parent=parent, context={"ai_cost_budget_units": 0})
     funded = _start(env, "funded", parent=parent, context={"ai_cost_budget_units": 60})
-    assert validate_contract(zero.metadata[CONTRACT_KEY]).budget.cost_units == 0
-    assert validate_contract(funded.metadata[CONTRACT_KEY]).budget.cost_units == 60
+    assert _budget(zero) == 0
+    assert _budget(funded) == 60
 
 
 def test_terminal_label_does_not_release_a_reconciliation_required_child_budget(env):
@@ -581,7 +574,7 @@ def test_terminal_label_does_not_release_a_reconciliation_required_child_budget(
     uncertain.metadata["recovery"] = {"state": "manual_reconciliation_required"}
     env.repository.save(uncertain)
     following = _start(env, "follow-credit", parent=parent, context={"ai_cost_budget_units": 30})
-    assert validate_contract(following.metadata[CONTRACT_KEY]).budget.cost_units <= 20
+    assert _budget(following) <= 20
 
 
 @pytest.mark.parametrize(
@@ -599,14 +592,22 @@ def test_child_commitment_requires_valid_original_cost_records(env, field, value
     parent.metadata["xiaox_runtime"] = {"calls": {"original": call}}
     record = child.metadata if field == "ai_cost_units_total" else call
     record[field] = value
+    # A bad ledger entry must fail before the next sibling's SQL read.
+    parent.metadata["child_results"]["unread"] = {}
     with pytest.raises(SubtaskContractError, match=field):
-        unaccounted_child_budget(parent, lambda _: child)
+        unaccounted_child_budget(parent, {child.run_id: child}.__getitem__)
+    del parent.metadata["child_results"]["unread"]
     assert record[field] is value
     record[field] = "0"
     assert unaccounted_child_budget(parent, lambda _: child) == 80
 
 
-def _sql_controlled_child(env, *, controlled_run, action, command_status):
+@pytest.fixture(
+    params=product(("requested", "applied"), ("cancel", "pause"), ("child", "ancestor")),
+    ids="-".join,
+)
+def controlled_child(env, request):
+    command_status, action, controlled_run = request.param
     root, _, child = _three_generations(env, "control-middle", "control-child")
     target = child if controlled_run == "child" else root
     command = env.repository.request_task_control(
@@ -621,37 +622,21 @@ def _sql_controlled_child(env, *, controlled_run, action, command_status):
     return child
 
 
-@pytest.mark.parametrize("controlled_run", ["child", "ancestor"])
-@pytest.mark.parametrize("action", ["cancel", "pause"])
-@pytest.mark.parametrize("command_status", ["requested", "applied"])
-def test_sql_control_stops_dispatch_before_real_tool_io(
-    env, controlled_run, action, command_status
-):
-    child = _sql_controlled_child(
-        env, controlled_run=controlled_run, action=action, command_status=command_status
-    )
+def test_sql_control_stops_dispatch_before_real_tool_io(env, controlled_child):
     with tenant_scope(env.actor.tenant_id):
-        result = env.runner.execute_dispatched_run(child.run_id)
+        result = env.runner.execute_dispatched_run(controlled_child.run_id)
     assert result.status in {"blocked", "cancelled", "paused"}, (result.status, result.error)
     assert env.invocations == []
     assert result.tool_calls == []
 
 
-@pytest.mark.parametrize("controlled_run", ["child", "ancestor"])
-@pytest.mark.parametrize("action", ["cancel", "pause"])
-@pytest.mark.parametrize("command_status", ["requested", "applied"])
-def test_sql_control_rechecked_inside_business_commit_transaction(
-    env, controlled_run, action, command_status
-):
+def test_sql_control_rechecked_inside_business_commit_transaction(env, controlled_child):
     from app.application.agent_orchestrator.subtask_contract_sql import check_subtask_write
     from app.db.models import JournalEntry
 
-    child = _sql_controlled_child(
-        env, controlled_run=controlled_run, action=action, command_status=command_status
-    )
     with pytest.raises(SubtaskContractError):
         with tenant_scope(env.actor.tenant_id), env.actor.factory.begin() as db:
-            check_subtask_write(db, env.repository, child.run_id)
+            check_subtask_write(db, env.repository, controlled_child.run_id)
             db.add(_journal_entry(env, "DENIED-AFTER-CONTROL"))
     with env.actor.factory() as db:
         assert db.query(JournalEntry).count() == 0
@@ -666,29 +651,14 @@ def _clarifying_child(env, *, select_account=False):
         from app.db.models.accounting import ChartOfAccount
 
         with tenant_scope(env.actor.tenant_id), env.actor.factory.begin() as db:
-            db.add(
-                ChartOfAccount(
-                    id=7,
-                    tenant_id=env.actor.tenant_id,
-                    code="1000",
-                    name="原问题中的会计科目",
-                )
-            )
+            db.add(ChartOfAccount(id=7, tenant_id=env.actor.tenant_id, code="1000", name="原问题中的会计科目"))
         detail = {
             "reason": "ambiguous_target",
             "field": "account_id",
             "candidates": [{"id": 7, "name": "原问题中的会计科目"}],
         }
-    plan.nodes.insert(
-        0,
-        build_clarify_node(
-            "请确认读取当前租户的财务记录",
-            ambient={
-                "target_node_id": "read_ledger",
-                "clarification": detail,
-            },
-        ),
-    )
+    ambient = {"target_node_id": "read_ledger", "clarification": detail}
+    plan.nodes.insert(0, build_clarify_node("请确认读取当前租户的财务记录", ambient=ambient))
     with tenant_scope(env.actor.tenant_id):
         child = _start(env, "clarification", parent=_parent(env), plan=plan, execute=True)
     assert child.status == "waiting_user", child.error
@@ -743,11 +713,7 @@ def test_owner_clarification_revises_original_contract_before_continuing(env):
     assert observation.data["observed_at"] == answer.created_at
     assert observation.data["business_effect_verified"] is False
     assert observation.data["evidence_refs"] == [
-        {
-            "kind": "run_event",
-            "event_id": answer.event_id,
-            "content_sha256": canonical_hash(answer.data),
-        }
+        {"kind": "run_event", "event_id": answer.event_id, "content_sha256": canonical_hash(answer.data)}
     ]
     assert any(
         row["observation_id"] == observation.event_id and row["sequence"] == observation.sequence
@@ -757,7 +723,7 @@ def test_owner_clarification_revises_original_contract_before_continuing(env):
     assert revision.data["source_event_id"] == answer.event_id
     assert len(env.invocations) == 1
     parent = env.repository.get(revised.parent_run_id)
-    assert parent.metadata["child_results"][resumed.run_id]["contract_digest"] == revised.digest
+    _assert_child_digest(parent, resumed.run_id, revised.digest)
 
 
 def test_staged_owner_answer_uses_same_contract_revision_in_original_queue_transaction(env):
@@ -834,20 +800,13 @@ def test_revision_cas_replays_original_answer_and_rejects_self_attested_changes(
     elif mutation == "changed_prefix":
         candidate.events[0].message += "!"
     elif mutation.startswith("observation"):
+        observations = candidate.steps[0].observations
+        projected = next(row for row in observations if row["observation_id"] == observation.event_id)
         if mutation == "observation_missing":
             candidate.events.remove(observation)
-            candidate.steps[0].observations = [
-                row
-                for row in candidate.steps[0].observations
-                if row["observation_id"] != observation.event_id
-            ]
+            observations.remove(projected)
             candidate.metadata["observation_count"] -= 1
         else:
-            projected = next(
-                row
-                for row in candidate.steps[0].observations
-                if row["observation_id"] == observation.event_id
-            )
             for row in (observation.data, projected):
                 if mutation == "observation":
                     row["business_effect_verified"] = True

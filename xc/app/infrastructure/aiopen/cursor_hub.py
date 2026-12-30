@@ -18,6 +18,7 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from app.domain.shared_services import service_failure
 from app.infrastructure.aiopen.principal_context import current_screen_principal
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -93,20 +94,14 @@ class AiOpenCursorHub:
         """Authorize the exact owner and tenant before selecting or sending to a screen."""
         principal = current_screen_principal()
         if principal is None:
-            return {
-                "success": False,
-                "code": "SCREEN_PRINCIPAL_REQUIRED",
-                "message": "需要绑定用户与租户的屏幕访问凭据",
-            }
+            return service_failure(
+                code="SCREEN_PRINCIPAL_REQUIRED", message="需要绑定用户与租户的屏幕访问凭据"
+            )
         authorized = self.session_ids()
         target = session_id or (authorized[0] if authorized else None)
         if not target or target not in authorized:
             # Missing and foreign targets are intentionally indistinguishable.
-            return {
-                "success": False,
-                "code": "SCREEN_NOT_AUTHORIZED",
-                "message": "目标屏幕不可访问",
-            }
+            return service_failure(code="SCREEN_NOT_AUTHORIZED", message="目标屏幕不可访问")
         ws = self._sessions[target]
         req_id = uuid.uuid4().hex
         payload = {
@@ -141,21 +136,20 @@ class AiOpenCursorHub:
                 result = await fut
         except TimeoutError:
             await self._cancel_command(ws, req_id)
-            return {
-                "success": False,
-                "code": "SCREEN_COMMAND_TIMEOUT",
-                "message": f"虚拟光标回执超时（{timeout:.0f}s），请先读取页面状态确认结果，勿重复写入",
-                "action": action,
-                "request_id": req_id,
-                "outcome": "unknown",
-                "retryable": False,
-            }
+            return service_failure(
+                code="SCREEN_COMMAND_TIMEOUT",
+                message=f"虚拟光标回执超时（{timeout:.0f}s），请先读取页面状态确认结果，勿重复写入",
+                action=action,
+                request_id=req_id,
+                outcome="unknown",
+                retryable=False,
+            )
         except asyncio.CancelledError:
             await self._cancel_command(ws, req_id)
             raise
         except RECOVERABLE_ERRORS as err:
             await self.disconnect(target)
-            return {"success": False, "message": f"指令下发失败：{err}", "outcome": "unknown"}
+            return service_failure(message=f"指令下发失败：{err}", outcome="unknown")
         finally:
             self._pending.pop(req_id, None)
             self._pending_sessions.pop(req_id, None)

@@ -29,6 +29,7 @@ from typing import Any
 from app.domain.neuro.cognition.attention_selector import AttentionSelector, get_attention_selector
 from app.domain.neuro.cognition.llm_port import LLMNotConfigured, LLMPort, get_llm_port
 from app.domain.neuro.cognition.working_memory import WorkingMemory, get_working_memory
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.events.events_base import NeuroEvent
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -87,12 +88,7 @@ class ConsciousLLMHandler:
         system_prompt = str(payload.get("system_prompt") or self._system_prompt)
 
         if not query:
-            return {
-                "success": False,
-                "response": "",
-                "error": "empty_query",
-                "tokens_used": 0,
-            }
+            return service_failure(response="", error="empty_query", tokens_used=0)
 
         # 1. 召回工作记忆
         memory = self._working_memory or get_working_memory(
@@ -192,14 +188,13 @@ class ConsciousLLMHandler:
                 **options,
             )
         except LLMNotConfigured:
-            return {
-                "success": False,
-                "response": "",
-                "error": "llm_unavailable",
-                "retryable": True,
-                "execution": {"outcome": "not_executed", "committed": False},
-                "tokens_used": 0,
-            }
+            return service_failure(
+                response="",
+                error="llm_unavailable",
+                retryable=True,
+                execution={"outcome": "not_executed", "committed": False},
+                tokens_used=0,
+            )
 
         elapsed_ms = (time.perf_counter() - start) * 1000
 
@@ -209,14 +204,13 @@ class ConsciousLLMHandler:
                 query[:50],
                 elapsed_ms,
             )
-            return {
-                "success": False,
-                "response": "",
-                "error": "llm_unavailable",
-                "tokens_used": 0,
-                "latency_ms": elapsed_ms,
-                "requires_reconciliation": True,
-            }
+            return service_failure(
+                response="",
+                error="llm_unavailable",
+                tokens_used=0,
+                latency_ms=elapsed_ms,
+                requires_reconciliation=True,
+            )
 
         # 5. 写入工作记忆（best-effort）
         try:
@@ -225,15 +219,14 @@ class ConsciousLLMHandler:
         except RECOVERABLE_ERRORS:
             logger.debug("WorkingMemory.remember skipped", exc_info=True)
 
-        return {
-            "success": True,
-            "response": response,
-            "error": None,
-            "tokens_used": 0,
-            "latency_ms": elapsed_ms,
-            "memory_items_used": len(attention.selected),
-            "cognitive": cognitive_meta,
-        }
+        return service_success(
+            response=response,
+            error=None,
+            tokens_used=0,
+            latency_ms=elapsed_ms,
+            memory_items_used=len(attention.selected),
+            cognitive=cognitive_meta,
+        )
 
     def _format_context(self, attention: Any) -> str:
         """将注意力选择结果格式化为上下文段落。"""

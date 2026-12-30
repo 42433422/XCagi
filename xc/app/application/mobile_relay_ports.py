@@ -9,6 +9,10 @@ from typing import Any, Protocol
 
 from sqlalchemy.orm import Session
 
+from app.domain.ports import component_method
+
+relay_method = component_method
+
 Payload = dict[str, Any]
 Database = Callable[[], AbstractContextManager[Session]]
 Schema = Callable[[Session], None]

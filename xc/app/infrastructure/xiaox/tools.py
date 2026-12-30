@@ -12,7 +12,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -20,13 +20,16 @@ from xcagi_core import EMPLOYEE_DISPATCH_HINT as _EMPLOYEE_DISPATCH_HINT
 from xcagi_core import (
     XIAOX_INLINE_LIMIT,
     XIAOX_TOOL_NAMES,
-    discovery_order,
+    last_desktop_change,
     model_authority_override,
     parallel_read_eligible,
     publish_contracts,
     published_digest,
     tool_model_fields,
+    tool_model_view,
     tool_projection,
+    tool_search_candidates,
+    tool_search_pages,
 )
 from xcagi_core import coerce_schema_scalars as coerce_schema_scalars
 
@@ -244,36 +247,20 @@ def _original_batches(binding):
     return {} if batches and goal_answers(binding.run) else batches
 
 
-def _model_result(receipt, call, output, *, assignment=False) -> dict[str, Any]:
-    """Keep only public fields in the model view. SQL retains the original audit evidence."""
-    view = tool_model_fields(receipt, "assignment" if assignment else "catalog")
-    view["verification"] = tool_model_fields(receipt["verification"], "verification")
-    public = tool_model_fields(call, "call")
-    public["output"] = output
-    view["tool_calls"] = [public]
-    return view
-
-
 def _catalog_view(binding: XiaoxBinding, arguments: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     from app.domain.task_lifecycle.runtime_receipts import catalog_summary
 
-    call = tool_projection(receipt, "catalog")
-    if call is None or goal_answers(binding.run):
-        return receipt
-    goal = binding.run.metadata.get("runtime_goal_contract") or {}
-    summary = catalog_summary(goal, arguments, call)
-    return _model_result(receipt, call, summary) if summary else receipt
+    def summary(call: dict[str, Any]) -> Any:
+        if goal_answers(binding.run):
+            return None
+        return catalog_summary(binding.run.metadata.get("runtime_goal_contract") or {}, arguments, call)
+
+    return tool_model_view(receipt, "catalog", summary)
 
 
 def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     """Keep the complete authorized roster and execution contract on the model side."""
-    call = tool_projection(receipt, "published")
-    if call is None:
-        return receipt
-    view = {k: value for k, value in receipt.items() if k not in {"call_receipts", "result_manifest"}}
-    view["tool_calls"] = [{k: value for k, value in call.items() if k != "metadata"}]
-    view["receipt_detail"] = {"tool": "task_evidence", "call_id": receipt["call_id"]}
-    return view
+    return tool_model_view(receipt, "published")
 
 
 def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -281,22 +268,7 @@ def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     group = receipt.get("receipts")
     if isinstance(group, list):
         return {**receipt, "receipts": [_assignment_model_view(item) if isinstance(item, dict) else item for item in group]}
-    delivery = tool_projection(receipt, "assignment")
-    if delivery is None:
-        return receipt
-    manifest = receipt["result_manifest"]
-    data = delivery.copy()
-    data.pop("node_outputs", None)
-    sources = manifest.get("sources", ())
-    if not isinstance(sources, (list, Iterable)):
-        return receipt
-    groups = [s.get("artifacts", ()) for s in sources if isinstance(s, dict)]
-    if not all(isinstance(items, (list, Iterable)) for items in groups):
-        return receipt
-    refs = [item for items in groups for item in items if isinstance(item, dict)]
-    view = _model_result(receipt, receipt["tool_calls"][0], {"success": True, "data": data}, assignment=True)
-    return {**view, "original_artifact_refs": refs, "model_view": "assignment_outputs_once",
-            "result_manifest_digest": manifest.get("digest")}
+    return tool_model_view(receipt, "assignment")
 
 
 class XiaoxToolBridge:
@@ -496,87 +468,53 @@ class XiaoxToolBridge:
         preferred_actions = preferred_actions or set()
         candidates = None
         scores: dict[str, int] = {}
-        matched: set[str] = set()
         if allowed_actions is not None or words or preferred_actions:
-            # Filter static text first. Every candidate still passes live projection.
-            allowed = set(allowed_actions) if allowed_actions is not None else None
-            registry = tool_spec.build_tool_specs_v2()
             query = " ".join(words)
-            # Resolve exact identities before scope filtering to avoid substituting other actions.
-            exact_key = None
-            if exact_lookup:
-                exact_key = next((key for key in registry if ".".join(key) == query), None)
-            candidates = {
-                key: spec for key, spec in registry.items()
-                if (exact_key is None or key == exact_key)
-                and (allowed is None or ".".join(key) in allowed)
-                and (not inline_only or inline_contract_supported(spec))
-            }
-            if words:
-                def search(text, *, reads_only=False):
-                    return capability_search_scores(text, (
-                        (".".join(key), spec.description, spec.owner_mod_id or "")
-                        for key, spec in candidates.items() if not reads_only or host_read_eligible(spec)
-                    ))
 
-                scores = search(query)
-                # Resolve omitted subjects only for the initial read projection.
-                # Earlier messages never rank writes or change an explicit search.
-                history = binding.run.metadata.get("_xiaox_history")
-                if inline_only and not binding.run.metadata.get("runtime_hierarchy") and isinstance(history, list):
-                    prior = " ".join(
-                        str(turn.get("content") or "")[:80] for turn in reversed(history[-16:])
+            def search(rows, reads_only):
+                text = query
+                if reads_only:
+                    previous = binding.run.metadata.get("_xiaox_history")
+                    if binding.run.metadata.get("runtime_hierarchy") or not isinstance(previous, list):
+                        return {}
+                    text = " ".join(
+                        str(turn.get("content") or "")[:80] for turn in reversed(previous[-16:])
                         if isinstance(turn, dict) and turn.get("role") == "user"
                     )[:200]
-                    if prior:
-                        for key, weight in search(prior, reads_only=True).items():
-                            if weight > 0 and not scores.get(key):
-                                scores[key] = 1
-                matched = {name for name, score in scores.items() if score > 0}
-                selected = matched | preferred_actions
-                candidates = {k: spec for k, spec in candidates.items() if ".".join(k) in selected}
+                    if not text:
+                        return {}
+                return capability_search_scores(text, (
+                    (name, spec.description, spec.owner_mod_id or "")
+                    for name, spec in rows if not reads_only or host_read_eligible(spec)
+                ))
+
+            candidates, scores = tool_search_candidates(
+                tool_spec.build_tool_specs_v2(), query if exact_lookup else None,
+                set(allowed_actions) if allowed_actions is not None else None,
+                inline_contract_supported if inline_only else None, preferred_actions, search if words else None,
+            )
             if not candidates:
                 return
 
-        history = capability_history_rates(binding.context, matched) if words else {}
-
-        def ordered_keys(items):
-            keys = list(items)
-            return [keys[i] for i in discovery_order(keys, scores, history, preferred_actions)]
-
-        if candidate_limit is not None and candidate_limit <= 0:
-            return
-        batches: Iterator[dict[tuple[str, str], ToolActionSpecV2] | None]
-        if candidates is not None and candidate_limit is not None:
-            ordered = ordered_keys(candidates)
-            batches = (
-                {key: candidates[key] for key in ordered[index:index + candidate_limit]}
-                for index in range(0, len(ordered), candidate_limit)
-            )
-        else:
-            batches = iter((candidates,))
         def within_scope(spec, actor):
             return (not inline_only or inline_contract_supported(spec)) and cls._allowed(
                 spec, binding, resolved_actor=actor if resolved_actor is None else resolved_actor
             )
 
-        remaining = candidate_limit
+        def authorize(batch):
+            return authorized_tool_specs(
+                binding.context, include_aiopen=True, specs=batch,
+                raise_on_unavailable=True, within_scope=within_scope,
+            )
+
+        def history(matched):
+            return capability_history_rates(binding.context, matched)
+
         try:
-            for batch in batches:
-                specs = authorized_tool_specs(
-                    binding.context, include_aiopen=True, specs=batch,
-                    raise_on_unavailable=True, within_scope=within_scope,
-                )
-                # Live projection can only narrow a ranked batch. Count authorized entries only.
-                keys = batch if batch is not None and remaining is not None else ordered_keys(specs)
-                for key in keys:
-                    if key not in specs:
-                        continue
-                    yield specs[key]
-                    if remaining is not None:
-                        remaining -= 1
-                        if not remaining:
-                            return
+            for page in tool_search_pages(
+                candidates, scores, preferred_actions, candidate_limit, history if words else None, authorize,
+            ):
+                yield from page
         except AgentModAuthorizationError as exc:
             raise XiaoxBindingError("permission_denied", "当前登录授权已失效") from exc
         except RECOVERABLE_ERRORS as exc:
@@ -588,10 +526,7 @@ class XiaoxToolBridge:
         if not query:
             return []
         words = query.split()
-        # Prefer the original hierarchy's ready leaf contracts rather than
-        # repeatedly exposing only tools for the initial user message.
-        # This is a presentation hint; authorization and plan admission remain
-        # mandatory, and the full catalog remains reachable through search.
+        # Ready leaves affect presentation only. Authorization and plan admission stay live.
         from app.domain.task_lifecycle.hierarchy import HierarchyError, hierarchy_snapshot
 
         preferred = {f"{tool}.query" for tool in batches}
@@ -605,7 +540,7 @@ class XiaoxToolBridge:
             if (actor.get("market_authorization") or {}).get("account_kind") == "admin":
                 preferred.update(("market.overview", "delivery.overview", "enterprise_cognition.query", ".".join(OFFICE_ACTION)))
             preferred.add("internet_search.query")
-        if plan:
+        else:
             try:
                 snapshot = hierarchy_snapshot(plan, binding.metadata.get("calls", {}))
                 for node_id in snapshot["ready_node_ids"]:
@@ -824,21 +759,9 @@ class XiaoxToolBridge:
                             arguments["params"] = {"include_controls": True}
                         # Each verified input changes the screen. Re-observing it
                         # must not replay a snapshot from before that input.
-                        from app.application.agent_runtime.task_complexity import stale_desktop_read
-
                         calls = (binding.metadata.get("calls") or {}).values()
-                        changes = [
-                            call for call in calls
-                            if call.get("generation") == binding.generation
-                            and call.get("tool_id") == "desktop_automation"
-                            and (stale_desktop_read(call.get("receipt") or {}) or (
-                                call.get("action") == "computer_execute" and call.get("state") == "completed"
-                                and (call.get("receipt") or {}).get("execution_receipt_verified") is True
-                                and not call["receipt"].get("reconciliation_required")
-                            ))
-                        ]
-                        if changes:
-                            last = max(changes, key=lambda call: call.get("created_at", ""))
+                        last = last_desktop_change(calls, binding.generation)
+                        if last is not None:
                             arguments.setdefault("call_id", "observe_" + canonical_digest([
                                 last["child_run_id"], arguments["params"], arguments.get("goal_node_id"),
                             ])[:48])
@@ -961,18 +884,17 @@ class XiaoxToolBridge:
             if type(offset) is not int or offset < 0:
                 raise XiaoxBindingError("invalid_arguments", "能力检索起点必须为非负整数")
             matches = [] if staff_only else list(self.visible_actions(binding, words, exact_lookup=True))
-            employees, employee_spec = self._discover_employees(binding, " ".join(words))
+            query = " ".join(words)
+            employees, employee_spec = self._discover_employees(binding, query)
             end = offset + limit
             # These are display-only rows from this run's renderer. Describe and
             # _execute resolve exclusive authority from the server tool catalog.
-            navigation = [] if staff_only else [
-                row
-                for row in desktop_navigation_items(binding.context.get("desktop_navigation"))
-                if all(
-                    word in " ".join([row["id"], *row["breadcrumb"], row["label"]]).casefold()
-                    for word in words
-                )
-            ]
+            navigation = []
+            if not staff_only:
+                for row in desktop_navigation_items(binding.context.get("desktop_navigation")):
+                    label = " ".join([row["id"], *row["breadcrumb"], row["label"]]).casefold()
+                    if all(word in label for word in words):
+                        navigation.append(row)
             page = matches[offset:end]
             capabilities = [self._contract_for_run(binding, spec) for spec in page]
             published = [(s, c["schema_digest"]) for s, c in zip(page, capabilities, strict=True)]
@@ -1005,10 +927,9 @@ class XiaoxToolBridge:
             # A targeted authorized employee search can expose its release-owned
             # declared input schema; broad roster searches keep the compact view.
             if staff_only and words and employee_contract:
-                exact_query = " ".join(words)
                 exact_roles = [
                     row for row in employees
-                    if exact_query in {str(row.get(key) or "").strip().casefold() for key in ("employee_id", "label")}
+                    if query in {str(row.get(key) or "").strip().casefold() for key in ("employee_id", "label")}
                 ]
                 if len(exact_roles) == 1:
                     selected = exact_roles[0]
@@ -1550,9 +1471,10 @@ class XiaoxToolBridge:
         # Persist before dispatch so a lost response cannot mint another approved action.
         self.store.record_call(binding.run_id, call_id, child_run_id=child.run_id)
         try:
-            self.store.check_current(binding.run_id, generation=binding.generation)
-            self._check_schema(self.authorized_action_spec(binding, args), args)
-            self._check_gate(binding, spec, params)
+            current = self.store.check_current(binding.run_id, generation=binding.generation)
+            self.store.check_tool_start(current.metadata, binding.generation)
+            self._check_schema(self.authorized_action_spec(current, args), args)
+            self._check_gate(current, spec, params)
         except XiaoxBindingError:
             self.orchestrator.cancel_run(child.run_id, requested_by=binding.run.user_id)
             raise

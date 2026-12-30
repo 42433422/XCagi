@@ -9,13 +9,18 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_orchestrator.approval_grant import (
+    ApprovalGrantError,
+    issue_approval_grant,
+)
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.db.models.agent import AgentTaskRecord
 from app.db.models.agent_approval import AgentApprovalConsumption
+from tests.fixtures.task_admission import approve_as_owner as _approve
 
 # spawn 子进程要按模块名重导入本文件。必须把 FHD 根（tests/ 与 app/ 的父目录）
 # 放入 PYTHONPATH；parents[1] 只到 tests/，无法 import tests.test_application。
@@ -49,9 +54,17 @@ def test_approval_context_is_stripped_from_admission_and_queued_continuation():
         assert human_approval_evidence(context) == (False, "")
 
 
-def _approve_and_exit(url, run_id, token, before_commit):
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+def _waiting_order(engine, node="node", tool="sales", action="create_order"):
+    factory = sessionmaker(bind=engine)
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    step = AgentStep(node_id=node, tool_id=tool, action=action, status="waiting_user")
+    run = AgentRun(user_id="owner", message="approve", status="waiting_user", steps=[step])
+    runs.save(run)
+    return factory, runs, queue, run
 
+
+def _approve_and_exit(url, run_id, token, before_commit):
     engine = create_engine(url)
     factory = sessionmaker(bind=engine)
     runs = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
@@ -65,9 +78,7 @@ def _approve_and_exit(url, run_id, token, before_commit):
             os._exit(71)  # No context-manager rollback or Python cleanup.
 
         queue.enqueue_in_session = crash_after_flush
-    approve_and_enqueue(
-        runs, queue, run_id=run_id, token=token, principal_id="owner", runtime_context={}
-    )
+    _approve(runs, queue, run_id, token)
     os._exit(72)  # Committed, but no response or dispatcher notification.
 
 
@@ -75,28 +86,10 @@ def _approve_and_exit(url, run_id, token, before_commit):
 def test_process_death_preserves_atomic_approval_and_pollable_dispatch(
     tmp_path, monkeypatch, before_commit
 ):
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.application.agent_orchestrator.run_models import AgentStep
-
     monkeypatch.setenv("SECRET_KEY", "crash-approval-test-" * 4)
     url = f"sqlite:///{tmp_path / 'crash.db'}"
     engine = create_engine(url)
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    run = AgentRun(
-        user_id="owner",
-        message="approve",
-        status="waiting_user",
-        steps=[
-            AgentStep(node_id="node", tool_id="sales", action="create_order", status="waiting_user")
-        ],
-    )
-    runs.save(run)
+    factory, runs, queue, run = _waiting_order(engine)
     queue.get(run.run_id)
     AgentApprovalConsumption.__table__.create(engine)
     token = issue_approval_grant(run, principal_id="owner")["grant"]
@@ -115,24 +108,10 @@ def test_process_death_preserves_atomic_approval_and_pollable_dispatch(
         if before_commit:
             assert runs.get(run.run_id).status == "waiting_user"
             assert queue.get(run.run_id) is None
-            approve_and_enqueue(
-                runs,
-                queue,
-                run_id=run.run_id,
-                token=token,
-                principal_id="owner",
-                runtime_context={},
-            )
+            _approve(runs, queue, run.run_id, token)
         else:
             with pytest.raises(ApprovalGrantError):
-                approve_and_enqueue(
-                    runs,
-                    queue,
-                    run_id=run.run_id,
-                    token=token,
-                    principal_id="owner",
-                    runtime_context={},
-                )
+                _approve(runs, queue, run.run_id, token)
         assert runs.get(run.run_id).status == "queued"
         with factory() as db:
             assert db.query(AgentApprovalConsumption).count() == 1
@@ -205,27 +184,9 @@ def test_approval_run_and_queue_share_commit_boundary(tmp_path, failure_after):
 
 
 def test_rejected_queue_cannot_be_approved_into_execution(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.application.agent_orchestrator.run_models import AgentStep
-
     monkeypatch.setenv("SECRET_KEY", "reject-approval-test-" * 4)
     engine = create_engine(f"sqlite:///{tmp_path / 'rejected.db'}")
-    factory = sessionmaker(bind=engine)
-    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-    run = AgentRun(
-        user_id="owner",
-        message="approve",
-        status="waiting_user",
-        steps=[
-            AgentStep(node_id="node", tool_id="sales", action="create_order", status="waiting_user")
-        ],
-    )
-    runs.save(run)
+    _, runs, queue, run = _waiting_order(engine)
     queued = queue.enqueue_waiting_approval(run)
     assert queued.state == "waiting_approval"
     assert queue.claim("worker", lease_seconds=30) is None
@@ -234,14 +195,7 @@ def test_rejected_queue_cannot_be_approved_into_execution(tmp_path, monkeypatch)
     token = issue_approval_grant(run, principal_id="owner")["grant"]
     try:
         with pytest.raises(ApprovalGrantError, match="已结束"):
-            approve_and_enqueue(
-                runs,
-                queue,
-                run_id=run.run_id,
-                token=token,
-                principal_id="owner",
-                runtime_context={},
-            )
+            _approve(runs, queue, run.run_id, token)
         assert queue.get(run.run_id).state == "rejected"
         assert runs.get(run.run_id).status == "waiting_user"
         assert queue.claim("worker-after-rejection", lease_seconds=30) is None
@@ -250,29 +204,9 @@ def test_rejected_queue_cannot_be_approved_into_execution(tmp_path, monkeypatch)
 
 
 def test_signed_approval_waits_for_existing_worker_to_release_execution(tmp_path):
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.application.agent_orchestrator.run_models import AgentStep
-
     engine = create_engine(f"sqlite:///{tmp_path / 'signed-worker.db'}")
     try:
-        factory = sessionmaker(bind=engine)
-        runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-        run = AgentRun(
-            user_id="owner",
-            message="approve",
-            status="waiting_user",
-            steps=[
-                AgentStep(
-                    node_id="in", tool_id="inventory", action="stock_in", status="waiting_user"
-                )
-            ],
-        )
-        runs.save(run)
+        factory, runs, queue, run = _waiting_order(engine, "in", "inventory", "stock_in")
         queue.enqueue(run)
         claimed = queue.claim("original-worker", lease_seconds=60, run_id=run.run_id)
         AgentApprovalConsumption.__table__.create(engine)
@@ -280,14 +214,7 @@ def test_signed_approval_waits_for_existing_worker_to_release_execution(tmp_path
         before = runs.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
 
         def approve():
-            return approve_and_enqueue(
-                runs,
-                queue,
-                run_id=run.run_id,
-                principal_id="owner",
-                token=token,
-                runtime_context={},
-            )
+            return _approve(runs, queue, run.run_id, token)
 
         with pytest.raises(ApprovalGrantError):
             approve()
@@ -313,7 +240,6 @@ def test_signed_approval_waits_for_existing_worker_to_release_execution(tmp_path
 def test_committed_approval_event_reads_original_sql_run_and_life(tmp_path, monkeypatch):
     import json
 
-    from app.application.agent_orchestrator.run_models import AgentStep
     from app.application.workflow.approval_persistence import SNAPSHOT_KEY
     from app.db.db_base import Base
     from app.db.models.approval import ApprovalFlow, ApprovalFlowNode, ApprovalRequest

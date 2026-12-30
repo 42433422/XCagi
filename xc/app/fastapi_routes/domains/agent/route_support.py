@@ -53,7 +53,7 @@ from app.application.agent_orchestrator.unified_task import (
 )
 from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.domain.task_lifecycle.adapters import canonical_execution_state, canonicalize
-from app.fastapi_routes._route_helpers import require_execution_host
+from app.fastapi_routes._route_helpers import require_execution_host, route_failure, route_success
 from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
@@ -196,9 +196,7 @@ def project_execution_failure(
 
 
 def success(data: Any, **extra: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {"success": True, "data": json_safe(data)}
-    payload.update(extra)
-    return payload
+    return route_success(data=json_safe(data), **extra)
 
 
 def redact_internal_errors(value: Any) -> Any:
@@ -358,10 +356,7 @@ def public_event_dict(event: Any) -> dict[str, Any]:
 
 def internal_error_response(operation: str) -> JSONResponse:
     logger.exception("%s failed", operation)
-    return JSONResponse(
-        {"success": False, "message": PUBLIC_AGENT_SERVICE_ERROR},
-        status_code=500,
-    )
+    return route_failure(500, message=PUBLIC_AGENT_SERVICE_ERROR)
 
 
 def _feedback_target(run: Any) -> dict[str, str] | None:
@@ -495,13 +490,9 @@ def owned_run(
 ) -> tuple[Any | None, JSONResponse | None]:
     run = orchestrator.get_run(run_id)
     if run is None:
-        return None, JSONResponse(
-            {"success": False, "message": "agent run 不存在"}, status_code=404
-        )
+        return None, route_failure(404, message="agent run 不存在")
     if not run_owned_by(run, principal):
-        return None, JSONResponse(
-            {"success": False, "message": "无权访问该 agent run"}, status_code=403
-        )
+        return None, route_failure(403, message="无权访问该 agent run")
     return run, None
 
 
@@ -586,10 +577,7 @@ def guard_xiaox_child_control(
             parent_id,
             exc_info=True,
         )
-        return JSONResponse(
-            {"success": False, "error_code": code, "parent_run_id": parent_id, "message": message},
-            status_code=409,
-        )
+        return route_failure(409, error_code=code, parent_run_id=parent_id, message=message)
     return None
 
 
@@ -847,15 +835,12 @@ def control_xiaox_run(
         error_code = _XIAOX_PUBLIC_CONTROL_CODES.get(
             raw_error_code if isinstance(raw_error_code, str) else "", "runtime_control_denied"
         )
-        return JSONResponse(
-            {
-                "success": False,
-                "error_code": error_code,
-                "message": _XIAOX_CONTROL_MESSAGES.get(
-                    error_code, "任务操作未完成，请刷新原任务并核对状态、授权和执行结果"
-                ),
-            },
-            status_code=409,
+        return route_failure(
+            409,
+            error_code=error_code,
+            message=_XIAOX_CONTROL_MESSAGES.get(
+                error_code, "任务操作未完成，请刷新原任务并核对状态、授权和执行结果"
+            ),
         )
 
 

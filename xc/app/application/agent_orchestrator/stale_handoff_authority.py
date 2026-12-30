@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from xcagi_core import stale_handoff_link
+
 from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -23,45 +25,17 @@ def _declares_handoff(metadata: dict) -> bool:
     return isinstance(contract, dict) and contract.get("relation") == "handoff"
 
 
-def _registered_handoff_child(parent: AgentRun, child: AgentRun) -> bool:
+def _contract(parent: AgentRun, child: AgentRun) -> Any:
     from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
 
-    links = parent.metadata.get("child_results")
-    receipt = links.get(child.run_id) if isinstance(links, dict) else None
-    runtime = child.metadata.get("runtime_context")
-    origin = parent.metadata.get("runtime_context")
-    if not isinstance(receipt, dict) or not isinstance(runtime, dict) or not isinstance(origin, dict):
-        return False
     try:
-        contract = contracted_child_identity(parent, child)
+        return contracted_child_identity(parent, child)
     except (AttributeError, KeyError, TypeError, ValueError):
-        return False
-    return (
-        contract.relation == "handoff"
-        and all(
-            receipt.get(key) == value
-            for key, value in (
-                ("contract_digest", contract.digest),
-                ("parent_run_id", parent.run_id),
-                ("parent_task_id", contract.parent_task_id),
-                ("task_id", contract.task_id),
-                ("employee_id", contract.employee_id),
-                ("user_id", contract.owner_id),
-                ("tenant_id", contract.tenant_id),
-                ("mod_id", contract.mod_id),
-            )
-        )
-        and all(
-            runtime.get(key) == origin.get(key)
-            for key in (
-                "_actor_authorization",
-                "_mod_authorization",
-                "_credential_authorization",
-                "workspace_id",
-                "workspace_path",
-            )
-        )
-    )
+        return None
+
+
+def _registered_handoff_child(parent: AgentRun, child: AgentRun) -> bool:
+    return stale_handoff_link(parent, child, _contract, None)
 
 
 def _matches_recovery_parent(
@@ -71,48 +45,10 @@ def _matches_recovery_parent(
     from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.employee_runtime.handoff_commit import is_handoff_bridge
 
-    context = child.metadata.get("runtime_context") or {}
-    original = parent.metadata.get("runtime_context") or {}
-    receipt = (parent.metadata.get("child_results") or {}).get(child.run_id)
-    # 合同冻结会为子任务补写 root_run_id；根父任务的原始上下文没有该字段，
-    # 因此按父任务自身的根身份归一比较，仍拒绝指向其他根的伪造值。
-    expected_root = str(original.get("root_run_id") or parent.run_id)
-    child_root = str(context.get("root_run_id") or "")
-    if (
-        scope != _result_scope(parent)
-        or task_context_of(parent).get("task_id") != task_id
-        or not isinstance(receipt, dict)
-        or not context.get("employee_id")
-        or child_root not in {"", expected_root}
-        or any(
-            receipt.get(key) != value
-            for key, value in {
-                "parent_run_id": parent.run_id,
-                "parent_task_id": task_id,
-                "tenant_id": scope[1],
-                "user_id": scope[0],
-                "mod_id": scope[2],
-                "employee_id": context.get("employee_id"),
-            }.items()
-        )
-        or any(
-            context.get(key) != original.get(key)
-            for key in (
-                "_actor_authorization",
-                "_mod_authorization",
-                "_credential_authorization",
-                "workspace_id",
-                "workspace_path",
-                "user_id",
-            )
-        )
-    ):
+    if scope != _result_scope(parent) or task_context_of(parent).get("task_id") != task_id:
         return False
-    if (is_handoff_bridge(parent) or _declares_handoff(child.metadata)) and not (
-        _registered_handoff_child(parent, child)
-    ):
-        return False
-    return True
+    strict = is_handoff_bridge(parent) or _declares_handoff(child.metadata)
+    return stale_handoff_link(parent, child, _contract, (task_id, scope, strict))
 
 
 def _handoff_recovery_grant(db: Any, child: AgentRun) -> bool | None:

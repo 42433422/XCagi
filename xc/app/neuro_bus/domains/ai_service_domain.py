@@ -4,17 +4,14 @@ AI服务域（AIServiceNeuroDomain）
 AI服务事件：请求、响应、错误、限流
 """
 
-import logging
 from typing import Any
 
 from app.neuro_bus.domains.ai_service_domain_handlers import register_ai_service_domain_handlers
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.events.events_base import EventMetadata, EventPriority
 
-logger = logging.getLogger(__name__)
 
-
-class AIServiceNeuroDomain(NeuroDomain):
+class AIServiceNeuroDomain(BuiltinDomain):
     """
     AI服务神经域
 
@@ -30,19 +27,12 @@ class AIServiceNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.FAST
 
     def __init__(self, bus=None):
-        super().__init__(bus)
         self._request_count = 0
         self._error_count = 0
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         register_ai_service_domain_handlers(self)
-
-    async def initialize(self):
-        logger.info("AIServiceNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("AIServiceNeuroDomain shutdown")
 
     def emit_ai_requested(
         self,
@@ -126,12 +116,5 @@ class AIServiceNeuroDomain(NeuroDomain):
         }
 
 
-_ai_domain: AIServiceNeuroDomain | None = None
-
-
 def get_ai_service_domain() -> AIServiceNeuroDomain:
-    global _ai_domain
-    if _ai_domain is None:
-        _ai_domain = AIServiceNeuroDomain()
-        get_domain_registry().register(_ai_domain)
-    return _ai_domain
+    return AIServiceNeuroDomain.registered()

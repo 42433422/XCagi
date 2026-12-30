@@ -14,6 +14,7 @@ from starlette.types import Receive, Scope, Send
 
 from app.application.elt.service import get_elt_service
 from app.db.session import get_db_dependency
+from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.elt_dependencies import elt_error_boundary, require_elt_center
 from app.fastapi_routes.elt_dependencies import elt_user_id as _user_id
 from app.infrastructure.auth.dependencies import require_permission
@@ -41,7 +42,7 @@ _execute = require_permission("elt.execute")
 
 @router.get("/capabilities")
 def capabilities(_user: Any = Depends(_read)):
-    return {"success": True, "data": get_elt_service().capabilities()}
+    return route_success(data=get_elt_service().capabilities())
 
 
 @router.get("/runs/{run_id}")
@@ -50,10 +51,7 @@ def get_run(
     db: Session = Depends(get_db_dependency),
     user: Any = Depends(_read),
 ):
-    return {
-        "success": True,
-        "data": get_elt_service().get_run(db, run_id=run_id, owner_user_id=_user_id(user)),
-    }
+    return route_success(data=get_elt_service().get_run(db, run_id=run_id, owner_user_id=_user_id(user)))
 
 
 @router.get("/runs/{run_id}/download")
@@ -92,7 +90,7 @@ def create_source(
         stream=file.file,
         request_key=request_key,
     )
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @sources_router.get("/{asset_id}")
@@ -102,7 +100,7 @@ def get_source(
     user: Any = Depends(_read),
 ):
     data = get_elt_service().get_source(db, asset_id=asset_id, owner_user_id=_user_id(user))
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @sources_router.post("/{asset_id}/revisions", status_code=201)
@@ -124,7 +122,7 @@ def append_source_revision(
         stream=file.file,
         request_key=request_key,
     )
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @sources_router.get("/{asset_id}/revisions")
@@ -136,7 +134,7 @@ def list_source_revisions(
     data = get_elt_service().list_source_revisions(
         db, asset_id=asset_id, owner_user_id=_user_id(user)
     )
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @sources_router.get("/{asset_id}/revisions/{revision_id}")
@@ -149,7 +147,7 @@ def get_source_revision(
     data = get_elt_service().get_source_revision(
         db, asset_id=asset_id, revision_id=revision_id, owner_user_id=_user_id(user)
     )
-    return {"success": True, "data": data}
+    return route_success(data=data)
 
 
 @sources_router.get("/{asset_id}/revisions/{revision_id}/content")

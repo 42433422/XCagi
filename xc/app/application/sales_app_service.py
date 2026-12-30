@@ -24,6 +24,7 @@ from app.application.sales_lifecycle_service import SalesLifecycleError, SalesLi
 from app.db.models import SalesOrder
 from app.db.models.sales import SALES_ORDER_STATUS_FLOW
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.fulfillment_service import FulfillmentService
 from app.infrastructure.tenant_scope import TenantScopeError, current_tenant_id, tenant_id_for_write
 
@@ -92,11 +93,9 @@ class SalesAppService:
 
     @staticmethod
     def _order_result(order: SalesOrder) -> dict[str, Any]:
-        return {
-            "success": True,
-            "message": f"销售订单 {order.order_no} 已推进至 {order.state}",
-            "data": order.to_dict(),
-        }
+        return service_success(
+            message=f"销售订单 {order.order_no} 已推进至 {order.state}", data=order.to_dict()
+        )
 
     def confirm(self, order_id: int, *, db: Any = None) -> dict[str, Any]:
         """委托生命周期确认；传入 db 时使用该会话且交由调用方管理事务。"""
@@ -106,7 +105,7 @@ class SalesAppService:
             try:
                 order = self._lifecycle_service(ctx).confirm(int(order_id))
             except SalesLifecycleError as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             ctx.refresh(order)
             return self._order_result(order)
 
@@ -116,7 +115,7 @@ class SalesAppService:
             try:
                 order = self._lifecycle_service(db).cancel(int(order_id))
             except SalesLifecycleError as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             db.refresh(order)
             return self._order_result(order)
 
@@ -232,12 +231,11 @@ class SalesAppService:
         try:
             tenant_id = tenant_id_for_write()
         except TenantScopeError:
-            return {
-                "success": False,
-                "error_code": "NO_TENANT_CONTEXT",
-                "message": "缺少当前租户上下文，拒绝执行（零持久化）",
-                "failed_step": "tenant",
-            }
+            return service_failure(
+                error_code="NO_TENANT_CONTEXT",
+                message="缺少当前租户上下文，拒绝执行（零持久化）",
+                failed_step="tenant",
+            )
         reject_err = self._closed_loop_reject_tenant_id(payload)
         if reject_err:
             return reject_err
@@ -249,12 +247,9 @@ class SalesAppService:
                 result = self._closed_loop_run(db, payload, tenant_id, idempotency_key)
             return result
         except ClosedLoopExecutionError as exc:
-            return {
-                "success": False,
-                "error_code": "CLOSED_LOOP_EXECUTION_FAILED",
-                "failed_step": exc.step,
-                "message": exc.message,
-            }
+            return service_failure(
+                error_code="CLOSED_LOOP_EXECUTION_FAILED", failed_step=exc.step, message=exc.message
+            )
 
     def _closed_loop_run(
         self, db, payload: dict[str, Any], tenant_id: int, idempotency_key: str

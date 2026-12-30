@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from app.application.mod_update_discovery import private_release_digest
+from app.domain.shared_services import service_success
 from app.infrastructure.mods.catalog_client import catalog_download_to, catalog_get_json
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -226,16 +227,15 @@ async def install_custom_delivery_artifact(
 
         if installed_version != expected_version:
             raise RuntimeError("定制产物版本与下载凭证不匹配")
-        return {
-            "success": True,
-            "artifact_kind": kind,
-            "artifact_id": artifact_id,
-            "installed_version": installed_version,
-            "package_sha256": package_sha256,
-            "receipt_id": receipt_id,
-            "runtime_verified": False,
-            "message": "定制产物已安装，等待运行与业务验证回执",
-        }
+        return service_success(
+            artifact_kind=kind,
+            artifact_id=artifact_id,
+            installed_version=installed_version,
+            package_sha256=package_sha256,
+            receipt_id=receipt_id,
+            runtime_verified=False,
+            message="定制产物已安装，等待运行与业务验证回执",
+        )
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -308,14 +308,13 @@ async def update_private_mod_from_library(
     )
     local_version = str(local.version or "") if local else ""
     if local and not is_newer_version(remote_version, local_version):
-        return {
-            "success": True,
-            "updated": False,
-            "mod_id": mid,
-            "current_version": local_version,
-            "latest_version": remote_version,
-            "message": "当前已是私有 Mod 最新版本",
-        }
+        return service_success(
+            updated=False,
+            mod_id=mid,
+            current_version=local_version,
+            latest_version=remote_version,
+            message="当前已是私有 Mod 最新版本",
+        )
 
     token = str(market_token or "").strip()
     if not token:
@@ -390,19 +389,18 @@ async def update_private_mod_from_library(
                 ensure_mod_api_ready(mid)
         except RECOVERABLE_ERRORS:
             logger.warning("私有 Mod %s API 路由刷新失败", mid, exc_info=True)
-        return {
-            "success": True,
-            "updated": True,
-            "mod_id": mid,
-            "previous_version": local_version,
-            "current_version": str(getattr(metadata, "version", "") or remote_version),
-            "latest_version": remote_version,
-            "requires_restart": restart,
-            "runtime_status": "restart_required" if restart else "installed",
-            "receipt_id": receipt_id,
-            "delivery_ticket_id": ticket_id,
-            "message": message,
-        }
+        return service_success(
+            updated=True,
+            mod_id=mid,
+            previous_version=local_version,
+            current_version=str(getattr(metadata, "version", "") or remote_version),
+            latest_version=remote_version,
+            requires_restart=restart,
+            runtime_status="restart_required" if restart else "installed",
+            receipt_id=receipt_id,
+            delivery_ticket_id=ticket_id,
+            message=message,
+        )
     finally:
         try:
             tmp_path.unlink(missing_ok=True)

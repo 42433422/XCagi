@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from app.application.shipment_app_service import ShipmentApplicationService
 from app.contexts.flags import is_event_primary_enabled
+from app.domain.shared_services import service_failure
 from app.neuro_async_bridge import get_neuro_main_loop, run_coroutine_on_neuro_loop
 from app.neuro_bus.bus import get_neuro_bus
 from app.neuro_bus.command_gateway import get_command_gateway
@@ -41,7 +42,7 @@ class ShipmentApplicationServiceEventPrimary:
 
     def _submit(self, event_type: str, payload: dict) -> dict[str, Any]:
         if not _neuro_runtime_ready():
-            return {"success": False, "message": "NeuroBus 未运行或无法入队"}
+            return service_failure(message="NeuroBus 未运行或无法入队")
         return cast(dict[str, Any], self._run_cmd(self._dispatch_command(event_type, payload)))
 
     async def _dispatch_command(
@@ -62,25 +63,19 @@ class ShipmentApplicationServiceEventPrimary:
                 try:
                     admit_shipment_creation(evt.metadata.event_id, evt.payload)
                 except (ValueError, SQLAlchemyError) as exc:
-                    return {
-                        "success": False,
-                        "reconciliation_required": True,
-                        "message": str(exc) if isinstance(exc, ValueError) else "发货签发未确认",
-                    }
+                    return service_failure(
+                        reconciliation_required=True,
+                        message=str(exc) if isinstance(exc, ValueError) else "发货签发未确认",
+                    )
             if not bus.publish(evt):
-                return {
-                    "success": False,
-                    "message": "NeuroBus 未运行或无法入队",
-                    "event_id": evt.metadata.event_id,
-                }
+                return service_failure(
+                    message="NeuroBus 未运行或无法入队", event_id=evt.metadata.event_id
+                )
             return await gw.wait_for_result(rid, timeout=timeout)
         except TimeoutError:
-            return {
-                "success": False,
-                "message": "发货操作超时",
-                "event_id": evt.metadata.event_id,
-                "reconciliation_required": True,
-            }
+            return service_failure(
+                message="发货操作超时", event_id=evt.metadata.event_id, reconciliation_required=True
+            )
         finally:
             gw.cancel_pending(rid)
 
@@ -89,7 +84,7 @@ class ShipmentApplicationServiceEventPrimary:
             return run_coroutine_on_neuro_loop(coro, timeout=120.0)
         except RECOVERABLE_ERRORS as e:
             logger.exception("event-primary shipment command failed: %s", e)
-            return {"success": False, "message": str(e)}
+            return service_failure(message=str(e))
         finally:
             if (
                 inspect.iscoroutine(coro)

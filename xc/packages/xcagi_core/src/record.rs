@@ -263,7 +263,9 @@ fn stale_cursor_and_terminal_receipts_cannot_reopen() {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::{register, RecordLayout};
+pub(crate) use python::{
+    merge_actions, register, request_merge_allowed as python_request_merge_allowed, RecordLayout,
+};
 
 #[cfg(feature = "python")]
 mod python {
@@ -362,6 +364,52 @@ mod python {
                 columns: vec![],
                 projection,
             })
+        }
+
+        /// Match the same declared projection as dump, including child order and
+        /// the absent sequence of legacy events. Mod types own their projection.
+        pub(crate) fn matches(&self, left: &Obj<'_>, right: &Obj<'_>) -> PyResult<bool> {
+            let py = left.py();
+            let model = self.model.bind(py);
+            if !model.is_none() && (!left.get_type().is(model) || !right.get_type().is(model)) {
+                let dump = intern!(py, "to_dict");
+                return left.call_method0(dump)?.eq(right.call_method0(dump)?);
+            }
+            for (name, field) in &self.projection {
+                if !matches!(
+                    field,
+                    Field::Plain | Field::Sequence | Field::Children(Some(_), false)
+                ) {
+                    return self.dump(left)?.eq(self.dump(right)?);
+                }
+                let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
+                if let Field::Children(Some(layout), false) = field {
+                    let (Ok(xs), Ok(ys)) = (a.cast_exact::<PyList>(), b.cast_exact::<PyList>())
+                    else {
+                        return self.dump(left)?.eq(self.dump(right)?);
+                    };
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in xs.iter().zip(ys.iter()) {
+                        if !layout.get().matches(&x, &y)? {
+                            return Ok(false);
+                        }
+                    }
+                } else if !a.is(&b) {
+                    if matches!(field, Field::Sequence) {
+                        match (a.is_truthy()?, b.is_truthy()?) {
+                            (false, false) => continue,
+                            (true, true) => (),
+                            _ => return Ok(false),
+                        }
+                    }
+                    if !a.eq(b)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
         }
 
         fn dump<'py>(&self, record: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -561,7 +609,7 @@ mod python {
     }
 
     #[pyfunction]
-    fn request_merge_allowed<'py>(
+    pub(crate) fn request_merge_allowed<'py>(
         original: &Bound<'py, PyDict>,
         candidate: &Bound<'py, PyDict>,
         cas: bool,
@@ -582,33 +630,10 @@ mod python {
         .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
-    impl RecordLayout {
-        /// Compare the declared RunEvent projection without allocating two dictionaries.
-        /// Legacy events omit a false sequence. Custom event types own their projection.
-        pub(crate) fn same_event(&self, left: &Obj<'_>, right: &Obj<'_>) -> PyResult<bool> {
-            let py = left.py();
-            let model = self.model.bind(py);
-            if !left.get_type().is(model) || !right.get_type().is(model) {
-                let dump = intern!(py, "to_dict");
-                return left.call_method0(dump)?.eq(right.call_method0(dump)?);
-            }
-            for (name, field) in &self.projection {
-                let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
-                if !a.is(&b)
-                    && (!matches!(field, Field::Sequence) || a.is_truthy()? || b.is_truthy()?)
-                    && !a.eq(b)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-    }
-
     /// Preserve the caller's live action objects. A delayed writer can contribute
     /// a new attempt, but cannot turn an unresolved failure into a completed action.
     #[pyfunction]
-    fn merge_actions<'py>(
+    pub(crate) fn merge_actions<'py>(
         previous: &Obj<'py>,
         run: &Obj<'py>,
         latest: &Bound<'py, PyDict>,
@@ -700,6 +725,54 @@ mod python {
     // Keep the mapper’s original identifiers, including legacy non-UTF8 Python
     // strings. All attempts contribute to authority, even a previously denied Mod.
     type Identity<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
+
+    type Scope<'py> = (Obj<'py>, Obj<'py>, Obj<'py>);
+
+    // Legacy runs may lack a Mod, never an owner or tenant check.
+    #[pyfunction]
+    fn run_scope_owned(actor: Scope<'_>, run: Scope<'_>) -> PyResult<bool> {
+        Ok(run.1.eq(&actor.1)? && owner_and_mod(&actor, &run)?)
+    }
+
+    fn owner_and_mod(actor: &Scope<'_>, run: &Scope<'_>) -> PyResult<bool> {
+        Ok(run.0.eq(&actor.0)? && (!run.2.is_truthy()? || run.2.eq(&actor.2)?))
+    }
+
+    // Check every same-tenant attempt before applying the public page limit.
+    // A lazy reader must never be called on another owner's task.
+    #[pyfunction]
+    fn visible_task_page<'py>(
+        tasks: &Obj<'py>,
+        actor: Scope<'py>,
+        scopes: &Obj<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = tasks.py();
+        let visible = PyList::empty(py);
+        let indexed = scopes.cast::<PyDict>().ok();
+        'tasks: for task in tasks.try_iter()? {
+            let task = task?;
+            if task.getattr(intern!(py, "user_id"))?.ne(&actor.0)?
+                || task.getattr(intern!(py, "tenant_id"))?.ne(&actor.1)?
+            {
+                continue;
+            }
+            let id = task.getattr(intern!(py, "task_id"))?;
+            let attempts = match indexed {
+                Some(index) => index.get_item(&id)?,
+                None => Some(scopes.call1((&id,))?),
+            };
+            if let Some(attempts) = attempts {
+                for row in attempts.try_iter()? {
+                    let scope: Scope = row?.extract()?;
+                    if scope.1.eq(&actor.1)? && !owner_and_mod(&actor, &scope)? {
+                        continue 'tasks;
+                    }
+                }
+            }
+            visible.append(task)?;
+        }
+        Ok(visible)
+    }
 
     #[pyfunction]
     fn task_run_scopes<'py>(rows: &Obj<'py>, wanted: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -840,7 +913,7 @@ mod python {
     }
 
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-        native_functions!(m; task_run_scopes, recent_run_refs)?;
+        native_functions!(m; task_run_scopes, recent_run_refs, run_scope_owned, visible_task_page)?;
         m.add_class::<RecordLayout>()?;
         native_functions!(m; merge_actions, request_merge_allowed, event_offset, same_run_generation, planning_replacement)
     }

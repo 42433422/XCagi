@@ -12,7 +12,7 @@ from typing import Any
 from xcagi_core import approval_route, approved_risk, read_retry_allowed, repair_limit
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, same_run_snapshot
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.application.agent_orchestrator.run_usage import RunUsageLedger
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
@@ -330,7 +330,7 @@ class RunRepair:
 
     @staticmethod
     def _require_original_read(run: AgentRun, current: AgentRun) -> None:
-        if current.to_dict() != run.to_dict():
+        if not same_run_snapshot(current, run):
             from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
             run.__dict__.update(copy.deepcopy(current.__dict__))

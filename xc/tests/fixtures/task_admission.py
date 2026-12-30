@@ -3,7 +3,7 @@
 import os
 import uuid
 import weakref
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +23,30 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
 
+@contextmanager
+def isolated_postgres(prefix, *, publish=False, options=""):
+    url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
+    if not url:
+        pytest.skip("requires CI PostgreSQL service")
+    with ExitStack() as resources:
+        admin = create_engine(url)
+        resources.callback(admin.dispose)
+        schema = prefix + "_" + uuid.uuid4().hex
+        with admin.begin() as db:
+            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+        @resources.callback
+        def drop_schema():
+            with admin.begin() as db:
+                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+        args = {"options": f"-csearch_path={schema}{options}"}
+        # Independent worker processes need the search path in the published URL.
+        engine = create_engine(make_url(url).update_query_dict(args)) if publish else create_engine(url, connect_args=args)
+        resources.callback(engine.dispose)
+        yield engine, schema
+
+
 @pytest.fixture(params=["sqlite", "postgres"])
 def admission_sessions(request, tmp_path):
     from app.application.agent_orchestrator import task_execution_repository as task_queues
@@ -33,28 +57,10 @@ def admission_sessions(request, tmp_path):
         registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet(), raising=False)
         registry.setattr(task_queues, "_task_execution_repository", None)
         if request.param == "postgres":
-            url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-            if not url:
-                pytest.skip("requires CI PostgreSQL service")
-            admin = create_engine(url)
-            resources.callback(admin.dispose)
-            schema = "task_admission_" + uuid.uuid4().hex
-            with admin.begin() as db:
-                db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-
-            def drop_schema():
-                with admin.begin() as db:
-                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-
-            resources.callback(drop_schema)
-            # Worker processes open independent connections using the published URL.
-            # Include the isolation schema in that same URL.
-            engine = create_engine(
-                make_url(url).update_query_dict({"options": f"-csearch_path={schema}"})
-            )
+            engine, _ = resources.enter_context(isolated_postgres("task_admission", publish=True))
         else:
             engine = create_engine(f"sqlite:///{tmp_path / 'admission.db'}")
-        resources.callback(engine.dispose)
+            resources.callback(engine.dispose)
         yield sessionmaker(bind=engine)
 
 
@@ -103,3 +109,23 @@ def unknown_postgres_insert_count(monkeypatch):
         return result
 
     monkeypatch.setattr(Session, "execute", execute_with_unknown_rowcount)
+
+
+def approve_as_owner(runs, queue, run_id, token):
+    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+
+    return approve_and_enqueue(
+        runs, queue, run_id=run_id, token=token, principal_id="owner", runtime_context={}
+    )
+
+
+def pending_customer_approval(sessions, message, **options):
+    from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+
+    runs = SQLAlchemyAgentRunRepository(session_factory=sessions)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=sessions, **options)
+    step = AgentStep("write", "customers", "create", status="waiting_user", risk="high")
+    run = AgentRun("owner", message, status="waiting_user", steps=[step])
+    run.add_event("task.approval_required", data={"step_id": step.step_id})
+    run = runs.save(run)
+    return runs, queue, run, queue.enqueue_waiting_approval(run, approver="owner")

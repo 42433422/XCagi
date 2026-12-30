@@ -19,7 +19,7 @@ from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -32,16 +32,18 @@ from xcagi_core import (
     EventSequence,
     GatewayAttempts,
     admit_sampling,
-    gateway_completion,
     gateway_rejection,
     gateway_settlement,
-    gateway_terminal,
     model_requests_unsettled,
     model_wait_seconds,
     original_request,
+    post_gateway_usage,
     prepare_provider_request,
+    provider_failure,
     provider_identity,
+    provider_rejection,
     reconcile_provider_receipt,
+    release_gateway_reservation,
     remediation_budget,
     reserve_sample,
     response_usage,
@@ -96,39 +98,19 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 MODEL_PATH = "/api/agent-runtime/xiaox/responses"
 
-# These standard SSE events carry their own delta/item facts, not a response
-# identity envelope. Explicit null is equivalent to an omitted optional field;
-# identity- and terminal-bearing events must still provide the original object.
-_NULLABLE_NONIDENTITY_EVENTS = frozenset({
-    "response.output_item.added",
-    "response.output_item.done",
-    "response.function_call_arguments.delta",
-    "response.function_call_arguments.done",
-    "response.output_text.delta",
-    "response.output_text.done",
-    "response.content_part.added",
-    "response.content_part.done",
-    "response.reasoning_summary_text.delta",
-    "response.reasoning_summary_text.done",
-    "response.reasoning_summary_part.added",
-    "response.reasoning_summary_part.done",
-})
 _REJECTION_CODES = (
-    retry_policy.MODEL_PLAN_UNAVAILABLE,
-    retry_policy.MODEL_QUOTA_EXHAUSTED,
-    retry_policy.MODEL_CONTEXT_LIMIT,
-    retry_policy.MODEL_SCHEMA_REJECTED,
+    retry_policy.MODEL_PLAN_UNAVAILABLE, retry_policy.MODEL_QUOTA_EXHAUSTED,
+    retry_policy.MODEL_CONTEXT_LIMIT, retry_policy.MODEL_SCHEMA_REJECTED,
 )
 _REFUSALS = {
     None: ("model_request_released", "原模型请求已失败，市场确认无需计费。"),
-    retry_policy.MODEL_CONTEXT_LIMIT: (
-        "model_input_over_budget",
-        "模型拒绝了超出上下文上限的输入。",
-    ),
+    retry_policy.MODEL_CONTEXT_LIMIT: ("model_input_over_budget", "模型拒绝了超出上下文上限的输入。"),
     retry_policy.MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
     retry_policy.MODEL_SCHEMA_REJECTED: ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
 }
 _RECONCILIATION_MESSAGES = (_REFUSALS, _REFUSALS[retry_policy.MODEL_SCHEMA_REJECTED])
+_REFUSAL_KINDS = {code: value[0] for code, value in _REFUSALS.items() if code}
+_REFUSAL_KINDS[retry_policy.MODEL_PLAN_UNAVAILABLE] = "model_plan_unavailable"
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
@@ -439,11 +421,6 @@ def _claim(
         return binding, reserve
 
 
-def _release_reservation(run: Any, call: dict) -> None:
-    held = int(run.metadata.get("reserved_cost_units") or 0)
-    run.metadata["reserved_cost_units"] = max(0, held - call["reserved_units"])
-
-
 def _finish(
     store: Any,
     run_id: str,
@@ -463,7 +440,6 @@ def _finish(
     inventory_response: dict[str, Any] | None = None,
 ) -> None:
     from app.application.agent_orchestrator.run_models import LLMCall
-    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing.model_reservation import settle_model_usage
 
     completed_observation: dict[str, Any] | None = None
@@ -532,49 +508,9 @@ def _finish(
             from app.infrastructure.xiaox.model_checkpoint import record_checkpoint_rejection
 
             record_checkpoint_rejection(run, request_id, call)
-        status: Literal["completed", "failed"] = "completed" if state == "completed" else "failed"
-        run.add_event(
-            f"runtime.model.{status}",
-            data={"request_id": request_id, "purpose": call.get("purpose")},
+        completed_observation = post_gateway_usage(
+            run, run_id, request_id, call, state, usage_key, settled, usage, LLMCall,
         )
-        if state == "completed":
-            for key in ("runtime_failure_kind", "runtime_failure_reason", "runtime_failure_stage"):
-                run.metadata.pop(key, None)
-        _release_reservation(run, call)
-        verified = call.get("model_identity_verified") is True
-        run.llm_calls.append(
-            LLMCall(
-                call_id=request_id,
-                provider_id=call["provider_id"],
-                model=call.get("observed_model") or call["model"],
-                prompt_tokens=usage["prompt_tokens"],
-                completion_tokens=usage["completion_tokens"],
-                total_tokens=usage["total_tokens"],
-                cost_units=cost,
-                billing_status=settled.get("billing_status", ""),
-                status=status,
-                metadata={
-                    "usage_key": usage_key,
-                    "source": "xiaox.model_gateway",
-                    "requested_model": call["model"],
-                    "observed_model": call.get("observed_model"),
-                    "model_identity_verified": verified,
-                    "gateway_attempts_verified": call.get("gateway_attempts_verified") is True,
-                },
-            )
-        )
-        run.metadata["ai_cost_units_total"] = int(run.metadata.get("ai_cost_units_total") or 0) + cost
-        refresh_ai_budget_metadata(run)
-        if state == "completed" and verified and call.get("purpose", "execution") == "execution":
-            completed_observation = {
-                "request_id": request_id,
-                "run_id": run_id,
-                "model": call["observed_model"],
-                "provider_id": call["provider_id"],
-                "user_id": run.user_id,
-                "latency_ms": (call.get("observation") or {}).get("duration_ms"),
-                "token_count": usage["total_tokens"],
-            }
 
     with _settlement_storage("run_projection"):
         store.update(run_id, finish)
@@ -591,10 +527,7 @@ class _ModelSettlementStorageError(RuntimeError):
 
     def __init__(self, stage: str, error: BaseException) -> None:
         super().__init__("Model settlement could not be persisted")
-        self.diagnostic: dict[str, str | int] = {
-            "storage_stage": stage,
-            "error_type": type(error).__name__,
-        }
+        self.diagnostic: dict[str, str | int] = {"storage_stage": stage, "error_type": type(error).__name__}
         original = error.orig if isinstance(error, DBAPIError) else error
         if isinstance(original, sqlite3.Error):
             code = getattr(original, "sqlite_errorcode", None)
@@ -602,11 +535,8 @@ class _ModelSettlementStorageError(RuntimeError):
             if type(code) is int and 0 < code <= 0x7FFFFFFF:
                 self.diagnostic["sqlite_error_code"] = code
             if (
-                isinstance(name, str)
-                and len(name) <= 64
-                and name.startswith("SQLITE_")
-                and name.isascii()
-                and name.isidentifier()
+                isinstance(name, str) and len(name) <= 64 and name.startswith("SQLITE_")
+                and name.isascii() and name.isidentifier()
             ):
                 self.diagnostic["sqlite_error_name"] = name
 
@@ -913,22 +843,11 @@ async def forward_responses(request: Request):
         inference_deadline = deadline = model_request_deadline(binding)
 
         async def record_failure(
-            error: BaseException,
-            *,
-            output_started: bool = False,
-            upstream_error: str = "",
-            rejection_code: str | None = None,
-            stream_phase: str | None = None,
-            stream_frame: int | None = None,
+            error: BaseException, *, upstream_error: str = "", rejection_code: str | None = None, **stream: Any
         ) -> None:
             details = retry_policy.model_failure_details(
-                error,
-                stage="xiaox.responses",
-                attempt=attempt,
-                elapsed_ms=(time.monotonic() - attempt_started) * 1000,
-                output_started=output_started,
-                stream_phase=stream_phase,
-                stream_frame=stream_frame,
+                error, stage="xiaox.responses", attempt=attempt,
+                elapsed_ms=(time.monotonic() - attempt_started) * 1000, **stream,
             )
             transport_error = error.__cause__ if isinstance(error, ModelStreamInterrupted) else error
             phases = (
@@ -941,54 +860,26 @@ async def forward_responses(request: Request):
             # 保留截断后的上游原因，供只读核对；响应体不是权限依据。
             if upstream_error:
                 details["upstream_error"] = upstream_error[:500]
-            if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
-                details.update(outcome="not_started", retryable=True)
-            if rejection_code:
-                details.update(
-                    failure_kind=(
-                        "model_plan_unavailable"
-                        if rejection_code == retry_policy.MODEL_PLAN_UNAVAILABLE
-                        else _REFUSALS[rejection_code][0]
-                    ),
-                    outcome="not_started",
-                    retryable=False,
-                )
+            rate_limited = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429
+            refusal = _REFUSAL_KINDS[rejection_code] if rejection_code else None
             if isinstance(error, (ModelGatewayContractError, ModelStreamInterrupted)):
                 details.update(failure_kind=error.code, failure_reason=str(error), retryable=False)
             if isinstance(error, ModelStreamInterrupted):
                 details.update(
-                    stream_end_reason=error.reason,
-                    error_type=type(error.__cause__ or error).__name__,
-                    outcome="unknown",
+                    stream_end_reason=error.reason, error_type=type(transport_error or error).__name__, outcome="unknown",
                 )
             if isinstance(error, _ModelSettlementStorageError):
                 details.update(error.diagnostic, failure_kind=error.code, failure_reason=str(error))
                 logger.warning(
                     "Xiaox settlement storage phase=%s driver_result=%s run=%s",
-                    error.diagnostic["storage_stage"],
-                    error.diagnostic.get("sqlite_error_name", "unavailable"),
-                    binding.run_id,
+                    error.diagnostic["storage_stage"], error.diagnostic.get("sqlite_error_name", "unavailable"), binding.run_id,
                 )
             if isinstance(error, _ModelOutputItemError):
                 details["response_item"] = error.diagnostic
 
-            from app.domain.task_lifecycle.failure_protocol import recovery_decision
-
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
-                if call is not None:
-                    if gateway_terminal(call) and call.get("usage") is not None:
-                        details.update(outcome="settled", retryable=False)
-                    if call.get("termination_reason"):
-                        details["termination_reason"] = call["termination_reason"]
-                # Settlement may have changed since the transport observation;
-                # choose recovery from the facts read in this same SQL mutation.
-                details["recovery_action"] = recovery_decision({"success": False, **details})[
-                    "recovery_action"
-                ]
-                if call is not None:
-                    call["diagnostic"] = details
-                    call["duration_ms"] = details["elapsed_ms"]
+                provider_failure(call, details, rate_limited, refusal)
                 run.metadata["runtime_failure_kind"] = details["failure_kind"]
                 run.metadata["runtime_failure_reason"] = details["failure_reason"]
                 run.metadata["runtime_failure_stage"] = "model"
@@ -1231,7 +1122,10 @@ async def forward_responses(request: Request):
         assert upstream is not None and client is not None
         slot_failure = None
 
-        async def settle_response(response, usage, envelope=None):
+        terminal = False
+
+        async def settle_response(response, usage, envelope=None, output_started=False) -> bool:
+            nonlocal finished, terminal
             # A streaming provider can put usage on the event envelope.
             if envelope is not None and response.get("usage") is None:
                 usage = response_usage(envelope)
@@ -1243,18 +1137,21 @@ async def forward_responses(request: Request):
                     inventory_response=response if inventory_job and envelope is None else None,
                 )
             )
-            return usage
-
-        async def check_completion(response, output_started=False):
-            rejection = gateway_completion(response)
+            # A settled JSON call must not be reconciled again on auth failure.
+            # SSE retains cleanup ownership until it has a verified receipt.
+            if envelope is None:
+                finished = True
+                if usage is None:
+                    raise HTTPException(502, "Gateway response omitted verified usage")
+                _remaining(await authenticate())
+            elif usage is None:
+                raise ModelReservationError("Gateway stream omitted verified usage")
+            terminal = True
+            rejection = provider_rejection(response)
             if rejection is None:
                 return True
-            reason, withheld = rejection
-            status = response["status"]
-            error = ModelGatewayContractError(
-                f"model_response_{status if status != 'completed' else reason}",
-                f"Gateway response ended as {reason}",
-            )
+            code, reason, withheld = rejection
+            error = ModelGatewayContractError(code, f"Gateway response ended as {reason}")
             await record_failure(error, output_started=output_started)
             if withheld:
                 raise error
@@ -1265,29 +1162,20 @@ async def forward_responses(request: Request):
                 response = strict_json_loads(await upstream.aread())
             measured = await observe_identity(response)
             _validate_model_output(response, tools)
-            status = response.get("status")
-            if status not in _TERMINAL_STATES:
+            if response.get("status") not in _TERMINAL_STATES:
                 raise ModelGatewayContractError(
                     "model_terminal_state_invalid", "Gateway response has no valid terminal state"
                 )
-            usage = await settle_response(response, measured)
-            finished = True
-            if usage is None:
-                raise HTTPException(502, "Gateway response omitted verified usage")
-            _remaining(await authenticate())
-            await check_completion(response)
+            await settle_response(response, measured)
             return JSONResponse(response)
 
         async def events() -> AsyncGenerator[bytes, None]:
-            completed = False
-            terminal = False
-            failure = None
+            completed = failure = None
             output_visible = False
             stream = EventSequence(route.upstream_vendor)
             limit = route.max_request_bytes
-            reject_custom = partial(
-                _ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call"
-            )
+            validate_item = partial(_validate_output_item, tools=tools)
+            reject_custom = partial(_ModelOutputItemError, "item_type_not_allowed", item_type="custom_tool_call")
 
             async def publish(piece: tuple[str, str] | None = None) -> None:
                 if delta := stream.publish(time.monotonic(), piece):
@@ -1297,13 +1185,10 @@ async def forward_responses(request: Request):
                         pass
 
             try:
-                # The parent owns the execution lease. A live stream uses its existing
-                # event idle clock after the first accepted event, without a new request.
+                # A single parent lease bounds the stream, including generator cleanup.
                 async with AsyncExitStack() as reads:
                     reads.enter_context(anyio.fail_after(_remaining(binding)))
-                    source = await reads.enter_async_context(
-                        aclosing(EventSource(upstream).aiter_sse())
-                    )
+                    source = await reads.enter_async_context(aclosing(EventSource(upstream).aiter_sse()))
                     read_deadline = min(
                         inference_deadline, time.monotonic() + model_phase_timeout_seconds("first_event")
                     )
@@ -1317,21 +1202,9 @@ async def forward_responses(request: Request):
                         if payload is None:
                             continue
                         kind = payload.get("type", event.event)
-                        measured = None
-                        if "response" in payload:
-                            if (
-                                payload["response"] is None
-                                and isinstance(kind, str)
-                                and kind in _NULLABLE_NONIDENTITY_EVENTS
-                            ):
-                                # EventSequence still requires a prior authenticated
-                                # response identity. Never normalize terminal frames.
-                                payload.pop("response")
-                            else:
-                                measured = await observe_identity(payload["response"])
+                        measured = await observe_identity(payload["response"]) if "response" in payload else None
                         channel, ending, done = stream.stage_event(
-                            payload, kind, partial(_validate_output_item, tools=tools),
-                            reject_custom, ModelGatewayContractError
+                            payload, kind, validate_item, reject_custom, ModelGatewayContractError
                         )
                         if channel:
                             await publish((channel, payload["delta"]))
@@ -1343,20 +1216,14 @@ async def forward_responses(request: Request):
                                 kind, response, partial(_validate_model_output, tools=tools),
                                 partial(_validated_tool_frames, decode=json.loads, tools=tools), ModelGatewayContractError,
                             )
-                            usage = await settle_response(response, measured, payload)
-                            if usage is None:
-                                raise ModelReservationError("Gateway stream omitted verified usage")
-                            terminal = True
-                            completed = await check_completion(response, output_visible)
+                            completed = await settle_response(response, measured, payload, output_visible)
                         # Re-check token/session revocation before tool proposals become visible.
                         if done or terminal:
                             _remaining(await authenticate())
                         frame = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
-                        frames, progress = stream.forward(
-                            frame, completed if terminal else None, limit, ModelGatewayContractError
-                        )
-                        for channel, piece in progress:
-                            await publish((channel, piece))
+                        frames, progress = stream.forward(frame, completed, limit, ModelGatewayContractError)
+                        for piece in progress:
+                            await publish(piece)
                         if progress:
                             await publish()
                         for item_frame in frames:
@@ -1370,23 +1237,15 @@ async def forward_responses(request: Request):
             except BOUNDARY_ERRORS as exc:
                 failure = exc
                 if isinstance(exc, TimeoutError) and stream.phase in {"first_event", "stream_idle"}:
-                    # The parent task deadline may expire before
-                    # the per-event timer while the upstream read is pending.
+                    # The parent deadline can expire before the pending event timer.
                     failure = ModelStreamInterrupted("inference_deadline")
                     failure.__cause__ = exc
                 await record_failure(
-                    failure,
-                    output_started=output_visible,
-                    stream_phase=stream.phase,
-                    stream_frame=stream.frame,
+                    failure, output_started=output_visible, stream_phase=stream.phase, stream_frame=stream.frame,
                 )
                 error_payload = {
                     "code": getattr(failure, "code", "model_stream_error"),
-                    "message": (
-                        "Model stream output was rejected"
-                        if terminal
-                        else "Model stream requires reconciliation"
-                    ),
+                    "message": "Model stream output was rejected" if terminal else "Model stream requires reconciliation",
                 }
                 yield f"data: {json.dumps({'type': 'error', 'error': error_payload})}\n\n".encode()
             finally:
@@ -1420,7 +1279,7 @@ async def forward_responses(request: Request):
             def rejected(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
                 if call["state"] == "reserved":
-                    _release_reservation(run, call)
+                    release_gateway_reservation(run, call)
                     call.update(
                         state="failed",
                         error_code="tenant_budget_exceeded" if tenant_denied else "insufficient_balance",

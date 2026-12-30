@@ -12,6 +12,7 @@ from app.application.ports import (
     ShipmentRepository,
 )
 from app.application.shipment_document_workflows import ShipmentDocumentWorkflowMixin
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shipment.aggregates import Shipment, ShipmentItem
 from app.domain.shipment.shipment_quantities import (
     ShipmentQuantityValidationError,
@@ -259,7 +260,7 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
                     continue
 
             if not shipment.is_valid():
-                return {"success": False, "message": "发货单无效：缺少购买单位或产品"}
+                return service_failure(message="发货单无效：缺少购买单位或产品")
 
             meta_parts = ["source=shipment_excel_elt"]
             if str(external_order_number or "").strip():
@@ -285,22 +286,18 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
                         shipment, creation_event, result_fields
                     )
                 except (ValueError, SQLAlchemyError) as exc:
-                    return {
-                        "success": False,
-                        "reconciliation_required": True,
-                        "event_id": creation_event.metadata.event_id,
-                        "message": str(exc)
-                        if isinstance(exc, ValueError)
-                        else "发货原始回执不可读",
-                    }
+                    return service_failure(
+                        reconciliation_required=True,
+                        event_id=creation_event.metadata.event_id,
+                        message=str(exc) if isinstance(exc, ValueError) else "发货原始回执不可读",
+                    )
                 if replayed:
-                    return {
-                        "success": True,
-                        "shipment": payload,
-                        "message": "发货单已创建",
-                        "event_id": creation_event.metadata.event_id,
-                        "replayed": True,
-                    }
+                    return service_success(
+                        shipment=payload,
+                        message="发货单已创建",
+                        event_id=creation_event.metadata.event_id,
+                        replayed=True,
+                    )
                 saved_shipment = shipment
             else:
                 saved_shipment = self._repository.save(shipment)
@@ -328,7 +325,7 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
             return exc.result()
         except RECOVERABLE_ERRORS:
             logger.exception("创建发货单失败")
-            return {"success": False, "message": "创建失败"}
+            return service_failure(message="创建失败")
 
     def get_shipment(self, shipment_id: int) -> Shipment | None:
         """获取发货单"""
@@ -349,17 +346,13 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
 
             total = self._repository.count()
 
-            return {
-                "success": True,
-                "data": [s.to_dict() for s in shipments],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(
+                data=[s.to_dict() for s in shipments], total=total, page=page, per_page=per_page
+            )
 
         except RECOVERABLE_ERRORS:
             logger.exception("查询发货单失败")
-            return {"success": False, "message": "查询发货单失败", "data": []}
+            return service_failure(message="查询发货单失败", data=[])
 
     def query_shipment_orders(
         self,
@@ -373,14 +366,9 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
         出货记录列表查询（read side），保持与旧接口返回结构一致。
         """
         if not self._record_query:
-            return {
-                "success": False,
-                "message": "record_query 未配置",
-                "data": [],
-                "total": 0,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_failure(
+                message="record_query 未配置", data=[], total=0, page=page, per_page=per_page
+            )
 
         return self._record_query.query_shipments(
             unit_name=unit_name,
@@ -417,13 +405,13 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
     def clear_shipment_by_unit(self, purchase_unit: str) -> dict[str, Any]:
         """清理指定购买单位的出货记录。"""
         if not self._record_command:
-            return {"success": False, "message": "record_command 未配置"}
+            return service_failure(message="record_command 未配置")
         return self._record_command.clear_by_unit(purchase_unit)
 
     def clear_all_orders(self) -> dict[str, Any]:
         """清空所有出货记录。"""
         if not self._record_command:
-            return {"success": False, "message": "record_command 未配置"}
+            return service_failure(message="record_command 未配置")
         return self._record_command.clear_all()
 
     def get_shipment_records(
@@ -445,7 +433,7 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
     ) -> dict[str, Any]:
         """更新出货记录的标量字段；products 保留为兼容参数。"""
         if not self._record_command:
-            return {"success": False, "message": "record_command 未配置"}
+            return service_failure(message="record_command 未配置")
 
         return self._record_command.update_record(
             record_id,
@@ -457,16 +445,16 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
     def delete_shipment_record(self, record_id: int) -> dict[str, Any]:
         """后台：删除出货记录（/shipment-records/record DELETE）。"""
         if not self._record_command:
-            return {"success": False, "message": "record_command 未配置"}
+            return service_failure(message="record_command 未配置")
         return self._record_command.delete_record(record_id)
 
     def set_order_sequence(self, sequence: int) -> dict[str, Any]:
         """设置订单序号（兼容旧接口，无状态实现）。"""
-        return {"success": True, "message": "序号已设置", "sequence": int(sequence)}
+        return service_success(message="序号已设置", sequence=int(sequence))
 
     def reset_order_sequence(self) -> dict[str, Any]:
         """重置订单序号（兼容旧接口，无状态实现）。"""
-        return {"success": True, "message": "序号已重置", "sequence": 1}
+        return service_success(message="序号已重置", sequence=1)
 
     def download_shipment_order(self, filename: str) -> dict[str, Any]:
         """检查发货单文件是否存在（兼容旧接口）。"""
@@ -475,60 +463,52 @@ class ShipmentApplicationService(ShipmentDocumentWorkflowMixin):
         output_dir = os.path.join(get_app_data_dir(), "shipment_outputs")
         file_path = os.path.join(output_dir, filename)
         if not os.path.exists(file_path):
-            return {
-                "success": False,
-                "message": f"文件不存在：{filename}",
-                "file_path": None,
-            }
-        return {"success": True, "file_path": file_path, "message": "文件存在"}
+            return service_failure(message=f"文件不存在：{filename}", file_path=None)
+        return service_success(file_path=file_path, message="文件存在")
 
     def mark_as_printed(self, shipment_id: int, printer_name: str = "") -> dict[str, Any]:
         """标记发货单为已打印"""
         try:
             shipment = self._repository.find_by_id(shipment_id)
             if not shipment:
-                return {"success": False, "message": "发货单不存在"}
+                return service_failure(message="发货单不存在")
 
             shipment.mark_as_printed(printer_name)
             self._repository.save(shipment)
 
-            return {
-                "success": True,
-                "message": "已标记为已打印",
-                "printed_at": datetime.now().isoformat(),
-            }
+            return service_success(message="已标记为已打印", printed_at=datetime.now().isoformat())
 
         except RECOVERABLE_ERRORS:
             logger.exception("标记打印失败")
-            return {"success": False, "message": "标记打印失败"}
+            return service_failure(message="标记打印失败")
 
     def cancel_shipment(self, shipment_id: int) -> dict[str, Any]:
         """取消发货单"""
         try:
             shipment = self._repository.find_by_id(shipment_id)
             if not shipment:
-                return {"success": False, "message": "发货单不存在"}
+                return service_failure(message="发货单不存在")
 
             shipment.cancel()
             self._repository.save(shipment)
 
-            return {"success": True, "message": "发货单已取消"}
+            return service_success(message="发货单已取消")
 
         except RECOVERABLE_ERRORS:
             logger.exception("取消发货单失败")
-            return {"success": False, "message": "取消发货单失败"}
+            return service_failure(message="取消发货单失败")
 
     def delete_shipment(self, shipment_id: int) -> dict[str, Any]:
         """删除发货单"""
         try:
             success = self._repository.delete(shipment_id)
             if success:
-                return {"success": True, "message": "发货单已删除"}
-            return {"success": False, "message": "发货单不存在"}
+                return service_success(message="发货单已删除")
+            return service_failure(message="发货单不存在")
 
         except RECOVERABLE_ERRORS:
             logger.exception("删除发货单失败")
-            return {"success": False, "message": "删除发货单失败"}
+            return service_failure(message="删除发货单失败")
 
     def calculate_totals(self, items_data: list[dict[str, Any]]) -> dict[str, Any]:
         """计算发货单汇总"""

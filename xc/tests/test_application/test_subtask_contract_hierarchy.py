@@ -15,10 +15,8 @@ from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_audit_scope import project_child_results
 from app.application.agent_orchestrator.subtask_contracts import native_child_result_verified
 from app.application.agent_orchestrator.task_context import task_context_of
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_runtime import gateway
 from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
-from app.db.models.purchase_unit import PurchaseUnit
 from app.domain.employee.collaboration_graph import CollaborationGraph
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -29,11 +27,14 @@ from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot, revise_hiera
 from app.domain.task_lifecycle.replanning import record_replanning_decision
 from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+from tests.test_application.test_subtask_contract_native import (
+    _customer_read,
+    _forbid_receipt_replay,
+    _native_customer,
+)
 from tests.test_application.test_xiaox_hierarchy_authority import delegation
 
 
@@ -96,17 +97,7 @@ def _arguments(state, parent):
 
 def _customer(state, monkeypatch):
     name = "层级合同原客户"
-    with state.actor.factory.begin() as db:
-        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
-        db.add(
-            PurchaseUnit(id=421, unit_name=name, tenant_id=state.actor.tenant_id, is_active=True)
-        )
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", state.actor.factory
-    )
-    state.review = lambda prompt: cite_review_sources(
-        fixture_goal_review(prompt, kind="read"), prompt["source_batch"]
-    )
+    _native_customer(state, monkeypatch, 421, name)
     state.reply = f"已查询{name}，原客户编号为421。"
     return name
 
@@ -191,12 +182,8 @@ def hierarchical_native_child(dynamic_chat_runtime, local_tools, monkeypatch, pr
         }
     state.operation = operation
 
-    def forbidden(*_args, **_kwargs):
-        pytest.fail("hierarchy receipt readback replayed original execution or model review")
-
-    monkeypatch.setattr(AgentToolExecutor, "execute", forbidden)
-    monkeypatch.setattr(
-        "app.application.agent_runtime.goal_verifier.verify_runtime_goal", forbidden
+    _forbid_receipt_replay(
+        monkeypatch, "hierarchy receipt readback replayed original execution or model review"
     )
     return state
 
@@ -304,14 +291,7 @@ def test_hierarchy_and_assignment_required_capabilities_keep_authorized_scope(
     parent = _assignment_parent(state, f"查询{name}的原始客户记录", parent=delegated.child)
     args = _arguments(state, parent)
     args["allowed_actions"].append("products.query")
-    state.actions = [
-        {
-            "tool_id": "business_db",
-            "action": "read",
-            "call_id": "delegated-original-read",
-            "params": {"entity": "customers", "keyword": name},
-        }
-    ]
+    state.actions = [_customer_read(name, "delegated-original-read")]
     if staged:
         paused = asyncio.run(gateway.run_runtime_task_async(**args, start_paused=True))
         assert paused["exit_status"] == "paused", paused

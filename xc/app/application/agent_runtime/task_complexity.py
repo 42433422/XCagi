@@ -8,10 +8,16 @@ import os
 from typing import Any
 
 from xcagi_core import MAX_ASSESSMENTS as _MAX_ASSESSMENTS
-from xcagi_core import complexity_receipts, complexity_write_advice, suggest_employee
+from xcagi_core import (
+    complexity_receipts,
+    complexity_write_advice,
+    desktop_snapshot_matches,
+    reassessment_reason,
+    suggest_employee,
+)
+from xcagi_core import stale_desktop_read as stale_desktop_read
 
 from app.application.desktop_consent import local_input_session
-from app.domain.autonomy.computer_use_policy import desktop_progress
 from app.domain.office_draft import OFFICE_ACTION
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -114,20 +120,6 @@ def complexity_tool_schema() -> dict[str, Any]:
     }
 
 
-def stale_desktop_read(receipt: dict[str, Any]) -> bool:
-    rows = receipt.get("tool_calls") or []
-    if not isinstance(rows, list) or len(rows) != 1 or receipt.get("reconciliation_required") is not False:
-        return False
-    row = rows[0]
-    if not isinstance(row, dict) or not isinstance(row.get("output"), dict):
-        return False
-    output = row["output"]
-    return (
-        (row.get("tool_id"), row.get("action")) == ("desktop_automation", "computer_observe")
-        and output.get("code") == "stale_observation" and output.get("executed") is False
-    )
-
-
 def observed_desktop_batch(binding: Any, params: dict[str, Any]) -> bool:
     """A single device batch consumes this turn's observation. It grants no execution rights."""
     run = binding.run
@@ -139,28 +131,10 @@ def observed_desktop_batch(binding: Any, params: dict[str, Any]) -> bool:
         or run.metadata.get("task_complexity_reassessment") or not local_input_session(run)
     ):
         return False
-    calls = list((binding.metadata.get("calls") or {}).values())
-    if not calls or any(
-        call.get("tool_id") != "desktop_automation"
-        or call.get("action") not in {"computer_status", "computer_observe"}
-        or call.get("read_only") is not True
-        or not (call.get("state") == "completed" or (
-            call.get("state") == "failed" and stale_desktop_read(call.get("receipt") or {})
-        ))
-        for call in calls
-    ):
-        return False
-    last = max(calls, key=lambda call: call.get("created_at", ""))
-    receipt = last.get("receipt") or {}
-    return (
-        last["action"] == "computer_observe" and (last.get("params") or {}).get("include_controls") is True
-        and last.get("generation") == binding.metadata.get("generation")
-        and receipt.get("execution_receipt_verified") is True and (receipt.get("success") is True or bool(desktop_progress(receipt)))
-        and not receipt.get("reconciliation_required")
-        and any(
-            (item.get("output") or {}).get("snapshot_id") == params["snapshot_id"]
-            for item in receipt.get("tool_calls", ())
-        )
+    return desktop_snapshot_matches(
+        (binding.metadata.get("calls") or {}).values(),
+        binding.metadata.get("generation"),
+        params["snapshot_id"],
     )
 
 
@@ -511,18 +485,7 @@ def observe_complexity(
         return result
     try:
         current = bridge.store.get(binding.run_id)
-        reason = (
-            "original_effect_requires_reconciliation"
-            if result.get("reconciliation_required") or result.get("status") == "unknown"
-            else "execution_environment_changed"
-            if result.get("success") is False
-            and not result.get("pending_approval")
-            and not stale_desktop_read(result) and not desktop_progress(result)
-            and result.get("error_code") not in {
-                "complexity_assessment_required", "complexity_plan_required", "desktop_observation_required"
-            }
-            else ""
-        )
+        reason = reassessment_reason(result)
         if reason and name in {"execute_action", "task_evidence"}:
 
             def changed(run: Any, metadata: dict[str, Any]) -> None:

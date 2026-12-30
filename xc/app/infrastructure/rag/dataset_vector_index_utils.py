@@ -129,6 +129,12 @@ def _filter_chunks(
         selected = [
             chunk for chunk in selected if _metadata_matches(chunk.metadata or {}, metadata_filter)
         ]
+    return filter_chunk_versions(selected, version)
+
+
+def filter_chunk_versions(
+    selected: list[RetrievedChunk], version: str | int
+) -> list[RetrievedChunk]:
     version_text = str(version or "").strip()
     if not version_text:
         return selected

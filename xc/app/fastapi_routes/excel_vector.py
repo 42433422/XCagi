@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.application import get_excel_vector_ingest_app_service, get_excel_vector_search_app_service
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from app.fastapi_routes.tools_execute import run_tools_execute_agent
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -56,9 +57,7 @@ async def ingest_excel_vector(request: Request):
             if upload is not None and hasattr(upload, "filename") and upload.filename:
                 upload_file = cast("UploadFile", upload)
                 if not str(upload_file.filename).lower().endswith((".xlsx", ".xls")):
-                    return JSONResponse(
-                        {"success": False, "message": "只支持 .xlsx/.xls 文件"}, status_code=400
-                    )
+                    return route_failure(400, message="只支持 .xlsx/.xls 文件")
                 suffix = ".xls" if str(upload_file.filename).lower().endswith(".xls") else ".xlsx"
                 body = await upload_file.read()
                 scope = ":".join(
@@ -75,9 +74,7 @@ async def ingest_excel_vector(request: Request):
                     k: v for k, v in form.items() if k != "excel_file" and isinstance(v, str)
                 }
             else:
-                return JSONResponse(
-                    {"success": False, "message": "请选择 Excel 文件"}, status_code=400
-                )
+                return route_failure(400, message="请选择 Excel 文件")
         else:
             try:
                 payload = await request.json()
@@ -85,10 +82,7 @@ async def ingest_excel_vector(request: Request):
                 payload = {}
             file_path = str(payload.get("file_path") or "").strip()
             if not file_path:
-                return JSONResponse(
-                    {"success": False, "message": "请提供 file_path 或上传 excel_file"},
-                    status_code=400,
-                )
+                return route_failure(400, message="请提供 file_path 或上传 excel_file")
 
         index_name = str(payload.get("index_name") or "").strip() or None
         index_id = str(payload.get("index_id") or "").strip() or None
@@ -106,10 +100,7 @@ async def ingest_excel_vector(request: Request):
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("Excel 向量化 ingest 失败")
-        return JSONResponse(
-            {"success": False, "message": "Excel 向量化服务暂时不可用，请稍后重试"},
-            status_code=500,
-        )
+        return route_failure(500, message="Excel 向量化服务暂时不可用，请稍后重试")
     finally:
         if upload_file is not None:
             try:
@@ -132,9 +123,7 @@ def query_excel_vector(request: Request, data: dict[str, Any] = Body(default_fac
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("Excel 向量 query 失败")
-        return JSONResponse(
-            {"success": False, "message": _EXCEL_VECTOR_UNAVAILABLE}, status_code=500
-        )
+        return route_failure(500, message=_EXCEL_VECTOR_UNAVAILABLE)
 
 
 @router.get("/indexes")

@@ -4,26 +4,31 @@ import json
 
 import pytest
 
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.action_feedback import worker_failure
 from app.domain.task_lifecycle.agent_runtime_results import (
     read_failure_message,
     terminal_read_failure,
 )
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.receipts import call_feedback
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import (
+    _action_args,
+    _evidence,
+    _execute,
+    _reopen_sql_store,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 
 
 @pytest.mark.parametrize(
-    "error,kind",
-    [(TimeoutError, "transient"), (PermissionError, "permission"), (ImportError, "permanent")],
+    "error,kind,hint",
+    [(TimeoutError, "transient", "暂时不可用"), (PermissionError, "permission", "权限不足"),
+     (ImportError, "permanent", "检查服务配置"), (TypeError, "programming", "程序错误")],
 )
 @pytest.mark.parametrize("started", [True, False])
 def test_dispatch_failure_reopens_with_original_stage(
-    bridge_setup, monkeypatch, error, kind, started
+    bridge_setup, monkeypatch, error, kind, hint, started
 ):
     setup = bridge_setup
     dispatched = []
@@ -38,13 +43,28 @@ def test_dispatch_failure_reopens_with_original_stage(
         raise error("private diagnostic")
 
     monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", fail)
-    result = _invoke(
-        setup.bridge,
-        setup.grant.mcp_token,
-        "execute_action",
-        {"tool_id": "customers", "action": "query", "params": {}, "call_id": "first"},
-    )
-    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory))
+    args = _action_args("customers", "query", {}, call_id="first")
+    if kind == "programming":
+        # Observe the actual settlement before the dispatcher re-raises.
+        capture, receipts = setup.bridge._evidence, []
+
+        def observe(*args, **kwargs):
+            receipts.append(capture(*args, **kwargs))
+            return receipts[-1]
+
+        monkeypatch.setattr(setup.bridge, "_evidence", observe)
+        with pytest.raises(error, match="private diagnostic"):
+            _execute(setup, args)
+        (result,) = receipts
+        if started:
+            with pytest.raises(XiaoxBindingError) as denied:
+                _evidence(setup, "first")
+            assert denied.value.code == "reconciliation_required"
+        else:
+            assert _evidence(setup, "first")["run_id"] == result["run_id"]
+    else:
+        result = _execute(setup, args)
+    reopened = _reopen_sql_store(setup)
     (original,) = reopened.receipt_snapshot(setup.run.run_id)
     feedback = call_feedback(reopened.get(setup.run.run_id), "first")
     assert dispatched == [result["run_id"]] == [feedback["child_run_id"]]
@@ -66,9 +86,7 @@ def test_dispatch_failure_reopens_with_original_stage(
         assert terminal_read_failure([original])
         text = read_failure_message([original])
         assert "未启动" in text
-        assert {"permission": "权限不足", "transient": "暂时不可用", "permanent": "检查服务配置"}[
-            kind
-        ] in text
+        assert hint in text
         for key in ("child_run_id", "child_task_id"):
             assert "未启动" not in read_failure_message([{**original, key: "other"}])
         assert not worker_failure(child, {**original, "read_only": False})

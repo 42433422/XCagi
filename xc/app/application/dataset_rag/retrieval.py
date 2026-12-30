@@ -15,7 +15,8 @@ from app.application.dataset_rag.access_policy import (
     _coerce_access_context,
     _ensure_dataset_permission,
     _ensure_tenant_allowed,
-    _resolve_tenant_for_access,
+    _read_tenant,
+    _write_tenant,
 )
 from app.application.dataset_rag.chunk_context import (
     _attach_document_contexts,
@@ -64,6 +65,7 @@ from app.application.dataset_rag.retrieval_policy import (
 from app.application.dataset_rag.vector_index import VectorIndexService
 from app.domain.app_pure.dataset_synonyms import expand_query, normalize_synonyms
 from app.domain.dataset_rag.metadata_condition import CONDITION, compile_condition
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.rag import HybridRetriever, RetrievedChunk
 from app.infrastructure.rag.hybrid_retriever import BM25IndexCache, _non_negative
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -309,31 +311,20 @@ class DatasetRetrieval:
         expand_section: bool = False,
     ) -> dict[str, Any]:
         dataset_key = _clean_key(dataset_id, default="default")
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"chunks": [], "citations": [], "answer": ""})
             return denied
         try:
             compile_condition(metadata_filter or {})
         except ValueError as exc:
-            return {"success": False, "message": str(exc), "dataset_id": dataset_key, "chunks": []}
+            return service_failure(message=str(exc), dataset_id=dataset_key, chunks=[])
         if rerank_score_threshold is not None and not valid_rerank_score(rerank_score_threshold):
             return rerank_failure(dataset_id=dataset_key, invalid=True)
         floor = RerankFloor(rerank_score_threshold) if rerank_score_threshold is not None else None
         query_text = query.strip()
         if not query_text:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": "query is required",
-                "chunks": [],
-            }
+            return service_failure(dataset_id=dataset_key, message="query is required", chunks=[])
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             chunks = enabled_chunks(state) if state is not None else []
@@ -374,12 +365,11 @@ class DatasetRetrieval:
             )
         )
         if local_condition and len(scope_chunks) > 10000 and vector_enabled:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "chunks": [],
-                "message": "metadata condition exceeds local vector fallback limit of 10000 chunks",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                chunks=[],
+                message="metadata condition exceeds local vector fallback limit of 10000 chunks",
+            )
         vector_candidates = None
         # FAQ vectors are not persisted; rank their joint corpus in memory.
         # Keyword recall always uses the complete scoped corpus, independently
@@ -412,20 +402,19 @@ class DatasetRetrieval:
         if qa_pairs:
             chunks = [*chunks, *qa_chunks(qa_pairs, tenant_id=tenant_key)]
         if not chunks:
-            return {
-                "success": True,
-                "dataset_id": dataset_key,
-                "query": query_text,
-                "chunks": [],
-                "citations": [],
-                "answer": "",
-                "grounding": 0.0,
-                "answer_grounded": False,
-                "tenant_id": tenant_key,
-                "version": str(version or ""),
-                "vector_backend_used": used_vector_backend,
-                "index": public_index,
-            }
+            return service_success(
+                dataset_id=dataset_key,
+                query=query_text,
+                chunks=[],
+                citations=[],
+                answer="",
+                grounding=0.0,
+                answer_grounded=False,
+                tenant_id=tenant_key,
+                version=str(version or ""),
+                vector_backend_used=used_vector_backend,
+                index=public_index,
+            )
         final_k = max(1, min(int(top_k), 50))
         try:
             auto_rerank = False if rerank or _pool_candidates else _auto_rerank_available()
@@ -451,12 +440,11 @@ class DatasetRetrieval:
             < min(len(scope_chunks), max(HybridRetriever.DEFAULT_TOP_K_VECTOR, retrieve_k))
         ):
             if len(scope_chunks) > 10000:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "chunks": [],
-                    "message": "authorized vector fallback exceeds 10000 chunks",
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    chunks=[],
+                    message="authorized vector fallback exceeds 10000 chunks",
+                )
             vector_candidates = None
             used_vector_backend = False
             public_index["query_backend"] = "in_memory_hybrid"
@@ -544,14 +532,13 @@ class DatasetRetrieval:
         if isinstance(retriever, HybridRetriever) and retriever.vector_retrieval_incomplete:
             public_index["vector_retrieval_incomplete"] = True
             if not top:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "chunks": [],
-                    "message": "向量检索暂不可用，无法确认知识库无命中",
-                    "error_code": "vector_retrieval_unavailable",
-                    "index": public_index,
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    chunks=[],
+                    message="向量检索暂不可用，无法确认知识库无命中",
+                    error_code="vector_retrieval_unavailable",
+                    index=public_index,
+                )
         rows = [_chunk_to_dict(c, public=True) for c in top]
         _attach_query_contexts(
             rows,
@@ -599,13 +586,7 @@ class DatasetRetrieval:
         """Return one document's chunks (ACL filtered) for preview and hit testing."""
         dataset_key = _clean_key(dataset_id, default="default")
         doc_key = (document_id or "").strip()
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"document": None, "chunks": [], "total": 0})
             return denied
@@ -619,16 +600,15 @@ class DatasetRetrieval:
                 or (tenant_key and document.tenant_id != tenant_key)
                 or not visible(document.metadata)
             ):
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "document_id": doc_key,
-                    "message": "document not found",
-                    "error_code": "dataset_document_not_found",
-                    "document": None,
-                    "chunks": [],
-                    "total": 0,
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    document_id=doc_key,
+                    message="document not found",
+                    error_code="dataset_document_not_found",
+                    document=None,
+                    chunks=[],
+                    total=0,
+                )
             if state.chunks_by_document is None:
                 state.group_chunks()
             # Take a self-consistent preview at this lock acquisition. Later
@@ -665,16 +645,15 @@ class DatasetRetrieval:
                     "document_version": document.version,
                 }
             )
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "document": document.to_dict(),
-            "chunks": preview,
-            "can_manage_chunks": can_manage,
-            "total": len(selected),
-            "offset": start,
-            "limit": size,
-        }
+        return service_success(
+            dataset_id=dataset_key,
+            document=document.to_dict(),
+            chunks=preview,
+            can_manage_chunks=can_manage,
+            total=len(selected),
+            offset=start,
+            limit=size,
+        )
 
     def synonyms(
         self,
@@ -693,12 +672,7 @@ class DatasetRetrieval:
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             groups = normalize_synonyms((state.index or {}).get("synonyms")) if state else {}
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "synonyms": groups,
-            "count": len(groups),
-        }
+        return service_success(dataset_id=dataset_key, synonyms=groups, count=len(groups))
 
     def set_synonyms(
         self,
@@ -710,19 +684,13 @@ class DatasetRetrieval:
         """Replace the dataset synonym groups (empty mapping clears them)."""
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            "",
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, "", dataset_id=dataset_key)
         if denied is not None:
             return denied
         try:
             cleaned = normalize_synonyms(synonyms)
         except ValueError as exc:
-            return {"success": False, "dataset_id": dataset_key, "message": str(exc)}
+            return service_failure(dataset_id=dataset_key, message=str(exc))
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             shared_denied = _ensure_tenant_allowed(
@@ -755,12 +723,7 @@ class DatasetRetrieval:
                 )
             state.index["synonyms"] = cleaned
             self._repository._persist_locked()
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "synonyms": cleaned,
-            "count": len(cleaned),
-        }
+        return service_success(dataset_id=dataset_key, synonyms=cleaned, count=len(cleaned))
 
     def qa_pairs(
         self,
@@ -771,26 +734,14 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """按租户读取问答对（问题参与召回，答案作为引用证据）。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"pairs": [], "total": 0})
             return denied
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             rows = scoped_qa_pairs(state.index if state is not None else None, tenant_key)
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "pairs": rows,
-            "total": len(rows),
-        }
+        return service_success(dataset_id=dataset_key, pairs=rows, total=len(rows))
 
     def set_qa_pairs(
         self,
@@ -803,20 +754,13 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """写入问答对；默认整租户替换，``replace=False`` 时按问题+答案追加去重。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         try:
             normalized = normalize_qa_pairs(payload, strict=True)
         except ValueError as exc:
-            return {"success": False, "dataset_id": dataset_key, "message": str(exc)}
+            return service_failure(dataset_id=dataset_key, message=str(exc))
         incoming = [{**pair, "tenant_id": tenant_key} for pair in normalized]
         with self._repository.lock:
             state = self._repository.datasets.setdefault(dataset_key, _DatasetState(dataset_key))
@@ -842,21 +786,13 @@ class DatasetRetrieval:
                     seen.add(key)
                 merged.append(row)
             if len(others) + len(merged) > MAX_QA_PAIRS:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "message": "QA exceeds dataset limit",
-                }
+                return service_failure(dataset_id=dataset_key, message="QA exceeds dataset limit")
             state.index["qa_pairs"] = [*others, *merged]
             self._repository._persist_locked()
         scoped = [row for row in merged if str(row.get("tenant_id") or "") == tenant_key]
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "pairs": scoped,
-            "count": len(incoming),
-            "total": len(scoped),
-        }
+        return service_success(
+            dataset_id=dataset_key, pairs=scoped, count=len(incoming), total=len(scoped)
+        )
 
     def delete_qa_pairs(
         self,
@@ -867,14 +803,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """清空当前租户的问答对，其它租户不受影响。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         removed = 0
@@ -891,7 +820,7 @@ class DatasetRetrieval:
                 state.index["qa_pairs"] = keep
                 if removed:
                     self._repository._persist_locked()
-        return {"success": True, "dataset_id": dataset_key, "removed": removed}
+        return service_success(dataset_id=dataset_key, removed=removed)
 
     def knowledge_graph(
         self,
@@ -903,13 +832,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """Build a bounded, explainable graph from persisted documents and chunks."""
         dataset_key = _clean_key(dataset_id, default="default")
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"nodes": [], "edges": [], "stats": {}})
             return denied

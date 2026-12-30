@@ -13,9 +13,7 @@ from app.application.ai_group_chat_service import AiGroupChatService
 from app.application.group_chat.employee_registry import group_runtime_turn
 from app.application.group_chat.work_dispatch import GROUP_CONTRACT_PROTOCOL
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import cite_review_sources
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import pre_receipt as pre_receipt
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_super_employee_canonical import core as core
@@ -146,8 +144,10 @@ def super_group(core, trusted_actor, local_tools, monkeypatch, tmp_path):
         session.entitled_mod_ids_json = json.dumps(["xcagi-super-codex"])
     # Real signed install on the isolated host; external CLI effects remain fixtures.
     from pathlib import Path
+
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     from app.enterprise.mod_entitlements import request_entitlement_scope, set_session_entitlements
     from app.infrastructure.mods import mod_manager
     from app.infrastructure.mods.package import ModPackage
@@ -215,7 +215,7 @@ def super_group(core, trusted_actor, local_tools, monkeypatch, tmp_path):
 def native_group(dynamic_chat_runtime, local_tools, monkeypatch, tmp_path):
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.employee_runtime import agent
-    from app.db.models.purchase_unit import PurchaseUnit
+    from tests.test_application.test_subtask_contract_native import _customer_read, _native_customer
 
     state = dynamic_chat_runtime
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
@@ -232,28 +232,9 @@ def native_group(dynamic_chat_runtime, local_tools, monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(agent.EmployeeAgent, "_build_agent_tools", lambda *_args: [declaration])
-    with state.actor.factory.begin() as db:
-        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
-        db.add(
-            PurchaseUnit(
-                id=813, unit_name="群聊原客户", tenant_id=state.actor.tenant_id, is_active=True
-            )
-        )
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", state.actor.factory
-    )
-    state.actions = [
-        {
-            "tool_id": "business_db",
-            "action": "read",
-            "params": {"entity": "customers", "keyword": "群聊原客户"},
-            "call_id": "original-customer",
-        }
-    ]
+    _native_customer(state, monkeypatch, 813, "群聊原客户")
+    state.actions = [_customer_read("群聊原客户", "original-customer")]
     state.reply = "群聊原客户的客户编号为813，已核对原记录。"
-    state.review = lambda prompt: cite_review_sources(
-        fixture_goal_review(prompt, kind="read"), prompt["source_batch"]
-    )
     context = {**state.actor.context, "workspace_root": str(tmp_path)}
     state.service = _service(tmp_path, context)
     state.group = state.service.create_group(user_id=state.actor.user_id, name="原业务合同群")

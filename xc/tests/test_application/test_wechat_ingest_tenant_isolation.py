@@ -18,6 +18,7 @@ from app.application.wechat_ingest_service import (
 from app.db.db_base import Base
 from app.db.models.customer import Customer
 from app.db.models.wechat_sync import WechatContact, WechatMessage
+from app.domain.context.current_request import tenant_scope
 
 
 @pytest.fixture()
@@ -200,7 +201,9 @@ def test_ingest_unscoped_write_flag_preserves_admission(
         "messages": [{"contact_key": "flag-probe", "content": "probe", "client_seq": 1}],
     }
     expected = tenant_id is not None or allowed
-    with store() as session:
+    # The system ingest endpoint has no login tenant. Otherwise before_flush
+    # assigns the default test tenant to the explicitly unscoped probe.
+    with tenant_scope(None), store() as session:
         result = ingest_wechat_payload(payload, session=session)
         assert result["success"] is expected
         if expected:

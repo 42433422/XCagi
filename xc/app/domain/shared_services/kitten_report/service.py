@@ -183,219 +183,111 @@ class KittenReportExportService:
         ws_fin.merge_cells(f"A{current_row}:D{current_row}")
         current_row += 2
 
+        def write_row(*values):
+            nonlocal current_row
+            cells = []
+            for col, value in enumerate(values, 1):
+                cell = ws_fin.cell(row=current_row, column=col, value=value)
+                cell.border = thin_border
+                cells.append(cell)
+            current_row += 1
+            return cells
+
+        def section(title, *headers, alert=False, gap=2):
+            nonlocal current_row
+            current_row += gap
+            ws_fin.cell(row=current_row, column=1, value=title).font = (
+                Font(bold=True, color="FF0000") if alert else Font(bold=True, size=12)
+            )
+            current_row += 1
+            fill = (
+                PatternFill(start_color="FFC000", end_color="FFC000", fill_type="solid")
+                if alert
+                else header_fill
+            )
+            for cell in write_row(*headers):
+                cell.font = header_font
+                cell.fill = fill
+                cell.alignment = header_alignment
+
         if financial_plugin:
             details = financial_plugin.get("details", {})
             metrics = details.get("metrics", {})
-
-            ws_fin.cell(row=current_row, column=1, value="核心财务指标").font = Font(
-                bold=True, size=12
-            )
-            current_row += 1
-
-            headers = ["指标", "数值", "单位"]
-            for col, header in enumerate(headers, 1):
-                cell = ws_fin.cell(row=current_row, column=col, value=header)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_alignment
-                cell.border = thin_border
-            current_row += 1
-
-            financial_data = [
-                ("总营收", metrics.get("total_revenue", 0), "¥"),
-                ("成本估算", metrics.get("total_cost", 0), "¥"),
-                ("毛利润", metrics.get("gross_profit", 0), "¥"),
-                ("毛利率", metrics.get("profit_margin", 0), "%"),
-                ("订单数量", metrics.get("order_count", 0), "笔"),
-                ("平均订单额", metrics.get("avg_order_value", 0), "¥"),
-            ]
-
-            for label, value, unit in financial_data:
-                ws_fin.cell(row=current_row, column=1, value=label).border = thin_border
-                cell_val = ws_fin.cell(
-                    row=current_row,
-                    column=2,
-                    value=round(value, 2) if isinstance(value, (int, float)) else value,
-                )
-                cell_val.border = thin_border
-                cell_val.alignment = Alignment(horizontal="right")
-                ws_fin.cell(row=current_row, column=3, value=unit).border = thin_border
-                current_row += 1
+            section("核心财务指标", "指标", "数值", "单位", gap=0)
+            for label, key, unit in (
+                ("总营收", "total_revenue", "¥"),
+                ("成本估算", "total_cost", "¥"),
+                ("毛利润", "gross_profit", "¥"),
+                ("毛利率", "profit_margin", "%"),
+                ("订单数量", "order_count", "笔"),
+                ("平均订单额", "avg_order_value", "¥"),
+            ):
+                value = metrics.get(key, 0)
+                if isinstance(value, (int, float)):
+                    value = round(value, 2)
+                write_row(label, value, unit)[1].alignment = Alignment(horizontal="right")
 
             monthly_data = details.get("monthly_breakdown", [])
             if monthly_data:
-                current_row += 2
-                ws_fin.cell(row=current_row, column=1, value="月度营收趋势").font = Font(
-                    bold=True, size=12
-                )
-                current_row += 1
-
-                month_headers = ["月份", "营收 (¥)", "订单数"]
-                for col, header in enumerate(month_headers, 1):
-                    cell = ws_fin.cell(row=current_row, column=col, value=header)
-                    cell.font = header_font
-                    cell.fill = header_fill
-                    cell.alignment = header_alignment
-                    cell.border = thin_border
-                current_row += 1
-
+                section("月度营收趋势", "月份", "营收 (¥)", "订单数")
                 for month in monthly_data:
-                    ws_fin.cell(
-                        row=current_row, column=1, value=month.get("month")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=2, value=round(month.get("revenue", 0), 2)
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=3, value=month.get("order_count", 0)
-                    ).border = thin_border
-                    current_row += 1
+                    write_row(
+                        month.get("month"),
+                        round(month.get("revenue", 0), 2),
+                        month.get("order_count", 0),
+                    )
 
             product_analysis = details.get("product_analysis", [])
             if product_analysis:
-                current_row += 2
-                ws_fin.cell(row=current_row, column=1, value="产品销售排行 (Top 10)").font = Font(
-                    bold=True, size=12
-                )
-                current_row += 1
-
-                prod_headers = ["产品名称", "总营收 (¥)", "销量", "订单数"]
-                for col, header in enumerate(prod_headers, 1):
-                    cell = ws_fin.cell(row=current_row, column=col, value=header)
-                    cell.font = header_font
-                    cell.fill = header_fill
-                    cell.alignment = header_alignment
-                    cell.border = thin_border
-                current_row += 1
-
+                section("产品销售排行 (Top 10)", "产品名称", "总营收 (¥)", "销量", "订单数")
                 for product in product_analysis[:10]:
-                    ws_fin.cell(
-                        row=current_row, column=1, value=product.get("product_name")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=2, value=round(product.get("total_revenue", 0), 2)
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=3, value=round(product.get("total_qty", 0), 2)
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=4, value=product.get("order_count", 0)
-                    ).border = thin_border
-                    current_row += 1
+                    write_row(
+                        product.get("product_name"),
+                        round(product.get("total_revenue", 0), 2),
+                        round(product.get("total_qty", 0), 2),
+                        product.get("order_count", 0),
+                    )
 
             customer_analysis = details.get("customer_analysis", [])
             if customer_analysis:
-                current_row += 2
-                ws_fin.cell(row=current_row, column=1, value="客户销售排行 (Top 10)").font = Font(
-                    bold=True, size=12
-                )
-                current_row += 1
-
-                cust_headers = ["客户名称", "总金额 (¥)", "订单数", "平均订单额"]
-                for col, header in enumerate(cust_headers, 1):
-                    cell = ws_fin.cell(row=current_row, column=col, value=header)
-                    cell.font = header_font
-                    cell.fill = header_fill
-                    cell.alignment = header_alignment
-                    cell.border = thin_border
-                current_row += 1
-
+                section("客户销售排行 (Top 10)", "客户名称", "总金额 (¥)", "订单数", "平均订单额")
                 for customer in customer_analysis[:10]:
-                    ws_fin.cell(
-                        row=current_row, column=1, value=customer.get("customer")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=2, value=round(customer.get("total_amount", 0), 2)
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=3, value=customer.get("order_count", 0)
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row,
-                        column=4,
-                        value=round(customer.get("avg_order_value", 0), 2),
-                    ).border = thin_border
-                    current_row += 1
+                    write_row(
+                        customer.get("customer"),
+                        round(customer.get("total_amount", 0), 2),
+                        customer.get("order_count", 0),
+                        round(customer.get("avg_order_value", 0), 2),
+                    )
 
         if inventory_plugin:
-            current_row += 2
             details = inventory_plugin.get("details", {})
-
-            ws_fin.cell(row=current_row, column=1, value="📦 库存价值评估").font = Font(
-                bold=True, size=12
-            )
-            current_row += 1
-
+            section("📦 库存价值评估", "类别", "项目数", "估值 (¥)")
             materials = details.get("materials", {})
             products = details.get("products", {})
-
-            inv_headers = ["类别", "项目数", "估值 (¥)"]
-            for col, header in enumerate(inv_headers, 1):
-                cell = ws_fin.cell(row=current_row, column=col, value=header)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_alignment
-                cell.border = thin_border
-            current_row += 1
-
-            ws_fin.cell(row=current_row, column=1, value="原材料").border = thin_border
-            ws_fin.cell(
-                row=current_row, column=2, value=materials.get("total_items", 0)
-            ).border = thin_border
-            ws_fin.cell(
-                row=current_row, column=3, value=round(materials.get("total_value", 0), 2)
-            ).border = thin_border
-            current_row += 1
-
-            ws_fin.cell(row=current_row, column=1, value="成品/产品").border = thin_border
-            ws_fin.cell(
-                row=current_row, column=2, value=products.get("total_items", 0)
-            ).border = thin_border
-            ws_fin.cell(
-                row=current_row, column=3, value=round(products.get("total_value", 0), 2)
-            ).border = thin_border
-            current_row += 1
-
+            for label, stock in (("原材料", materials), ("成品/产品", products)):
+                write_row(label, stock.get("total_items", 0), round(stock.get("total_value", 0), 2))
             total_inv = materials.get("total_value", 0) + products.get("total_value", 0)
-            ws_fin.cell(row=current_row, column=1, value="合计").font = Font(bold=True)
-            ws_fin.cell(row=current_row, column=1).border = thin_border
-            ws_fin.cell(row=current_row, column=2).border = thin_border
-            ws_fin.cell(row=current_row, column=3, value=round(total_inv, 2)).font = Font(bold=True)
-            ws_fin.cell(row=current_row, column=3).border = thin_border
+            total = write_row("合计", None, round(total_inv, 2))
+            total[0].font = total[2].font = Font(bold=True)
 
             low_stock = details.get("low_stock_alerts", [])
             if low_stock:
-                current_row += 2
-                ws_fin.cell(row=current_row, column=1, value="⚠️ 低库存预警").font = Font(
-                    bold=True, color="FF0000"
+                section(
+                    "⚠️ 低库存预警",
+                    "物料名称",
+                    "当前库存",
+                    "安全库存",
+                    "单价 (¥)",
+                    alert=True,
+                    gap=1,
                 )
-                current_row += 1
-
-                alert_headers = ["物料名称", "当前库存", "安全库存", "单价 (¥)"]
-                for col, header in enumerate(alert_headers, 1):
-                    cell = ws_fin.cell(row=current_row, column=col, value=header)
-                    cell.font = header_font
-                    cell.fill = PatternFill(
-                        start_color="FFC000", end_color="FFC000", fill_type="solid"
-                    )
-                    cell.alignment = header_alignment
-                    cell.border = thin_border
-                current_row += 1
-
                 for item in low_stock[:10]:
-                    ws_fin.cell(
-                        row=current_row, column=1, value=item.get("name")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=2, value=item.get("current")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=3, value=item.get("min_required")
-                    ).border = thin_border
-                    ws_fin.cell(
-                        row=current_row, column=4, value=item.get("unit_price")
-                    ).border = thin_border
-                    current_row += 1
+                    write_row(
+                        item.get("name"),
+                        item.get("current"),
+                        item.get("min_required"),
+                        item.get("unit_price"),
+                    )
 
         for col in range(1, 5):
             ws_fin.column_dimensions[get_column_letter(col)].width = 22

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.mod_sdk.employee_tools.customer_service import (
     registered_employee_path,
     support_policy,
@@ -96,20 +97,15 @@ async def run_user_cs_employee(payload: dict[str, Any]) -> dict[str, Any]:
         run = getattr(employee, "run", None) if employee else None
         if callable(run):
             out = await _maybe_await(run(payload or {}, {}))
-            return {"success": True, "data": out}
+            return service_success(data=out)
     except RECOVERABLE_ERRORS as exc:
         logger.exception("user-cs employee run failed")
-        return {
-            "success": False,
-            "error": str(exc)[:500],
-            "data": {"ok": False, "error": str(exc)[:500]},
-        }
+        return service_failure(error=str(exc)[:500], data={"ok": False, "error": str(exc)[:500]})
 
-    return {
-        "success": False,
-        "error": "user-customer-service-officer 未安装",
-        "data": {
+    return service_failure(
+        error="user-customer-service-officer 未安装",
+        data={
             "ok": False,
             "error": "请确认 mods/_employees/user-customer-service-officer 已安装并在岗",
         },
-    }
+    )

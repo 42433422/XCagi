@@ -43,3 +43,22 @@ def test_pack_dir_traversal_is_ignored(monkeypatch, tmp_path):
     monkeypatch.setattr(loader, "resolve_pack_dir", lambda employee_id: pack)
     manifest = {"employee_config_v2": {"memory": {"knowledge_pack_dir": "../emp"}}}
     assert kc._pack_sections("e", manifest["employee_config_v2"]["memory"]["knowledge_pack_dir"]) == []
+
+
+def test_bound_dataset_keeps_actor_and_stops_after_six_sources(monkeypatch):
+    from app.application.agent_runtime import pipeline
+
+    scope = {"user_id": "owner", "tenant_id": "t", "mod_id": "sales"}
+    calls = []
+
+    def fetch(*, dataset_id, runtime_context, **options):
+        assert runtime_context is scope
+        calls.append(dataset_id)
+        chunks = [{"metadata": {"source": f"source{i}"}, "text": f"text{i}"} for i in range(7)]
+        return {"status": "completed", "chunks": chunks}
+
+    monkeypatch.setattr(pipeline, "recall_knowledge_context", fetch)
+    manifest = {"employee_config_v2": {"memory": {"knowledge_datasets": ["first", "next"]}}}
+    context = kc.employee_knowledge_context("e", manifest, "存货", scope)
+    assert calls == ["first"]
+    assert "source5" in context and "text5" in context and "text6" not in context

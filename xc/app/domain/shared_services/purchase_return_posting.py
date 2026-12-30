@@ -28,6 +28,7 @@ from app.db.models import (
 from app.db.models.approval import ApprovalAction, ApprovalRecord, ApprovalRequest, ApprovalStatus
 from app.db.session import get_db
 from app.domain.context.current_request import current_tenant_id
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.inventory_movements import _move_available
 
 
@@ -164,7 +165,7 @@ def post_purchase_return(data: dict[str, Any]) -> dict[str, Any]:
 
     tenant_id = current_tenant_id()
     if type(tenant_id) is not int or tenant_id <= 0:
-        return {"success": False, "reason_code": "tenant_context_required"}
+        return service_failure(reason_code="tenant_context_required")
     try:
         return_no = str(data.get("return_no") or "").strip()
         inbound_id = data.get("inbound_id")
@@ -180,7 +181,7 @@ def post_purchase_return(data: dict[str, Any]) -> dict[str, Any]:
             raise PurchaseReturnRefused("退货单及原审批、入库身份不能为空")
         source = _items_by_source(data.get("items"))
     except (AttributeError, PurchaseReturnRefused) as exc:
-        return {"success": False, "reason_code": "return_request_invalid", "message": str(exc)}
+        return service_failure(reason_code="return_request_invalid", message=str(exc))
 
     with get_db() as db:
         try:
@@ -256,14 +257,13 @@ def post_purchase_return(data: dict[str, Any]) -> dict[str, Any]:
                     and _replay_matches(existing, source)
                 ):
                     total = _verify_replay_evidence(db, existing, tenant_id)
-                    return {
-                        "success": True,
-                        "idempotent": True,
-                        "return_id": existing.id,
-                        "journal_entry_id": existing.journal_entry_id,
-                        "amount": str(total),
-                        "bank_settlement_verified": False,
-                    }
+                    return service_success(
+                        idempotent=True,
+                        return_id=existing.id,
+                        journal_entry_id=existing.journal_entry_id,
+                        amount=str(total),
+                        bank_settlement_verified=False,
+                    )
                 raise PurchaseReturnRefused("退货业务身份已使用且原始明细冲突")
             if (
                 db.query(PurchaseReturn.id)
@@ -556,22 +556,18 @@ def post_purchase_return(data: dict[str, Any]) -> dict[str, Any]:
 
                 PurchaseService()._update_order_received_quantity(db, receipt.order_id)
             db.commit()
-            return {
-                "success": True,
-                "idempotent": False,
-                "return_id": posted.id,
-                "journal_entry_id": journal_id,
-                "amount": str(total),
-                "bank_settlement_verified": False,
-            }
+            return service_success(
+                idempotent=False,
+                return_id=posted.id,
+                journal_entry_id=journal_id,
+                amount=str(total),
+                bank_settlement_verified=False,
+            )
         except (PurchaseReturnRefused, IntegrityError) as exc:
             db.rollback()
-            return {
-                "success": False,
-                "reason_code": (
-                    "return_business_conflict"
-                    if isinstance(exc, PurchaseReturnRefused)
-                    else "return_db_unique_conflict"
-                ),
-                "message": str(exc),
-            }
+            return service_failure(
+                reason_code="return_business_conflict"
+                if isinstance(exc, PurchaseReturnRefused)
+                else "return_db_unique_conflict",
+                message=str(exc),
+            )

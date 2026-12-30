@@ -12,8 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from sqlalchemy import create_engine, event, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import event, text
 
 from app.db.db_base import Base
 from app.infrastructure.tenant_scope import tenant_scope
@@ -21,6 +20,12 @@ from tests.fixtures.cross_module_business import _client as _client
 from tests.fixtures.cross_module_business import _models as _models
 from tests.fixtures.cross_module_business import (
     _reset_agent_repositories as _reset_agent_repositories,
+)
+from tests.test_application.test_agent_resume_state_machine import (
+    paired_queue as paired_queue,
+)
+from tests.test_application.test_agent_resume_state_machine import (
+    repository as repository,
 )
 
 
@@ -726,27 +731,33 @@ def test_approval_http_returns_while_dispatcher_owns_the_queue(tmp_path, monkeyp
         env["engine"].dispose()
 
 
-def test_cancel_releases_the_queued_task(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
+@pytest.fixture
+def control_env(tmp_path, monkeypatch):
     env = _client(tmp_path, monkeypatch)
     try:
-        created = _post_task(env, "task-cancel-queue")
-        cancelled = AgentOrchestrator().cancel_run(created["data"]["run_id"], requested_by="tester")
-        assert cancelled is not None and cancelled.status == "cancelled"
-        execution = env["queue"].get(created["data"]["run_id"])
-        assert execution is not None and execution.state == "cancelled"
-        assert (
-            env["queue"].claim("late", lease_seconds=30, run_id=created["data"]["run_id"]) is None
-        )
-        assert _product_models(env) == []
+        yield env
     finally:
         env["engine"].dispose()
 
 
-def _queued_control_run(env):
+def test_cancel_releases_the_queued_task(control_env):
+    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+
+    env = control_env
+    run_id = _post_task(env, "task-cancel-queue")["data"]["run_id"]
+    cancelled = AgentOrchestrator().cancel_run(run_id, requested_by="tester")
+    assert cancelled is not None and cancelled.status == "cancelled"
+    execution = env["queue"].get(run_id)
+    assert execution is not None and execution.state == "cancelled"
+    assert env["queue"].claim("late", lease_seconds=30, run_id=run_id) is None
+    assert _product_models(env) == []
+
+
+@pytest.fixture
+def queued_control(control_env):
     from app.application.agent_orchestrator.run_models import AgentRun
 
+    env = control_env
     run = AgentRun(
         str(env["user_id"]),
         "cancel task",
@@ -755,133 +766,97 @@ def _queued_control_run(env):
     )
     env["runs"].save(run)
     env["queue"].enqueue(run, requested_by=run.user_id)
-    return run.run_id
+    return env, run.run_id
 
 
 @pytest.mark.parametrize("via_http", [False, True])
 @pytest.mark.parametrize("open_effect", [False, True])
 def test_cancel_settles_preclaimed_execution_from_every_entry(
-    tmp_path, monkeypatch, via_http, open_effect
+    queued_control, via_http, open_effect
 ):
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
-    env = _client(tmp_path, monkeypatch)
-    try:
-        run_id = _queued_control_run(env)
-        queue = env["queue"]
-        claimed = queue.claim("original-worker", lease_seconds=30, run_id=run_id)
-        assert claimed is not None
-        if open_effect:
-            assert queue.mark_open_effect(
-                run_id,
-                "receipt",
-                owner_id="original-worker",
-                execution_count=claimed.execution_count,
-            )
-        if via_http:
-            response = env["client"].post(f"/api/agent/runs/{run_id}/cancel")
-            assert response.status_code == 200, response.text
-        else:
-            assert (
-                AgentOrchestrator().cancel_run(run_id, requested_by="tester").status == "cancelled"
-            )
-        row = queue.get(run_id)
-        assert (row.state, row.last_error_code) == (
-            ("unknown", "needs_verification") if open_effect else ("cancelled", "cancelled")
+    env, run_id = queued_control
+    queue = env["queue"]
+    claimed = queue.claim("original-worker", lease_seconds=30, run_id=run_id)
+    assert claimed is not None
+    if open_effect:
+        assert queue.mark_open_effect(
+            run_id,
+            "receipt",
+            owner_id="original-worker",
+            execution_count=claimed.execution_count,
         )
-        assert row.execution_count == 1
-        assert queue.claim("late", lease_seconds=30, run_id=run_id) is None
-    finally:
-        env["engine"].dispose()
+    if via_http:
+        response = env["client"].post(f"/api/agent/runs/{run_id}/cancel")
+        assert response.status_code == 200, response.text
+    else:
+        assert AgentOrchestrator().cancel_run(run_id, requested_by="tester").status == "cancelled"
+    row = queue.get(run_id)
+    assert (row.state, row.last_error_code) == (
+        ("unknown", "needs_verification") if open_effect else ("cancelled", "cancelled")
+    )
+    assert row.execution_count == 1
+    assert queue.claim("late", lease_seconds=30, run_id=run_id) is None
 
 
-def test_cancel_replay_finishes_original_interrupted_queue_settlement(tmp_path, monkeypatch):
+def test_cancel_replay_finishes_original_interrupted_queue_settlement(queued_control, monkeypatch):
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 
-    env = _client(tmp_path, monkeypatch)
-    try:
-        run_id = _queued_control_run(env)
-        # Older releases could commit the cancelled run before the queue and command.
-        command = env["runs"].request_task_control(run_id, "cancel", requested_by="tester")
-        run = env["runs"].get(run_id)
-        AgentOrchestrator._mark_controlled(
-            run, "cancel", requested_by="tester", command_id=command.command_id
-        )
-        env["runs"].save(run)
-        assert env["runs"].get(run_id).status == "cancelled"
-        assert env["queue"].get(run_id).state == "queued"
+    env, run_id = queued_control
+    # Older releases could commit the cancelled run before the queue and command.
+    command = env["runs"].request_task_control(run_id, "cancel", requested_by="tester")
+    run = env["runs"].get(run_id)
+    AgentOrchestrator._mark_controlled(
+        run, "cancel", requested_by="tester", command_id=command.command_id
+    )
+    env["runs"].save(run)
+    assert env["runs"].get(run_id).status == "cancelled"
+    assert env["queue"].get(run_id).state == "queued"
 
-        with monkeypatch.context() as fault:
+    with monkeypatch.context() as fault:
 
-            def interrupt(*args, **kwargs):
-                raise RuntimeError("interrupted before queue settlement")
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("interrupted before queue settlement")
 
-            fault.setattr(type(env["queue"]), "transition", interrupt)
-            with pytest.raises(RuntimeError, match="interrupted before queue settlement"):
-                AgentOrchestrator().cancel_run(run_id, requested_by="tester")
-        pending = env["runs"].latest_task_control(run_id)
-        assert (pending.command_id, pending.status) == (command.command_id, "requested")
-        assert env["queue"].get(run_id).state == "queued"
-        assert AgentOrchestrator().cancel_run(run_id, requested_by="tester").status == "cancelled"
-        repaired = env["runs"].latest_task_control(run_id)
-        assert (repaired.command_id, repaired.status) == (command.command_id, "applied")
-        assert env["queue"].get(run_id).state == "cancelled"
-        assert env["queue"].claim("late", lease_seconds=30, run_id=run_id) is None
-    finally:
-        env["engine"].dispose()
+        fault.setattr(type(env["queue"]), "transition", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted before queue settlement"):
+            AgentOrchestrator().cancel_run(run_id, requested_by="tester")
+    pending = env["runs"].latest_task_control(run_id)
+    assert (pending.command_id, pending.status) == (command.command_id, "requested")
+    assert env["queue"].get(run_id).state == "queued"
+    assert AgentOrchestrator().cancel_run(run_id, requested_by="tester").status == "cancelled"
+    repaired = env["runs"].latest_task_control(run_id)
+    assert (repaired.command_id, repaired.status) == (command.command_id, "applied")
+    assert env["queue"].get(run_id).state == "cancelled"
+    assert env["queue"].claim("late", lease_seconds=30, run_id=run_id) is None
 
 
 @pytest.mark.parametrize("action", ["cancel", "pause"])
-def test_http_pending_control_keeps_original_queue_request(tmp_path, monkeypatch, action):
-    env = _client(tmp_path, monkeypatch)
-    try:
-        run_id = _queued_control_run(env)
-        run = env["runs"].get(run_id)
-        run.metadata["execution"] = {"state": "active"}
-        env["runs"].save(run)
-        queue = env["queue"]
-        queue.enqueue(run, requested_by="original", priority=19)
-        claimed = queue.claim("original-worker", lease_seconds=30, run_id=run_id)
-        response = env["client"].post(f"/api/agent/runs/{run_id}/{action}")
-        assert response.status_code == 202, response.text
-        command = env["runs"].latest_task_control(run_id)
-        assert (command.action, command.status) == (action, "requested")
-        assert queue.get(run_id) == claimed
-    finally:
-        env["engine"].dispose()
+def test_http_pending_control_keeps_original_queue_request(queued_control, action):
+    env, run_id = queued_control
+    run = env["runs"].get(run_id)
+    run.metadata["execution"] = {"state": "active"}
+    env["runs"].save(run)
+    queue = env["queue"]
+    queue.enqueue(run, requested_by="original", priority=19)
+    claimed = queue.claim("original-worker", lease_seconds=30, run_id=run_id)
+    response = env["client"].post(f"/api/agent/runs/{run_id}/{action}")
+    assert response.status_code == 202, response.text
+    command = env["runs"].latest_task_control(run_id)
+    assert (command.action, command.status) == (action, "requested")
+    assert queue.get(run_id) == claimed
 
 
-@pytest.mark.parametrize("backend", ["memory", "sqlite"])
-def test_cancel_uses_the_original_run_store_for_colliding_run_ids(tmp_path, monkeypatch, backend):
+def test_cancel_uses_the_original_run_store_for_colliding_run_ids(queued_control, repository, paired_queue):
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_models import AgentRun
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_repository import (
-        InMemoryTaskExecutionRepository,
-    )
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
 
-    env = _client(tmp_path, monkeypatch)
-    engine = create_engine(f"sqlite:///{tmp_path / 'other.db'}")
-    try:
-        run_id = _queued_control_run(env)
-        if backend == "sqlite":
-            factory = sessionmaker(bind=engine)
-            runs = SQLAlchemyAgentRunRepository(session_factory=factory)
-            queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
-        else:
-            runs = InMemoryAgentRunRepository()
-            queue = InMemoryTaskExecutionRepository(run_repository=runs)
-        original = AgentRun("other", "private task", run_id=run_id, status="queued")
-        runs.save(original)
-        queue.enqueue(original)
-        AgentOrchestrator(repository=runs).cancel_run(run_id, requested_by="other")
-        assert queue.get(run_id).state == "cancelled"
-        assert env["queue"].get(run_id).state == "queued"
-        assert env["runs"].get(run_id).status == "queued"
-    finally:
-        engine.dispose()
-        env["engine"].dispose()
+    env, run_id = queued_control
+    original = AgentRun("other", "private task", run_id=run_id, status="queued")
+    repository.save(original)
+    paired_queue.enqueue(original)
+    AgentOrchestrator(repository=repository).cancel_run(run_id, requested_by="other")
+    assert paired_queue.get(run_id).state == "cancelled"
+    assert env["queue"].get(run_id).state == "queued"
+    assert env["runs"].get(run_id).status == "queued"

@@ -23,6 +23,7 @@ from app.db.models import (
 )
 from app.db.models.sales import inclusive_order_bound, sales_status_predicate
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.report_export import export_report_to_excel
 from app.domain.value_objects.date_range import reporting_date_bounds
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
@@ -64,6 +65,68 @@ def resolve_report_type(params: dict[str, Any], user_message: str = "") -> str:
         if key in user_message.casefold() or word in user_message
     ]
     return requested[0] if len(requested) == 1 else "report"
+
+
+def _day(value: date | None) -> str:
+    return value.strftime("%Y-%m-%d") if value else "unknown"
+
+
+def _sales_groups(
+    pairs: list[Any], group_by: str, *, order_total: float | None = None
+) -> dict[str, Any]:
+    """Order lines use exact decimals and distinct orders. Historical shipments count rows."""
+    shipments = order_total is None
+    fields = {"product": "product_name", "customer": "customer_name", "date": "date"}
+    if group_by not in fields:
+        if shipments:
+            return service_success(data=[], summary={})
+        return service_failure(message=f"不支持的 group_by: {group_by}")
+
+    field = fields[group_by]
+    by_product = group_by == "product"
+    zero = 0 if shipments else Decimal("0")
+    stats: dict[str, dict[str, Any]] = {}
+    order_ids: dict[str, set[int]] = {}
+    for item, parent in pairs:
+        if by_product:
+            key = item.product_name or f"产品{item.id}"
+        elif group_by == "date":
+            key = _day(item.created_at if shipments else parent.created_at)
+        elif shipments:
+            key = item.purchase_unit or f"客户{item.unit_id or item.id}"
+        else:
+            key = parent.customer_name or f"客户{parent.customer_id or parent.id}"
+
+        if key not in stats:
+            metric = "quantity" if by_product else "order_count"
+            stats[key] = {field: key, metric: zero if by_product else 0, "amount": zero}
+        row = stats[key]
+        if by_product:
+            row["quantity"] += float(item.quantity_kg or 0) if shipments else item.quantity or zero
+        elif shipments:
+            row["order_count"] += 1
+        else:
+            ids = order_ids.setdefault(key, set())
+            ids.add(parent.id)
+            row["order_count"] = len(ids)
+        row["amount"] += float(item.amount or 0) if shipments else item.amount or zero
+
+    data = list(stats.values())
+    if not shipments:
+        data.sort(key=lambda row: row[field])
+        for row in data:
+            row["amount"] = float(row["amount"])
+    if by_product:
+        quantity = sum(row["quantity"] for row in stats.values())
+        if not shipments:
+            quantity = float(quantity)
+            for row in data:
+                row["quantity"] = float(row["quantity"])
+        summary = {"total_quantity": quantity}
+    else:
+        summary = {"total_customers" if group_by == "customer" else "total_days": len(data)}
+    summary["total_amount"] = sum(row["amount"] for row in data) if shipments else order_total
+    return service_success(data=data, summary=summary)
 
 
 class ReportService(NeuroEventPublisherMixin):
@@ -136,73 +199,10 @@ class ReportService(NeuroEventPublisherMixin):
                     Customer.contact_address.contains(str(region))
                 )
 
-            pairs = [(item, order) for item, order in query.all()]
-
-            # 汇总采用订单总额，分组明细按订单行聚合。
-            order_totals = {order.id: order.total_amount or Decimal("0") for _, order in pairs}
-            summary_total = sum(order_totals.values())
-
-            if group_by == "product":
-                product_stats: dict[str, dict] = {}
-                zero = Decimal("0")
-                for item, order in pairs:
-                    key = item.product_name or f"产品{item.id}"
-                    entry = product_stats.setdefault(
-                        key,
-                        {"product_name": key, "quantity": zero, "amount": zero},
-                    )
-                    entry["quantity"] += item.quantity or zero
-                    entry["amount"] += item.amount or zero
-
-                return {
-                    "success": True,
-                    "data": [
-                        {
-                            "product_name": key,
-                            "quantity": float(entry["quantity"]),
-                            "amount": float(entry["amount"]),
-                        }
-                        for key, entry in sorted(product_stats.items())
-                    ],
-                    "summary": {
-                        "total_quantity": float(sum(e["quantity"] for e in product_stats.values())),
-                        "total_amount": float(summary_total),
-                    },
-                }
-
-            if group_by in {"customer", "date"}:
-                by_customer = group_by == "customer"
-                field = "customer_name" if by_customer else "date"
-                stats: dict[str, dict] = {}
-                zero = Decimal("0")
-                for item, order in pairs:
-                    if by_customer:
-                        key = order.customer_name or f"客户{order.customer_id or order.id}"
-                    else:
-                        key = (
-                            order.created_at.strftime("%Y-%m-%d") if order.created_at else "unknown"
-                        )
-                    entry = stats.setdefault(key, {"order_ids": set(), "amount": zero})
-                    entry["order_ids"].add(order.id)
-                    entry["amount"] += item.amount or zero
-
-                return {
-                    "success": True,
-                    "data": [
-                        {
-                            field: key,
-                            "order_count": len(entry["order_ids"]),
-                            "amount": float(entry["amount"]),
-                        }
-                        for key, entry in sorted(stats.items())
-                    ],
-                    "summary": {
-                        ("total_customers" if by_customer else "total_days"): len(stats),
-                        "total_amount": float(summary_total),
-                    },
-                }
-
-            return {"success": False, "message": f"不支持的 group_by: {group_by}"}
+            pairs = query.all()
+            # Count each order once in the summary, even when it has multiple lines.
+            totals = {order.id: order.total_amount or Decimal("0") for _, order in pairs}
+            return _sales_groups(pairs, group_by, order_total=float(sum(totals.values())))
 
     def _get_sales_report_from_shipments(
         self,
@@ -224,63 +224,7 @@ class ReportService(NeuroEventPublisherMixin):
 
             records = query.group_by(ShipmentRecord.id).all()
 
-            if group_by == "product":
-                product_stats: dict[str, dict[str, Any]] = {}
-                for record, count in records:
-                    key = record.product_name or f"产品{record.id}"
-                    if key not in product_stats:
-                        product_stats[key] = {"product_name": key, "quantity": 0, "amount": 0}
-                    product_stats[key]["quantity"] += float(record.quantity_kg or 0)
-                    product_stats[key]["amount"] += float(record.amount or 0)
-
-                return {
-                    "success": True,
-                    "data": list(product_stats.values()),
-                    "summary": {
-                        "total_quantity": sum(p["quantity"] for p in product_stats.values()),
-                        "total_amount": sum(p["amount"] for p in product_stats.values()),
-                    },
-                }
-
-            elif group_by == "customer":
-                customer_stats: dict[str, dict[str, Any]] = {}
-                for record, count in records:
-                    key = record.purchase_unit or f"客户{record.unit_id or record.id}"
-                    if key not in customer_stats:
-                        customer_stats[key] = {"customer_name": key, "order_count": 0, "amount": 0}
-                    customer_stats[key]["order_count"] += 1
-                    customer_stats[key]["amount"] += float(record.amount or 0)
-
-                return {
-                    "success": True,
-                    "data": list(customer_stats.values()),
-                    "summary": {
-                        "total_customers": len(customer_stats),
-                        "total_amount": sum(c["amount"] for c in customer_stats.values()),
-                    },
-                }
-
-            elif group_by == "date":
-                date_stats: dict[str, dict[str, Any]] = {}
-                for record, count in records:
-                    date_key = (
-                        record.created_at.strftime("%Y-%m-%d") if record.created_at else "unknown"
-                    )
-                    if date_key not in date_stats:
-                        date_stats[date_key] = {"date": date_key, "order_count": 0, "amount": 0}
-                    date_stats[date_key]["order_count"] += 1
-                    date_stats[date_key]["amount"] += float(record.amount or 0)
-
-                return {
-                    "success": True,
-                    "data": list(date_stats.values()),
-                    "summary": {
-                        "total_days": len(date_stats),
-                        "total_amount": sum(d["amount"] for d in date_stats.values()),
-                    },
-                }
-
-            return {"success": True, "data": [], "summary": {}}
+            return _sales_groups(records, group_by)
 
     def get_inventory_report(
         self,
@@ -324,17 +268,16 @@ class ReportService(NeuroEventPublisherMixin):
                 )
                 product_inventory[key]["reserved_quantity"] += float(ledger.reserved_quantity or 0)
 
-            return {
-                "success": True,
-                "data": list(product_inventory.values()),
-                "summary": {
+            return service_success(
+                data=list(product_inventory.values()),
+                summary={
                     "total_products": len(product_inventory),
                     "total_quantity": sum(p["total_quantity"] for p in product_inventory.values()),
                     "total_available": sum(
                         p["available_quantity"] for p in product_inventory.values()
                     ),
                 },
-            }
+            )
 
     def get_purchase_report(
         self,
@@ -354,59 +297,33 @@ class ReportService(NeuroEventPublisherMixin):
 
             orders = query.all()
 
-            if group_by == "supplier":
-                supplier_stats: dict[str, dict[str, Any]] = {}
-                for order in orders:
+            if group_by not in ("supplier", "status", "date"):
+                return service_success(data=[])
+            by_supplier = group_by == "supplier"
+            field = "supplier_name" if by_supplier else group_by
+            stats: dict[str, dict[str, Any]] = {}
+            for order in orders:
+                if by_supplier:
                     key = order.supplier.name if order.supplier else f"供应商{order.supplier_id}"
-                    if key not in supplier_stats:
-                        supplier_stats[key] = {
-                            "supplier_name": key,
-                            "order_count": 0,
-                            "total_amount": 0,
-                            "paid_amount": 0,
-                        }
-                    supplier_stats[key]["order_count"] += 1
-                    supplier_stats[key]["total_amount"] += float(order.total_amount or 0)
-                    supplier_stats[key]["paid_amount"] += float(order.paid_amount or 0)
-
-                return {
-                    "success": True,
-                    "data": list(supplier_stats.values()),
-                    "summary": {
-                        "total_suppliers": len(supplier_stats),
-                        "total_amount": sum(s["total_amount"] for s in supplier_stats.values()),
-                    },
-                }
-
-            elif group_by == "status":
-                status_stats: dict[str, dict[str, Any]] = {}
-                for order in orders:
+                elif group_by == "status":
                     key = order.status or "unknown"
-                    if key not in status_stats:
-                        status_stats[key] = {"status": key, "order_count": 0, "total_amount": 0}
-                    status_stats[key]["order_count"] += 1
-                    status_stats[key]["total_amount"] += float(order.total_amount or 0)
+                else:
+                    key = _day(order.order_date)
+                if key not in stats:
+                    stats[key] = {field: key, "order_count": 0, "total_amount": 0}
+                row = stats[key]
+                row["order_count"] += 1
+                row["total_amount"] += float(order.total_amount or 0)
+                if by_supplier:
+                    row["paid_amount"] = row.get("paid_amount", 0) + float(order.paid_amount or 0)
 
-                return {"success": True, "data": list(status_stats.values())}
-
-            elif group_by == "date":
-                date_stats: dict[str, dict[str, Any]] = {}
-                for order in orders:
-                    date_key = (
-                        order.order_date.strftime("%Y-%m-%d") if order.order_date else "unknown"
-                    )
-                    if date_key not in date_stats:
-                        date_stats[date_key] = {
-                            "date": date_key,
-                            "order_count": 0,
-                            "total_amount": 0,
-                        }
-                    date_stats[date_key]["order_count"] += 1
-                    date_stats[date_key]["total_amount"] += float(order.total_amount or 0)
-
-                return {"success": True, "data": list(date_stats.values())}
-
-            return {"success": True, "data": []}
+            result: dict[str, Any] = {"success": True, "data": list(stats.values())}
+            if by_supplier:
+                result["summary"] = {
+                    "total_suppliers": len(stats),
+                    "total_amount": sum(row["total_amount"] for row in stats.values()),
+                }
+            return result
 
     def get_inventory_transaction_report(
         self,
@@ -456,7 +373,7 @@ class ReportService(NeuroEventPublisherMixin):
                     }
                 )
 
-            return {"success": True, "data": result, "count": len(result)}
+            return service_success(data=result, count=len(result))
 
     def get_dashboard_summary(self) -> dict[str, Any]:
         with get_db() as db:
@@ -499,22 +416,19 @@ class ReportService(NeuroEventPublisherMixin):
                 or 0
             )
 
-            return {
-                "success": True,
-                "data": {
-                    "product_count": product_count,
-                    "supplier_count": supplier_count,
-                    "monthly_sales": {
-                        "order_count": month_sales[0] or 0,
-                        "total_amount": self._decimal_to_float(month_sales[1]),
-                    },
-                    "monthly_purchases": {
-                        "order_count": month_purchases[0] or 0,
-                        "total_amount": self._decimal_to_float(month_purchases[1]),
-                    },
-                    "alerts": {"low_stock": low_stock_count, "pending_orders": pending_orders},
+            return service_success(data={
+                "product_count": product_count,
+                "supplier_count": supplier_count,
+                "monthly_sales": {
+                    "order_count": month_sales[0] or 0,
+                    "total_amount": self._decimal_to_float(month_sales[1]),
                 },
-            }
+                "monthly_purchases": {
+                    "order_count": month_purchases[0] or 0,
+                    "total_amount": self._decimal_to_float(month_purchases[1]),
+                },
+                "alerts": {"low_stock": low_stock_count, "pending_orders": pending_orders},
+            })
 
     def export_to_excel(
         self, report_type: str, data: list[dict[str, Any]], filename: str

@@ -11,7 +11,13 @@ from typing import Any
 from app.application.admin_control.protocols import JsonObject
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    AgentStep,
+    ToolCall,
+    same_run_snapshot,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 from app.application.agent_orchestrator.trace_payloads import _payload_status
@@ -21,6 +27,7 @@ from app.application.agent_orchestrator.unified_task import (
     publish_task_run,
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
+from app.domain.shared_services import service_failure
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 from app.domain.task_lifecycle.employee_work import EmployeeBackend, EmployeeWork
 from app.domain.task_lifecycle.results import (
@@ -397,7 +404,7 @@ def _save_child_receipt(service: AgentOrchestrator, run: AgentRun, previous: Age
         body = SessionBook(db).get("agent", tenant_id_of_run(previous), previous.run_id)
         if (
             current is None
-            or current.to_dict() != previous.to_dict()
+            or not same_run_snapshot(current, previous)
             or body.get("effects")
             or body.get("approval_requested_at")
             # This wrapper never dispatches itself. Any queue row is independent authority.
@@ -628,11 +635,7 @@ def execute_admitted_employee(
     from app.mod_sdk.duty_roster import is_retired_duty_employee_id
 
     if is_retired_duty_employee_id(work.employee_id):
-        return {
-            "success": False,
-            "error_code": "employee_retired",
-            "execution_state": "not_started",
-        }
+        return service_failure(error_code="employee_retired", execution_state="not_started")
     task_id = employee_task_id(context, work.idempotency_key)
     if (
         source in {"admin_employee_execute", "employee_pack"}
@@ -672,12 +675,11 @@ def execute_admitted_employee(
             try:
                 result = dispatch_management_employee(selected, context, task_id=task_id)
             except UnifiedTaskError as exc:
-                return {
-                    "success": False,
-                    "error_code": "invalid_employee_dispatch",
-                    "execution_state": "not_started",
-                    "message": str(exc),
-                }
+                return service_failure(
+                    error_code="invalid_employee_dispatch",
+                    execution_state="not_started",
+                    message=str(exc),
+                )
             if result.get("error_code") == "request_conflict":
                 raise UnifiedTaskConflictError("原请求绑定了不同的派工")
             if result.get("error_code"):

@@ -4,16 +4,13 @@
 客户领域事件：注册、登录、资料更新
 """
 
-import logging
 
 from app.neuro_bus.domains.customer_domain_handlers import register_customer_domain_handlers
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.events.events_base import EventPriority
 
-logger = logging.getLogger(__name__)
 
-
-class CustomerNeuroDomain(NeuroDomain):
+class CustomerNeuroDomain(BuiltinDomain):
     """
     客户神经域
 
@@ -28,18 +25,8 @@ class CustomerNeuroDomain(NeuroDomain):
     domain_name = "customer"
     default_channel = DomainChannel.STANDARD
 
-    def __init__(self, bus=None):
-        super().__init__(bus)
-        self._setup_handlers()
-
     def _setup_handlers(self):
         register_customer_domain_handlers(self)
-
-    async def initialize(self):
-        logger.info("CustomerNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("CustomerNeuroDomain shutdown")
 
     def emit_customer_registered(
         self,
@@ -77,12 +64,5 @@ class CustomerNeuroDomain(NeuroDomain):
         )
 
 
-_customer_domain: CustomerNeuroDomain | None = None
-
-
 def get_customer_domain() -> CustomerNeuroDomain:
-    global _customer_domain
-    if _customer_domain is None:
-        _customer_domain = CustomerNeuroDomain()
-        get_domain_registry().register(_customer_domain)
-    return _customer_domain
+    return CustomerNeuroDomain.registered()

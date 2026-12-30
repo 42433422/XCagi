@@ -317,12 +317,85 @@ mod python {
     use pyo3::{
         intern,
         prelude::*,
-        types::{PyDict, PySet},
+        types::{PyDict, PyList, PySet},
     };
 
     type Obj<'py> = Bound<'py, PyAny>;
     type Checkpoint<'py> = (Obj<'py>, Obj<'py>, Obj<'py>, Obj<'py>);
 
+    // Checkpoint identity fences the original execution, not subsequent observations.
+    // Reuse the record serializers so status normalization and Mod fields stay intact.
+    #[pyfunction]
+    fn checkpoint_readback_facts<'py>(run: &Obj<'py>) -> PyResult<Row<'py>> {
+        let py = run.py();
+        let facts = PyDict::new(py);
+        macro_rules! metadata {
+            ($item:ident, $($field:literal),+ $(; $extra:path)?) => {{
+                let src = attr!($item, "metadata").cast_into::<PyDict>()?;
+                let selected = PyDict::new(py);
+                $(selected.set_item(intern!(py, $field), dict_field!(&src, $field))?;)+
+                $(for key in $extra {
+                    selected.set_item(key, src.get_item(key)?)?;
+                })?
+                selected
+            }};
+        }
+        for key in ["run_id", "user_id", "created_at", "message", "plan_id"] {
+            facts.set_item(key, run.getattr(key)?)?;
+        }
+        let meta = metadata!(
+            run,
+            "plan",
+            "checkpoint",
+            "runtime_context",
+            "task_context",
+            "task_request",
+            "execution_authorization_scope",
+            "control",
+            "react_progress",
+            "cost_units_total",
+            "ai_cost_units_total",
+            "ai_cost_budget_invalid_fields"; crate::cost::LIMITS
+        );
+        facts.set_item("metadata", meta)?;
+        for (field, source) in [
+            ("steps", "steps"),
+            ("calls", "tool_calls"),
+            ("llm_calls", "llm_calls"),
+        ] {
+            let rows = PyList::empty(py);
+            for item in run.getattr(source)?.try_iter()? {
+                let item = item?;
+                let row = item.call_method0(intern!(py, "to_dict"))?;
+                if field == "llm_calls" {
+                    rows.append(row)?;
+                    continue;
+                }
+                let data = row.cast::<PyDict>()?.copy()?;
+                if field == "calls" {
+                    data.set_item(
+                        intern!(py, "metadata"),
+                        metadata!(
+                            item,
+                            "verification_contract",
+                            "verification_output_sha256",
+                            "attempt_count",
+                            "idempotency_key",
+                            "billing_status",
+                            "authorization_permission"
+                        ),
+                    )?;
+                } else if data.contains(intern!(py, "observations"))? {
+                    data.del_item(intern!(py, "observations"))?;
+                }
+                rows.append(data)?;
+            }
+            facts.set_item(field, rows)?;
+        }
+        Ok(facts)
+    }
+
+    #[pyfunction(name = "latest_by_step")]
     pub(crate) fn by_step<'py>(items: &Obj<'py>) -> PyResult<Row<'py>> {
         let latest = PyDict::new(items.py());
         for item in items.try_iter()? {
@@ -452,7 +525,7 @@ mod python {
         native_functions!(m;
             reverification_eligible, enterprise_outcome_due, receipts_observed,
             super::verification_delay, reverification_targets, stopped_queue_matches,
-            original_receipts_match,
+            original_receipts_match, checkpoint_readback_facts, by_step,
         )
     }
 }

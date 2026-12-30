@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from xcagi_core import recovery_score
+from xcagi_core import recovery_metrics
 
 
 def _time(value: Any) -> datetime | None:
@@ -29,14 +29,4 @@ def evaluate_recovery_strategy(
     training_finished_at: str,
 ) -> dict[str, Any]:
     """Count independent later task families, never children of the training task."""
-    qualified, rate, accepted = recovery_score(
-        observations, training_family, _time(training_finished_at), _time
-    )
-    return {
-        "qualified": qualified,
-        "independent_sample_count": len(accepted),
-        "recovery_success_rate": rate,
-        "baseline_success_rate": 0.0,
-        "improvement": rate,
-        "holdout_families": accepted,
-    }
+    return recovery_metrics(observations, training_family, training_finished_at, _time)

@@ -8,7 +8,6 @@ xcagi_compat 共享 DB 常量与 SQL 工具函数。
 from __future__ import annotations
 
 import logging
-import re
 
 from fastapi import HTTPException, Request
 
@@ -16,6 +15,12 @@ from app.domain.product.entities import TRIVIAL_MEASURE_UNITS as TRIVIAL_MEASURE
 from app.infrastructure.auth.db_token import verify_db_write_token_header
 from app.infrastructure.db.sync_engine import get_sync_engine
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.security import sql_identifiers
+
+_ALLOWED_SQL_TABLES = sql_identifiers._ALLOWED_SQL_TABLES
+_ALLOWED_SQL_COLUMNS = sql_identifiers._ALLOWED_SQL_COLUMNS
+_sql_ident = sql_identifiers.sql_ident
+_validate_order_clause = sql_identifiers.validate_order_clause
 
 logger = logging.getLogger(__name__)
 
@@ -27,85 +32,7 @@ _DEFAULT_MEASURE_UNITS: list[dict] = [
 ]
 
 
-_ALLOWED_SQL_TABLES = frozenset(
-    {
-        "customers",
-        "products",
-        "purchase_units",
-        "templates",
-        "template_usage_log",
-        "shipment_orders",
-        "users",
-        "sessions",
-        "wechat_contacts",
-        "distillation_log",
-        "extract_logs",
-        "ai_action_audit",
-        "mod_metadata",
-        "mod_dependencies",
-        "mod_ratings",
-        "mod_statistics",
-        "approval_requests",
-    }
-)
-
-_ALLOWED_SQL_COLUMNS = frozenset(
-    {
-        "id",
-        "name",
-        "customer_name",
-        "contact_person",
-        "contact_phone",
-        "address",
-        "is_active",
-        "created_at",
-        "updated_at",
-        "username",
-        "display_name",
-        "role",
-        "email",
-        "phone",
-        "password",
-        "specification",
-        "price",
-        "quantity",
-        "description",
-        "category",
-        "brand",
-        "unit",
-        "unit_name",
-        "nick_name",
-        "remark",
-    }
-)
-
 _EXPORT_MAX_ROWS = 50_000
-
-
-def _sql_ident(name: str) -> str:
-    if name.lower() in _ALLOWED_SQL_TABLES or name.lower() in _ALLOWED_SQL_COLUMNS:
-        return '"' + name.replace('"', '""') + '"'
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _validate_order_clause(order: str) -> str:
-    tokens = [t.strip() for t in order.split(",")]
-    validated = []
-    for tok in tokens:
-        m = re.match(r'^"?(\w+)"?\s+(ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?$', tok, re.IGNORECASE)
-        if not m:
-            m2 = re.match(r'^"?(\w+)"?$', tok, re.IGNORECASE)
-            if m2 and m2.group(1).lower() in _ALLOWED_SQL_COLUMNS:
-                validated.append(_sql_ident(m2.group(1)))
-                continue
-            raise ValueError(f"invalid ORDER BY token: {tok!r}")
-        col_name = m.group(1).lower()
-        if col_name not in _ALLOWED_SQL_COLUMNS and col_name != "id":
-            raise ValueError(f"ORDER BY column not allowed: {col_name!r}")
-        direction = m.group(2).upper()
-        suffix = tok[m.end(2) - len(m.group(2)) + len(m.group(2)) :]
-        validated.append(f"{_sql_ident(m.group(1))} {direction}{suffix}")
-    return ", ".join(validated)
 
 
 def _insp_table_exists(insp, table_name: str) -> bool:

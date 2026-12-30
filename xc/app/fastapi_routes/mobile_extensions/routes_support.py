@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
 from sqlalchemy import Table
 
 from app.application.customer_service.service_request_response import (
@@ -30,6 +29,7 @@ from app.application.mobile_extensions.protocols import (
     SafeUserTextCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     MobileServiceBridgeRespondBody,
 )
@@ -129,10 +129,7 @@ class SupportRoutes:
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             owner = read_scope(request, user)
             with ports.database() as db:
@@ -157,20 +154,11 @@ class SupportRoutes:
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if request_id <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "请求 ID 无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("请求 ID 无效", 400)
             if body.status not in ports.mobile_bridge_request_statuses():
-                return JSONResponse(
-                    format_mobile_response(None, "状态值非法", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("状态值非法", 400)
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             owner = read_scope(request, user)
             try:
@@ -185,19 +173,13 @@ class SupportRoutes:
                         status=body.status,
                     )
                     if result is None:
-                        return JSONResponse(
-                            format_mobile_response(None, "请求不存在", success=False, code=404),
-                            status_code=404,
-                        )
+                        return mobile_error("请求不存在", 404)
                 return format_mobile_response(data=result)
             except HTTPException:
                 raise
             except BOUNDARY_ERRORS as exc:
                 logger.error("mobile service-bridge respond failed: %s", type(exc).__name__)
-                return JSONResponse(
-                    format_mobile_response(None, "服务响应失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("服务响应失败", 500)
 
         self.mobile_service_bridge_request_respond = mobile_service_bridge_request_respond
 
@@ -226,10 +208,7 @@ class SupportRoutes:
                 return format_mobile_response(data={"conversations": conversations})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile cs inbox failed")
-                return JSONResponse(
-                    format_mobile_response(None, "客服收件箱加载失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("客服收件箱加载失败", 500)
 
         self.mobile_im_cs_inbox = mobile_im_cs_inbox
 
@@ -260,10 +239,7 @@ class SupportRoutes:
                 return format_mobile_response(data={"messages": messages})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile cs inbox messages failed")
-                return JSONResponse(
-                    format_mobile_response(None, "客服消息加载失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("客服消息加载失败", 500)
 
         self.mobile_im_cs_inbox_messages = mobile_im_cs_inbox_messages
 
@@ -280,10 +256,7 @@ class SupportRoutes:
                 return err
             text = str(body.get("body") or "").strip()
             if not text:
-                return JSONResponse(
-                    format_mobile_response(None, "消息不能为空", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("消息不能为空", 400)
 
             try:
                 with ports.database() as db:
@@ -296,15 +269,9 @@ class SupportRoutes:
                     }
                 )
             except (ValueError, PermissionError):
-                return JSONResponse(
-                    format_mobile_response(None, "回复内容无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("回复内容无效", 400)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile cs inbox reply failed")
-                return JSONResponse(
-                    format_mobile_response(None, "客服回复失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("客服回复失败", 500)
 
         self.mobile_im_cs_inbox_reply = mobile_im_cs_inbox_reply

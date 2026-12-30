@@ -11,13 +11,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import unicodedata
 from typing import Any, cast
 
 from sqlalchemy import Table
 
+from app.application.workflow.checkpointer import _dump_json
 from app.application.workflow.workflow_types import PlanGraph, plan_from_dict, plan_to_dict
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -69,14 +69,6 @@ _ACTIVE_STATUSES = {
     "waiting_user",
     "waiting_approval",
 }
-
-
-def _dump_json(value: Any) -> str:
-    if value is None or value == "":
-        return ""
-    if isinstance(value, str):
-        return value
-    return json.dumps(value, ensure_ascii=False, default=str)
 
 
 class WorkflowPlanStore:

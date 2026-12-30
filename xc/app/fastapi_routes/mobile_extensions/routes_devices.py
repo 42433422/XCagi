@@ -5,10 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
 from sqlalchemy import Table
 
 from app.application.mobile_extensions.protocols import (
@@ -20,11 +19,18 @@ from app.application.mobile_extensions.protocols import (
     UserDependency,
 )
 from app.domain.shared_services.mobile_push_binding import normalize_push_provider
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     DeviceRegisterBody,
 )
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+# FastAPI injects a concrete Request. Offline device clients may omit it.
+if TYPE_CHECKING:
+    DeviceRequest = Request | None
+else:
+    DeviceRequest = Request
 
 
 class DeviceTokenRecord(Protocol):
@@ -91,24 +97,18 @@ class DeviceRoutes:
         @router.post("/devices/register", response_model=None)
         async def mobile_device_register(
             body: DeviceRegisterBody,
-            request: Request = None,
+            request: DeviceRequest = None,
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_mobile_device_table()
             from app.db.models.mobile_device import MobileDeviceToken
 
             token = (body.push_token or body.fcm_token).strip()
             provider = normalize_push_provider(body.push_provider)
             if not token:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少 push_token", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少 push_token", 400)
             if body.installation_proof or body.binding_sequence or not body.binding_enabled:
                 from app.di import get_service_registry
                 from app.domain.shared_services.mobile_push_binding import bind_installation
@@ -140,12 +140,7 @@ class DeviceRoutes:
                     .first()
                 )
                 if isinstance(row, MobileDeviceToken) and row.binding_hash:
-                    return JSONResponse(
-                        format_mobile_response(
-                            None, "设备登记需要原安装凭据", success=False, code=409
-                        ),
-                        status_code=409,
-                    )
+                    return mobile_error("设备登记需要原安装凭据", 409)
                 if row:
                     record = cast("DeviceTokenRecord", row)
                     record.device_label = body.device_label[:200]
@@ -174,14 +169,11 @@ class DeviceRoutes:
         @router.delete("/devices/unregister", response_model=None)
         async def mobile_device_unregister(
             fcm_token: str = Query(..., min_length=8),
-            request: Request = None,
+            request: DeviceRequest = None,
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_mobile_device_table()
             from app.db.models.mobile_device import MobileDeviceToken
 
@@ -197,12 +189,7 @@ class DeviceRoutes:
                         .first()
                     )
                     if isinstance(secured, MobileDeviceToken):
-                        return JSONResponse(
-                            format_mobile_response(
-                                None, "解除登记需要原安装凭据和更新序号", success=False, code=409
-                            ),
-                            status_code=409,
-                        )
+                        return mobile_error("解除登记需要原安装凭据和更新序号", 409)
             with ports.database() as db:
                 db.query(MobileDeviceToken).filter(
                     MobileDeviceToken.user_id == user.id,
@@ -221,10 +208,7 @@ class DeviceRoutes:
             """读取待投递通知；只有客户端送达确认可以消费原 outbox。"""
             scope = _inbox_scope(user)
             if user is None or not scope:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_outbox_table()
             import json as _json
 
@@ -307,9 +291,7 @@ class DeviceRoutes:
 
             scope = _inbox_scope(user)
             if user is None or not scope:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_outbox_table()
             with ports.database() as db:
                 query = db.query(MobileNotificationOutbox).filter(
@@ -326,12 +308,7 @@ class DeviceRoutes:
                 )
                 row = query.one_or_none()
                 if row is None:
-                    return JSONResponse(
-                        format_mobile_response(
-                            None, "通知不存在或无权查看", success=False, code=404
-                        ),
-                        status_code=404,
-                    )
+                    return mobile_error("通知不存在或无权查看", 404)
                 receipt = {
                     "id": row.id,
                     "delivered": row.delivered,
@@ -349,9 +326,7 @@ class DeviceRoutes:
 
             scope = _inbox_scope(user)
             if user is None or not scope:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_outbox_table()
             with ports.database() as db:
                 query = db.query(MobileNotificationOutbox).filter(
@@ -378,9 +353,7 @@ class DeviceRoutes:
 
             scope = _inbox_scope(user)
             if user is None or not scope:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             ports.ensure_outbox_table()
             with ports.database() as db:
                 query = db.query(MobileNotificationOutbox).filter(
@@ -393,11 +366,6 @@ class DeviceRoutes:
                 )
                 row = query.one_or_none()
                 if row is None:
-                    return JSONResponse(
-                        format_mobile_response(
-                            None, "通知不存在或无权查看", success=False, code=404
-                        ),
-                        status_code=404,
-                    )
+                    return mobile_error("通知不存在或无权查看", 404)
                 item = _notification_payload(row)
             return format_mobile_response(data=item)

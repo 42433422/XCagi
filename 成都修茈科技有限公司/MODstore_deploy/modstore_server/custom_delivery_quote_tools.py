@@ -103,8 +103,8 @@ async def quote_tool_receipt(
     request_id: str,
     index: int,
 ) -> dict[str, Any]:
-    from modstore_server.xiaoc_life_chat import require_admin_life_capability
     from modstore_server.models import User, get_session_factory
+    from modstore_server.xiaoc_life_chat import require_admin_life_capability
 
     receipt = {
         "request_id": f"admin-quote:{request_id}:{index}" if request_id else "",
@@ -122,7 +122,7 @@ async def quote_tool_receipt(
         # billing/conversation transaction; resolve the current market identity.
         with get_session_factory()() as quote_db:
             actor = quote_db.get(User, int(user.id))
-            if not _authorized(actor):
+            if actor is None or not _authorized(actor):
                 raise HTTPException(403, "当前账号报价授权已失效")
             ticket = visible_ticket_or_404(quote_db, actor, parsed.ticket_id)
             evidence = custom_delivery_evidence(ticket)

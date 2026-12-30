@@ -611,6 +611,63 @@ def intake_report_for_message(
     return report, read_chat_assessment(db, session.id, user.id, report)
 
 
+def _record_privilege_refusal(
+    db: Session,
+    user: User,
+    session: CustomerServiceSession,
+    safety_text: str,
+    evidence: dict[str, str],
+) -> dict[str, Any]:
+    service = _facade()
+    reply = service._refuse_forbidden_privilege_reply(safety_text)
+    intent = {
+        "intent": "forbidden_request",
+        "need_ticket": False,
+        "confidence": 1.0,
+        "source": "safety",
+        "reason": "privilege_escalation_refused",
+    }
+    assistant_msg = service.CustomerServiceMessage(
+        session_id=session.id,
+        ticket_id=None,
+        user_id=user.id,
+        role="assistant",
+        content=reply,
+        payload_json=service.json_dumps(
+            {
+                "ticket": None,
+                "decision": None,
+                "actions": [],
+                "cards": [],
+                "intent": intent,
+                "safety": {"refused": True, "kind": "privilege_escalation"},
+            }
+        ),
+    )
+    db.add(assistant_msg)
+    service.audit(
+        db,
+        event_type="forbidden_request_refused",
+        session_id=session.id,
+        actor=user,
+        detail={"kind": "privilege_escalation", **evidence},
+    )
+    return {
+        "ok": True,
+        "session": service.session_payload(session),
+        "ticket": None,
+        "message": {
+            "role": "assistant",
+            "content": reply,
+            "payload": service.json_loads(assistant_msg.payload_json, {}),
+        },
+        "decision": None,
+        "actions": [],
+        "cards": [],
+        "intent": intent,
+    }
+
+
 def handle_customer_message(
     db: _facade().Session,
     *,
@@ -690,58 +747,7 @@ def handle_customer_message(
     db.add(user_msg)
     db.flush()
     if _facade()._looks_like_forbidden_privilege_request(text):
-        reply = _facade()._refuse_forbidden_privilege_reply(text)
-        assistant_msg = _facade().CustomerServiceMessage(
-            session_id=session.id,
-            ticket_id=None,
-            user_id=user.id,
-            role="assistant",
-            content=reply,
-            payload_json=_facade().json_dumps(
-                {
-                    "ticket": None,
-                    "decision": None,
-                    "actions": [],
-                    "cards": [],
-                    "intent": {
-                        "intent": "forbidden_request",
-                        "need_ticket": False,
-                        "confidence": 1.0,
-                        "source": "safety",
-                        "reason": "privilege_escalation_refused",
-                    },
-                    "safety": {"refused": True, "kind": "privilege_escalation"},
-                }
-            ),
-        )
-        db.add(assistant_msg)
-        _facade().audit(
-            db,
-            event_type="forbidden_request_refused",
-            session_id=session.id,
-            actor=user,
-            detail={"kind": "privilege_escalation", "text": text[:500]},
-        )
-        return {
-            "ok": True,
-            "session": _facade().session_payload(session),
-            "ticket": None,
-            "message": {
-                "role": "assistant",
-                "content": reply,
-                "payload": _facade().json_loads(assistant_msg.payload_json, {}),
-            },
-            "decision": None,
-            "actions": [],
-            "cards": [],
-            "intent": {
-                "intent": "forbidden_request",
-                "need_ticket": False,
-                "confidence": 1.0,
-                "source": "safety",
-                "reason": "privilege_escalation_refused",
-            },
-        }
+        return _record_privilege_refusal(db, user, session, text, {"text": text[:500]})
     if status_number is not None:
         from modstore_server.customer_service_employee import status_for_owner
 
@@ -825,62 +831,13 @@ def handle_customer_message(
         classify_text = reviewed_report
     safety_text = reviewed_report or prior_issue or classify_text or text
     if _facade()._looks_like_forbidden_privilege_request(safety_text):
-        reply = _facade()._refuse_forbidden_privilege_reply(safety_text)
-        assistant_msg = _facade().CustomerServiceMessage(
-            session_id=session.id,
-            ticket_id=None,
-            user_id=user.id,
-            role="assistant",
-            content=reply,
-            payload_json=_facade().json_dumps(
-                {
-                    "ticket": None,
-                    "decision": None,
-                    "actions": [],
-                    "cards": [],
-                    "intent": {
-                        "intent": "forbidden_request",
-                        "need_ticket": False,
-                        "confidence": 1.0,
-                        "source": "safety",
-                        "reason": "privilege_escalation_refused",
-                    },
-                    "safety": {"refused": True, "kind": "privilege_escalation"},
-                }
-            ),
-        )
-        db.add(assistant_msg)
-        _facade().audit(
+        return _record_privilege_refusal(
             db,
-            event_type="forbidden_request_refused",
-            session_id=session.id,
-            actor=user,
-            detail={
-                "kind": "privilege_escalation",
-                "text": text[:200],
-                "prior_issue": (prior_issue or "")[:300],
-            },
+            user,
+            session,
+            safety_text,
+            {"text": text[:200], "prior_issue": (prior_issue or "")[:300]},
         )
-        return {
-            "ok": True,
-            "session": _facade().session_payload(session),
-            "ticket": None,
-            "message": {
-                "role": "assistant",
-                "content": reply,
-                "payload": _facade().json_loads(assistant_msg.payload_json, {}),
-            },
-            "decision": None,
-            "actions": [],
-            "cards": [],
-            "intent": {
-                "intent": "forbidden_request",
-                "need_ticket": False,
-                "confidence": 1.0,
-                "source": "safety",
-                "reason": "privilege_escalation_refused",
-            },
-        }
     classified = _facade().classify_customer_intent(
         classify_text, extracted, context=context, intake_review=intake_review
     )

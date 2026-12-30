@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from xcagi_core import employee_cron_tick, employee_pending_result
+from xcagi_core import employee_cron_covers, employee_cron_tick, employee_pending_result
 
 from app.domain.task_lifecycle.results import StepOutputs
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -228,14 +228,7 @@ def _apply_job_outcome(
 
 
 def _slot_admitted(row: dict[str, Any], scheduled_for: datetime | None) -> bool:
-    result = row.get("result") or {}
-    if not result.get("run_id") or scheduled_for is None:
-        return False
-    try:
-        saved = datetime.fromisoformat(result["scheduled_for"])
-        return saved.tzinfo is not None and saved >= scheduled_for
-    except (KeyError, TypeError, ValueError):
-        return False
+    return employee_cron_covers(row.get("result"), scheduled_for, datetime.fromisoformat, False)
 
 
 def _latest_due_slot(job: EmployeeCronJob, now: datetime) -> datetime:
@@ -247,9 +240,7 @@ def _latest_due_slot(job: EmployeeCronJob, now: datetime) -> datetime:
 
 
 def _covers_slot(receipt: dict[str, Any] | None, slot: datetime) -> bool:
-    return bool(
-        receipt and receipt.get("task_id") and _slot_admitted({"result": receipt}, slot)
-    )
+    return employee_cron_covers(receipt, slot, datetime.fromisoformat, True)
 
 
 def _scheduled_dependencies(job: EmployeeCronJob) -> list[EmployeeCronJob | None]:

@@ -13,6 +13,7 @@ from app.application.dataset_rag.access_policy import (
 )
 from app.application.dataset_rag.api_keys import DatasetApiKeyCapacityError, DatasetApiKeyStore
 from app.application.dataset_rag.models import DatasetAccessContext, _clean_key
+from app.domain.shared_services import service_failure, service_success
 
 
 class DatasetPublicAccess:
@@ -37,21 +38,19 @@ class DatasetPublicAccess:
             return denied
         tenant = _clean_key(str(getattr(context, "tenant_id", "") or ""), default="")
         if not tenant:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": "actor tenant context is required for API keys",
-                "error_code": "dataset_permission_denied",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                message="actor tenant context is required for API keys",
+                error_code="dataset_permission_denied",
+            )
         try:
             row = self._api_keys.create(dataset_id=dataset_key, tenant_id=tenant, label=label)
         except DatasetApiKeyCapacityError as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "error_code": "dataset_api_key_capacity_reached",
-                "message": str(exc),
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                error_code="dataset_api_key_capacity_reached",
+                message=str(exc),
+            )
         return {"success": True, "dataset_id": dataset_key, **row}
 
     def list_api_keys(
@@ -68,12 +67,7 @@ class DatasetPublicAccess:
         if denied is not None:
             return denied
         rows = self._api_keys.list(dataset_id=dataset_key)
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "keys": rows,
-            "total": len(rows),
-        }
+        return service_success(dataset_id=dataset_key, keys=rows, total=len(rows))
 
     def revoke_api_key(
         self,
@@ -90,7 +84,7 @@ class DatasetPublicAccess:
         if denied is not None:
             return denied
         removed = self._api_keys.revoke(dataset_id=dataset_key, token_id=str(token_id or ""))
-        return {"success": True, "dataset_id": dataset_key, "revoked": removed}
+        return service_success(dataset_id=dataset_key, revoked=removed)
 
     def public_query(
         self,
@@ -106,12 +100,11 @@ class DatasetPublicAccess:
         """External read-only query authenticated by a dataset API key."""
         resolved = self._api_keys.resolve(api_key)
         if resolved is None:
-            return {
-                "success": False,
-                "error_code": "knowledge_api_key_invalid",
-                "message": "invalid, revoked or legacy API key; issue a new key",
-                "chunks": [],
-            }
+            return service_failure(
+                error_code="knowledge_api_key_invalid",
+                message="invalid, revoked or legacy API key; issue a new key",
+                chunks=[],
+            )
         context = DatasetAccessContext(
             actor_id=f"api:{resolved['token_id']}",
             tenant_id=resolved["tenant_id"],

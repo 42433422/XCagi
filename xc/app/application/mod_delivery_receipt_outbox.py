@@ -6,13 +6,12 @@ import asyncio
 import hashlib
 import inspect
 import json
-import os
-import tempfile
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request
+from xcagi_core import write_private
 
 from app.application.private_mod_delivery_artifacts import DeliveryRemoteError
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -49,15 +48,7 @@ def _directory(owner: str) -> Path:
 
 
 def _save(path: Path, row: dict[str, Any]) -> None:
-    fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(row, stream, ensure_ascii=False, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    write_private(path, json.dumps(row, ensure_ascii=False, sort_keys=True))
 
 
 def record_installed_delivery(

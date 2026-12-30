@@ -15,12 +15,13 @@ from app.domain.task_lifecycle.control import SessionBook
 from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 from tests.test_application.test_subtask_contract_admission import (
     CONTRACT_KEY,
+    _assert_child_digest,
     _counts,
     _parent,
     _start,
 )
 from tests.test_application.test_subtask_contract_admission import (
-    admission_env as admission_env,
+    env as env,
 )
 from tests.test_application.test_subtask_contract_admission import (
     trusted_actor as trusted_actor,
@@ -37,8 +38,7 @@ def _no_replay_parent(env):
     return env.repository.save(parent)
 
 
-def test_first_delegation_preserves_parent_no_replay_policy(admission_env):
-    env = admission_env
+def test_first_delegation_preserves_parent_no_replay_policy(env):
     parent = _no_replay_parent(env)
     assert requires_retry_reconciliation(parent)
     child = _start(env, "first-delegation", parent=parent)
@@ -47,10 +47,7 @@ def test_first_delegation_preserves_parent_no_replay_policy(admission_env):
     assert child.run_id == replay.run_id
     assert _counts(env) == (2, 2)
     assert child.metadata[CONTRACT_KEY]["parent_run_id"] == parent.run_id
-    assert (
-        current.metadata["child_results"][child.run_id]["contract_digest"]
-        == (child.metadata[CONTRACT_KEY]["digest"])
-    )
+    _assert_child_digest(current, child.run_id, child.metadata[CONTRACT_KEY]["digest"])
     assert current.metadata["non_retryable"] is True
     assert requires_retry_reconciliation(current)
     assert not env.invocations
@@ -87,8 +84,7 @@ def test_first_delegation_preserves_parent_no_replay_policy(admission_env):
         "naive_deadline",
     ],
 )
-def test_no_replay_parent_cannot_hide_unsettled_original_effects(admission_env, damage):
-    env = admission_env
+def test_no_replay_parent_cannot_hide_unsettled_original_effects(env, damage):
     parent = _no_replay_parent(env)
     unknown = {"execution": {"outcome": "unknown", "committed": False}}
     if damage == "manual_recovery":

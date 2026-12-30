@@ -22,12 +22,13 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from xcagi_core import (
-    RecordLayout,
+    employee_cron_accepts,
     employee_cron_dates,
     employee_cron_deadline,
-    employee_cron_enrollment,
+    employee_cron_manual,
     employee_cron_rule_change,
-    employee_cron_state,
+    employee_cron_slot,
+    employee_cron_view,
     employee_cron_window,
     employee_flag,
 )
@@ -87,19 +88,9 @@ def _calendar_slot(
     *,
     direction: int,
 ) -> datetime:
-    # Actual slot order is UTC, including both sides of a repeated local hour.
-    instant = now.astimezone(UTC)
-    # Weekly calendars repeat every seven days (ordinal 1 is Monday).
     start = now.toordinal() if monthdays else now.isoweekday()
-    for offset in _date_offsets(start, tuple(weekdays), tuple(monthdays), direction or 1):
-        day = now + offset if offset else now
-        candidate = _daily_instant(day, hour, minute)
-        if direction and (candidate > instant) != (direction > 0):
-            continue
-        slot = candidate.astimezone(now.tzinfo)
-        if not monthdays or slot.date() == day.date():
-            return slot
-    raise ValueError("employee cron has no enabled calendar slot")
+    offsets = _date_offsets(start, tuple(weekdays), tuple(monthdays), direction or 1)
+    return employee_cron_slot(now, hour, minute, offsets, bool(monthdays), direction, UTC)
 
 
 _initial_daily_run = _initial_scheduled_run = partial(_calendar_slot, direction=0)
@@ -107,22 +98,10 @@ _next_daily_run = partial(_calendar_slot, direction=1)
 _latest_daily_run = partial(_calendar_slot, direction=-1)
 
 
-def _daily_instant(now: datetime, hour: int, minute: int) -> datetime:
-    """Use the first occurrence of an ambiguous time and shift gaps forward."""
-    local = now.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-    return local.astimezone(UTC)
-
-
 def _manual_daily_slot(job: EmployeeCronJob, now: datetime) -> datetime:
     """Manual verification must never consume an upcoming automatic slot."""
     latest = _latest_daily_run(now, job.hour, job.minute, job.weekdays, job.monthdays)
-    if (
-        job.next_run_at is not None
-        and job.accepts_slot(job.next_run_at)
-        and job.next_run_at.astimezone(UTC) < latest.astimezone(UTC)
-    ):
-        return job.next_run_at
-    return latest
+    return employee_cron_manual(job, latest, ZoneInfo, UTC)
 
 
 def _is_non_retryable_configuration_error(error: str) -> bool:
@@ -131,15 +110,6 @@ def _is_non_retryable_configuration_error(error: str) -> bool:
         "employee_llm_not_configured", "未配置 llm", "未配置 openai_api_key",
         "online 模式下无法调用云端大模型", "宿主未配置",
     ))
-
-
-# Public scalar fields only. Never publish the transient timer cache or future private fields.
-_JOB_CONFIG = RecordLayout.public([(k, "", None) for k in (
-    "employee_id", "task", "schedule", "hour", "minute", "timezone",
-)]).dump
-_JOB_PROGRESS = RecordLayout.public([(k, "", None) for k in (
-    "last_status", "last_error", "last_duration_ms", "runs_total", "success_count", "failure_count", "max_retries",
-)]).dump
 
 
 @dataclass
@@ -206,45 +176,10 @@ class EmployeeCronJob:
         return fields
 
     def accepts_slot(self, slot: datetime) -> bool:
-        local = slot.astimezone(ZoneInfo(self.timezone or "UTC"))
-        if not self.monthdays:
-            return local.isoweekday() in self.weekdays
-        return local.day in self.monthdays and (
-            _daily_instant(local, self.hour, self.minute)
-            == slot.astimezone(UTC)
-        )
+        return employee_cron_accepts(self, slot, ZoneInfo, UTC)
 
     def to_dict(self) -> dict[str, Any]:
-        next_run = self.next_run_at.isoformat() if self.next_run_at else None
-        last_run = self.last_run_at.isoformat() if self.last_run_at else None
-        next_retry = self.next_retry_at.isoformat() if self.next_retry_at else None
-        enabled = self.enabled and _auto_cron_enabled()
-        state = employee_cron_state(
-            enabled, self.running, bool(self.pending_execution), self.last_status,
-            self.next_retry_at is not None, bool(self.next_run_at),
-        )
-        return {
-            "job_id": self.job_id,
-            "id": self.job_id,
-            **_JOB_CONFIG(self),
-            **self.calendar_fields(),
-            "enabled": enabled,
-            "running": self.running,
-            "state": state,
-            "next_run_at": next_run,
-            "next_run_time": next_run,
-            "last_run_at": last_run,
-            **_JOB_PROGRESS(self),
-            "execution_retry_policy": "canonical_agent_run_only",
-            "admission_recheck_policy": "bounded_backoff",
-            "retry_count": self.retry_count,
-            "next_retry_at": next_retry,
-            "admission_retry_at": next_retry,
-            "pending_execution": dict(self.pending_execution),
-            "source": self.source,
-            "depends_on": list(self.depends_on),
-            "schedule_depends_on": list(self.schedule_depends_on),
-        }
+        return employee_cron_view(self, self.enabled and _auto_cron_enabled())
 
 
 _lock = threading.RLock()
@@ -334,11 +269,7 @@ def get_employee_cron_jobs(
         return [job.to_dict() for job in jobs]
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.employee_runtime.scheduler_canonical import (
-        occurrence_stats,
-        read_occurrence,
-        registration_details,
-    )
+    from app.application.employee_runtime.scheduler_canonical import occurrence_evidence
     from app.application.employee_runtime.scheduler_scoped_admission import scoped_status
     from app.domain.task_lifecycle.results import execution_result_pending_state
 
@@ -346,37 +277,13 @@ def get_employee_cron_jobs(
     if not isinstance(repository, SQLAlchemyAgentRunRepository):
         raise ValueError("定时任务需要统一 SQL 事实源")
     result = []
-    for job in jobs:
-        original = read_occurrence(job, runtime_context, repository)
-        registration = registration_details(job, runtime_context, repository)
-        registered = registration.get("registration_enabled")
-        prior = None if original is None else bool(original.pop("requires_explicit_registration", False))
-        displayed, required, confirm = employee_cron_enrollment(
-            job.enabled, bool(job.monthdays), prior, registered
+    for job, original, registration, stats in occurrence_evidence(jobs, runtime_context, repository):
+        row = employee_cron_view(
+            job, job.enabled and _auto_cron_enabled(),
+            (original, registration, stats, datetime.fromisoformat, execution_result_pending_state),
         )
-        if confirm:
-            registration["registration_status"] = "confirmation_required"
-        if original is not None:
-            stats = occurrence_stats(job, runtime_context, repository)
-            job.runs_total = stats["runs_total"]
-            job.success_count = stats["success_count"]
-            job.failure_count = stats["failure_count"]
-            if stats["last_run_at"]:
-                job.last_run_at = datetime.fromisoformat(stats["last_run_at"])
-            job.last_status = "success" if original["success"] else original["execution_state"]
-            job.pending_execution = {}
-            if execution_result_pending_state(original):
-                job.pending_execution = {
-                    key: str(original[key])
-                    for key in ("execution_state", "run_id", "agent_run_id", "task_id")
-                }
-                job.next_run_at = None
-        row = {**job.to_dict(), **registration}
-        row.update(registration_required=required, registration_enabled=displayed)
-        if original is not None:
-            row["result"] = original
-        # A legacy occurrence can affect the display, never access to scoped history.
-        if registered:
+        # Only the stored enrollment can grant history access, never the displayed legacy state.
+        if registration.get("registration_enabled"):
             try:
                 incident = scoped_status(job, runtime_context, repository, include_history=True)
             except BOUNDARY_ERRORS:

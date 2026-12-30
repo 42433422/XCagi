@@ -96,6 +96,7 @@ from app.application.reviewed_excel_template import (
 )
 from app.db.models.elt import EltRun, EltUpload
 from app.db.session import get_db
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import require_permission
 from app.infrastructure.tenant_scope import tenant_scope
 from app.middleware.error_handler import ReviewedExcelRoute, _reviewed_excel_context
@@ -2144,18 +2145,17 @@ def reviewed_excel_history(review_id: str, user=Depends(_read)):
     with tenant_scope(tenant), get_db() as db:
         run = _run(db, review_id, tenant, owner)
         state, versions = _proposals(run)
-        return {
-            "success": True,
-            "review_id": run.id,
-            "source_sha256": run.file_sha256,
-            "selected_region": load_json(run.summary_json, {}).get("selected_region"),
-            "usage_restrictions": _usage_restrictions(db, run, tenant, owner),
-            "status": run.status,
-            "versions": versions,
-            "confirmation": state.get("confirmation"),
-            "receipt": load_json(run.receipt_json, {}),
-            "revision_parent": load_json(run.summary_json, {}).get("revision_parent"),
-        }
+        return route_success(
+            review_id=run.id,
+            source_sha256=run.file_sha256,
+            selected_region=load_json(run.summary_json, {}).get("selected_region"),
+            usage_restrictions=_usage_restrictions(db, run, tenant, owner),
+            status=run.status,
+            versions=versions,
+            confirmation=state.get("confirmation"),
+            receipt=load_json(run.receipt_json, {}),
+            revision_parent=load_json(run.summary_json, {}).get("revision_parent"),
+        )
 
 
 @router.get(
@@ -2379,7 +2379,7 @@ def reviewed_excel_intake_retry(review_id: str, request: Request, user=Depends(_
         state.setdefault("intake_attempt_history", []).append(attempt)
         state.pop("intake_attempt", None)
         _cas(db, review, old, expected_status=review.status, draft_json=dump_json(state))
-    return {"success": True}
+    return route_success()
 
 
 @router.post("/api/templates/reviewed-excel/intake-preview")
@@ -2443,11 +2443,7 @@ def reviewed_excel_intake_preview(
                 business = get_elt_service().get_run(
                     db, run_id=previous["run_id"], owner_user_id=owner
                 )
-                return {
-                    "success": True,
-                    "intake": {**previous, "business": business},
-                    "replayed": True,
-                }
+                return route_success(intake={**previous, "business": business}, replayed=True)
             if state.get("intake_attempt"):
                 raise HTTPException(
                     status_code=409, detail="后台预演正在处理或结果待核对，请勿重复提交"
@@ -2697,7 +2693,7 @@ def reviewed_excel_intake_preview(
                 db, review, old_draft, expected_status=expected_status, draft_json=dump_json(state)
             )
             attempt_id = ""
-            return {"success": True, "intake": {**plan, "business": business}}
+            return route_success(intake={**plan, "business": business})
     except (ValueError, TypeError, EltError) as exc:
         raise HTTPException(
             status_code=getattr(exc, "status_code", 400), detail=public_excel_error(exc)
@@ -2798,19 +2794,18 @@ async def reviewed_excel_save(
             if run.status == _SAVED:
                 receipt = load_json(run.receipt_json, {})
                 if request_key in (receipt.get("request_key"), receipt.get("intake_request_key")):
-                    return {
-                        "success": True,
-                        "template_id": receipt["template_id"],
-                        "replayed": True,
-                        "reused": bool(receipt.get("reused")),
-                        "auto_ingest": receipt.get("auto_ingest")
+                    return route_success(
+                        template_id=receipt["template_id"],
+                        replayed=True,
+                        reused=bool(receipt.get("reused")),
+                        auto_ingest=receipt.get("auto_ingest")
                         or {
                             "success": False,
                             "error": "outcome_unknown"
                             if intake_run_id
                             else "confirmation_required",
                         },
-                    }
+                    )
                 template_request_key = hashlib.sha256(
                     dump_json(
                         {
@@ -3174,13 +3169,7 @@ async def reviewed_excel_save(
                 receipt["auto_ingest"] = auto_ingest
                 persisted_run.receipt_json = dump_json(receipt)
                 db.commit()
-        return {
-            "success": True,
-            "template_id": template_id,
-            "replayed": False,
-            "reused": reused,
-            "auto_ingest": auto_ingest,
-        }
+        return route_success(template_id=template_id, replayed=False, reused=reused, auto_ingest=auto_ingest)
     except (ValueError, TypeError, EltError) as exc:
         raise HTTPException(
             status_code=getattr(exc, "status_code", 400), detail=public_excel_error(exc)

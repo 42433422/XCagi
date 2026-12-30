@@ -6,7 +6,7 @@ import copy
 import random
 import threading
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -25,7 +25,6 @@ from app.application.agent_orchestrator.task_context import task_id_of_run
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.application.agent_orchestrator.task_progress import _WAIT_STATES, _wait_reason
 from app.domain.task_lifecycle.adapters import (
-    LEASED_STATES,
     canonical_execution_state,
     execution_transition_allowed,
 )
@@ -49,9 +48,7 @@ ExecutionState = TaskState | Literal["claimed", "completed"]
 def can_park_unclaimed_execution(row: Any) -> bool:
     return bool(
         row is not None
-        and row.state not in LEASED_STATES
-        and not row.lease_owner
-        and not row.lease_expires_at
+        and not xcagi_core.queue_claim_present(row)
         and execution_transition_allowed(row.state, "paused")
     )
 
@@ -114,16 +111,8 @@ def execution_identity(run: AgentRun) -> dict[str, Any]:
 
 
 def same_execution_run(run: AgentRun | None, execution: Any) -> bool:
-    return run is not None and (
-        run.run_id,
-        run.user_id,
-        tenant_id_of_run(run),
-        task_id_of_run(run),
-    ) == (
-        execution.run_id,
-        execution.user_id,
-        str(execution.tenant_id or ""),
-        execution.task_id,
+    return run is not None and xcagi_core.queue_same_run(
+        execution, run.run_id, run.user_id, tenant_id_of_run(run), task_id_of_run(run)
     )
 
 
@@ -149,26 +138,38 @@ def cancellation_preserves_unknown(row: Any) -> bool:
     return False
 
 
-def _approval_timeout_run(
-    run: AgentRun | None, execution: Any, *, current: str, requested_at: str
-) -> AgentRun | None:
-    """Bind the queue's actual timeout to its original run without changing execution."""
-    if (
-        not same_execution_run(run, execution)
-        or run is None
-        or run.status != "waiting_user"
-        or run.metadata.get("runtime_type") == "xiaox"
-    ):
-        return None
-    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+def approval_window(
+    body: dict[str, Any], updated_at: str | None, current: str, timeout: float, scan: bool
+) -> tuple[str, bool] | None:
+    return xcagi_core.queue_approval_window(
+        body, updated_at, current, timeout, scan, _parse_timestamp, TaskLifecycleError
+    )
 
-    if run_state_dimensions(run)["approval_status"] != "pending":
-        return None
+
+def approval_expiry(
+    run: AgentRun | None, execution: Any, *, standalone: bool, due: bool, expiry_scan: bool
+) -> str:
+    from app.application.agent_orchestrator.run_state_dimensions import (
+        _approval_status,
+        _child_receipts,
+    )
+
+    action = xcagi_core.queue_approval_expiry(
+        run, execution, standalone, due, same_execution_run,
+        lambda original: _approval_status(original, _child_receipts(original)),
+    )
+    if action is None and not expiry_scan:
+        raise TaskLifecycleError("审批关联的原任务无法核实，请核对原件")
+    return action or "pending"
+
+
+def approval_timeout_run(run: AgentRun, execution: Any, current: str, started: str) -> AgentRun:
+    """Stage evidence only for a verified, pending original approval."""
     updated = copy.deepcopy(run)
     updated.metadata["approval_timeout"] = {
         "auto_approved": False,
         "at": current,
-        "requested_at": requested_at,
+        "requested_at": started,
         "task_id": execution.task_id,
         "run_id": execution.run_id,
         "execution_count": int(execution.execution_count or 0),
@@ -185,29 +186,6 @@ def _approval_timeout_run(
 def _parse_timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
-def approval_request_time(body: dict[str, Any], updated_at: str | None = None) -> str:
-    """Only a missing legacy value can use the original queue row's timestamp."""
-    stored = body.get("approval_requested_at")
-    if stored is None or stored == "":
-        return updated_at or ""
-    # Values of the wrong JSON type must never become a usable timestamp.
-    return stored if isinstance(stored, str) else ""
-
-
-def approval_deadline_elapsed(
-    requested_at: str, current: str, timeout_seconds: float, *, expiry_scan: bool = False
-) -> bool:
-    """A sweep may leave an unreadable request pending; a decision needs its original time."""
-    observed = _parse_timestamp(current)
-    try:
-        started = _parse_timestamp(requested_at)
-    except ValueError as exc:
-        if expiry_scan:
-            return False
-        raise TaskLifecycleError("审批申请时间无效，需核对原始记录") from exc
-    return (observed - started).total_seconds() >= timeout_seconds
 
 
 def _deadline(now: str, seconds: float) -> str:
@@ -333,12 +311,13 @@ def _execution_schema_tables() -> tuple[Table, ...]:
 
 
 def ensure_execution_schema(
-    repo: Any, *, tables_for_repository: Callable[[], tuple[Table, ...]] = _execution_schema_tables
+    repo: Any, *, tables_for_repository: Callable[[], tuple[Table, ...]] = _execution_schema_tables,
+    session: Session | None = None,
 ) -> None:
     if not repo._auto_create:
         return
     with repo._schema_lock:
-        with repo._session_scope(read_only=True) as db:
+        with (nullcontext(session) if session is not None else repo._session_scope(read_only=True)) as db:
             from sqlalchemy import Engine
 
             from app.db.bootstrap.orm_tables import _serialized_schema_bind

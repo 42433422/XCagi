@@ -5,7 +5,6 @@ Only a host-owned running verification task may spend the SQL ledger reserve.
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 import sys
@@ -18,10 +17,15 @@ from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
     active_time_remaining,
+    advance_queue_time,
+    child_time_entry,
+    clone_contract,
     fold_time_segments,
     parent_headroom,
     review_envelope,
     review_reserve,
+    time_child_owned,
+    time_claim_matches,
     validate_active_time,
     verification_time_seconds,
     verification_window,
@@ -392,15 +396,7 @@ def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
 def _owned_time_child(parent, child, call) -> bool:
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
-    context = child.metadata.get("runtime_context") or {}
-    return (
-        child.user_id == parent.user_id
-        and tenant_id_of_run(child) == tenant_id_of_run(parent)
-        and mod_id_of_run(child) == mod_id_of_run(parent)
-        and context.get("parent_run_id") == parent.run_id
-        and str(context.get("task_id") or "") == call.get("child_task_id")
-        and call.get("child_run_id") == child.run_id
-    )
+    return time_child_owned(parent, child, call, tenant_id_of_run, mod_id_of_run)
 
 
 def _queue_observation(repository, run, segment, *, starting_at=None):
@@ -414,9 +410,7 @@ def _queue_observation(repository, run, segment, *, starting_at=None):
         if not inspect(db.connection()).has_table(AgentTaskExecutionRecord.__tablename__):
             return None
         row = db.get(AgentTaskExecutionRecord, segment["lease_run_id"])
-        if row is None or (row.lease_owner, row.execution_count) != (
-            segment["lease_owner"], segment["execution_count"]
-        ):
+        if row is None or not time_claim_matches(segment, row):
             return None
         fields = (
             "state", "lease_owner", "execution_count", "heartbeat_at",
@@ -453,7 +447,7 @@ def reconcile_runtime_time(
             original = previous.metadata.get("xiaox_runtime", {})
             runtime = original.copy()
             if "active_budget" in runtime:
-                runtime["active_budget"] = copy.deepcopy(runtime["active_budget"])
+                runtime["active_budget"] = clone_contract(runtime["active_budget"])
             with time_budget_write(run_id):
                 fold_runtime_time(store.repository, previous, runtime, initialize=False)
                 current = previous
@@ -500,27 +494,9 @@ def _child_activity(repository, run, calls, state, reads):
             raise XiaoxBindingError("evidence_mismatch", "原子任务时间账的归属或调用绑定已变化")
         if reads:
             reads["children"][child_id] = payloads.get(child_id) or child.to_dict()
-        execution = child.metadata.get("execution") or {}
-        activity = execution.get("active_time")
-        if activity:
-            if (
-                activity.get("version") != 1
-                or activity.get("parent_run_id") != run.run_id
-                or activity.get("parent_call_id") not in calls
-                or calls[activity["parent_call_id"]].get("child_run_id") != child_id
-            ):
-                raise XiaoxBindingError("evidence_mismatch", "原子任务活动记录身份无效")
-            yield child_id, activity["segments"]
-        elif (
-            child.tool_calls or execution.get("started_at")
-            or (child.metadata.get("dispatch") or {}).get("started_at")
-            or any(step.started_at or step.attempt_count for step in child.steps)
-            or child.status not in {"queued", "waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-        ):
-            state.setdefault("legacy_unresolved", {}).setdefault(
-                child_id, {"reason": "missing_execution_intervals", "parent_call_id": call_id}
-            )
-            yield None, ()
+        entry = child_time_entry(child, run.run_id, child_id, call_id, calls, state, XiaoxBindingError)
+        if entry is not None:
+            yield entry
 
 
 def prepare_child_time(repository, run):
@@ -630,25 +606,15 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
         return False
     ownership_mismatch = False
     calls = queue_time_calls(queued)
+
+    def owns(child):
+        return child.run_id == queued.run_id or any(_owned_time_child(queued, child, c) for c in calls)
+
     for child, activity in locked_queue_activities(db, queued, calls):
-        changed = False
-        for segment in activity["segments"]:
-            if segment.get("finished_at") is not None:
-                continue
-            if (segment["lease_run_id"], segment["lease_owner"], segment["execution_count"]) != (
-                execution.run_id, execution.lease_owner, execution.execution_count
-            ):
-                continue
-            if child.run_id != queued.run_id and not any(_owned_time_child(queued, child, c) for c in calls):
-                ownership_mismatch = True
-                continue
-            previous_segment = copy.deepcopy(segment)
-            observed = max(segment["observed_at"], _stamp(execution.heartbeat_at))
-            segment["lease_expires_at"] = _stamp(execution.lease_expires_at)
-            if finished:
-                observed = segment["finished_at"] = max(observed, _stamp(now))
-            segment["observed_at"] = observed
-            changed = changed or segment != previous_segment
+        changed, mismatch = advance_queue_time(
+            activity["segments"], execution, child, owns, _stamp, now, finished
+        )
+        ownership_mismatch |= mismatch
         if changed:
             with time_budget_write(child.run_id):
                 SQLAlchemyAgentRunRepository(auto_create=False).save_in_session(db, child)

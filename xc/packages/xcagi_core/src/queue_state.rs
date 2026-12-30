@@ -100,6 +100,42 @@ mod python {
     };
     pub(super) type Value<'py> = Bound<'py, PyAny>;
 
+    /// Parking and resuming cannot take over even an expired claim. Only
+    /// recovery may do that, under the queue lock and its attempt fence.
+    #[pyfunction]
+    fn queue_claim_present(row: &Value<'_>) -> PyResult<bool> {
+        let py = row.py();
+        let state = row.getattr(intern!(py, "state"))?;
+        Ok(
+            super::task_state("execution", state.extract().unwrap_or("")) == Some("running")
+                || row.getattr(intern!(py, "lease_owner"))?.is_truthy()?
+                || row.getattr(intern!(py, "lease_expires_at"))?.is_truthy()?,
+        )
+    }
+
+    /// Codex fences the job key and worker token. The same XCAGI job
+    /// must also match its persisted user, tenant and owning task.
+    #[pyfunction]
+    fn queue_same_run<'py>(
+        row: &Value<'py>,
+        run_id: &Value<'py>,
+        user_id: &Value<'py>,
+        tenant_id: &Value<'py>,
+        task_id: &Value<'py>,
+    ) -> PyResult<bool> {
+        let py = row.py();
+        let id = row.getattr(intern!(py, "run_id"))?;
+        let user = row.getattr(intern!(py, "user_id"))?;
+        let tenant = row.getattr(intern!(py, "tenant_id"))?;
+        let tenant = if tenant.is_truthy()? {
+            tenant.str()?
+        } else {
+            intern!(py, "").clone()
+        };
+        let task = row.getattr(intern!(py, "task_id"))?;
+        Ok(run_id.eq(id)? && user_id.eq(user)? && tenant_id.eq(tenant)? && task_id.eq(task)?)
+    }
+
     /// A live claim defers startup (None), a parked state never dispatches
     /// (false). Check the retry budget only after proving the checkpoint safe.
     #[pyfunction(signature=(row, *, now=None, limit=None))]
@@ -295,6 +331,86 @@ mod python {
         Ok(Some(!metadata.field("runtime_type")?.equals("xiaox")?))
     }
 
+    // Keep the host ISO codec for naive legacy UTC and offset timestamps.
+    // Only a missing time can inherit the original row time. A sweep may skip
+    // unreadable evidence, but a direct approval must fail closed.
+    #[pyfunction]
+    fn queue_approval_window<'py>(
+        body: &Row<'py>,
+        updated: &Value<'py>,
+        current: &Value<'py>,
+        timeout: f64,
+        scan: bool,
+        parse: &Value<'py>,
+        error: &Value<'py>,
+    ) -> PyResult<Option<(Value<'py>, bool)>> {
+        let py = body.py();
+        let empty = intern!(py, "").clone().into_any();
+        let raw = dict_field!(body, "approval_requested_at");
+        let at = if raw.is_none() || raw.eq(&empty)? {
+            if updated.is_truthy()? {
+                updated.clone()
+            } else {
+                empty
+            }
+        } else if raw.is_instance_of::<PyString>() {
+            raw
+        } else {
+            empty
+        };
+        let observed = parse.call1((current,))?;
+        let started = match parse.call1((&at,)) {
+            Err(cause) if cause.is_instance_of::<pyo3::exceptions::PyValueError>(py) => {
+                if scan {
+                    return Ok(None);
+                }
+                let err = PyErr::from_value(error.call1(("审批申请时间无效，需核对原始记录",))?);
+                err.set_cause(py, Some(cause));
+                return Err(err);
+            }
+            result => result?,
+        };
+        let due = observed
+            .sub(started)?
+            .call_method0(intern!(py, "total_seconds"))?
+            .extract::<f64>()?
+            >= timeout;
+        Ok((due || !scan).then_some((at, due)))
+    }
+
+    /// As with Codex stage-1 claims, classify the original record before writing.
+    /// A stored run which failed decoding is never a standalone queue.
+    #[pyfunction]
+    fn queue_approval_expiry<'py>(
+        run: &Value<'py>,
+        row: &Value<'py>,
+        standalone: bool,
+        due: bool,
+        same: &Value<'py>,
+        approval: &Value<'py>,
+    ) -> PyResult<Option<&'static str>> {
+        if run.is_none() {
+            return Ok(standalone.then_some(if due { "queue" } else { "pending" }));
+        }
+        let Some(owns) = queue_owns_approval(&run.getattr("metadata")?)? else {
+            return Ok(None);
+        };
+        if !same.call1((run, row))?.is_truthy()? {
+            return Ok(None);
+        }
+        Ok(Some(if !due {
+            "pending"
+        } else if !owns {
+            "delegated"
+        } else if run.getattr("status")?.eq("waiting_user")?
+            && approval.call1((run,))?.eq("pending")?
+        {
+            "run"
+        } else {
+            "queue"
+        }))
+    }
+
     #[pyfunction]
     pub(super) fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
         Ok(dict_field!(current, "generation").eq(0)?
@@ -457,7 +573,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change, queue_takeover,
+            queue_change, queue_takeover, queue_approval_expiry, queue_same_run, queue_approval_window, queue_claim_present,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

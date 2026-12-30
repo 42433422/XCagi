@@ -16,20 +16,15 @@ from xcagi_core import (
     type_matches,
     workflow_node_update,
 )
+from xcagi_core import (
+    normalize_workflow_risk as normalize_workflow_risk,
+)
 
 from app.application.agent_orchestrator.run_model_support import record_layout
 
 RiskLevel = Literal["low", "medium", "high"]
 
 MergeSemantics = Literal["set", "append", "merge_dict"]
-
-
-def normalize_workflow_risk(value: object, *, default: RiskLevel = "medium") -> RiskLevel:
-    """Normalize untrusted plan metadata to the workflow risk literal."""
-    text = str(value or default).strip().lower()
-    if text in {"low", "medium", "high"}:
-        return cast(RiskLevel, text)
-    return default
 
 
 @dataclass(frozen=True)

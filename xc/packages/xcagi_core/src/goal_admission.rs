@@ -419,7 +419,11 @@ pub fn checkpoint<V: Receipt>(
 pub(crate) use python::{register, settled_review_available};
 #[cfg(feature = "python")]
 mod python {
+    use super::CheckpointFields;
+    use crate::memory_graph::object;
+    use crate::runtime_receipts::attr;
     use crate::verification::{child, flag, text, Row};
+    use pyo3::intern;
     use pyo3::{
         prelude::*,
         types::{PyDict, PyInt, PyList, PySet, PyString},
@@ -550,6 +554,129 @@ mod python {
         }
     }
 
+    /// The read-only reviewer must account for each original exactly once.
+    #[pyfunction]
+    fn inventory_review_valid(
+        obligations: &Bound<'_, PyList>,
+        review: &Value<'_>,
+    ) -> PyResult<bool> {
+        let py = review.py();
+        if attr!(review, "omissions").is_truthy()? || attr!(review, "unresolved").is_truthy()? {
+            return Ok(false);
+        }
+        let pending = PySet::empty(py)?;
+        let id = intern!(py, "goal_id");
+        for row in obligations {
+            pending.add(row.get_item(id)?)?;
+        }
+        for row in attr!(review, "obligations").cast::<PyList>()? {
+            if !attr!(row, "verdict").eq("supported")? || !pending.discard(row.getattr(id)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(pending.is_empty())
+    }
+
+    #[pyfunction]
+    fn inventory_pristine(
+        run: &Value<'_>,
+        metadata: &Row<'_>,
+        ledger: &InventoryLedger,
+    ) -> PyResult<bool> {
+        if dict_field!(metadata, "calls").is_truthy()?
+            || dict_field!(metadata, "thread_id").is_truthy()?
+            || attr!(run, "tool_calls").is_truthy()?
+        {
+            return Ok(false);
+        }
+        for step in attr!(run, "steps").try_iter()? {
+            let step = step?;
+            if attr!(step, "attempt_count").is_truthy()?
+                || matches!(
+                    attr!(step, "status").extract::<&str>(),
+                    Ok("completed" | "failed" | "running")
+                )
+            {
+                return Ok(false);
+            }
+        }
+        let events = attr!(run, "events");
+        Ok(!inventory_event(&events, "runtime.xiaox.turn.started", None)? && !ledger.foreign)
+    }
+
+    #[pyfunction]
+    fn inventory_event(
+        events: &Value<'_>,
+        kind: &str,
+        expected: Option<&Row<'_>>,
+    ) -> PyResult<bool> {
+        for event in events.try_iter()? {
+            if matches_event(&event?, kind, expected)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn matches_event(event: &Value<'_>, kind: &str, expected: Option<&Row<'_>>) -> PyResult<bool> {
+        if !attr!(event, "event_type").eq(kind)? {
+            return Ok(false);
+        }
+        if let Some(fields) = expected {
+            let row = attr!(event, "data").cast_into::<PyDict>()?;
+            for (key, value) in fields {
+                let seen = row
+                    .get_item(key)?
+                    .unwrap_or_else(|| event.py().None().into_bound(event.py()));
+                if !seen.eq(value)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Bind only a unique matching freeze. Later execution must not affect its proof.
+    #[pyfunction]
+    fn inventory_freeze_error(
+        events: &Bound<'_, PyList>,
+        frozen: &Row<'_>,
+        ids: &Bound<'_, PySet>,
+        allowed: &Bound<'_, PySet>,
+    ) -> PyResult<&'static str> {
+        let py = events.py();
+        let kind = intern!(py, "event_type");
+        let mut position = None;
+        for (i, event) in events.iter().enumerate() {
+            if matches_event(&event, "runtime.goal.inventory.frozen", Some(frozen))?
+                && position.replace(i).is_some()
+            {
+                return Ok("identity");
+            }
+        }
+        let Some(end) = position else {
+            return Ok("identity");
+        };
+        let completed = PySet::empty(py)?;
+        for event in events.iter().take(end) {
+            let request = || -> PyResult<_> {
+                Ok(dict_field!(
+                    attr!(event, "data").cast_into::<PyDict>()?,
+                    "request_id"
+                ))
+            };
+            match event.getattr(kind)?.extract::<&str>() {
+                Ok("runtime.model.completed") => completed.add(request()?)?,
+                Ok("runtime.model.started") if !allowed.contains(request()?)? => {
+                    return Ok("order")
+                }
+                Ok("runtime.xiaox.turn.started") => return Ok("order"),
+                _ => {}
+            }
+        }
+        Ok(if completed.eq(ids)? { "" } else { "order" })
+    }
+
     #[pyfunction]
     fn inventory_request_allowed(
         job: &Row<'_>,
@@ -602,6 +729,66 @@ mod python {
             .transpose()
     }
     type Value<'py> = Bound<'py, PyAny>;
+
+    // Resume binds the segment envelope to the plan before examining SQL calls.
+    #[pyfunction]
+    fn segment_checkpoint_error(
+        job: &Row<'_>,
+        metadata: &Row<'_>,
+        checkpoint: &Value<'_>,
+        plan: Option<&Value<'_>>,
+        identity: &Value<'_>,
+        policy: (Value<'_>, Value<'_>, Value<'_>),
+    ) -> PyResult<&'static str> {
+        let (version, digest, input) = &policy;
+        let Ok(row) = checkpoint.cast::<PyDict>() else {
+            return Ok("envelope");
+        };
+        let fields = ["input", "plan_digest", "responses", "digest"];
+        if row.len() != fields.len() {
+            return Ok("envelope");
+        }
+        for key in fields {
+            if !row.contains(key)? {
+                return Ok("envelope");
+            }
+        }
+        let saved = checkpoint.get_item("input")?;
+        let responses = checkpoint.get_item("responses")?;
+        let Ok(segments) = responses.cast::<PyList>() else {
+            return Ok("envelope");
+        };
+        if let Some(p) = plan {
+            if !saved.eq(identity)?
+                || !checkpoint
+                    .get_item("plan_digest")?
+                    .eq(p.get_item("digest")?)?
+                || segments.len() > p.get_item("groups")?.len()?
+            {
+                return Ok("envelope");
+            }
+        }
+        let data = row.copy()?;
+        let stamp = data.call_method1("pop", ("digest",))?;
+        if !stamp.eq(digest.call1((data,))?)? {
+            return Ok("envelope");
+        }
+        if !saved.eq(input.call1((job,))?)?
+            || !dict_field!(job, "input_digest")
+                .extract::<&str>()
+                .is_ok_and(|s| !s.is_empty())
+            || !dict_field!(job, "version").eq(version)?
+        {
+            return Ok("job");
+        }
+        let calls = dict_field!(metadata, "model_requests");
+        let calls = if calls.is_truthy()? {
+            calls.cast_into::<PyDict>()?
+        } else {
+            PyDict::new(job.py())
+        };
+        segment_proof_error(job, &calls, segments, version, digest, plan.is_some())
+    }
 
     /// Each segment must have one settled SQL original. Compare full payloads even
     /// when the stored digest matches. The index lives only for this snapshot.
@@ -827,6 +1014,90 @@ mod python {
             pyo3::exceptions::PyValueError::new_err,
         )
     }
+    // Codex update_thread_goal binds edits to an observed generation. XCAGI also
+    // freezes decomposition, policy, model usage and delivery before stale writes.
+    #[pyfunction]
+    fn restore_phase_evidence<'py>(
+        prior: &Row<'py>,
+        target: &Row<'py>,
+        cas: bool,
+        require_inventory: &Value<'py>,
+    ) -> PyResult<()> {
+        use crate::schema::clone_contract;
+        use pyo3::exceptions::PyValueError;
+        for key in [
+            "trace_quality_contract",
+            "decomposition_quality_contract",
+            "runtime_decomposition_policy",
+            "runtime_decomposition_policy_digest",
+            "_xiaox_developer_instructions",
+            "runtime_developer_instruction_digest",
+            "runtime_replanning_strategy_digest",
+            "runtime_planning_source_sha",
+        ] {
+            if let Some(saved) = prior.get_item(key)? {
+                if let Some(new) = target.get_item(key)? {
+                    if new.ne(&saved)? {
+                        return Err(PyValueError::new_err(
+                            "frozen quality contract cannot change",
+                        ));
+                    }
+                }
+                target.set_item(key, clone_contract(&saved)?)?;
+            }
+        }
+        let restore = |key: &str, exact: bool| -> PyResult<()> {
+            if let Some(saved) = prior.get_item(key)? {
+                target.set_item(key, clone_contract(&saved)?)?;
+            } else if exact && target.contains(key)? {
+                target.del_item(key)?;
+            }
+            Ok(())
+        };
+        let original = dict_field!(prior, "runtime_goal_contract");
+        if !original.is_none() {
+            if cas {
+                if let Some(new) = target.get_item("runtime_goal_contract")? {
+                    if new.ne(&original)? {
+                        if !original.call_method1("get", ("obligations",))?.is_none()
+                            || new.call_method1("get", ("obligations",))?.is_none()
+                        {
+                            return Err(PyValueError::new_err(
+                                "original goal contract cannot change",
+                            ));
+                        }
+                        require_inventory.call0()?;
+                    }
+                }
+            } else {
+                for key in [
+                    "runtime_goal_contract",
+                    "runtime_goal_digest",
+                    super::INVENTORY,
+                ] {
+                    restore(key, true)?;
+                }
+            }
+        }
+        for (key, history) in phase_history(prior, target, cas)? {
+            target.set_item(key, clone_contract(&history)?)?;
+        }
+        if !cas {
+            for key in [
+                "xiaox_runtime",
+                "runtime_requests",
+                "runtime_current_request_key",
+                "runtime_goal_verification_task",
+                "runtime_goal_verification",
+                "delivery_receipts",
+                "delivery_acceptances",
+            ] {
+                restore(key, key == "runtime_current_request_key")?;
+            }
+        }
+        Ok(())
+    }
+
     #[pyfunction]
     fn checkpoint_claim<'py>(
         meta: &Row<'py>,
@@ -904,14 +1175,125 @@ mod python {
         super::failed_wait(result, id, call)
     }
 
+    // A wait pins one request. After restart, never substitute another
+    // completed request, even if its inventory phase and digest match.
+    #[pyfunction]
+    fn checkpoint_wait<'py>(
+        run: &Value<'py>,
+        rows: &Value<'py>,
+        request_id: &Value<'py>,
+        pending: bool,
+        reconcile: &Value<'py>,
+        kind: &Value<'py>,
+        digest: &Value<'py>,
+    ) -> PyResult<Option<Value<'py>>> {
+        let (key, call) = if pending {
+            let meta = attr!(run, "metadata");
+            let runtime = meta.read("xiaox_runtime")?;
+            let calls = runtime.optional("model_requests")?;
+            if reconcile.call1((run,))?.is_truthy()?
+                || meta.read("stream_interruption")?.is_truthy()?
+                || runtime.optional("waiting_input")?.is_truthy()?
+            {
+                return Ok(None);
+            }
+            let Some(key) = unique_unknown_request(&calls)?.filter(|key| !key.is_none()) else {
+                return Ok(None);
+            };
+            let call = calls.get_item(&key)?;
+            (key, call)
+        } else {
+            let result = attr!(run, "final_output").read("xiaox_result")?;
+            let runtime = attr!(run, "metadata").read("xiaox_runtime")?;
+            if !request_id.is_truthy()?
+                || !result
+                    .optional("pending_model_checkpoint")?
+                    .eq(request_id)?
+            {
+                return Ok(None);
+            }
+            let calls = runtime.optional("model_requests")?;
+            let mut call = if calls.is_truthy()? {
+                crate::agent_turn::read_field(&calls, request_id)?
+            } else {
+                calls
+            };
+            if !call.is_truthy()? {
+                call = PyDict::new(run.py()).into_any();
+            }
+            (request_id.clone(), call)
+        };
+        let phase = kind.call1((run, &call, rows))?;
+        Ok((phase.is_truthy()?
+            && (pending || settled_checkpoint(call.cast()?, phase.extract()?, digest)?))
+        .then_some(key))
+    }
+
+    #[pyfunction]
+    fn close_checkpoint<'py>(
+        run: &Value<'py>,
+        request_id: &Value<'py>,
+        call: &Value<'py>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let mut result = attr!(run, "final_output").read("xiaox_result")?;
+        if !result.is_truthy()? {
+            result = PyDict::new(py).into_any();
+        }
+        if !attr!(run, "status").eq("blocked")? || !failed_checkpoint(&result, request_id, call)? {
+            return Ok(());
+        }
+        let diagnostic = call.read("diagnostic")?;
+        let detail = |field, default: &'static str| -> PyResult<Value<'py>> {
+            if call.read("reconciled_rejection")?.is_truthy()? {
+                let value = diagnostic.optional(field)?;
+                if value.is_truthy()? {
+                    return Ok(value);
+                }
+            }
+            Ok(PyString::new(py, default).into_any())
+        };
+        let message = detail(
+            "failure_reason",
+            "已核对原模型请求的终态与计量，该请求未完成。",
+        )?;
+        let reason = detail("failure_kind", "model_checkpoint_failed")?;
+        let updates = object!(py; exit_status:"model_checkpoint_failed", execution_state:"blocked",
+            error_code:reason, error:&message, output:&message, resume_required:false, retryable:false,
+            reconciliation_required:false, needs_verification:false, settled_model_checkpoint:request_id);
+        // Snapshot all returned aliases before touching the original result.
+        let mut targets = vec![result];
+        let requests = attr!(run, "metadata").read("runtime_requests")?;
+        if requests.is_truthy()? {
+            for row in requests.call_method0("values")?.try_iter()? {
+                if let Ok(row) = row?.cast_into::<PyDict>() {
+                    if dict_field!(&row, "state").eq("returned")? {
+                        targets.push(dict_field!(&row, "result"));
+                    }
+                }
+            }
+        }
+        let pin = intern!(py, "pending_model_checkpoint");
+        for target in targets {
+            let Ok(row) = target.cast::<PyDict>() else {
+                continue;
+            };
+            if dict_field!(row, "pending_model_checkpoint").eq(request_id)? {
+                row.update(updates.as_mapping())?;
+                row.del_item(pin)?;
+            }
+        }
+        run.setattr(intern!(py, "error"), message)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         native_functions!(m;
             phase_history, checkpoint_claim, checkpoint_exhausted, checkpoint_kind,
-            failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
-            segment_proof_error, replay_review_call, unique_unknown_request,
+            checkpoint_wait, close_checkpoint, failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
+            segment_proof_error, segment_checkpoint_error, inventory_pristine, inventory_event, replay_review_call, unique_unknown_request,
         )?;
         m.add_class::<InventoryLedger>()?;
-        native_functions!(m; inventory_request_allowed)
+        native_functions!(m; inventory_request_allowed, inventory_freeze_error, inventory_review_valid, restore_phase_evidence)
     }
 }
 #[test]

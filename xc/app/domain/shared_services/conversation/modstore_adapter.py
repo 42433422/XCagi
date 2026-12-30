@@ -43,10 +43,8 @@ from app.application.market_llm.openai_client import (
 )
 from app.application.market_llm.protocols import (
     ChatInput,
-    CompletionPorts,
     Connection,
     PreparedChatRoute,
-    ResponsePorts,
     StreamPorts,
 )
 from app.application.market_llm.responses import (
@@ -250,27 +248,6 @@ class ModstorePlatformAdapter:
             if cached is not None and cached[0] == connection
             else None,
         ).candidates(*route)
-
-    def _post_market_chat_sync(
-        self,
-        *,
-        provider: str,
-        model: str,
-        messages: List[Dict[str, Any]],
-        temperature: float,
-        max_tokens: int,
-        allow_failover: bool,
-        extra: Dict[str, Any] | None = None,
-        connection: Connection | None = None,
-    ) -> Dict[str, Any]:
-        return completions.post_sync(
-            connection or self._connection(),
-            (provider, model),
-            ChatInput(messages, temperature, max_tokens, extra or {}),
-            allow_failover,
-            _httpx_sync_client,
-            self._response_ports(),
-        )
 
     def _normalize_response(
         self, raw_response: Dict[str, Any], provider: str, model: str
@@ -929,25 +906,6 @@ class ModstorePlatformAdapter:
             _httpx_sync_client,
             self._get_client,
             logger,
-        )
-
-    def _response_ports(self) -> ResponsePorts:
-        return ResponsePorts(
-            self._normalize_response, neuro_notify_ai_model_roundtrip, time.perf_counter, logger
-        )
-
-    def _completion_ports(self, connection: Connection) -> CompletionPorts:
-        return CompletionPorts(
-            lambda provider, model: self._list_chat_failover_candidates_sync(
-                provider, model, connection
-            ),
-            self._prepare_messages_sync,
-            self._prepare_messages,
-            lambda **kwargs: self._post_market_chat_sync(connection=connection, **kwargs),
-            self._get_client,
-            is_market_chat_failoverable,
-            self._response_ports(),
-            _response_status_code,
         )
 
     def _stream_ports(self, connection: Connection) -> StreamPorts:

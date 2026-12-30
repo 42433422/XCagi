@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any, Literal
 
-from xcagi_core import AIOPEN_OUTPUT, clone_contract, same_contract_input, tool_action_policy
+from xcagi_core import (
+    AIOPEN_OUTPUT,
+    RecordLayout,
+    clone_contract,
+    same_contract_input,
+    tool_action_policy,
+)
 from xcagi_core import aiopen_tool_risk as _aiopen_tool_risk
 from xcagi_core import default_fixture as _default_fixture
 from xcagi_core import receipt_permission as _receipt_permission
@@ -33,12 +40,12 @@ from app.utils.path_io.json_records import canonical_digest
 RiskLevel = Literal["low", "medium", "high"]
 
 # Preserve prompt order independently of the dataclass constructor and Mod policy keys.
-_WIRE_FIELDS = (
+_wire_fields: Callable[[ToolActionSpecV2], dict[str, Any]] = RecordLayout(None, [("read_only_if_unset", "snapshot", list)], (
     "tool_id", "action", "description", "input_schema", "output_schema", "risk", "permission",
     "cost_units", "timeout_seconds", "retry", "idempotent", "version", "read_only",
     "read_only_if_unset", "owner_mod_id", "required_params", "availability", "contract_samples",
     "test_fixtures",
-)
+)).dump
 
 
 @dataclass(frozen=True)
@@ -66,11 +73,9 @@ class ToolActionSpecV2:
     @property
     def schema_digest(self) -> str:
         """Bind discovery and dispatch to the same host-owned action contract."""
-        contract = {
-            key: value
-            for key, value in self.to_dict().items()
-            if key not in {"description", "contract_samples", "test_fixtures"}
-        }
+        contract = self.to_dict()
+        for key in ("description", "contract_samples", "test_fixtures"):
+            contract.pop(key, None)
         return canonical_digest(contract)
 
     def is_read_only_call(self, params: dict[str, Any]) -> bool:
@@ -112,9 +117,9 @@ class ToolActionSpecV2:
         return self.contract_samples
 
     def to_dict(self) -> dict[str, Any]:
-        result = {**clone_contract(self.policy), **{key: getattr(self, key) for key in _WIRE_FIELDS}}
-        result["read_only_if_unset"] = list(self.read_only_if_unset)
-        return result
+        if type(self.policy) is dict and not self.policy:
+            return _wire_fields(self)
+        return {**clone_contract(self.policy), **_wire_fields(self)}
 
 
 @dataclass(frozen=True)

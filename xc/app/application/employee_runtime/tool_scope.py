@@ -2,101 +2,43 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
-from xcagi_core import employee_default_tools, employee_tool_intersection
+import xcagi_core
+
+_capability_text = xcagi_core.employee_capability_text
+_explicit_allowlist = xcagi_core.employee_explicit_tools
+_employee_scope = xcagi_core.employee_tool_scope
+is_read_only = xcagi_core.employee_read_only
 
 
 def __getattr__(name: str):
-    if name == "WRITE_TOOLS":
-        from resources.config.risk_actions_loader import list_write_tools
+    if name not in ("WRITE_TOOLS", "CODE_WRITE_TOOLS"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from resources.config.risk_actions_loader import list_code_write_tools, list_write_tools
 
-        return list_write_tools()
-    if name == "CODE_WRITE_TOOLS":
-        from resources.config.risk_actions_loader import list_code_write_tools
-
-        return list_code_write_tools()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return list_write_tools() if name == "WRITE_TOOLS" else list_code_write_tools()
 
 
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _explicit_allowlist(config: dict[str, Any], manifest: dict[str, Any]) -> list[str] | None:
-    actions = _as_dict(config.get("actions"))
-    agent = _as_dict(actions.get("agent"))
-    v2 = _as_dict(manifest.get("employee_config_v2"))
-    layers = []
-    for layer in (config, actions, agent, v2, manifest):
-        if "tools" in layer:
-            tools = layer["tools"]
-            if not isinstance(tools, list):
-                return []
-            layers.append([name for name in tools if isinstance(name, str)])
-    return employee_tool_intersection(layers)
-
-
-def _capability_text(manifest: dict[str, Any], config: dict[str, Any]) -> str:
-    def descriptions(rows, *keys):
-        for row in rows or ():
-            if isinstance(row, dict):
-                yield from (str(row.get(key) or "") for key in keys)
-            else:
-                yield str(row)
-
-    emp = _as_dict(manifest.get("employee"))
-    cog = _as_dict(config.get("cognition"))
-    role = _as_dict(_as_dict(cog.get("agent")).get("role"))
-    identity = _as_dict(config.get("identity"))
-    parts = list(descriptions(emp.get("capabilities"), "label", "description"))
-    parts.extend(map(str, role.get("expertise") or ()))
-    parts.extend(descriptions(cog.get("skills"), "name", "brief"))
-    parts.extend(descriptions([identity], "domain", "area", "description", "name"))
-    parts.append(str(manifest.get("description") or ""))
-    return " ".join(p for p in parts if p).lower()
-
-
-def is_read_only(manifest: dict[str, Any], config: dict[str, Any]) -> bool:
-    agent = _as_dict(_as_dict(config.get("actions")).get("agent"))
-    v2 = _as_dict(manifest.get("employee_config_v2"))
-    policies = agent.get("workspace"), config.get("workspace_policy"), v2.get("workspace_policy")
-    return any(_as_dict(policy).get("read_only") for policy in policies)
-
-
-def _employee_scope(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    allow = _explicit_allowlist(config, manifest)
-    if allow is None:
-        allow = employee_default_tools(_capability_text(manifest, config))
-    return {"allowed_tools": allow, "read_only": is_read_only(manifest, config), "exclude_tools": {"employee"}}
-
-
-def resolve_employee_tools(
+def _resolve_employee_tools(
+    chat: bool, /,
     employee_id: str,
     manifest: dict[str, Any],
     config: dict[str, Any],
     runtime_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    from app.application.tools.workflow import get_workflow_tool_registry
-
-    return get_workflow_tool_registry(runtime_context, **_employee_scope(manifest, config))
-
-
-def resolve_employee_chat_tools(
-    employee_id: str,
-    manifest: dict[str, Any],
-    config: dict[str, Any],
-    runtime_context: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Interactive chat gets only tools explicitly declared by the pack, read-only."""
-    allow = _explicit_allowlist(config, manifest)
-    if not allow:
+    """Interactive chat accepts only explicit grants and always forces read-only."""
+    scope = _employee_scope(manifest, config, chat=chat)
+    if chat and not scope["allowed_tools"]:
         return []
     from app.application.tools.workflow import get_workflow_tool_registry
 
-    return get_workflow_tool_registry(
-        runtime_context, allowed_tools=allow, read_only=True, exclude_tools={"employee"}
-    )
+    return get_workflow_tool_registry(runtime_context, **scope)
+
+
+resolve_employee_tools = partial(_resolve_employee_tools, False)
+resolve_employee_chat_tools = partial(_resolve_employee_tools, True)
 
 
 def catalog_action_names(registry, manifest, config) -> list[str]:

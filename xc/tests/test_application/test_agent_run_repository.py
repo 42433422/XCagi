@@ -20,7 +20,7 @@ from app.application.agent_orchestrator import (
     SQLAlchemyAgentRunRepository,
     ToolCall,
 )
-from app.application.agent_orchestrator.run_models import RunContextScope
+from app.application.agent_orchestrator.run_models import RunContextScope, same_run_snapshot
 from app.application.agent_orchestrator.run_sql_repository import preserve_run_evidence
 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
@@ -38,6 +38,20 @@ def test_restored_event_order_is_checked_past_cursor_and_legacy_rows_stay_unsequ
     with pytest.raises(EventCursorExpired) as caught:
         events_after("run", run.events, "first")
     assert caught.value.reason == "event_history_gap"
+
+
+def test_snapshot_checks_order_and_nested_facts_but_not_transient_fields():
+    run = AgentRun(user_id="1", message="test")
+    for key in ("a", "b"):
+        run.add_event(key, data={"rows": [{"qty": 1}]})
+    expected = copy.deepcopy(run)
+    expected.__dict__["local_only"] = True
+    assert same_run_snapshot(run, expected)
+    expected.events.reverse()
+    assert not same_run_snapshot(run, expected)
+    expected.events.reverse()
+    expected.events[1].data["rows"][0]["qty"] = 2
+    assert not same_run_snapshot(run, expected)
 
 
 def test_retry_reuses_saved_chat_plan_without_another_model_request(monkeypatch):
@@ -478,6 +492,22 @@ def test_sql_plain_save_locks_before_reading_concurrently_returned_evidence(sqli
     }
 
 
+@pytest.mark.parametrize("status", ["blocked", "paused", "unknown", "completed", "failed"])
+def test_late_writer_cannot_reopen_or_alias_a_locked_result(status):
+    original = _scope_run("owner", "locked", "mod")
+    incoming = copy.deepcopy(original)
+    original.status, original.error = status, "committed"
+    original.metadata["non_retryable"] = True
+    original.final_output["result"] = {"rows": [1]}
+    incoming.status = "running"
+    incoming.final_output = {"result": {"rows": []}, "local": True}
+    assert preserve_run_evidence(incoming, original)
+    assert (incoming.status, incoming.error) == (status, "committed")
+    assert incoming.final_output == {"result": {"rows": [1]}, "local": True}
+    incoming.final_output["result"]["rows"].clear()
+    assert original.final_output["result"]["rows"] == [1]
+
+
 def test_parent_receipts_keep_sql_order_and_detach_only_retained_evidence():
     parent = _scope_run("owner", "parent", "mod")
     identity = {"parent_run_id": parent.run_id, "tenant_id": "tenant-1"}
@@ -849,3 +879,29 @@ def test_scope_projection_preserves_immutable_authority_for_nonmaximum_rows(tmp_
         assert reader.list_run_scopes(user_id="owner")["original-task"] == [
             ("owner", "tenant", "a")
         ]
+
+
+def test_memory_cancel_propagation_uses_original_command_despite_rejected_audit():
+    from dataclasses import replace
+
+    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
+    from tests.test_application.test_subtask_contract_lifecycle import _run
+
+    repo = InMemoryAgentRunRepository()
+    service = AgentOrchestrator(repository=repo)
+    root = _run("root")
+    child = _run("child", parent=root)
+    repo.save(root)
+    repo.save(child)
+    assert attach_child_result(root, child)
+    repo.save(root)
+    service._cancel_run_only(root.run_id, requested_by="7")
+    original = repo.latest_task_control(root.run_id)
+    assert original and original.status == "applied"
+    # A legacy audit with the same timestamp sorts later by command ID.
+    rejected = replace(original, action="pause", status="rejected", command_id="zz-pause")
+    repo._commands[rejected.command_id] = rejected
+    service._cancel_bound_children(root.run_id, requested_by="7", command_id=original.command_id)
+    assert repo.get(child.run_id).status == "cancelled"
+    assert repo.latest_task_control(child.run_id).action == "cancel"
+    assert repo.latest_task_control(root.run_id) == rejected

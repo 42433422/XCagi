@@ -11,7 +11,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from xcagi_core import memory_delivery, memory_task_issue
 
 from app.application.agent_orchestrator.run_model_support import read_result_history
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -433,7 +433,7 @@ class RunKnowledge:
                 latest = self.repository.get(run.run_id)
                 if latest is None or latest.user_id != run.user_id:
                     return
-                if latest.to_dict() != committed.to_dict():
+                if not same_run_snapshot(latest, committed):
                     if "memory_feedback" in latest.metadata:
                         run.metadata["memory_feedback"] = copy.deepcopy(
                             latest.metadata["memory_feedback"]

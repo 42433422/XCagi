@@ -13,6 +13,7 @@ from xml.etree.ElementTree import ParseError
 
 from defusedxml.common import DefusedXmlException
 
+from app.domain.shared_services import service_failure
 from app.domain.tabular_facts import location_id
 from app.infrastructure.document_parsing.router import read_document_facts
 
@@ -469,21 +470,15 @@ def read_document_facts_page(arguments: dict, runtime_context: dict) -> dict[str
     except DocumentPageError as exc:
         return {"success": False, "error_code": exc.code, "status": exc.status, **exc.details}
     except PermissionError as exc:
-        return {
-            "success": False,
-            "error_code": "spreadsheet_access_denied",
-            "status": "blocked",
-            "message": str(exc),
-        }
+        return service_failure(
+            error_code="spreadsheet_access_denied", status="blocked", message=str(exc)
+        )
     except (AgentModAuthorizationError, EltError) as exc:
-        return {
-            "success": False,
-            "error_code": "document_access_denied",
-            "status": "blocked",
-            "message": str(exc),
-        }
+        return service_failure(
+            error_code="document_access_denied", status="blocked", message=str(exc)
+        )
     except ImportError:
-        return {"success": False, "error_code": "document_backend_unavailable", "status": "blocked"}
+        return service_failure(error_code="document_backend_unavailable", status="blocked")
     except (
         ValueError,
         OSError,
@@ -497,9 +492,4 @@ def read_document_facts_page(arguments: dict, runtime_context: dict) -> dict[str
             if str(exc) == "native_document_source_sha256_mismatch"
             else "document_facts_read_failed"
         )
-        return {
-            "success": False,
-            "error_code": code,
-            "status": "blocked",
-            "message": str(exc)[:240],
-        }
+        return service_failure(error_code=code, status="blocked", message=str(exc)[:240])

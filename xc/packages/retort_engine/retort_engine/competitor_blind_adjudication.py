@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import hashlib
@@ -9,6 +10,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
+
+if __package__:
+    from retort_engine._evidence import _contains_score_key
+    from retort_engine._evidence import read_json as _read_json
+else:
+    from _evidence import _contains_score_key
+    from _evidence import read_json as _read_json
 
 
 def build_competitor_blind_adjudication(
@@ -198,25 +206,6 @@ def _redacted_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
         "live_upstream_materialized": live.get("materialized") is True,
         "live_upstream_source_sha": str(live.get("source_sha") or ""),
     }
-
-
-def _contains_score_key(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            "score" in str(key).lower() or _contains_score_key(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_contains_score_key(item) for item in value)
-    return False
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _sha256(path: Path) -> str:

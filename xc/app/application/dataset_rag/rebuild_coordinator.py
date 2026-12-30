@@ -30,6 +30,7 @@ from app.application.dataset_rag.repository import DatasetRepository
 from app.application.dataset_rag.retrieval_policy import _metadata_matches
 from app.application.dataset_rag.vector_index import VectorIndexService, _embedding_metadata
 from app.domain.app_pure.dataset_rag_queue import owner_alive, owner_id
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 REBUILD_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
@@ -249,36 +250,31 @@ def read_rebuild_job(
     try:
         state = repository.read_rebuild_state(dataset_key)
     except (OSError, ValueError, TypeError, OverflowError):
-        return {
-            "success": False,
-            "dataset_id": dataset_key,
-            "job_id": job_id,
-            "error_code": "dataset_rebuild_readback_unavailable",
-            "message": "rebuild status snapshot unavailable",
-        }
+        return service_failure(
+            dataset_id=dataset_key,
+            job_id=job_id,
+            error_code="dataset_rebuild_readback_unavailable",
+            message="rebuild status snapshot unavailable",
+        )
     job = state.rebuild_jobs.get(job_id) if state is not None else None
     if state is None or job is None:
-        return {
-            "success": False,
-            "dataset_id": dataset_key,
-            "job_id": job_id,
-            "message": "rebuild job not found",
-        }
+        return service_failure(
+            dataset_id=dataset_key, job_id=job_id, message="rebuild job not found"
+        )
     denied = _ensure_tenant_allowed(
         context, job.tenant_id, dataset_id=dataset_key, operation="get_rebuild_job"
     )
     if denied is not None:
         denied["job_id"] = job_id
         return denied
-    return {
-        "success": True,
-        "dataset_id": dataset_key,
-        "job": dict(
+    return service_success(
+        dataset_id=dataset_key,
+        job=dict(
             job.to_dict(),
             queue_position=_rebuild_job_queue_position_locked(state, job),
             max_concurrent_jobs=max_concurrent_jobs,
         ),
-    }
+    )
 
 
 class RebuildCoordinator:
@@ -335,7 +331,7 @@ class RebuildCoordinator:
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             if state is None:
-                return {"success": False, "dataset_id": dataset_key, "message": "dataset not found"}
+                return service_failure(dataset_id=dataset_key, message="dataset not found")
             state.rebuild_jobs[job.job_id] = job
             if background and self.workers_enabled:
                 starts = self._claim_next_rebuild_jobs_locked()
@@ -385,14 +381,11 @@ class RebuildCoordinator:
             state = self._repository.datasets.get(dataset_key)
             job = state.rebuild_jobs.get(job_id) if state is not None else None
             if job is None:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "job_id": job_id,
-                    "message": "rebuild job not found",
-                }
+                return service_failure(
+                    dataset_id=dataset_key, job_id=job_id, message="rebuild job not found"
+                )
             if state is None:
-                return {"success": False, "dataset_id": dataset_key, "message": "dataset not found"}
+                return service_failure(dataset_id=dataset_key, message="dataset not found")
             denied = _ensure_tenant_allowed(
                 context, job.tenant_id, dataset_id=dataset_key, operation="cancel_rebuild_job"
             )
@@ -400,32 +393,28 @@ class RebuildCoordinator:
                 denied["job_id"] = job_id
                 return denied
             if job.status in REBUILD_TERMINAL_STATUSES:
-                return {
-                    "success": True,
-                    "dataset_id": dataset_key,
-                    "job": self._rebuild_job_to_dict_locked(state, job),
-                    "message": f"rebuild job already {job.status}",
-                }
+                return service_success(
+                    dataset_id=dataset_key,
+                    job=self._rebuild_job_to_dict_locked(state, job),
+                    message=f"rebuild job already {job.status}",
+                )
             if job.status != "queued":
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "job_id": job_id,
-                    "error_code": "dataset_rebuild_cancel_failed",
-                    "message": "only queued rebuild jobs can be cancelled",
-                    "job": self._rebuild_job_to_dict_locked(state, job),
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    job_id=job_id,
+                    error_code="dataset_rebuild_cancel_failed",
+                    message="only queued rebuild jobs can be cancelled",
+                    job=self._rebuild_job_to_dict_locked(state, job),
+                )
             now = _utc_now_iso()
             job.status = "cancelled"
             job.cancelled_at = now
             job.completed_at = now
             job.updated_at = now
             self._repository._persist_locked()
-            return {
-                "success": True,
-                "dataset_id": dataset_key,
-                "job": self._rebuild_job_to_dict_locked(state, job),
-            }
+            return service_success(
+                dataset_id=dataset_key, job=self._rebuild_job_to_dict_locked(state, job)
+            )
 
     def drain_rebuild_queue(self, *, max_jobs: int | None = None) -> dict[str, Any]:
         drained: list[dict[str, Any]] = []
@@ -441,7 +430,7 @@ class RebuildCoordinator:
             job_status = self.get_rebuild_job(dataset_id, job_id)
             if isinstance(job_status.get("job"), dict):
                 drained.append(job_status["job"])
-        return {"success": True, "drained_count": len(drained), "jobs": drained}
+        return service_success(drained_count=len(drained), jobs=drained)
 
     def get_rebuild_job(
         self,

@@ -216,7 +216,7 @@ def test_executor_rechecks_approved_contract_before_each_attempt(pending_approva
 
 @pytest.mark.parametrize(
     "drift",
-    [None, "employee", "contract", "legacy_receipt", "params_after_first_attempt"],
+    [None, "employee", "contract", "legacy_receipt", "params_after_first_attempt", "revoked_retry"],
 )
 def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch, tmp_path, drift):
 
@@ -227,10 +227,11 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
 
     def execute(step, **_):
         calls.append(dict(step.params))
+        retry = drift in {"params_after_first_attempt", "revoked_retry"}
         return {
-            "success": drift != "params_after_first_attempt",
+            "success": not retry,
             "data": {"id": 7},
-            "retryable": drift == "params_after_first_attempt",
+            "retryable": retry,
         }
 
     repo = InMemoryAgentRunRepository()
@@ -285,6 +286,18 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
     elif drift == "legacy_receipt":
         queued.metadata["approval_receipt"].pop("authorization_scope_sha256")
         repo.save(queued)
+    elif drift == "revoked_retry":
+        from app.application.agent_orchestrator import tool_permission
+
+        original_denial = tool_permission.actor_tool_denial
+
+        def live_denial(*args, **kwargs):
+            if calls:
+                return {"success": False, "error_code": "tool_permission_denied", "reason": "revoked"}
+            return original_denial(*args, **kwargs)
+
+        monkeypatch.setattr(tool_permission, "actor_tool_denial", live_denial)
+        monkeypatch.setattr(orchestrator, "_prepare_repair_or_retry", lambda *_a, **_kw: len(calls) == 1)
     elif drift == "params_after_first_attempt":
 
         def repair(_run, step, **_):
@@ -293,7 +306,12 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
 
         monkeypatch.setattr(orchestrator, "_prepare_repair_or_retry", repair)
     finished = orchestrator.execute_dispatched_run(run.run_id)
-    if drift is None:
+    if drift == "revoked_retry":
+        assert len(calls) == len(finished.tool_calls) == 1
+        assert finished.status == "failed"
+        assert finished.steps[0].output["error_code"] == "tool_permission_denied"
+        assert any(e.event_type == "tool.permission_denied" for e in finished.events)
+    elif drift is None:
         assert finished.status == "blocked" and len(calls) == 1, (
             finished.error,
             [step.output for step in finished.steps],
@@ -463,3 +481,28 @@ def test_trusted_mutation_policy_and_preview_reach_the_real_executor(
     else:
         assert finished.steps[0].output["error_code"] == "mutation_blocked"
         assert exists is True
+
+
+def test_live_credential_precedes_approval_tenant_and_employee_checks(monkeypatch):
+    from app.application.agent_orchestrator import tool_permission
+
+    receipt = {"tool_id": "customers", "action": "create"}
+    ctx = {"_credential_authorization": {}, "_tool_approval_scope": receipt, "employee_tool_allowlist": []}
+    permit = Mock(side_effect=[OSError(), True, True, True, False])
+    claims = Mock(return_value={"tool_version": "current"})
+    monkeypatch.setattr("app.application.aiopen.service.api_key_permits_execution", permit)
+    monkeypatch.setattr("app.application.agent_orchestrator.approval_grant.execution_scope_claims", claims)
+    monkeypatch.setattr(tool_permission, "_TENANT_TOOLS", {"customers": {"11"}})
+
+    def reason():
+        return tool_permission.actor_tool_denial("customers", "create", ctx)["reason"]
+
+    assert reason() == "credential_scope_denied"
+    claims.assert_not_called()
+    assert reason() == "approval_scope_changed"
+    receipt.update(claims.return_value)
+    assert reason() == "tenant_tool_forbidden"
+    ctx["tenant_id"] = "11"
+    assert reason() == "employee_tool_not_granted"
+    assert reason() == "credential_scope_denied"
+    assert claims.call_count == 3

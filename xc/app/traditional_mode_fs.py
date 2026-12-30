@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.path_utils import get_base_dir
 
@@ -74,9 +75,8 @@ def resolve_safe_path(relative_path: str = "") -> str | None:
 
 
 def root_info_response() -> dict[str, Any]:
-    return {
-        "success": True,
-        "data": {
+    return service_success(
+        data={
             "root": ROOT_DIR,
             "logical_root": "bang",
             "capabilities": [
@@ -94,8 +94,8 @@ def root_info_response() -> dict[str, Any]:
                 "move",
                 "copy",
             ],
-        },
-    }
+        }
+    )
 
 
 def _rel_from_root(path: str) -> str:
@@ -105,22 +105,21 @@ def _rel_from_root(path: str) -> str:
 def stat_response(rel_path: str = "") -> tuple[dict[str, Any], int]:
     target = resolve_safe_path(rel_path)
     if target is None:
-        return {"success": False, "error": "路径越权访问被拒绝"}, 403
+        return service_failure(error="路径越权访问被拒绝"), 403
     if not os.path.exists(target):
-        return {"success": False, "error": "路径不存在"}, 404
+        return service_failure(error="路径不存在"), 404
     st = os.stat(target)
     is_dir = os.path.isdir(target)
-    return {
-        "success": True,
-        "data": {
+    return service_success(
+        data={
             "path": _rel_from_root(target) if target != ROOT_DIR else "",
             "name": os.path.basename(target) or "bang",
             "is_dir": is_dir,
             "size": 0 if is_dir else st.st_size,
             "modified_time": _format_time(st.st_mtime),
             "type": "文件夹" if is_dir else _get_file_type(os.path.basename(target)),
-        },
-    }, 200
+        }
+    ), 200
 
 
 def write_text_response(
@@ -128,33 +127,32 @@ def write_text_response(
 ) -> tuple[dict[str, Any], int]:
     target = resolve_safe_path(rel_file)
     if target is None:
-        return {"success": False, "error": "路径越权访问被拒绝"}, 403
+        return service_failure(error="路径越权访问被拒绝"), 403
     if os.path.isdir(target):
-        return {"success": False, "error": "目标路径是目录"}, 400
+        return service_failure(error="目标路径是目录"), 400
     os.makedirs(os.path.dirname(target), exist_ok=True)
     mode = "a" if append else "w"
     with open(target, mode, encoding="utf-8", newline="") as f:
         f.write(content)
-    return {
-        "success": True,
-        "data": {"path": _rel_from_root(target), "bytes": os.path.getsize(target)},
-    }, 200
+    return service_success(
+        data={"path": _rel_from_root(target), "bytes": os.path.getsize(target)}
+    ), 200
 
 
 def write_base64_response(rel_file: str, content_base64: str) -> tuple[dict[str, Any], int]:
     target = resolve_safe_path(rel_file)
     if target is None:
-        return {"success": False, "error": "路径越权访问被拒绝"}, 403
+        return service_failure(error="路径越权访问被拒绝"), 403
     if os.path.isdir(target):
-        return {"success": False, "error": "目标路径是目录"}, 400
+        return service_failure(error="目标路径是目录"), 400
     try:
         data = base64.b64decode(content_base64, validate=True)
     except RECOVERABLE_ERRORS:
-        return {"success": False, "error": "base64 内容无效"}, 400
+        return service_failure(error="base64 内容无效"), 400
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "wb") as f:
         f.write(data)
-    return {"success": True, "data": {"path": _rel_from_root(target), "bytes": len(data)}}, 200
+    return service_success(data={"path": _rel_from_root(target), "bytes": len(data)}), 200
 
 
 def _transfer_paths_overlap(src: str, dst: str) -> bool:
@@ -181,21 +179,21 @@ def move_response(
     src = resolve_safe_path(src_rel)
     dst = resolve_safe_path(dst_rel)
     if src is None or dst is None:
-        return {"success": False, "error": "路径越权访问被拒绝"}, 403
+        return service_failure(error="路径越权访问被拒绝"), 403
     if not os.path.exists(src):
-        return {"success": False, "error": "源路径不存在"}, 404
+        return service_failure(error="源路径不存在"), 404
     if _transfer_paths_overlap(src, dst):
-        return {"success": False, "error": "源路径与目标路径重叠"}, 409
+        return service_failure(error="源路径与目标路径重叠"), 409
     if os.path.exists(dst):
         if not overwrite:
-            return {"success": False, "error": "目标路径已存在"}, 409
+            return service_failure(error="目标路径已存在"), 409
         if os.path.isdir(dst):
             shutil.rmtree(dst)
         else:
             os.remove(dst)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.move(src, dst)
-    return {"success": True, "data": {"path": _rel_from_root(dst)}}, 200
+    return service_success(data={"path": _rel_from_root(dst)}), 200
 
 
 def copy_response(
@@ -204,14 +202,14 @@ def copy_response(
     src = resolve_safe_path(src_rel)
     dst = resolve_safe_path(dst_rel)
     if src is None or dst is None:
-        return {"success": False, "error": "路径越权访问被拒绝"}, 403
+        return service_failure(error="路径越权访问被拒绝"), 403
     if not os.path.exists(src):
-        return {"success": False, "error": "源路径不存在"}, 404
+        return service_failure(error="源路径不存在"), 404
     if _transfer_paths_overlap(src, dst):
-        return {"success": False, "error": "源路径与目标路径重叠"}, 409
+        return service_failure(error="源路径与目标路径重叠"), 409
     if os.path.exists(dst):
         if not overwrite:
-            return {"success": False, "error": "目标路径已存在"}, 409
+            return service_failure(error="目标路径已存在"), 409
         if os.path.isdir(dst):
             shutil.rmtree(dst)
         else:
@@ -221,7 +219,7 @@ def copy_response(
         shutil.copytree(src, dst)
     else:
         shutil.copy2(src, dst)
-    return {"success": True, "data": {"path": _rel_from_root(dst)}}, 200
+    return service_success(data={"path": _rel_from_root(dst)}), 200
 
 
 def _get_file_type(filename: str) -> str:
@@ -242,11 +240,11 @@ def list_files_response(rel_path: str = "") -> tuple[dict[str, Any], int]:
     try:
         full_path = resolve_safe_path(rel_path)
         if full_path is None:
-            return {"success": False, "error": "路径越权访问被拒绝"}, 403
+            return service_failure(error="路径越权访问被拒绝"), 403
         if not os.path.exists(full_path):
-            return {"success": True, "data": {"path": rel_path, "files": []}}, 200
+            return service_success(data={"path": rel_path, "files": []}), 200
         if not os.path.isdir(full_path):
-            return {"success": False, "error": "指定路径不是目录"}, 400
+            return service_failure(error="指定路径不是目录"), 400
 
         dirs: list[dict[str, Any]] = []
         files: list[dict[str, Any]] = []
@@ -271,21 +269,21 @@ def list_files_response(rel_path: str = "") -> tuple[dict[str, Any], int]:
                 continue
 
         entries = dirs + files
-        return {"success": True, "data": {"path": rel_path, "files": entries}}, 200
+        return service_success(data={"path": rel_path, "files": entries}), 200
     except RECOVERABLE_ERRORS:
         logger.exception("列出目录失败")
-        return {"success": False, "error": "文件服务暂时不可用，请稍后重试"}, 500
+        return service_failure(error="文件服务暂时不可用，请稍后重试"), 500
 
 
 def read_file_response(rel_file: str) -> tuple[dict[str, Any], int]:
     try:
         full_path = resolve_safe_path(rel_file)
         if full_path is None:
-            return {"success": False, "error": "路径越权访问被拒绝"}, 403
+            return service_failure(error="路径越权访问被拒绝"), 403
         if not os.path.exists(full_path):
-            return {"success": False, "error": "文件不存在"}, 404
+            return service_failure(error="文件不存在"), 404
         if os.path.isdir(full_path):
-            return {"success": False, "error": "指定路径是目录而非文件"}, 400
+            return service_failure(error="指定路径是目录而非文件"), 400
 
         ext = os.path.splitext(full_path)[1].lower()
 
@@ -315,15 +313,14 @@ def read_file_response(rel_file: str) -> tuple[dict[str, Any], int]:
                         "max_column": sheet.max_column,
                     }
                 wb.close()
-                return {
-                    "success": True,
-                    "data": {"type": "excel", "sheets": sheet_names, "content": sheets_data},
-                }, 200
+                return service_success(
+                    data={"type": "excel", "sheets": sheet_names, "content": sheets_data}
+                ), 200
             except ImportError:
-                return {"success": False, "error": "openpyxl 未安装，无法读取 Excel 文件"}, 500
+                return service_failure(error="openpyxl 未安装，无法读取 Excel 文件"), 500
             except RECOVERABLE_ERRORS:
                 logger.exception("读取 Excel 文件失败")
-                return {"success": False, "error": "Excel 读取服务暂时不可用，请稍后重试"}, 500
+                return service_failure(error="Excel 读取服务暂时不可用，请稍后重试"), 500
 
         if ext in IMAGE_EXTENSIONS:
             with open(full_path, "rb") as f:
@@ -339,27 +336,26 @@ def read_file_response(rel_file: str) -> tuple[dict[str, Any], int]:
                 ".tiff": "image/tiff",
                 ".svg": "image/svg+xml",
             }
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "type": "image",
                     "mime": mime_map.get(ext, "application/octet-stream"),
                     "content": img_base64,
-                },
-            }, 200
+                }
+            ), 200
 
         try:
             with open(full_path, encoding="utf-8") as f:
                 content = f.read()
-            return {"success": True, "data": {"type": "text", "content": content}}, 200
+            return service_success(data={"type": "text", "content": content}), 200
         except UnicodeDecodeError:
             with open(full_path, "rb") as f:
                 content = base64.b64encode(f.read()).decode("utf-8")
-            return {"success": True, "data": {"type": "binary", "content": content}}, 200
+            return service_success(data={"type": "binary", "content": content}), 200
 
     except RECOVERABLE_ERRORS:
         logger.exception("读取文件失败")
-        return {"success": False, "error": "文件服务暂时不可用，请稍后重试"}, 500
+        return service_failure(error="文件服务暂时不可用，请稍后重试"), 500
 
 
 def _build_snapshot() -> dict[str, float]:
@@ -436,7 +432,7 @@ def _ensure_watchdog() -> None:
 def sse_watch_events(rel_path: str) -> Iterator[str]:
     full_path = resolve_safe_path(rel_path)
     if full_path is None:
-        yield f"data: {json.dumps({'success': False, 'error': '路径越权访问被拒绝'}, ensure_ascii=False)}\n\n"
+        yield f"data: {json.dumps(service_failure(error='路径越权访问被拒绝'), ensure_ascii=False)}\n\n"
         return
 
     _ensure_watchdog()

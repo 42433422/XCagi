@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.tools_execute import run_tools_execute_agent
 from app.infrastructure.auth.dependencies import get_logged_in_user
 from app.schemas.ocr_schema import (
@@ -70,6 +71,49 @@ async def _resolve_ocr_path(
     return file_path
 
 
+async def _image_response(
+    request: Request,
+    file_path: str | None,
+    image: UploadFile | None,
+    action: str,
+    log_message: str,
+    error: str,
+) -> JSONResponse:
+    try:
+        resolved_path = await _resolve_ocr_path(file_path, image)
+        if not resolved_path:
+            return route_failure(400, message="请提供图像文件或文件路径")
+
+        result, status_code = await run_in_threadpool(
+            _run_ocr_agent,
+            request=request,
+            action=action,
+            params={"file_path": resolved_path},
+        )
+        return JSONResponse(result, status_code=status_code)
+    except RECOVERABLE_ERRORS:
+        logger.exception(log_message)
+        return route_failure(500, message=error)
+
+
+def _text_response(
+    request: Request, data: dict, action: str, log_message: str, error: str
+) -> JSONResponse:
+    try:
+        text = data.get("text", "")
+        if not text:
+            return route_failure(400, message="文本不能为空")
+        result, status_code = _run_ocr_agent(
+            request=request,
+            action=action,
+            params={"text": str(text)},
+        )
+        return JSONResponse(result, status_code=status_code)
+    except RECOVERABLE_ERRORS:
+        logger.exception(log_message)
+        return route_failure(500, message=error)
+
+
 @router.post("/recognize", response_model=OcrRecognizeResponse)
 async def ocr_recognize(
     request: Request,
@@ -77,23 +121,9 @@ async def ocr_recognize(
     image: UploadFile | None = File(default=None),
     user_id: str = Depends(_ocr_user_id),
 ):
-    try:
-        resolved_path = await _resolve_ocr_path(file_path, image)
-        if not resolved_path:
-            return JSONResponse(
-                {"success": False, "message": "请提供图像文件或文件路径"}, status_code=400
-            )
-
-        result, status_code = await run_in_threadpool(
-            _run_ocr_agent,
-            request=request,
-            action="recognize",
-            params={"file_path": resolved_path},
-        )
-        return JSONResponse(result, status_code=status_code)
-    except RECOVERABLE_ERRORS:
-        logger.exception("OCR识别失败")
-        return JSONResponse({"success": False, "message": "识别服务暂时不可用"}, status_code=500)
+    return await _image_response(
+        request, file_path, image, "recognize", "OCR识别失败", "识别服务暂时不可用"
+    )
 
 
 @router.post("/extract", response_model=OcrExtractResponse)
@@ -102,21 +132,7 @@ def ocr_extract(
     data: dict = Body(default_factory=dict),
     user_id: str = Depends(_ocr_user_id),
 ):
-    try:
-        text = data.get("text", "")
-        if not text:
-            return JSONResponse({"success": False, "message": "文本不能为空"}, status_code=400)
-        result, status_code = _run_ocr_agent(
-            request=request,
-            action="extract",
-            params={"text": str(text)},
-        )
-        return JSONResponse(result, status_code=status_code)
-    except RECOVERABLE_ERRORS:
-        logger.exception("提取结构化数据失败")
-        return JSONResponse(
-            {"success": False, "message": "数据提取服务暂时不可用"}, status_code=500
-        )
+    return _text_response(request, data, "extract", "提取结构化数据失败", "数据提取服务暂时不可用")
 
 
 @router.post("/analyze", response_model=OcrAnalyzeResponse)
@@ -125,21 +141,7 @@ def ocr_analyze(
     data: dict = Body(default_factory=dict),
     user_id: str = Depends(_ocr_user_id),
 ):
-    try:
-        text = data.get("text", "")
-        if not text:
-            return JSONResponse({"success": False, "message": "文本不能为空"}, status_code=400)
-        result, status_code = _run_ocr_agent(
-            request=request,
-            action="analyze",
-            params={"text": str(text)},
-        )
-        return JSONResponse(result, status_code=status_code)
-    except RECOVERABLE_ERRORS:
-        logger.exception("分析文本失败")
-        return JSONResponse(
-            {"success": False, "message": "文本分析服务暂时不可用"}, status_code=500
-        )
+    return _text_response(request, data, "analyze", "分析文本失败", "文本分析服务暂时不可用")
 
 
 @router.post("/recognize-and-extract", response_model=OcrRecognizeAndExtractResponse)
@@ -149,25 +151,14 @@ async def ocr_recognize_and_extract(
     image: UploadFile | None = File(default=None),
     user_id: str = Depends(_ocr_user_id),
 ):
-    try:
-        resolved_path = await _resolve_ocr_path(file_path, image)
-        if not resolved_path:
-            return JSONResponse(
-                {"success": False, "message": "请提供图像文件或文件路径"}, status_code=400
-            )
-
-        result, status_code = await run_in_threadpool(
-            _run_ocr_agent,
-            request=request,
-            action="recognize_and_extract",
-            params={"file_path": resolved_path},
-        )
-        return JSONResponse(result, status_code=status_code)
-    except RECOVERABLE_ERRORS:
-        logger.exception("OCR识别和提取失败")
-        return JSONResponse(
-            {"success": False, "message": "OCR 处理服务暂时不可用"}, status_code=500
-        )
+    return await _image_response(
+        request,
+        file_path,
+        image,
+        "recognize_and_extract",
+        "OCR识别和提取失败",
+        "OCR 处理服务暂时不可用",
+    )
 
 
 @router.get("/test", response_model=OcrTestResponse)

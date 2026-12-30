@@ -7,6 +7,8 @@ from typing import Any, cast
 
 from xcagi_core import employee_payload, requested_employee
 
+from app.domain.employee.invocation import collaboration_input, employee_business_input
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -47,7 +49,7 @@ def _registered_router_template_preview(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     if action == "view":
-        return {"success": True, "redirect": "/console?view=template-preview"}
+        return service_success(redirect="/console?view=template-preview")
     from app.application import get_template_app_service
 
     svc = get_template_app_service()
@@ -136,7 +138,7 @@ def _registered_router_template_preview(
         if selected_sheet is None and sheets:
             selected_sheet = sheets[0]
         if not selected_sheet:
-            return {"success": False, "message": "未找到可用的 sheet 分析结果，请先执行分析Excel。"}
+            return service_failure(message="未找到可用的 sheet 分析结果，请先执行分析Excel。")
         picked_sheet_name = str(selected_sheet.get("sheet_name") or "").strip() or "Sheet1"
         template_name = str(params.get("name") or params.get("template_name") or "").strip()
         if not template_name:
@@ -174,12 +176,11 @@ def _registered_router_template_preview(
         if business_scope:
             valid, missing_terms = _validate_required_terms({}, fields, business_scope)
             if not valid:
-                return {
-                    "success": False,
-                    "message": "必填字段未匹配，不能保存模板",
-                    "business_scope": business_scope,
-                    "missing_terms": missing_terms,
-                }
+                return service_failure(
+                    message="必填字段未匹配，不能保存模板",
+                    business_scope=business_scope,
+                    missing_terms=missing_terms,
+                )
         analyzed_data = {
             "category": "excel",
             "source": source,
@@ -215,10 +216,9 @@ def _registered_router_template_preview(
         if not saved["success"]:
             return saved
         template_id = saved["template_id"]
-        return {
-            "success": True,
-            "message": "已按指定 sheet 加入模板库",
-            "template": {
+        return service_success(
+            message="已按指定 sheet 加入模板库",
+            template={
                 "id": f"db:{template_id}",
                 "db_id": template_id,
                 "name": template_name,
@@ -228,8 +228,8 @@ def _registered_router_template_preview(
                 "fields": fields,
                 "preview_data": preview_data,
             },
-        }
-    return {"success": False, "message": f"未注册的 template_preview 动作: {action}"}
+        )
+    return service_failure(message=f"未注册的 template_preview 动作: {action}")
 
 
 def _registered_router_print(
@@ -244,7 +244,7 @@ def _registered_router_print(
 
         model_number = str(params.get("model_number") or "").strip()
         if not model_number:
-            return {"success": False, "message": "model_number 不能为空"}
+            return service_failure(message="model_number 不能为空")
         quantity = max(1, min(100, int(params.get("quantity") or 1)))
         product_name = model_number
         specification: str | None = None
@@ -286,7 +286,7 @@ def _registered_router_print(
 
     svc = get_printer_service()
     if action == "view":
-        return {"success": True, "redirect": "/console?view=print"}
+        return service_success(redirect="/console?view=print")
     if action in ("list", "query"):
         return cast("dict[Any, Any]", svc.get_printers())
     if action == "print_label":
@@ -329,9 +329,9 @@ def _registered_router_print(
             return value == "" or value in available_names
 
         if not is_valid(document_printer):
-            return {"success": False, "message": "发货单打印机不在当前可用打印机列表中"}
+            return service_failure(message="发货单打印机不在当前可用打印机列表中")
         if not is_valid(label_printer):
-            return {"success": False, "message": "标签打印机不在当前可用打印机列表中"}
+            return service_failure(message="标签打印机不在当前可用打印机列表中")
         result = dict(
             svc.save_printer_selection(
                 document_printer=(
@@ -343,7 +343,7 @@ def _registered_router_print(
         )
         result.update(dict(svc.classify_printers(printers) or {}))
         return result
-    return {"success": False, "message": f"未注册的 print 动作: {action}"}
+    return service_failure(message=f"未注册的 print 动作: {action}")
 
 
 def _registered_router_printer_list(
@@ -353,12 +353,12 @@ def _registered_router_printer_list(
 
     svc = get_system_service()
     if action == "view":
-        return {"success": True, "redirect": "/console?view=printer-list"}
+        return service_success(redirect="/console?view=printer-list")
     if action in ("list", "query"):
         return svc.get_printer_config()
     if action == "set_default":
         return svc.set_default_printer(str(params.get("printer_name") or "").strip())
-    return {"success": False, "message": f"未注册的 printer_list 动作: {action}"}
+    return service_failure(message=f"未注册的 printer_list 动作: {action}")
 
 
 def _registered_router_settings(
@@ -368,16 +368,16 @@ def _registered_router_settings(
 
     svc = get_system_service()
     if action == "view":
-        return {"success": True, "redirect": "/console?view=settings"}
+        return service_success(redirect="/console?view=settings")
     if action in ("query", "get_system_info"):
-        return {"success": True, "data": svc.get_system_info()}
+        return service_success(data=svc.get_system_info())
     if action == "get_startup_config":
-        return {"success": True, "data": svc.get_startup_config()}
+        return service_success(data=svc.get_startup_config())
     if action == "enable_startup":
         return svc.enable_startup()
     if action == "disable_startup":
         return svc.disable_startup()
-    return {"success": False, "message": f"未注册的 settings 动作: {action}"}
+    return service_failure(message=f"未注册的 settings 动作: {action}")
 
 
 def _registered_router_employee(
@@ -389,14 +389,13 @@ def _registered_router_employee(
         from app.application.capability_catalog import available_employees
 
         employees = available_employees(runtime_context)
-        return {
-            "success": True,
-            "message": f"已发现 {len(employees)} 个员工",
-            "data": [{**item, "employee_id": item["pack_id"]} for item in employees],
-            "status": {"registered_tool_count": len(employees)},
-        }
+        return service_success(
+            message=f"已发现 {len(employees)} 个员工",
+            data=[{**item, "employee_id": item["pack_id"]} for item in employees],
+            status={"registered_tool_count": len(employees)},
+        )
     if action not in {"execute", "context"}:
-        return {"success": False, "message": f"未注册的 employee 动作: {action}"}
+        return service_failure(message=f"未注册的 employee 动作: {action}")
     if action == "execute" and runtime_context.get("source") in {"employee_cron", "employee_trigger"}:
         from app.application.admin_control.duty_dispatch import dispatch_automation
 
@@ -415,17 +414,16 @@ def _registered_router_employee(
                 employee_id = candidate
                 break
     if not employee_id:
-        return {
-            "success": False,
-            "message": "缺少 employee_id，请先用 employee.list 查看可用员工，或明确指定员工包 ID。",
-            "data": {
+        return service_failure(
+            message="缺少 employee_id，请先用 employee.list 查看可用员工，或明确指定员工包 ID。",
+            data={
                 "available_employee_ids": [
                     str(x.get("pack_id") or "")
                     for x in installed
                     if isinstance(x, dict) and x.get("pack_id")
                 ][:80]
             },
-        }
+        )
     task = str(
         params.get("task")
         or params.get("user_request")
@@ -434,28 +432,17 @@ def _registered_router_employee(
         or ""
     ).strip()
     if not task:
-        return {"success": False, "message": "缺少 task：请说明要让员工执行什么任务。"}
-    payload = employee_payload(params)
-    for key in (
-        "invoke_mode",
-        "mode",
-        "source",
-        "client_surface",
-        "root_employee_id",
-        "upstream_outputs",
-        "skip_collaboration",
-    ):
-        payload.pop(key, None)
+        return service_failure(message="缺少 task：请说明要让员工执行什么任务。")
+    payload = employee_business_input(employee_payload(params))
     if "assignments" in payload and (
         action != "execute"
         or runtime_context.get("employee_collaboration_run") is True
         or runtime_context.get("_employee_assignment_plan") is True
     ):
-        return {
-            "success": False,
-            "error_code": "employee_assignment_scope_denied",
-            "message": "上下文协作与已有拆分节点不能再次派发执行任务",
-        }
+        return service_failure(
+            error_code="employee_assignment_scope_denied",
+            message="上下文协作与已有拆分节点不能再次派发执行任务",
+        )
     if (
         action == "execute"
         and "assignments" not in payload
@@ -469,15 +456,7 @@ def _registered_router_employee(
     if action == "context" or runtime_context.get("employee_collaboration_run") is True:
         runtime_context = dict(runtime_context)
         runtime_context["employee_collaboration_run"] = True
-        outputs = runtime_context.get("node_outputs")
-        payload.update(
-            invoke_mode="collaboration_context",
-            source="employee_collaboration",
-            client_surface="employee_runtime",
-            root_employee_id=str(runtime_context.get("employee_id") or ""),
-            upstream_outputs=dict(outputs) if isinstance(outputs, dict) else {},
-            skip_collaboration=True,
-        )
+        payload.update(collaboration_input(runtime_context))
     payload.setdefault("source", "workflow_tool.employee")
     payload.setdefault("user_message", user_message)
     workspace_root = str(runtime_context.get("workspace_root") or "").strip() or None

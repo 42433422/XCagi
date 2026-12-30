@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote
 
 from app.application import kellai_binding_app_service as binding
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 from app.infrastructure.kellai_client import KellaiRequestError, request_kellai
 
@@ -165,11 +166,10 @@ def _inbound_message(customer_id: int, original: dict, connection: dict) -> dict
                 )
             ):
                 return result
-    return {
-        "success": False,
-        "error_code": "kellai_inbound_message_unconfirmed",
-        "message": "未核实指定客户、渠道、联系人和入站消息编号",
-    }
+    return service_failure(
+        error_code="kellai_inbound_message_unconfirmed",
+        message="未核实指定客户、渠道、联系人和入站消息编号",
+    )
 
 
 def execute_kellai(action: str, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
@@ -177,11 +177,7 @@ def execute_kellai(action: str, params: dict[str, Any], context: dict[str, Any])
 
     validation = validate_tool_call("kellai", action, params)
     if not validation.ok:
-        return {
-            "success": False,
-            "error_code": validation.error_code,
-            "message": validation.message,
-        }
+        return service_failure(error_code=validation.error_code, message=validation.message)
     request_id = ""
     try:
         connection = _connection(context, action)
@@ -196,7 +192,7 @@ def execute_kellai(action: str, params: dict[str, Any], context: dict[str, Any])
             repository = get_agent_run_repository()
             source = repository.get(params["run_id"])
             if source is None:
-                return {"success": False, "error_code": "owner_notification_source_unavailable"}
+                return service_failure(error_code="owner_notification_source_unavailable")
             try:
                 send = prepare_owner_notification(
                     source,
@@ -206,11 +202,8 @@ def execute_kellai(action: str, params: dict[str, Any], context: dict[str, Any])
                     orchestrator=AgentOrchestrator(repository=repository),
                 )
             except ValueError:
-                return {"success": False, "error_code": "owner_notification_source_unavailable"}
-            return {
-                "success": True,
-                "data": {"notification_run_id": send.run_id, "status": send.status},
-            }
+                return service_failure(error_code="owner_notification_source_unavailable")
+            return service_success(data={"notification_run_id": send.run_id, "status": send.status})
         if action == "send":
             origin = _approved_delivery(params, context, connection)
             request_id = origin["client_request_id"]
@@ -303,15 +296,13 @@ def execute_kellai(action: str, params: dict[str, Any], context: dict[str, Any])
             return output
         return result
     except AgentModAuthorizationError:
-        return {
-            "success": False,
-            "error_code": "tool_identity_required",
-            "message": "客来来工具需要当前账号的有效登录绑定",
-        }
+        return service_failure(
+            error_code="tool_identity_required", message="客来来工具需要当前账号的有效登录绑定"
+        )
     except binding.KellaiAuthorizationError as exc:
-        return {"success": False, "error_code": "kellai_scope_required", "message": str(exc)}
+        return service_failure(error_code="kellai_scope_required", message=str(exc))
     except PermissionError as exc:
-        return {"success": False, "error_code": "approval_required", "message": str(exc)}
+        return service_failure(error_code="approval_required", message=str(exc))
     except KellaiRequestError as exc:
         return {
             "success": False,

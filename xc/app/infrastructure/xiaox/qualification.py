@@ -51,6 +51,7 @@ from app.infrastructure.xiaox.qualification_server import (
     probe_app as _probe_app,
 )
 from app.infrastructure.xiaox.qualification_server import (
+    request_probe,
     request_schema_probe,
 )
 from app.infrastructure.xiaox.transport import (
@@ -365,43 +366,21 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
 
 async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Probe) -> None:
     encoded = encode_vision_challenge()
-    before, phase = len(probe.models), probe.phase
-    probe.phase = "vision"
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-        ) as client:
-            result = await client.post(
-                "/v1/responses",
-                headers={"Authorization": "Bearer " + token},
-                json={
-                    "model": route.model,
-                    "stream": True,
-                    "input": [
-                        {
-                            "type": "message",
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "input_text",
-                                    "text": (
-                                        "Read all 12 cell colors from left to right, row by row. "
-                                        "Choose red, green, blue, yellow, black, or white for each cell. "
-                                        "Return just their English names separated by spaces."
-                                    ),
-                                },
-                                {
-                                    "type": "input_image",
-                                    "image_url": "data:image/png;base64," + encoded,
-                                },
-                            ],
-                        }
-                    ],
-                },
-            )
-    finally:
-        probe.phase = phase
-    if result.status_code != 200 or len(probe.models) != before + 1:
+    before = len(probe.models)
+    prompt = (
+        "Read all 12 cell colors from left to right, row by row. "
+        "Choose red, green, blue, yellow, black, or white for each cell. "
+        "Return just their English names separated by spaces."
+    )
+    content = [
+        {"type": "input_text", "text": prompt},
+        {"type": "input_image", "image_url": "data:image/png;base64," + encoded},
+    ]
+    if not await request_probe(app, token, probe, "vision", {
+        "model": route.model,
+        "stream": True,
+        "input": [{"type": "message", "role": "user", "content": content}],
+    }):
         raise _QualificationError("runtime_vision_probe_failed")
     observed = probe.models[before]
     observed["vision_image"] = encoded
@@ -523,11 +502,8 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             mcp_token=mcp_token,
             context_window=route.context_window,
             mcp_tools=("execute_action", "task_evidence"),
-            codex_bin=settings.codex_bin,
-            request_fits_context=native_context_budget(route, output_tokens=min(route.max_output_tokens, 2048))
-            if settings.runtime_transport == NATIVE_TRANSPORT else None,
-            sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12))
-            if settings.runtime_transport == NATIVE_TRANSPORT else None,
+            request_fits_context=native_context_budget(route, output_tokens=min(route.max_output_tokens, 2048)),
+            sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12)),
             turn_timeout_seconds=settings.turn_timeout_seconds,
         )
         instructions = (
@@ -542,10 +518,7 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
 
         async def leg(policy, text, thread=None):
             probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
-            args = config, policy, text, thread
-            if config.sampling_limits:
-                return await asyncio.to_thread(_native_leg, args, before_compact)
-            return await _probe_leg(*args, before_compact)
+            return await asyncio.to_thread(_native_leg, (config, policy, text, thread), before_compact)
 
         thread_id, first_pid, compact = await leg(
             instructions,
@@ -642,10 +615,7 @@ def qualify_runtime(
         ):
             raise _QualificationError("runtime_qualification_config_invalid")
         host_identity = qualification_host_identity()
-        if settings.runtime_transport == NATIVE_TRANSPORT:
-            verify_installation()
-        else:
-            launcher.verify_installation()
+        verify_installation()
         if vision:
             _, base_evidence = settings._qualified_evidence()
             result["checks"] = base_evidence[0]["checks"]
@@ -695,7 +665,7 @@ def qualify_runtime(
             "created_at": datetime.now(UTC).isoformat(),
             "host_build": build_identity(),
             "codex_version": CODEX_VERSION,
-            "runtime_transport": settings.runtime_transport,
+            "runtime_transport": NATIVE_TRANSPORT,
             "host_identity": host_identity,
             "route_identity": route.identity,
             "route": route.runtime_identity(),
@@ -723,7 +693,7 @@ def qualify_runtime(
                         "schema": "xcmax.runtime-qualification.v1",
                         "model_kind": "real",
                         "codex_version": CODEX_VERSION,
-                        "runtime_transport": settings.runtime_transport,
+                        "runtime_transport": NATIVE_TRANSPORT,
                         "host_identity": host_identity,
                         "route_identity": route.identity,
                         "checks": result["checks"],

@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import copy
 import logging
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import xcagi_core as core
 from sqlalchemy.exc import IntegrityError
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot
 from app.application.agent_orchestrator.run_repository import (
     AgentRunRepository,
     SQLAlchemyAgentRunRepository,
@@ -33,11 +31,7 @@ from app.application.employee_runtime.handoff_identity import load_identity_card
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS, apply_ai_budget_metadata
-from app.domain.task_lifecycle.results import (
-    execution_result_error,
-    execution_result_facts,
-    execution_result_outcome_unknown,
-)
+from app.domain.task_lifecycle.results import execution_result_envelopes
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -137,7 +131,9 @@ def _persistent_handoff(
         if denial is not None:
             return denial
         assert run is not None
-        if not _handoff_scope_within_grants(scope, context, run, task, target):
+        if not core.employee_handoff_grants(
+            scope, run.metadata.get("runtime_context") or {}, context, task.get("grants"), target,
+        ):
             return _rejected("handoff_unauthorized", "交接超出原员工或目标员工已核定的业务权限")
         for field in ("run_id", "parent_run_id"):
             if body.get(field) and str(body[field]) != run.run_id:
@@ -152,7 +148,7 @@ def _persistent_handoff(
             "permissions": sorted(set(scope)),
             "tool_id": tool_id,
             "action": action,
-            "params": copy.deepcopy(params),
+            "params": core.clone_contract(params),
             "goal": str(body.get("goal") or task.get("goal") or "员工交接"),
         }
         claim_args = {"idempotency_key": key, "request": request}
@@ -350,37 +346,80 @@ def _read_handoff(
     if parent is None or not _same_parent(parent, identity, request["bindings"]) or len(children) != 1:
         return _unknown_handoff(identity["task_id"], parent_id)
     child = children[0]
-    receipt = _child_receipt(
-        parent,
-        child,
-        task_id=identity["task_id"],
-        tenant_id=identity["tenant_id"],
-        user_id=identity["user_id"],
-        target=request["target"],
-        delegated=request["permissions"],
-        tool_id=request["tool_id"],
-        action=request["action"],
-        params=request["params"],
-        read_run=repository.get,
+    task_id, target = identity["task_id"], request["target"]
+    tenant_id, user_id = identity["tenant_id"], identity["user_id"]
+    context = dict(child.metadata.get("runtime_context") or {})
+    linked = (parent.metadata.get("child_results") or {}).get(child.run_id)
+    if len(child.steps) != 1:
+        return _unknown_handoff(task_id, parent_id, child.run_id)
+    step = child.steps[0]
+    executed = dict(step.params or {})
+    expected = {
+        "tenant_id": tenant_id, "user_id": user_id, "employee_id": target, "parent_task_id": task_id
+    }
+    parent_scope = parent.metadata.get("runtime_context") or {}
+    if (
+        child.run_id == parent.run_id
+        or not core.employee_handoff_link(linked, child, context, expected)
+        or step.tool_id != request["tool_id"]
+        or step.action != request["action"]
+        or executed != request["params"]
+        or child.user_id != user_id
+        or context.get("parent_run_id") != parent.run_id
+        or list(context.get("employee_tool_allowlist") or []) != list(request["permissions"])
+        or not core.execution_scope_matches(context, {k: parent_scope.get(k) for k in (*_BINDINGS, "workspace_path")})
+    ):
+        return _unknown_handoff(task_id, parent_id, child.run_id)
+    from app.application.agent_orchestrator.run_audit_scope import (
+        _independently_verified_child,
+        child_result_state,
+        project_child_results,
     )
-    if not (receipt.get("success") or receipt.get("in_progress")):
-        if receipt.get("error_code") != "handoff_child_failed" or not _settled_failure(child):
-            return _unknown_handoff(identity["task_id"], parent_id, child.run_id)
-    return {**receipt, "parent_run_id": parent_id, "child_run_id": child.run_id, "retryable": False}
 
+    state = child_result_state(child)
+    verdict = core.employee_handoff_outcome(child, linked, state, execution_result_envelopes)
+    status = {
+        "parent_task_id": task_id, "child_task_id": child.run_id, "execution_status": child.status,
+    }
+    link = {"parent_run_id": parent_id, "child_run_id": child.run_id, "retryable": False}
+    if verdict == "pending":
+        return _rejected("handoff_pending", "原子任务仍在执行或等待，未重新派发") | {
+            **status, "execution_state": state, "status": state, "in_progress": True,
+            "pending_approval": state == "waiting_approval", "needs_user_input": state == "waiting_input",
+        } | link
+    if verdict == "failed":
+        return _rejected("handoff_child_failed", "子员工尚未成功完成委托任务") | status | link
+    if verdict != "verify":
+        return _unknown_handoff(task_id, parent_id, child.run_id)
 
-def _settled_failure(child: AgentRun) -> bool:
-    if child.status == "blocked":
-        if not all(s.status == "failed" and s.output.get("success") is False for s in child.steps):
-            return False
-    elif child.status not in {"failed", "cancelled", "rejected"}:
-        return False
-    # The Rust envelope walker returns wait and reconciliation together.
-    def settled(output):
-        wait, _, _, reconcile = execution_result_facts(output)
-        return not wait and not reconcile
-
-    return settled(child.final_output) and all(settled(step.output) for step in child.steps)
+    # A queued snapshot is an identity link only. Require original, independent evidence.
+    if "subtask_contract" in child.metadata:
+        verified = project_child_results(parent, repository.get).get(child.run_id) or {}
+        if verified.get("success") is not True or verified.get("source") != "child_run":
+            return _unknown_handoff(task_id, parent.run_id, child.run_id)
+        final_output = verified["final_output"]
+    else:
+        # Historical handoffs retain their exact original proof. Their employee
+        # scope was checked above; the admin-employee projection rule is unrelated.
+        original = repository.get(child.run_id)
+        if (
+            original is None
+            or not same_run_snapshot(original, child)
+            or not _independently_verified_child(original, repository.get, contracted=False)
+        ):
+            return _unknown_handoff(task_id, parent.run_id, child.run_id)
+        final_output = original.final_output
+    return {
+        "success": True, **status, "child_run_id": child.run_id, "parent_run_id": parent_id,
+        "target_employee": target, "tenant_id": tenant_id, "user_id": user_id,
+        "employee_id": target, "delegated_tools": list(request["permissions"]),
+        "result": {
+            "final_output": final_output, "parent_task_id": task_id, "child_task_id": child.run_id,
+            "status": child.status, "employee_id": target, "tool_id": step.tool_id,
+            "action": step.action, "params": executed,
+        },
+        "retryable": False,
+    }
 
 
 def _unknown_handoff(task_id: str, parent_id: str, child_id: str = "") -> dict[str, Any]:
@@ -433,35 +472,7 @@ def _availability_error(card: dict[str, Any]) -> str:
 
 
 def _handoff_fields(context, fields):
-    return {key: copy.deepcopy(context[key]) for key in fields if context.get(key) is not None}
-
-
-def _handoff_scope_within_grants(
-    scope: list[str],
-    context: dict[str, Any],
-    parent: AgentRun,
-    task: dict[str, Any],
-    target: str,
-) -> bool:
-    """The historical task grant must not widen a live or frozen employee scope."""
-    def covers(raw: Any, *, legacy: bool = False) -> bool:
-        if not isinstance(raw, (list, tuple, set, frozenset)) or any(
-            not isinstance(item, str) for item in raw
-        ):
-            return False
-        return core.employee_handoff_actions(scope, list(raw), legacy) is not None
-
-    frozen = parent.metadata.get("runtime_context") or {}
-    for source in (frozen, context):
-        if "employee_tool_allowlist" in source and not covers(source["employee_tool_allowlist"]):
-            return False
-    # Existing target-specific task grants are ceilings, not replaceable by the
-    # source employee's delegation. Older admissions without one retain their
-    # existing handoff contract; this is not a new role registry.
-    grants = task.get("grants")
-    return not isinstance(grants, dict) or target not in grants or covers(
-        grants[target], legacy=True
-    )
+    return {key: core.clone_contract(context[key]) for key in fields if context.get(key) is not None}
 
 
 def _delegated_call(
@@ -483,26 +494,15 @@ def _authorized_scope(
     delegated_call: tuple[str, str, dict[str, Any]],
     bindings: dict[str, Any],
 ) -> tuple[list[str], dict[str, Any] | None]:
-    grants = task.get("grants")
-    grant = grants.get(identity["employee_id"]) if isinstance(grants, dict) else None
-    if not isinstance(grant, list) or not grant:
-        return [], _rejected("handoff_unauthorized", "父任务没有可委托的工具范围")
     tool_id, action, params = delegated_call
-    allowed = [str(raw or "").strip() for raw in permissions]
-    actions = core.employee_handoff_actions(allowed, list(map(str, grant)), True)
-    if actions is None:
-        return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
-    delegated = f"{tool_id}.{action}"
-    if delegated not in allowed:
-        return [], _rejected("handoff_unauthorized", "要执行的工具不在本次委托范围内")
+    allowed, checks, reason = core.employee_handoff_scope(
+        permissions, task, identity["employee_id"], tool_id, action
+    )
+    if reason:
+        return [], _rejected("handoff_unauthorized", reason)
     context = {**bindings, **identity, "employee_id": target, "employee_tool_allowlist": list(allowed)}
-    for token, (tool, operation) in zip(allowed, actions, strict=True):
-        denial = actor_tool_denial(
-            tool,
-            operation,
-            context,
-            params=params if token == delegated else None,
-        )
+    for tool, operation, selected in checks:
+        denial = actor_tool_denial(tool, operation, context, params=params if selected else None)
         if denial is not None:
             return [], _rejected(
                 str(denial.get("error_code") or "handoff_unauthorized"),
@@ -523,124 +523,13 @@ def _plan(tool_id: str, action: str, params: dict[str, Any], task_id: str, goal:
                 node_id="handoff-work",
                 tool_id=tool_id,
                 action=action,
-                params=copy.deepcopy(params),
+                params=core.clone_contract(params),
                 risk="low",
                 idempotent=True,
             )
         ],
         risk_level="low",
     )
-
-
-def _child_receipt(
-    parent: AgentRun,
-    child: AgentRun,
-    *,
-    task_id: str,
-    tenant_id: str,
-    user_id: str,
-    target: str,
-    delegated: list[str],
-    tool_id: str,
-    action: str,
-    params: dict[str, Any],
-    read_run: Callable[[str], AgentRun | None] | None = None,
-) -> dict[str, Any]:
-    context = dict(child.metadata.get("runtime_context") or {})
-    linked = (parent.metadata.get("child_results") or {}).get(child.run_id)
-    step = child.steps[0] if child.steps else None
-    executed = {} if step is None else dict(step.params or {})
-    expected = {
-        "tenant_id": tenant_id, "user_id": user_id, "employee_id": target, "parent_task_id": task_id
-    }
-    same_tools = list(context.get("employee_tool_allowlist") or []) == list(delegated)
-    parent_scope = parent.metadata.get("runtime_context") or {}
-    status = {
-        "parent_task_id": task_id, "child_task_id": child.run_id, "execution_status": child.status
-    }
-    if (
-        step is None
-        or child.run_id == parent.run_id
-        or not core.employee_handoff_link(linked, child, context, expected)
-        or len(child.steps) != 1
-        or step.tool_id != tool_id
-        or step.action != action
-        or executed != params
-        or child.user_id != user_id
-        or context.get("parent_run_id") != parent.run_id
-        or not same_tools
-        or not core.execution_scope_matches(context, {k: parent_scope.get(k) for k in (*_BINDINGS, "workspace_path")})
-    ):
-        return _rejected("handoff_receipt_mismatch", "子员工交接回执与原任务不一致") | status
-    from app.application.agent_orchestrator.run_audit_scope import child_result_state
-
-    state = child_result_state(child)
-    if state == "unknown" or execution_result_outcome_unknown(cast(dict[str, Any], linked)):
-        return _unknown_handoff(task_id, parent.run_id, child.run_id)
-    if core.employee_handoff_pending(state):
-        return _rejected("handoff_pending", "原子任务仍在执行或等待，未重新派发") | {
-            **status,
-            "execution_state": state,
-            "status": state,
-            "in_progress": True,
-            "pending_approval": state == "waiting_approval",
-            "needs_user_input": state == "waiting_input",
-        }
-    if (
-        child.status != "completed"
-        or step.status != "completed"
-        or execution_result_error(child.final_output)
-        or execution_result_error(step.output)
-    ):
-        return _rejected("handoff_child_failed", "子员工尚未成功完成委托任务") | status
-    # Admission now records the child before execution. Its queued snapshot is
-    # an identity link, never a completion receipt; a lost completion ACK is
-    # recoverable only from the original call and independent source evidence.
-    if read_run is None:
-        return _unknown_handoff(task_id, parent.run_id, child.run_id)
-    from app.application.agent_orchestrator.run_audit_scope import (
-        _independently_verified_child,
-        project_child_results,
-    )
-
-    if "subtask_contract" in child.metadata:
-        verified = project_child_results(parent, read_run).get(child.run_id) or {}
-        if verified.get("success") is not True or verified.get("source") != "child_run":
-            return _unknown_handoff(task_id, parent.run_id, child.run_id)
-        final_output = verified["final_output"]
-    else:
-        # Historical handoffs retain their exact original proof. Their employee
-        # scope was checked above; the admin-employee projection rule is unrelated.
-        original = read_run(child.run_id)
-        if (
-            original is None
-            or original.to_dict() != child.to_dict()
-            or not _independently_verified_child(original, read_run, contracted=False)
-        ):
-            return _unknown_handoff(task_id, parent.run_id, child.run_id)
-        final_output = original.final_output
-    result = {
-        "final_output": final_output,
-        "parent_task_id": task_id,
-        "child_task_id": child.run_id,
-        "status": child.status,
-        "employee_id": target,
-        "tool_id": step.tool_id,
-        "action": step.action,
-        "params": executed,
-    }
-    return {
-        "success": True,
-        **status,
-        "child_run_id": child.run_id,
-        "parent_run_id": parent.run_id,
-        "target_employee": target,
-        "tenant_id": tenant_id,
-        "user_id": user_id,
-        "employee_id": target,
-        "delegated_tools": list(delegated),
-        "result": result,
-    }
 
 
 def _rejected(code: str, message: str) -> dict[str, Any]:

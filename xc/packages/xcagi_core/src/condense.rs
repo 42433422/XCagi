@@ -181,6 +181,19 @@ impl HistoryCuts {
 }
 
 #[cfg(feature = "python")]
+type Rows<'py> = Bound<'py, PyList>;
+#[cfg(feature = "python")]
+type Pending<'py> = (Rows<'py>, usize, usize, Option<Rows<'py>>);
+#[cfg(feature = "python")]
+type Window<'py> = (
+    Rows<'py>,
+    usize,
+    usize,
+    Bound<'py, PyAny>,
+    Option<Pending<'py>>,
+);
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl HistoryCuts {
     #[new]
@@ -191,6 +204,118 @@ impl HistoryCuts {
             |v| Ok(v.str()?.to_string()),
         )?
         .ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("invalid history"))
+    }
+    /// Codex compact.rs assembles a privileged prefix and retained history
+    /// from one snapshot. XCAGI summaries can replace only a verified prefix
+    /// of this conversation. A pending batch has no authority to update it.
+    #[staticmethod]
+    fn prepare<'py>(
+        messages: &Rows<'py>,
+        context: &Bound<'py, PyAny>,
+        limits: (usize, i64, usize, usize, bool),
+        callbacks: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
+        failure: (Bound<'py, PyAny>, Bound<'py, pyo3::types::PyDict>),
+    ) -> PyResult<Window<'py>> {
+        use crate::context::View;
+        use pyo3::intern;
+        let (pre, budget, keep, reserve, enabled) = limits;
+        let (measure, fingerprint, wrap) = callbacks;
+        let (error, diagnostics) = failure;
+        let py = messages.py();
+        let system = PyList::empty(py);
+        let history = PyList::empty(py);
+        for row in messages.iter() {
+            let role = row.field("role")?;
+            if role.eq(intern!(py, "system"))? || role.eq(intern!(py, "developer"))? {
+                system.append(row)?;
+            } else {
+                history.append(row)?;
+            }
+        }
+        let cuts = Self::from_python(&history)?;
+        let tail = |i| history.get_slice(i, history.len());
+        let assemble = |i| {
+            system
+                .add(tail(i))?
+                .cast_into::<PyList>()
+                .map_err(PyErr::from)
+        };
+        let count = |rows: &Rows<'py>| measure.call1((rows,))?.extract::<usize>();
+        let cost = |rows: &Rows<'py>| {
+            if rows.eq(messages)? {
+                Ok(pre)
+            } else {
+                count(rows)
+            }
+        };
+        let required = cost(&assemble(cuts.latest())?)?;
+        if !messages.is_empty() && (budget < 0 || required > budget as usize) {
+            diagnostics.set_item("reason", "fixed_context_overflow")?;
+            diagnostics.set_item("required_tokens", required)?;
+            diagnostics.set_item("system_tokens", count(&system)?)?;
+            diagnostics.set_item("latest_turn_tokens", count(&tail(cuts.latest()))?)?;
+            return Err(PyErr::from_value(error.call(
+                ("当前模型的输入预算不足以容纳系统指令、工具定义和本轮完整输入。",),
+                Some(&diagnostics),
+            )?));
+        }
+        let mut covered = 0;
+        let mut summary = intern!(py, "").clone().into_any();
+        let mut owner_len = 0;
+        if !context.is_none() {
+            let owned = context.getattr("conversation_history")?;
+            if history.get_slice(0, owned.len()?).eq(&owned)? {
+                owner_len = owned.len()?;
+                let text = context.getattr("summary")?;
+                if text.is_truthy()? {
+                    let end = context.getattr("summary_covered_until")?.add(1)?;
+                    if end.gt(0)? && end.le(cuts.latest())? {
+                        let n = end.extract()?;
+                        if cuts.can_resume(n)
+                            && context
+                                .getattr("summary_fingerprint")?
+                                .eq(fingerprint.call1((history.get_slice(0, n),))?)?
+                        {
+                            covered = n;
+                            summary = text;
+                        }
+                    }
+                }
+            }
+        }
+        let rows = assemble(covered)?;
+        if covered > 0 {
+            rows.insert(system.len(), wrap.call1((&summary,))?)?;
+        }
+        let post = cost(&rows)?;
+        if messages.is_empty() || post <= budget as usize {
+            return Ok((rows, post, covered, summary, None));
+        }
+        let reject = |reason: &str| error.call1((reason,)).map(PyErr::from_value);
+        if !enabled {
+            return Err(reject("上下文超过预算且压缩已关闭，原文未被裁剪。")?);
+        }
+        let (start, room) =
+            cuts.summary_window(covered, keep, (budget as usize, required, reserve), |i| {
+                count(&assemble(i)?)
+            })?;
+        if start <= covered || room == 0 {
+            return Err(reject(
+                "上下文无法完整保留最新输入与历史摘要，原文未被裁剪。",
+            )?);
+        }
+        let batch = rows.get_slice(
+            system.len(),
+            system.len() + (start - covered) + usize::from(covered > 0),
+        );
+        let prefix = (owner_len >= start).then(|| history.get_slice(0, start));
+        Ok((
+            assemble(start)?,
+            post,
+            start,
+            summary,
+            Some((batch, room, system.len(), prefix)),
+        ))
     }
     #[getter(latest)]
     fn py_latest(&self) -> usize {

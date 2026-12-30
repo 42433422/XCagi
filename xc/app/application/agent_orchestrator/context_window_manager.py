@@ -106,6 +106,10 @@ class ContextWindowExceeded(ValueError):
         self.diagnostics = diagnostics
 
 
+def _summary_message(text: str) -> dict[str, str]:
+    return {"role": "user", "content": _SUMMARY_CONTENT_PREFIX + text}
+
+
 def summary_fingerprint(messages: list[dict[str, str]]) -> str:
     return hashlib.sha256(
         json.dumps(messages, sort_keys=True, ensure_ascii=False).encode()
@@ -236,58 +240,22 @@ class ContextWindowManager:
                 )
                 _observe("context_window_tokens", "pre", pre_tokens)
                 _observe("context_window_tokens", "budget", budget)
-                system = [m for m in messages if m.get("role") in {"system", "developer"}]
-                history = [m for m in messages if m.get("role") not in {"system", "developer"}]
-                cuts = HistoryCuts(history)
-                latest = history[cuts.latest :]
-                required = [*system, *latest]
-                required_tokens = pre_tokens if required == messages else estimate_messages_tokens(required)
-                if messages and required_tokens > budget:
-                    raise ContextWindowExceeded(
-                        "当前模型的输入预算不足以容纳系统指令、工具定义和本轮完整输入。",
-                        reason="fixed_context_overflow",
-                        budget_tokens=budget,
-                        required_tokens=required_tokens,
-                        system_tokens=estimate_messages_tokens(system),
-                        latest_turn_tokens=estimate_messages_tokens(latest),
-                        output_tokens=output_tokens,
-                        external_tokens=external_tokens,
-                        capability_source=getattr(model_limits, "source", "legacy_budget"),
-                    )
-                covered, summary_text, summary_call = 0, "", None
-                cache_valid = (
-                    context is not None
-                    and history[: len(context.conversation_history)] == context.conversation_history
+                compressed, post_tokens, covered, summary_text, pending = HistoryCuts.prepare(
+                    messages, context,
+                    (pre_tokens, budget, min(len(messages), self._recent_keep),
+                     min(max(budget + 1, 0), self._summarize_max_tokens), self._enabled),
+                    (estimate_messages_tokens, summary_fingerprint, _summary_message),
+                    (ContextWindowExceeded, {
+                        "budget_tokens": budget, "output_tokens": output_tokens,
+                        "external_tokens": external_tokens,
+                        "capability_source": getattr(model_limits, "source", "legacy_budget"),
+                    }),
                 )
-                if context is not None and cache_valid and context.summary:
-                    candidate = context.summary_covered_until + 1
-                    if (
-                        0 < candidate <= len(history)
-                        and cuts.can_resume(candidate)
-                        and context.summary_fingerprint == summary_fingerprint(history[:candidate])
-                    ):
-                        covered, summary_text = candidate, context.summary
-                cached = (
-                    [{"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text}]
-                    if summary_text
-                    else []
-                )
-                compressed = [*system, *cached, *history[covered:]]
-                strategy = "summarize" if cached else "noop"
-                post_tokens = pre_tokens if compressed == messages else estimate_messages_tokens(compressed)
-                if messages and post_tokens > budget:
-                    if not self._enabled:
-                        raise ContextWindowExceeded("上下文超过预算且压缩已关闭，原文未被裁剪。")
-                    start, summary_room = cuts.summary_window(
-                        covered, min(len(history), self._recent_keep),
-                        (budget, required_tokens, min(budget + 1, self._summarize_max_tokens)),
-                        lambda i: estimate_messages_tokens([*system, *history[i:]]),
-                    )
-                    old, recent = history[covered:start], history[start:]
-                    if not old or summary_room <= 0:
-                        raise ContextWindowExceeded("上下文无法完整保留最新输入与历史摘要，原文未被裁剪。")
+                summary_call = None
+                if pending is not None:
+                    batch, summary_room, insertion, prefix = pending
                     summary_text, summary_call = await self._summarize_messages(
-                        to_summarize=[*cached, *old],
+                        to_summarize=batch,
                         user_id=user_id,
                         trace_id=trace_id,
                         provider=provider,
@@ -302,22 +270,17 @@ class ContextWindowManager:
                         raise ContextWindowExceeded(
                             "历史摘要生成失败，原文已保留，请重试或按历史引用分批读取。"
                         )
-                    compressed = [
-                        *system,
-                        {"role": "user", "content": _SUMMARY_CONTENT_PREFIX + summary_text},
-                        *recent,
-                    ]
+                    compressed.insert(insertion, _summary_message(summary_text))
                     post_tokens = estimate_messages_tokens(compressed)
                     if post_tokens > budget:
                         raise ContextWindowExceeded("摘要模型输出超过上下文预算，原文未被裁剪。")
-                    covered = start
-                    strategy = "summarize"
                     if model_limits is not None:
                         model_limits.assert_current()
-                    if context is not None and cache_valid and history[:covered] == context.conversation_history[:covered]:
+                    if context is not None and prefix is not None and prefix == context.conversation_history[:covered]:
                         context.summary = summary_text
                         context.summary_covered_until = covered - 1
-                        context.summary_fingerprint = summary_fingerprint(history[:covered])
+                        context.summary_fingerprint = summary_fingerprint(prefix)
+                strategy = "summarize" if summary_text else "noop"
                 _observe("context_window_tokens", "post", post_tokens)
                 _observe("context_compression_total", strategy)
                 if model_limits is not None:

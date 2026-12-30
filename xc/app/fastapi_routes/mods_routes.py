@@ -19,6 +19,8 @@ from anyio.lowlevel import RunVar
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from app.domain.shared_services import service_failure, service_success
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.secure_filename import secure_filename
 
@@ -108,21 +110,18 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import get_mod_manager, is_mods_disabled
 
             if is_mods_disabled():
-                return {
-                    "success": True,
-                    "data": {
-                        "discovered_mod_ids": [],
-                        "primary_mod_id": None,
-                        "primary_mod_count": 0,
-                        "mods_loaded": 0,
-                        "load_mismatch": False,
-                        "load_errors": [],
-                        "manifest_errors": [],
-                        "blueprint_errors": [],
-                        "partial_failure": False,
-                        "mods_disabled": True,
-                    },
-                }
+                return route_success(data={
+                    "discovered_mod_ids": [],
+                    "primary_mod_id": None,
+                    "primary_mod_count": 0,
+                    "mods_loaded": 0,
+                    "load_mismatch": False,
+                    "load_errors": [],
+                    "manifest_errors": [],
+                    "blueprint_errors": [],
+                    "partial_failure": False,
+                    "mods_disabled": True,
+                })
 
             mm = get_mod_manager()
             mm._refresh_mods_root_if_needed()
@@ -153,42 +152,36 @@ def _register_mods_endpoints(router) -> None:
 
             partial_failure = len(load_errors) > 0 or len(blueprint_errors) > 0
 
-            return {
-                "success": True,
-                "data": {
-                    "mods_root": mm.mods_root,
-                    "mods_search_roots": mm.all_mods_roots(),
-                    "discovered_mod_ids": discovered_mod_ids,
-                    "installed_mod_ids": installed_on_disk,
-                    "primary_mod_id": primary_mod_id,
-                    "primary_mod_count": primary_mod_count,
-                    "mods_loaded": mods_loaded,
-                    "load_mismatch": load_mismatch,
-                    "load_errors": load_errors,
-                    "manifest_errors": manifest_errors,
-                    "blueprint_errors": blueprint_errors,
-                    "partial_failure": partial_failure,
-                    "mods_disabled": False,
-                },
-            }
+            return route_success(data={
+                "mods_root": mm.mods_root,
+                "mods_search_roots": mm.all_mods_roots(),
+                "discovered_mod_ids": discovered_mod_ids,
+                "installed_mod_ids": installed_on_disk,
+                "primary_mod_id": primary_mod_id,
+                "primary_mod_count": primary_mod_count,
+                "mods_loaded": mods_loaded,
+                "load_mismatch": load_mismatch,
+                "load_errors": load_errors,
+                "manifest_errors": manifest_errors,
+                "blueprint_errors": blueprint_errors,
+                "partial_failure": partial_failure,
+                "mods_disabled": False,
+            })
         except RECOVERABLE_ERRORS:
             logger.exception("get_loading_status failed")
-            return {
-                "success": True,
-                "data": {
-                    "discovered_mod_ids": [],
-                    "primary_mod_id": None,
-                    "primary_mod_count": 0,
-                    "mods_loaded": 0,
-                    "load_mismatch": False,
-                    "load_errors": [{"mod_id": "unknown", "error": "加载失败"}],
-                    "manifest_errors": [],
-                    "blueprint_errors": [],
-                    "partial_failure": True,
-                    "mods_disabled": False,
-                    "error": _MODS_UNAVAILABLE,
-                },
-            }
+            return route_success(data={
+                "discovered_mod_ids": [],
+                "primary_mod_id": None,
+                "primary_mod_count": 0,
+                "mods_loaded": 0,
+                "load_mismatch": False,
+                "load_errors": [{"mod_id": "unknown", "error": "加载失败"}],
+                "manifest_errors": [],
+                "blueprint_errors": [],
+                "partial_failure": True,
+                "mods_disabled": False,
+                "error": _MODS_UNAVAILABLE,
+            })
 
     @router.get("")
     @router.get("/", include_in_schema=False)
@@ -224,19 +217,14 @@ def _register_mods_endpoints(router) -> None:
             inm = (request.headers.get("if-none-match") or "").strip().strip('"')
             if inm and inm == etag:
                 return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-            body = {"success": True, "data": mods}
+            body = service_success(data=mods)
             return JSONResponse(
                 content=body,
                 headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=30"},
             )
         except RECOVERABLE_ERRORS:
             logger.exception("list_mods failed")
-            return {
-                "success": False,
-                "message": _MODS_UNAVAILABLE,
-                "error": _MODS_UNAVAILABLE,
-                "data": [],
-            }
+            return service_failure(message=_MODS_UNAVAILABLE, error=_MODS_UNAVAILABLE, data=[])
 
     @router.get("/routes")
     def list_routes(request: Request):
@@ -269,15 +257,10 @@ def _register_mods_endpoints(router) -> None:
                     continue
                 routes = [entry for entry in routes if entry.get("mod_id") != mid]
                 routes.append({"mod_id": mid, "routes_path": "", "runtime": runtime})
-            return {"success": True, "data": routes}
+            return route_success(data=routes)
         except RECOVERABLE_ERRORS:
             logger.exception("list_routes failed")
-            return {
-                "success": False,
-                "message": _MODS_UNAVAILABLE,
-                "error": _MODS_UNAVAILABLE,
-                "data": [],
-            }
+            return service_failure(message=_MODS_UNAVAILABLE, error=_MODS_UNAVAILABLE, data=[])
 
     @router.get("/comms/endpoints")
     async def list_comms_endpoints():
@@ -285,10 +268,10 @@ def _register_mods_endpoints(router) -> None:
         try:
             from app.infrastructure.mods.comms import get_mod_comms
 
-            return {"success": True, "data": get_mod_comms().list_endpoints()}
+            return route_success(data=get_mod_comms().list_endpoints())
         except RECOVERABLE_ERRORS:
             logger.exception("list_comms_endpoints failed")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
 
     @router.get("/employee-packs/{pack_id}/config-preview")
     async def employee_pack_config_preview(pack_id: str):
@@ -298,10 +281,10 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import _default_mods_root
         except RECOVERABLE_ERRORS:
             logger.exception("employee pack root unavailable")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
         safe_pack_id = secure_filename((pack_id or "").strip())
         if not safe_pack_id or safe_pack_id != (pack_id or "").strip():
-            return {"success": False, "error": "员工包编号无效"}
+            return service_failure(error="员工包编号无效")
         candidates = [
             os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
         ]
@@ -315,30 +298,27 @@ def _register_mods_endpoints(router) -> None:
             logger.debug("admin employee root unavailable", exc_info=True)
         root = next((path for path in candidates if os.path.isfile(path)), "")
         if not root:
-            return {"success": False, "error": "员工包未安装或 manifest 不存在"}
+            return service_failure(error="员工包未安装或 manifest 不存在")
         try:
             with open(root, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
             logger.exception("employee pack manifest unreadable")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
         v2 = data.get("employee_config_v2")
         hp = data.get("xcagi_host_profile")
         cog = (v2 or {}).get("cognition") if isinstance(v2, dict) else {}
         agent = cog.get("agent") if isinstance(cog, dict) else {}
         model = agent.get("model") if isinstance(agent, dict) else {}
-        return {
-            "success": True,
-            "data": {
-                "pack_id": data.get("id") or pack_id,
-                "has_employee_config_v2": isinstance(v2, dict),
-                "cognition_model": model if isinstance(model, dict) else {},
-                "system_prompt_preview": (
-                    str(agent.get("system_prompt") or "")[:400] if isinstance(agent, dict) else ""
-                ),
-                "xcagi_host_profile": hp if isinstance(hp, dict) else None,
-            },
-        }
+        return route_success(data={
+            "pack_id": data.get("id") or pack_id,
+            "has_employee_config_v2": isinstance(v2, dict),
+            "cognition_model": model if isinstance(model, dict) else {},
+            "system_prompt_preview": (
+                str(agent.get("system_prompt") or "")[:400] if isinstance(agent, dict) else ""
+            ),
+            "xcagi_host_profile": hp if isinstance(hp, dict) else None,
+        })
 
     @router.get("/{mod_id}")
     async def get_mod_detail(mod_id: str, request: Request, include_tools: bool = False):
@@ -347,13 +327,13 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import get_mod_manager, is_mods_disabled
 
             if is_mods_disabled():
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             mm = get_mod_manager()
             mm.ensure_mods_loaded(request.app)
             mod = mm.get_mod(mod_id)
             if not mod:
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             from app.mod_sdk.runtime_frontend import visible_mod_rows
 
@@ -363,7 +343,7 @@ def _register_mods_endpoints(router) -> None:
                 "frontend": {"runtime": getattr(mod, "frontend_runtime", {})},
             }
             if not visible_mod_rows(request, [candidate]):
-                return JSONResponse({"success": False, "error": "Mod not found"}, status_code=404)
+                return route_failure(404, error="Mod not found")
 
             tools = []
             if include_tools:
@@ -376,23 +356,20 @@ def _register_mods_endpoints(router) -> None:
                     mod_capability_cards, mod_id, request_runtime_context(request)
                 )
                 tools = cards["tools"]
-            return {
-                "success": True,
-                "data": {
-                    **({"ai_tools": tools} if include_tools else {}),
-                    "id": mod.id,
-                    "name": mod.name,
-                    "version": mod.version,
-                    "author": mod.author,
-                    "description": mod.description,
-                    "menu": mod.frontend_menu,
-                    "menu_overrides": mod.frontend_menu_overrides,
-                    "comms_exports": mod.comms_exports,
-                },
-            }
+            return route_success(data={
+                **({"ai_tools": tools} if include_tools else {}),
+                "id": mod.id,
+                "name": mod.name,
+                "version": mod.version,
+                "author": mod.author,
+                "description": mod.description,
+                "menu": mod.frontend_menu,
+                "menu_overrides": mod.frontend_menu_overrides,
+                "comms_exports": mod.comms_exports,
+            })
         except RECOVERABLE_ERRORS:
             logger.exception("get_mod_detail failed")
-            return JSONResponse({"success": False, "error": _MODS_UNAVAILABLE}, status_code=500)
+            return route_failure(500, error=_MODS_UNAVAILABLE)
 
     @router.get("/{mod_id}/rollback")
     def get_mod_rollback(mod_id: str, request: Request):
@@ -415,22 +392,16 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import is_mods_disabled
 
             if is_mods_disabled():
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "message": "扩展已全局关闭（XCAGI_DISABLE_MODS）",
-                    },
-                    status_code=403,
-                )
+                return route_failure(403, message="扩展已全局关闭（XCAGI_DISABLE_MODS）")
             mid = (mod_id or "").strip()
             if not mid:
-                return JSONResponse({"success": False, "message": "缺少 mod_id"}, status_code=400)
+                return route_failure(400, message="缺少 mod_id")
             from app.application.mod_uninstall import uninstall_mod_for_request
 
             ok, msg = uninstall_mod_for_request(request, mid)
             if not ok:
-                return JSONResponse({"success": False, "message": msg}, status_code=400)
-            return {"success": True, "message": msg, "data": {"id": mid}}
+                return route_failure(400, message=msg)
+            return route_success(message=msg, data={"id": mid})
         except RECOVERABLE_ERRORS:
             logger.exception("uninstall_mod_disk failed")
-            return JSONResponse({"success": False, "message": _MODS_UNAVAILABLE}, status_code=500)
+            return route_failure(500, message=_MODS_UNAVAILABLE)

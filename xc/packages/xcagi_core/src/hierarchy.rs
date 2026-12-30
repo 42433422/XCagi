@@ -6,7 +6,7 @@ use crate::verification::Row;
 use pyo3::{
     exceptions::{PyKeyError, PyValueError},
     prelude::*,
-    types::{PyDict, PySet},
+    types::{PyDict, PyList, PySet},
 };
 use std::collections::{HashMap, HashSet};
 pub type Links = HashMap<String, String>;
@@ -130,6 +130,43 @@ impl GoalTree {
             sources,
             resolved,
         })
+    }
+    #[cfg(feature = "python")]
+    fn visit_dependencies<'a>(
+        &'a self,
+        key: &str,
+        edges: &Bound<'_, PyAny>,
+        mut record: impl FnMut(&'a str, &'a str) -> PyResult<()>,
+    ) -> PyResult<Option<&'static str>> {
+        if edges.py().get_type::<PySet>().call1((edges,))?.len()? != edges.len()? {
+            return Ok(Some("执行依赖不能重复"));
+        }
+        let parents = self
+            .ancestors
+            .get(key)
+            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
+        let missing = Some("执行依赖不存在、引用自身或引用祖先");
+        for edge in edges.try_iter()? {
+            let edge = edge?;
+            let Ok(id) = edge.extract::<&str>() else {
+                return Ok(missing);
+            };
+            let Some(path) = self.ancestors.get(id) else {
+                return Ok(missing);
+            };
+            if id == key || parents.iter().any(|p| p == id) {
+                return Ok(missing);
+            }
+            if path.iter().any(|p| p == key) {
+                return Ok(Some("父目标不能依赖其内部尚未完成的目标"));
+            }
+            for leaf in &self.leaves[key] {
+                for other in &self.leaves[id] {
+                    record(leaf, self.resolved.get(other).unwrap_or(other))?;
+                }
+            }
+        }
+        Ok(None)
     }
     /// Each leaf gets one bit in topological order. A dependency contributes
     /// its own bit and all its predecessors. MAX_NODES bounds the tree at 128
@@ -370,6 +407,103 @@ impl GoalTree {
     fn py_new(root: &str, ids: Vec<String>, parents: Links, repairs: Links) -> PyResult<Self> {
         Ok(Self::new(root, ids, parents, repairs)?)
     }
+    /// Codex live_thread_spawn_descendants indexes descendants once. The
+    /// original leaves keep their evidence, but only replacement targets run.
+    pub fn active_leaves(&self, root: &str) -> Result<Vec<String>, Error> {
+        let mut ids = self
+            .leaves
+            .get(root)
+            .ok_or_else(|| Error::Missing(root.into()))?
+            .clone();
+        ids.retain(|id| !self.resolved.contains_key(id));
+        ids.sort_unstable();
+        Ok(ids)
+    }
+    #[cfg(feature = "python")]
+    fn expand_dependencies(
+        &self,
+        key: &str,
+        edges: &Bound<'_, PyAny>,
+        graph: &Row<'_>,
+    ) -> PyResult<Option<&'static str>> {
+        self.visit_dependencies(key, edges, |leaf, dep| {
+            graph
+                .as_any()
+                .get_item(leaf)?
+                .cast_into::<PySet>()?
+                .add(dep)
+        })
+    }
+
+    /// Resolve every stored ancestor before releasing a descendant, as in
+    /// Codex control/resume. Expand composites only once into the shared DAG.
+    #[cfg(feature = "python")]
+    fn execution_schedule<'py>(
+        &self,
+        nodes: &Row<'py>,
+        edges: &Bound<'py, PyAny>,
+        root: &str,
+    ) -> PyResult<(Row<'py>, GoalSchedule)> {
+        use indexmap::IndexMap;
+        use std::collections::BTreeSet;
+        let leaves = self
+            .leaves
+            .get(root)
+            .ok_or_else(|| PyKeyError::new_err(root.to_owned()))?;
+        let mut deps: IndexMap<&str, BTreeSet<&str>> = leaves
+            .iter()
+            .map(String::as_str)
+            .filter(|&id| id != root)
+            .map(|id| (id, BTreeSet::new()))
+            .collect();
+        // Consume lazily so the first invalid edge precedes later scope errors.
+        for item in edges.try_iter()? {
+            let (key, links): (String, Bound<'_, PyAny>) = item?.extract()?;
+            if let Some(issue) = self.visit_dependencies(&key, &links, |leaf, dep| {
+                deps.get_mut(leaf)
+                    .ok_or_else(|| PyKeyError::new_err(leaf.to_owned()))?
+                    .insert(dep);
+                Ok(())
+            })? {
+                return Err(PyValueError::new_err((
+                    "hierarchy_dependency_invalid",
+                    issue,
+                )));
+            }
+        }
+        let cycle = || PyValueError::new_err(("hierarchy_dependency_cycle", "执行依赖形成循环"));
+        let mut graph = crate::plan::PlanGraph::new(deps.len());
+        for (i, links) in deps.values().enumerate() {
+            for &dep in links {
+                graph.depend(i, deps.get_index_of(dep).ok_or_else(cycle)?);
+            }
+        }
+        let order: Vec<_> = graph
+            .order()
+            .map_err(|_| cycle())?
+            .into_iter()
+            .map(|i| {
+                deps.get_index(i)
+                    .map(|(id, _)| id.to_string())
+                    .ok_or_else(cycle)
+            })
+            .collect::<PyResult<_>>()?;
+        let schedule = self.schedule(
+            &order,
+            |key, add| {
+                for dep in &deps[key] {
+                    add(dep)?;
+                }
+                Ok(())
+            },
+            |k, parent, reserve| resources(nodes, k, parent, reserve),
+        )?;
+        let frozen = PyDict::new(nodes.py());
+        for (id, links) in deps {
+            frozen.set_item(id, PyList::new(nodes.py(), links)?)?;
+        }
+        Ok((frozen, schedule))
+    }
     #[cfg(feature = "python")]
     #[pyo3(name = "schedule")]
     fn py_schedule(
@@ -386,16 +520,7 @@ impl GoalTree {
                 }
                 Ok(())
             },
-            |k, parent, reserve| {
-                let node = nodes.as_any().get_item(k)?;
-                let blocked = parent && node.get_item("blocked_on")?.is_truthy()?;
-                if let Some(reserve) = reserve {
-                    for resource in node.get_item("exclusive_resources")?.try_iter()? {
-                        reserve(resource?.extract()?)?;
-                    }
-                }
-                Ok(blocked)
-            },
+            |k, parent, reserve| resources(nodes, k, parent, reserve),
         )
     }
     #[cfg(feature = "python")]
@@ -406,8 +531,136 @@ impl GoalTree {
 }
 
 #[cfg(feature = "python")]
+fn resources(
+    nodes: &Row<'_>,
+    k: &str,
+    parent: bool,
+    reserve: Option<&mut dyn FnMut(String) -> Result<(), Error>>,
+) -> PyResult<bool> {
+    let node = nodes.as_any().get_item(k)?;
+    let blocked = parent && node.get_item("blocked_on")?.is_truthy()?;
+    if let Some(reserve) = reserve {
+        for resource in node.get_item("exclusive_resources")?.try_iter()? {
+            reserve(resource?.extract()?)?;
+        }
+    }
+    Ok(blocked)
+}
+
+#[cfg(feature = "python")]
+fn consistent<'py>(aliases: &Row<'py>, call: &Bound<'py, PyAny>) -> PyResult<bool> {
+    use crate::context::{Meter, View};
+    let mut receipt = call.field("receipt")?;
+    if aliases.len() == 1 && receipt.is_exact_instance_of::<PyDict>() {
+        return Ok(call.field("hierarchy_plan_version")?.integer());
+    }
+    if !receipt.is_truthy()? {
+        receipt = PyDict::new(call.py()).into_any();
+    }
+    // Compare each alias with the same call. Preserve custom Mod getters.
+    let fields = [
+        "state",
+        "child_run_id",
+        "tool_id",
+        "action",
+        "hierarchy_plan_version",
+    ];
+    let expected = fields
+        .map(|field| call.field(field))
+        .into_iter()
+        .collect::<PyResult<Vec<_>>>()?;
+    let flag = |v: &Bound<'py, PyAny>, key| {
+        if v.is_exact_instance_of::<PyDict>() {
+            v.field(key)
+        } else {
+            v.call_method1("get", (key,))
+        }
+    };
+    for (_, item) in aliases {
+        let evidence = item.field("receipt")?;
+        if !evidence.eq(&receipt)? {
+            return Ok(false);
+        }
+        for (field, value) in fields.into_iter().zip(&expected) {
+            let candidate = item.field(field)?;
+            if !candidate.eq(value)? || (field == "hierarchy_plan_version" && !candidate.integer())
+            {
+                return Ok(false);
+            }
+        }
+        // Equality would allow True to stand in for version 1 and vice versa.
+        for field in ["success", "verified"] {
+            if !flag(&evidence, field)?.is(&flag(&receipt, field)?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl GoalSchedule {
+    // Like Codex notify_parent_of_terminal_turn, bind the child to its original
+    // parent. A terminal event alone cannot release dependent business actions.
+    fn evaluate_calls(
+        &self,
+        tree: &GoalTree,
+        plan: &Row<'_>,
+        by_goal: &Row<'_>,
+        preview: bool,
+    ) -> PyResult<(Vec<String>, States, Paths)> {
+        use crate::context::View;
+        let mut tasks = Paths::new();
+        let mut facts = Vec::new();
+        if preview || !by_goal.is_empty() {
+            let nodes = plan.as_any().get_item("nodes")?.cast_into::<PyDict>()?;
+            facts.reserve(nodes.len());
+            for (key, node) in nodes {
+                let id = key.extract::<String>()?;
+                let cap = node.get_item("capability")?;
+                let blocked = node.get_item("blocked_on")?.is_truthy()?;
+                let composite = node.get_item("kind")?.eq("composite")?;
+                let mut fact = (blocked, composite, cap.is_truthy()?, None, true, false);
+                if let Some(group) = by_goal.get_item(&key)? {
+                    let aliases = group.cast::<PyDict>()?;
+                    let distinct = PyDict::new(key.py());
+                    for (_, item) in aliases {
+                        distinct.set_item(
+                            (item.field("child_task_id")?, item.field("fingerprint")?),
+                            item,
+                        )?;
+                    }
+                    if preview {
+                        let ids = tasks.entry(id.clone()).or_default();
+                        for (identity, _) in &distinct {
+                            ids.push(identity.get_item(0)?.str()?.extract()?);
+                        }
+                    }
+                    if let Some((_, call)) = distinct.iter().next().filter(|_| !blocked && fact.2) {
+                        fact.4 = consistent(aliases, &call)?;
+                        fact.5 = distinct.len() == 1
+                            && fact.4
+                            && crate::subtasks::hierarchy_bound_receipt(
+                                &call,
+                                &cap,
+                                plan.as_any().get_item("version")?,
+                                false,
+                            )?;
+                        let value = call.field("state")?;
+                        fact.3 = Some(if value.is_string() {
+                            value.extract()?
+                        } else {
+                            String::new()
+                        });
+                    }
+                }
+                facts.push((id, fact));
+            }
+        }
+        let (eligible, states) = self.evaluate(tree, facts)?;
+        Ok((eligible, states, tasks))
+    }
     #[pyo3(name = "evaluate")]
     fn py_evaluate(
         &self,
@@ -424,6 +677,7 @@ fn hierarchy_evidence<'py>(
     nodes: &Row<'py>,
     rows: &Bound<'py, PyAny>,
 ) -> PyResult<HashMap<String, Bound<'py, PySet>>> {
+    use std::collections::hash_map::Entry;
     let mut groups = HashMap::new();
     for row in rows.try_iter()? {
         let row = row?;
@@ -431,10 +685,8 @@ fn hierarchy_evidence<'py>(
         if let Ok(id) = key.extract::<&str>() {
             if nodes.contains(id)? {
                 let ids = match groups.entry(id.to_owned()) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(PySet::empty(nodes.py())?)
-                    }
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(PySet::empty(nodes.py())?),
                 };
                 ids.add(row.get_item("child_run_id")?)?;
             }
@@ -444,7 +696,34 @@ fn hierarchy_evidence<'py>(
 }
 
 #[cfg(feature = "python")]
-native_functions!(pub register; hierarchy_evidence);
+#[pyfunction]
+fn hierarchy_goal_ids<'py>(
+    nodes: &Row<'py>,
+    active: bool,
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    let pending = PyList::empty(nodes.py());
+    let completed = PyList::empty(nodes.py());
+    // Dispatch needs the current leaves. Review must retain superseded failures.
+    for (id, node) in nodes {
+        let row = node.cast::<PyDict>()?;
+        let state = if active {
+            node.get_item(pyo3::intern!(nodes.py(), "state"))?
+        } else {
+            dict_field!(row, "state")
+        };
+        if state.eq(pyo3::intern!(nodes.py(), "verified"))? {
+            completed.append(id)?;
+        } else if !dict_field!(row, "child_node_ids").is_truthy()?
+            && (!active || !dict_field!(row, "replacement_node_id").is_truthy()?)
+        {
+            pending.append(id)?;
+        }
+    }
+    Ok((pending, completed))
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub register; hierarchy_evidence, hierarchy_goal_ids);
 
 #[test]
 fn cycle_and_unverified_leaves_do_not_pass() {

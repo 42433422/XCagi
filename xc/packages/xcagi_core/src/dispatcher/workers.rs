@@ -197,7 +197,10 @@ impl Default for DeferredHandoffs {
 #[cfg(feature = "python")]
 mod host {
     use super::*;
-    use crate::dispatcher::renewal_delay;
+    use crate::dispatcher::{
+        coordinator::{self, Admission},
+        renewal_delay,
+    };
     use pyo3::{
         exceptions::PyKeyError, intern, prelude::*, types::PyDict, PyTraverseError, PyVisit,
     };
@@ -216,6 +219,20 @@ mod host {
             .getattr(intern!(py, "next_heartbeat_at"))?
             .extract()
     }
+    impl WorkerSlots {
+        pub(crate) fn decide(
+            &self,
+            py: Python<'_>,
+            stopped: bool,
+            limit: usize,
+            admitted: usize,
+            now: f64,
+        ) -> PyResult<Admission> {
+            coordinator::admission(stopped, self.occupied(), limit, admitted, || {
+                Ok(self.earliest(py)?.is_some_and(|t| t <= now))
+            })
+        }
+    }
     #[pymethods]
     impl WorkerSlots {
         #[new]
@@ -228,7 +245,7 @@ mod host {
         fn request_stop(&mut self) {
             self.0.request_stop()
         }
-        fn after_drain(&mut self, stopped: bool) -> Option<bool> {
+        pub(crate) fn after_drain(&mut self, stopped: bool) -> Option<bool> {
             self.0.after_drain(stopped)
         }
         fn occupied(&self) -> usize {
@@ -237,7 +254,7 @@ mod host {
         fn workers(&self, py: Python<'_>) -> Vec<Handle> {
             self.0.workers().map(|x| x.clone_ref(py)).collect()
         }
-        fn register(
+        pub(crate) fn register(
             &mut self,
             py: Python<'_>,
             claim: Claim,
@@ -246,7 +263,7 @@ mod host {
         ) -> PyResult<bool> {
             self.0.publish(claim, worker, limit, |h| alive(py, h))
         }
-        fn release(&mut self, claim: Claim) {
+        pub(crate) fn release(&mut self, claim: Claim) {
             self.0.release(claim)
         }
         fn __getitem__(&self, py: Python<'_>, run: &str) -> PyResult<Handle> {
@@ -275,7 +292,7 @@ mod host {
             Ok(due)
         }
         // Codex waits for all memberships. Only current SQL claims wake for renewal.
-        fn wait_delay(
+        pub(crate) fn wait_delay(
             &self,
             py: Python<'_>,
             stopped: bool,
@@ -296,14 +313,11 @@ mod host {
             admitted: usize,
             now: f64,
         ) -> PyResult<&'static str> {
-            Ok(if stopped || self.occupied() >= limit {
-                "wait"
-            } else if admitted >= limit {
-                "wake"
-            } else if self.earliest(py)?.is_some_and(|t| t <= now) {
-                "renew"
-            } else {
-                "claim"
+            Ok(match self.decide(py, stopped, limit, admitted, now)? {
+                Admission::Wait => "wait",
+                Admission::Wake => "wake",
+                Admission::Renew => "renew",
+                Admission::Claim => "claim",
             })
         }
         fn due(&mut self, py: Python<'_>, now: f64) -> PyResult<Vec<(String, Handle)>> {
@@ -313,6 +327,47 @@ mod host {
                 .into_iter()
                 .map(|(id, h)| (id.to_owned(), h.clone_ref(py)))
                 .collect())
+        }
+        // As in Codex heartbeat_global_phase2_job, use the published owner,
+        // never mutable task metadata. Drop the lock and borrow across SQL.
+        fn renew(
+            slf: &Bound<'_, Self>,
+            lock: &Bound<'_, PyAny>,
+            clock: &Bound<'_, PyAny>,
+            heartbeat: &Bound<'_, PyAny>,
+            interval: f64,
+        ) -> PyResult<()> {
+            use coordinator::host::locked;
+            let py = slf.py();
+            let now = || clock.call0()?.extract::<f64>();
+            let started = now()?;
+            let claims = locked(lock, || {
+                let mut slots = slf.try_borrow_mut()?;
+                let due = slots.due(py, started)?;
+                Ok(due
+                    .into_iter()
+                    .map(|(run, worker)| {
+                        let (owner, count, _) = &slots.0.current[&run];
+                        ((run, owner.clone(), *count), worker)
+                    })
+                    .collect::<Vec<_>>())
+            })?;
+            for (claim, worker) in claims {
+                let started = now()?;
+                let success = heartbeat.call1(&claim)?.is_truthy()?;
+                let retry = if success { None } else { Some(now()?) };
+                locked(lock, || {
+                    slf.try_borrow()?.heartbeat(
+                        py,
+                        &claim.0,
+                        worker.bind(py),
+                        started,
+                        interval,
+                        retry,
+                    )
+                })?;
+            }
+            Ok(())
         }
         fn heartbeat(
             &self,

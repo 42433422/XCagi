@@ -37,6 +37,7 @@ from fastapi import (
 )
 from starlette.concurrency import run_in_threadpool
 
+from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.voice_model_source import (
     env as _env,
 )
@@ -440,14 +441,11 @@ async def transcribe_audio(
             logger.debug("删除 ASR 临时文件失败（可忽略）: %s", exc)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-    return {
-        "success": True,
-        "data": {
-            **result,
-            "elapsed_ms": elapsed_ms,
-            "bytes": len(raw),
-        },
-    }
+    return route_success(data={
+        **result,
+        "elapsed_ms": elapsed_ms,
+        "bytes": len(raw),
+    })
 
 
 @router.post("/turn-detect")
@@ -469,8 +467,8 @@ async def detect_turn_complete(
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except RECOVERABLE_ERRORS as exc:
         logger.warning("smart-turn 判断失败，按“已说完”继续：%s", exc)
-        return {"success": True, "data": {"complete": True, "probability": None, "degraded": True}}
-    return {"success": True, "data": result}
+        return route_success(data={"complete": True, "probability": None, "degraded": True})
+    return route_success(data=result)
 
 
 @router.get("/health")
@@ -488,12 +486,12 @@ async def voice_health(request: Request):
             "local-whisper": "平台识别失败，最近一次由本机完成",
             None: "平台识别状态尚未验证",
         }.get(engine, "")
-        return {"success": True, "data": {
+        return route_success(data={
             "ready": engine in {"mimo", "funasr"}, "reason": reason,
             "model": "funasr" if engine == "funasr" else "mimo-v2.5-asr",
             "engine": engine if engine in {"mimo", "funasr", "local-whisper"} else None,
             "device_hint": "platform", "model_loaded": False,
-        }}
+        })
     try:
         import faster_whisper  # noqa: F401 — 仅检查可导入性，不加载模型
 
@@ -502,16 +500,13 @@ async def voice_health(request: Request):
     except RECOVERABLE_ERRORS:
         ready = False
         reason = "faster-whisper not installed"
-    return {
-        "success": True,
-        "data": {
-            "ready": ready,
-            "reason": reason,
-            "model": _resolve_model_name(),
-            "device_hint": _resolve_device(),
-            "model_loaded": _model_is_loaded(),
-        },
-    }
+    return route_success(data={
+        "ready": ready,
+        "reason": reason,
+        "model": _resolve_model_name(),
+        "device_hint": _resolve_device(),
+        "model_loaded": _model_is_loaded(),
+    })
 
 
 @router.post("/warm")
@@ -522,39 +517,31 @@ def voice_warm():
     Disabled when XCAGI_CHAT_ASR_WARM=0.
     """
     if _env("XCAGI_CHAT_ASR_PROVIDER", "mimo").lower() == "mimo":
-        return {
-            "success": True,
-            "data": {"warmed": False, "skipped": True, "model_loaded": False, "provider": "mimo"},
-        }
+        return route_success(
+            data={"warmed": False, "skipped": True, "model_loaded": False, "provider": "mimo"},
+        )
     if (_env("XCAGI_CHAT_ASR_WARM", "1") or "1").strip().lower() in {"0", "false", "off", "no"}:
-        return {
-            "success": True,
-            "data": {
-                "warmed": False,
-                "skipped": True,
-                "model_loaded": _model_is_loaded(),
-            },
-        }
+        return route_success(data={
+            "warmed": False,
+            "skipped": True,
+            "model_loaded": _model_is_loaded(),
+        })
     already = _model_is_loaded()
     if already:
-        return {
-            "success": True,
-            "data": {"warmed": True, "skipped": True, "model_loaded": True, "cold_start": False},
-        }
+        return route_success(
+            data={"warmed": True, "skipped": True, "model_loaded": True, "cold_start": False},
+        )
     t0 = time.monotonic()
     _get_model()
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     logger.info("voice model warm completed in %sms", elapsed_ms)
-    return {
-        "success": True,
-        "data": {
-            "warmed": True,
-            "skipped": False,
-            "model_loaded": True,
-            "cold_start": True,
-            "elapsed_ms": elapsed_ms,
-        },
-    }
+    return route_success(data={
+        "warmed": True,
+        "skipped": False,
+        "model_loaded": True,
+        "cold_start": True,
+        "elapsed_ms": elapsed_ms,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -580,17 +567,14 @@ async def voice_command(
     data = (await transcribe_audio(request, file, language))["data"]
     text, elapsed_ms = data["text"].strip(), data["elapsed_ms"]
     if not text:
-        return {
-            "success": True,
-            "data": {
-                "text": "",
-                "executed": False,
-                "result": None,
-                "reason": "asr_empty",
-                "session_id": session_id,
-                "elapsed_ms_asr": elapsed_ms,
-            },
-        }
+        return route_success(data={
+            "text": "",
+            "executed": False,
+            "result": None,
+            "reason": "asr_empty",
+            "session_id": session_id,
+            "elapsed_ms_asr": elapsed_ms,
+        })
 
     executed = False
     result: dict[str, Any] | None = None
@@ -651,17 +635,14 @@ async def voice_command(
             reason = "execution_failed"
             result = {"success": False, "message": "智能对话处理暂时不可用"}
 
-    return {
-        "success": True,
-        "data": {
-            "text": text,
-            "executed": executed,
-            "result": result,
-            "reason": reason,
-            "session_id": session_id,
-            "elapsed_ms_asr": elapsed_ms,
-        },
-    }
+    return route_success(data={
+        "text": text,
+        "executed": executed,
+        "result": result,
+        "reason": reason,
+        "session_id": session_id,
+        "elapsed_ms_asr": elapsed_ms,
+    })
 
 
 def _ws_market_token(ws: WebSocket) -> str:

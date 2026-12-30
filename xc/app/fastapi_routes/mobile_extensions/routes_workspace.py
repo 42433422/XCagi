@@ -31,6 +31,7 @@ from app.application.mobile_extensions.protocols import (
     SyncDatabaseCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.navigation_constants import resolve_mobile_navigation
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -79,10 +80,7 @@ def _has_personal_plan(user: MobilePrincipal, *, session_tier: str = "") -> bool
 
 
 def _personal_mod_denied() -> JSONResponse:
-    return JSONResponse(
-        format_mobile_response(None, "个人使用版无 Mod 权限", success=False, code=403),
-        status_code=403,
-    )
+    return mobile_error("个人使用版无 Mod 权限", 403)
 
 
 class MobileWorkspacePrefsPatch(BaseModel):
@@ -166,12 +164,7 @@ class WorkspaceRoutes:
 
             result = await run_in_threadpool(get_workspace_prefs_http_endpoint, request, response)
             if not result.get("owner_id"):
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "无法确认工作区归属，请重新登录", success=False, code=403
-                    ),
-                    status_code=403,
-                )
+                return mobile_error("无法确认工作区归属，请重新登录", 403)
             return result
 
         @router.patch("/workspace/prefs", response_model=None)
@@ -199,10 +192,7 @@ class WorkspaceRoutes:
         @router.get("/mods", response_model=None)
         async def mobile_mods_summary(user: MobilePrincipal | None = Depends(get_user)) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             if _has_personal_plan(user):
                 return format_mobile_response(
                     data={
@@ -233,10 +223,7 @@ class WorkspaceRoutes:
         @router.get("/platform-shell", response_model=None)
         async def mobile_platform_shell(user: MobilePrincipal | None = Depends(get_user)) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             installed = (
                 [] if _has_personal_plan(user) else [m["id"] for m in ports.mobile_mod_items()]
             )
@@ -257,10 +244,7 @@ class WorkspaceRoutes:
                 return format_mobile_response(data=data)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile onboarding industries failed")
-                return JSONResponse(
-                    format_mobile_response(None, "行业目录加载失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("行业目录加载失败", 500)
 
         self.mobile_onboarding_industries = mobile_onboarding_industries
 
@@ -278,10 +262,7 @@ class WorkspaceRoutes:
                 return format_mobile_response(data=data)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile industry baseline failed")
-                return JSONResponse(
-                    format_mobile_response(None, "行业基线加载失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("行业基线加载失败", 500)
 
         self.mobile_industry_baseline = mobile_industry_baseline
 
@@ -299,17 +280,11 @@ class WorkspaceRoutes:
                 body.get("industry_mod_id") or body.get("industryModId") or ""
             ).strip()
             if not industry_id:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少 industry_id", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少 industry_id", 400)
             from app.mod_sdk.industry_baseline import industry_choice_error
 
             if error := industry_choice_error(industry_id, user):
-                return JSONResponse(
-                    format_mobile_response(None, error, success=False, code=422),
-                    status_code=422,
-                )
+                return mobile_error(error, 422)
             try:
                 data = ports.select_industry(user, industry_id, industry_mod_id=industry_mod_id)
                 try:
@@ -331,10 +306,7 @@ class WorkspaceRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile select onboarding industry failed")
-                return JSONResponse(
-                    format_mobile_response(None, "行业绑定失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("行业绑定失败", 500)
 
         self.mobile_select_onboarding_industry = mobile_select_onboarding_industry
 
@@ -358,10 +330,7 @@ class WorkspaceRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile install host foundation failed")
-                return JSONResponse(
-                    format_mobile_response(None, "基础员工包安装失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("基础员工包安装失败", 500)
 
         self.mobile_install_host_foundation = mobile_install_host_foundation
 
@@ -378,10 +347,7 @@ class WorkspaceRoutes:
                 body.get("industry_id") or body.get("industryId") or body.get("mod_id") or ""
             ).strip()
             if not raw:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少 industry_id", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少 industry_id", 400)
             try:
                 data = await ports.install_industry_seed(raw)
                 # Installing a module must not change the account industry.
@@ -393,10 +359,7 @@ class WorkspaceRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile install industry seed failed")
-                return JSONResponse(
-                    format_mobile_response(None, "行业种子安装失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("行业种子安装失败", 500)
 
         self.mobile_install_industry_seed = mobile_install_industry_seed
 
@@ -413,10 +376,7 @@ class WorkspaceRoutes:
                 body.get("mod_id") or body.get("pkg_id") or body.get("package_file") or ""
             ).strip()
             if not mod_id:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少 mod_id", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少 mod_id", 400)
             try:
                 result = await ports.install_mod(mod_id, "", activate=True)
                 return format_mobile_response(
@@ -427,10 +387,7 @@ class WorkspaceRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile install mod failed")
-                return JSONResponse(
-                    format_mobile_response(None, "MOD 安装失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("MOD 安装失败", 500)
 
         self.mobile_install_mod = mobile_install_mod
 
@@ -446,10 +403,7 @@ class WorkspaceRoutes:
             mod_id = str(body.get("mod_id") or body.get("pkg_id") or "").strip()
             industry_id = str(body.get("industry_id") or body.get("industryId") or "").strip()
             if not mod_id:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少 mod_id", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少 mod_id", 400)
             try:
                 data = await ports.install_customer_seed(
                     request=request,
@@ -471,20 +425,14 @@ class WorkspaceRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile install customer delivery seed failed")
-                return JSONResponse(
-                    format_mobile_response(None, "客户交付包安装失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("客户交付包安装失败", 500)
 
         self.mobile_install_customer_delivery_seed = mobile_install_customer_delivery_seed
 
         @router.get("/home", response_model=None)
         async def mobile_home(user: MobilePrincipal | None = Depends(get_user)) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             (
                 market_profiles,
                 market_connected,
@@ -524,10 +472,7 @@ class WorkspaceRoutes:
             供手机端工作台按任务、业务、资料和电脑能力分组，与桌面端侧栏对齐。
             """
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             user_role = str(getattr(user, "role", "") or "").strip().lower()
             tier = str(getattr(user, "tier", "") or "").strip().lower()
             account_kind = tier if tier in {"personal", "enterprise", "admin"} else "enterprise"
@@ -559,7 +504,7 @@ class WorkspaceRoutes:
 
                 clear_session_entitlements()
                 sid = ports.mobile_session_id_from_request(request)
-                session_kind = ""
+                session_kind: str | None = ""
                 if sid:
                     await sync_entitlements_for_session(sid)
                     from app.application.session_account_meta import load_session_account_meta

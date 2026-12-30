@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
+
 _BUSINESS_DB_ENTITY_ALIASES = {
     "customer": "customers",
     "customers": "customers",
@@ -130,145 +132,80 @@ def _business_db_target_candidates(
             return ([], "id")
         if numeric_id <= 0:
             return ([], "id")
+
+    def exact_name(*aliases: str) -> tuple[str, str]:
+        name = next((selector[k] for k in aliases if selector.get(k)), "")
+        key = next((k for k in aliases if selector.get(k) not in (None, "")), "")
+        return key, str(name).strip()
+
+    def project(row: Any) -> dict[str, Any]:
+        if entity == "customers":
+            return {
+                "id": row.id, "customer_name": row.unit_name, "name": row.unit_name,
+                "contact_person": row.contact_person or "", "address": row.address or "",
+            }
+        if entity == "products":
+            return {
+                "id": row.id, "name": row.name, "product_name": row.name,
+                "model_number": row.model_number or "",
+            }
+        if entity == "materials":
+            return {
+                "id": row.id, "name": row.name, "material_name": row.name,
+                "material_code": row.material_code,
+            }
+        return {
+            "id": row.id, "name": f"{row.purchase_unit} / {row.product_name}",
+            "purchase_unit": row.purchase_unit, "product_name": row.product_name,
+        }
+
     with get_db() as db:
+        model: Any
         if entity == "customers":
             from app.db.models.purchase_unit import PurchaseUnit
 
-            query = apply_tenant_filter(db.query(PurchaseUnit), PurchaseUnit)
-            selector_field = "id"
-            if numeric_id:
-                query = query.filter(PurchaseUnit.id == numeric_id)
-            else:
-                value = str(
-                    selector.get("customer_name")
-                    or selector.get("unit_name")
-                    or selector.get("name")
-                    or ""
-                ).strip()
-                if not value:
-                    return ([], "")
-                selector_field = next(
-                    (
-                        key
-                        for key in ("customer_name", "unit_name", "name")
-                        if selector.get(key) not in (None, "")
-                    ),
-                    "customer_name",
-                )
-                query = query.filter(PurchaseUnit.unit_name == value)
-            rows = query.order_by(PurchaseUnit.id.asc()).limit(21).all()
-            return (
-                [
-                    {
-                        "id": row.id,
-                        "customer_name": row.unit_name,
-                        "name": row.unit_name,
-                        "contact_person": row.contact_person or "",
-                        "address": row.address or "",
-                    }
-                    for row in rows
-                ],
-                selector_field,
-            )
-        if entity == "products":
+            model = PurchaseUnit
+        elif entity == "products":
             from app.db.models.product import Product
 
-            query = apply_tenant_filter(db.query(Product), Product)
-            selector_field = "id"
-            if numeric_id:
-                query = query.filter(Product.id == numeric_id)
-            else:
-                model_number = str(selector.get("model_number") or "").strip().upper()
-                name = str(
-                    selector.get("product_name")
-                    or selector.get("name")
-                    or selector.get("name_or_model")
-                    or ""
-                ).strip()
-                if model_number:
-                    selector_field = "model_number"
-                    query = query.filter(Product.model_number == model_number)
-                elif name:
-                    selector_field = next(
-                        (
-                            key
-                            for key in ("product_name", "name", "name_or_model")
-                            if selector.get(key) not in (None, "")
-                        ),
-                        "name",
-                    )
-                    query = query.filter(Product.name == name)
-                else:
-                    return ([], "")
-            rows = query.order_by(Product.id.asc()).limit(21).all()
-            return (
-                [
-                    {
-                        "id": row.id,
-                        "name": row.name,
-                        "product_name": row.name,
-                        "model_number": row.model_number or "",
-                    }
-                    for row in rows
-                ],
-                selector_field,
-            )
-        if entity == "materials":
+            model = Product
+        elif entity == "materials":
             from app.db.models.material import Material
 
-            query = apply_tenant_filter(db.query(Material), Material)
-            selector_field = "id"
-            if numeric_id:
-                query = query.filter(Material.id == numeric_id)
-            else:
-                code = str(selector.get("material_code") or "").strip()
-                name = str(selector.get("material_name") or selector.get("name") or "").strip()
-                if code:
-                    selector_field = "material_code"
-                    query = query.filter(Material.material_code == code)
-                elif name:
-                    selector_field = "material_name" if selector.get("material_name") else "name"
-                    query = query.filter(Material.name == name)
-                else:
-                    return ([], "")
-            rows = query.order_by(Material.id.asc()).limit(21).all()
-            return (
-                [
-                    {
-                        "id": row.id,
-                        "name": row.name,
-                        "material_name": row.name,
-                        "material_code": row.material_code,
-                    }
-                    for row in rows
-                ],
-                selector_field,
-            )
-        if entity == "shipment_records":
+            model = Material
+        elif entity == "shipment_records" and numeric_id:
             from app.db.models.shipment import ShipmentRecord
 
-            if not numeric_id:
-                return ([], "")
-            rows = (
-                apply_tenant_filter(db.query(ShipmentRecord), ShipmentRecord)
-                .filter(ShipmentRecord.id == numeric_id)
-                .order_by(ShipmentRecord.id.asc())
-                .limit(2)
-                .all()
-            )
-            return (
-                [
-                    {
-                        "id": row.id,
-                        "name": f"{row.purchase_unit} / {row.product_name}",
-                        "purchase_unit": row.purchase_unit,
-                        "product_name": row.product_name,
-                    }
-                    for row in rows
-                ],
-                "id",
-            )
-    return ([], "")
+            model = ShipmentRecord
+        else:
+            return [], ""
+
+        query = apply_tenant_filter(db.query(model), model)
+        value: str | int
+        if numeric_id:
+            field, column, value = "id", model.id, numeric_id
+        elif entity == "customers":
+            field, value = exact_name("customer_name", "unit_name", "name")
+            column = model.unit_name
+        elif entity == "products":
+            code = str(selector.get("model_number") or "").strip().upper()
+            if code:
+                field, column, value = "model_number", model.model_number, code
+            else:
+                field, value = exact_name("product_name", "name", "name_or_model")
+                column = model.name
+        else:
+            code = str(selector.get("material_code") or "").strip()
+            if code:
+                field, column, value = "material_code", model.material_code, code
+            else:
+                field = "material_name" if selector.get("material_name") else "name"
+                column, value = model.name, str(selector.get(field) or "").strip()
+        if not value:
+            return [], ""
+        limit = 2 if entity == "shipment_records" else 21
+        rows = query.filter(column == value).order_by(model.id.asc()).limit(limit).all()
+        return [project(row) for row in rows], field
 
 
 def prepare_business_db_write_target(
@@ -281,41 +218,30 @@ def prepare_business_db_write_target(
     """
     normalized = dict(payload or {})
     if operation not in {"update", "delete"}:
-        return {"success": True, "payload": normalized}
+        return service_success(payload=normalized)
     if bool(normalized.get("force")):
-        return {
-            "success": False,
-            "reason": "force_not_allowed",
-            "message": "智能对话不允许 force 删除；请先处理关联数据。",
-        }
+        return service_failure(reason="force_not_allowed", message="智能对话不允许 force 删除；请先处理关联数据。")
     selector = _business_db_selector(normalized)
     candidates, selector_field = _business_db_target_candidates(entity, selector)
     if not selector_field:
-        return {
-            "success": False,
-            "reason": "missing_target",
-            "message": "更新或删除必须提供当前租户内的唯一 ID 或受支持的精确自然键。",
-            "candidates": [],
-        }
+        return service_failure(
+            reason="missing_target",
+            message="更新或删除必须提供当前租户内的唯一 ID 或受支持的精确自然键。",
+            candidates=[],
+        )
     if not candidates:
-        return {
-            "success": False,
-            "reason": "target_not_found",
-            "message": "当前租户内未找到目标记录，未执行写入。",
-            "candidates": [],
-        }
+        return service_failure(reason="target_not_found", message="当前租户内未找到目标记录，未执行写入。", candidates=[])
     if len(candidates) > 1:
-        return {
-            "success": False,
-            "reason": "ambiguous_target",
-            "message": "精确条件匹配到多条记录，请选择唯一 ID。",
-            "candidates": candidates,
-        }
+        return service_failure(
+            reason="ambiguous_target",
+            message="精确条件匹配到多条记录，请选择唯一 ID。",
+            candidates=candidates,
+        )
     target = candidates[0]
     normalized["id"] = int(target["id"])
     normalized["_selector_field"] = selector_field
     normalized["_resolved_target"] = target
-    return {"success": True, "payload": normalized, "target": target}
+    return service_success(payload=normalized, target=target)
 
 
 def _remember_business_db_target(

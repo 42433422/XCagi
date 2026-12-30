@@ -187,7 +187,7 @@ async def customer_service_chat(
             message,
             ctx,
             target_ticket_id,
-            status_number or receipt_number,
+            status_number if status_number is not None else receipt_number,
             accepted_report,
             receipt_number,
             renewal,

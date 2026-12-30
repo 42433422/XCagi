@@ -8,6 +8,7 @@ from typing import Any
 
 from app.application.agent_orchestrator.tool_spec import validate_tool_call
 from app.application.agent_orchestrator.unified_task import UnifiedTaskError
+from app.domain.shared_services import service_failure, service_success
 from app.mod_sdk.duty_roster import all_planned_duty_employee_ids, load_duty_roster_document
 
 
@@ -82,11 +83,9 @@ def dispatch_automation(params: dict, context: dict) -> dict | None:
             "employee_id"
         ) == "user-customer-service-officer" and not platform_employee_actor(context):
             return None
-        return {
-            "success": False,
-            "execution_state": "blocked",
-            "error_code": "original_automation_call_unavailable",
-        }
+        return service_failure(
+            execution_state="blocked", error_code="original_automation_call_unavailable"
+        )
     step = run.steps[0]
     if step.step_id != context.get("step_id") or not any(
         call.call_id == context.get("call_id")
@@ -94,11 +93,9 @@ def dispatch_automation(params: dict, context: dict) -> dict | None:
         and call.params == params
         for call in run.tool_calls
     ):
-        return {
-            "success": False,
-            "execution_state": "blocked",
-            "error_code": "original_automation_call_unavailable",
-        }
+        return service_failure(
+            execution_state="blocked", error_code="original_automation_call_unavailable"
+        )
     receipt = dispatch_management_employee(
         params, {**context, "parent_run_id": run.run_id, "turn_id": str(context["call_id"])}
     )
@@ -340,7 +337,7 @@ def management_execution_coverage(context: dict[str, Any]) -> dict[str, Any]:
     repository = get_agent_run_repository()
     planned = all_planned_duty_employee_ids()
     if not isinstance(repository, SQLAlchemyAgentRunRepository) or not planned:
-        return {"success": False, "error_code": "management_evidence_unavailable"}
+        return service_failure(error_code="management_evidence_unavailable")
     now = datetime.now(UTC)
     deadline = time.monotonic() + 8
     verified: set[str] = set()
@@ -376,12 +373,11 @@ def management_execution_coverage(context: dict[str, Any]) -> dict[str, Any]:
             except (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
                 # Isolate damaged evidence without hiding a verified sibling or dispatching again.
                 partial = True
-    return {
-        "success": True,
-        "source": "management_sql",
-        "window_hours": 24,
-        "planned_employee_ids": sorted(planned),
-        "verified_employee_ids": sorted(verified),
-        "unverified_employee_ids": sorted(planned - verified),
-        "partial": partial,
-    }
+    return service_success(
+        source="management_sql",
+        window_hours=24,
+        planned_employee_ids=sorted(planned),
+        verified_employee_ids=sorted(verified),
+        unverified_employee_ids=sorted(planned - verified),
+        partial=partial,
+    )

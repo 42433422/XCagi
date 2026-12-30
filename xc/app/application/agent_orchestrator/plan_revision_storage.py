@@ -11,6 +11,8 @@ import copy
 from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
+    clone_contract,
+    latest_by_step,
     revision_calls,
     revision_fence,
     revision_proposal,
@@ -181,7 +183,7 @@ def prepare_plan_revision(
         elif step.node_id in active:
             node = active[step.node_id]
             step.depends_on = list(node.depends_on or [])
-            step.params = copy.deepcopy(node.params or {})
+            step.params = clone_contract(node.params or {})
             step.risk, step.idempotent = node.risk, node.idempotent
             if step.status == "skipped" and step.step_id not in attempts and node.node_id in blocked:
                 step.status, step.error = "pending", ""
@@ -205,15 +207,15 @@ def prepare_plan_revision(
             "base_version": version,
             "version": version + 1,
             "proposal": revision.model_dump(mode="json"),
-            "plan": copy.deepcopy(snapshot),
+            "plan": clone_contract(snapshot),
             "fingerprint": plan_fingerprint(graph),
             "base_fingerprint": plan_fingerprint(original_graph),
             "status": previous.status,
             "error": previous.error,
-            "final_output": copy.deepcopy(previous.final_output),
-            "approval_receipt": copy.deepcopy(previous.metadata.get("approval_receipt")),
-            "dispatch": copy.deepcopy(previous.metadata.get("dispatch")),
-            "local_failure": copy.deepcopy(previous.metadata.get("local_failure")),
+            "final_output": clone_contract(previous.final_output),
+            "approval_receipt": clone_contract(previous.metadata.get("approval_receipt")),
+            "dispatch": clone_contract(previous.metadata.get("dispatch")),
+            "local_failure": clone_contract(previous.metadata.get("local_failure")),
         }
     )
     state.update(
@@ -228,7 +230,7 @@ def prepare_plan_revision(
 
     selected = strategy_selection_for_revision(previous, revision)
     if selected:
-        history[-1]["selected_strategy"] = copy.deepcopy(selected)
+        history[-1]["selected_strategy"] = clone_contract(selected)
     run.metadata["plan_revision"] = state
     run.metadata["plan"] = plan_to_dict(graph)
     run.metadata["plan_sha256"] = canonical_digest(run.metadata["plan"])
@@ -297,14 +299,14 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     )
     from app.application.agent_orchestrator.run_models import active_plan_steps
 
-    expected = copy.deepcopy(previous.metadata.get("plan"))
+    expected = clone_contract(previous.metadata.get("plan"))
     actual = run.metadata.get("plan")
     if not isinstance(expected, dict) or not isinstance(actual, dict):
         return False
     nodes = {node["node_id"]: node for node in actual.get("nodes") or []}
     steps = {step.node_id: step for step in active_plan_steps(previous)}
     updated = {step.node_id: step for step in active_plan_steps(run)}
-    latest = {call.step_id: call for call in previous.tool_calls}
+    latest = latest_by_step(previous.tool_calls)
     outputs = {
         step.node_id: _verified_output_for_call(previous, step, call)
         for step in steps.values()
@@ -347,7 +349,7 @@ def _protect_selection_evidence(
         if (after is not None and before is None) or added:
             raise ValueError("selection evidence requires the original snapshot CAS")
         if before is not None:
-            run.metadata[key] = copy.deepcopy(before)
+            run.metadata[key] = clone_contract(before)
         if frozen:
             # The common event merge below retains all original events. Restore
             # these first so an ordinary stale writer cannot replace their data.
@@ -394,7 +396,7 @@ def preserve_revision_evidence(
     if version is not None:
         original_calls = {call.call_id: call for call in previous.tool_calls}
         incoming = list(run.tool_calls)
-        run.__dict__.update(copy.deepcopy(previous.__dict__))
+        run.__dict__.update(clone_contract(previous.__dict__))
         for call in incoming:
             original = original_calls.get(call.call_id)
             if original is None or (receipt := call.to_dict()) == original.to_dict():
@@ -428,7 +430,7 @@ def preserve_revision_evidence(
                 run.error = "superseded plan receipt requires reconciliation"
         return
     for key in restore:
-        state[key] = copy.deepcopy(old_state[key])
+        state[key] = clone_contract(old_state[key])
     if changed:
         if not _verified_input_progress(run, previous):
             raise ValueError(
@@ -438,10 +440,10 @@ def preserve_revision_evidence(
         run.metadata["plan_sha256"] = canonical_digest(run.metadata["plan"])
     run.metadata["plan_revision"] = state
     superseded = set(old_state.get("superseded_step_ids") or [])
-    previous_steps = {step.step_id: step for step in previous.steps}
+    previous_steps = latest_by_step(previous.steps)
     for step in run.steps:
         if step.step_id in superseded:
-            step.__dict__.update(copy.deepcopy(previous_steps[step.step_id].__dict__))
+            step.__dict__.update(clone_contract(previous_steps[step.step_id].__dict__))
 
 
 def validate_revision_parent(

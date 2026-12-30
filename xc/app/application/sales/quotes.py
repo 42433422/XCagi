@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Customer, SalesOrder, SalesOrderItem
 from app.db.models.sales import inclusive_order_bound, sales_status_predicate
+from app.domain.shared_services import service_failure, service_success
 
 from .contracts import SessionFactory
 from .idempotency import CLOSED_LOOP_FP_PREFIX
@@ -90,19 +91,18 @@ class SalesQuotes:
             orders = (
                 q.order_by(SalesOrder.id.desc()).offset((page - 1) * per_page).limit(per_page).all()
             )
-            return {
-                "success": True,
-                "data": [o.to_dict() for o in orders],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-                "summary": {
+            return service_success(
+                data=[o.to_dict() for o in orders],
+                total=total,
+                page=page,
+                per_page=per_page,
+                summary={
                     "count": total,
                     "amount": float(amount or 0),
                     "unpaid": unpaid,
                     "paid": paid,
                 },
-            }
+            )
 
     def quote(self, data: dict[str, Any], *, db: Session | None = None) -> dict[str, Any]:
         """创建幂等报价；传入 db 时仅 flush/refresh，缺省时使用自有会话并提交。"""
@@ -114,7 +114,7 @@ class SalesQuotes:
         try:
             items_data = validated_quote_request(data)
         except ValueError as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         idempotency_key = str(data.get("idempotency_key") or "").strip() or None
         idem_marker = f"idempotency:sales_quote:{idempotency_key}" if idempotency_key else None
         cm = self._sessions() if db is None else nullcontext(db)
@@ -136,18 +136,17 @@ class SalesQuotes:
                     .first()
                 )
                 if existing is not None:
-                    return {
-                        "success": True,
-                        "message": f"报价单已存在（幂等）: {existing.order_no}",
-                        "data": existing.to_dict(),
-                        "idempotent": True,
-                    }
+                    return service_success(
+                        message=f"报价单已存在（幂等）: {existing.order_no}",
+                        data=existing.to_dict(),
+                        idempotent=True,
+                    )
             from app.application.sales_quote_references import resolve_quote_references
 
             try:
                 customer, resolved_items = resolve_quote_references(ctx, data, items_data)
             except (ValueError, TypeError) as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
             if customer.id is None:
                 ctx.add(customer)
                 ctx.flush()
@@ -202,8 +201,4 @@ class SalesQuotes:
             # Freeze the receipt before the owning session commits on exit.
             # Caller-owned sessions retain their original transaction boundary.
             ctx.refresh(order)
-            return {
-                "success": True,
-                "message": f"报价单已创建: {order.order_no}",
-                "data": order.to_dict(),
-            }
+            return service_success(message=f"报价单已创建: {order.order_no}", data=order.to_dict())

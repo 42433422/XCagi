@@ -5,15 +5,31 @@ from __future__ import annotations
 import importlib
 import logging
 import os
-from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
+from app.domain.shared_services import service_failure, service_success
+from app.http.error_codes import error_envelope
 from app.runtime_integrity import record_runtime_component
-from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+
+
+route_success = service_success
+
+
+def route_failure(status_code: int, /, **fields: Any) -> JSONResponse:
+    """Preserve each route's error fields and their order in the wire response."""
+    return JSONResponse(service_failure(**fields), status_code=status_code)
+
+
+def route_error(
+    status: int, code: str, message: str, *, details: dict[str, Any] | None = None
+) -> JSONResponse:
+    """Keep the nested error contract separate from flat service failures."""
+    return JSONResponse(error_envelope(code, message, details=details), status_code=status)
 
 
 def require_execution_host(request: Request) -> None:
@@ -57,51 +73,3 @@ def import_and_mount(app: FastAPI, module_path: str, router_attr: str, prefix: s
             ok=ok,
             detail="" if ok else "Route registration failed",
         )
-
-
-def try_include_router(
-    app: FastAPI,
-    name: str,
-    loader: Callable[[], APIRouter],
-    *,
-    prefix: str | None = None,
-    tags: list[str] | None = None,
-    required_in_ci: bool = False,
-    log_level: int = logging.WARNING,
-    **include_kwargs: Any,
-) -> bool:
-    """Import and mount a router; re-raise in CI when ``required_in_ci``."""
-    try:
-        router = loader()
-        kwargs = dict(include_kwargs)
-        if prefix is not None:
-            kwargs["prefix"] = prefix
-        if tags is not None:
-            kwargs["tags"] = tags
-        app.include_router(router, **kwargs)
-        logger.info("Registered %s", name)
-        return True
-    except RECOVERABLE_ERRORS as exc:
-        if is_ci_strict() and required_in_ci:
-            raise RuntimeError(f"Required route mount failed in CI: {name}") from exc
-        logger.log(log_level, "%s not available: %s", name, exc)
-        return False
-
-
-def try_call_register(
-    app: FastAPI,
-    name: str,
-    register_fn: Callable[[FastAPI], None],
-    *,
-    required_in_ci: bool = False,
-) -> bool:
-    """Call a register function; re-raise in CI when ``required_in_ci``."""
-    try:
-        register_fn(app)
-        logger.info("Registered %s", name)
-        return True
-    except RECOVERABLE_ERRORS as exc:
-        if is_ci_strict() and required_in_ci:
-            raise RuntimeError(f"Required route registration failed in CI: {name}") from exc
-        logger.warning("%s skipped: %s", name, exc)
-        return False

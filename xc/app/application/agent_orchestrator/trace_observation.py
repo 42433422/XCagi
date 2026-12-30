@@ -14,7 +14,10 @@ from xcagi_core import (
     OBSERVATION_PROTOCOL,
     TRACE_CHECKS,
     commit_history,
+    decomposition_snapshot,
     dependency_order,
+    plan_observation_version,
+    plan_step_counts,
     replay_observations,
     trace_grade,
 )
@@ -90,10 +93,8 @@ def sdk_event_summary(event: dict[str, Any], *, round_number: int) -> dict[str, 
         )
     if method == "turn/plan/updated":
         plan = payload.get("plan") or []
-        steps = plan if isinstance(plan, list) else ()
-        statuses = (step.get("status") for step in steps if isinstance(step, dict))
-        counts = Counter(s if s in {"pending", "inProgress", "completed"} else "unknown" for s in statuses)
-        data.update(plan_digest=_digest(plan), step_count=counts.total(), step_status_counts=dict(counts))
+        total, counts = plan_step_counts(plan)
+        data.update(plan_digest=_digest(plan), step_count=total, step_status_counts=counts)
     return data
 
 
@@ -120,46 +121,30 @@ def record_sdk_event(
     from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
-    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(data["turn_id"]) or {}
-    if (
-        run.status in AGENT_TERMINAL_STATES
-        or metadata.get("revoked") is True
-        or data["thread_id"] != metadata.get("thread_id")
-        or data["turn_id"] != metadata.get("turn_id")
-        or turn.get("state") != "running"
-        or (turn.get("generation"), turn.get("host_attempt"))
-        != (metadata.get("generation"), round_number)
-    ):
-        raise XiaoxBindingError("runtime_event_conflict", "计划观察未绑定当前已授权原生轮次")
-    data.update(generation=turn["generation"], host_attempt=turn["host_attempt"])
     identity = (data["thread_id"], data["turn_id"], event["method"], data["item_id"], data["plan_digest"])
     key = _digest([run.run_id, *identity])
     event_id = "evt_" + key[:32]
-    existing = next((row for row in run.events if row.event_id == event_id), None)
-    if existing is not None:
-        if existing.data.get("payload_digest") != data["payload_digest"]:
-            raise XiaoxBindingError("runtime_event_conflict", "相同计划身份出现不同原始观察")
-        return None
     kind = "runtime.xiaox.turn.plan.updated"
+    version, conflict = plan_observation_version(
+        run.events, metadata, data, event_id, kind, run.status in AGENT_TERMINAL_STATES
+    )
+    if conflict:
+        raise XiaoxBindingError("runtime_event_conflict", conflict)
+    if not version:
+        return None
     contract = run.metadata.get("runtime_goal_contract") or {}
     data.update(
         native_key=key,
         goal_digest=str(run.metadata.get("runtime_goal_digest") or ""),
-        plan_version=1 + sum(row.event_type == kind for row in run.events),
+        plan_version=version,
         constraints_digest=_digest((contract.get("scope") or {}).get("constraints", {})),
     )
     recorded = run.add_event(kind, data=data, event_id=event_id)
     # Preserve public plans only in tenant SQL. Omit reasoning and explanations.
     # Claimed step statuses remain observations, never business receipts.
-    fields = (
-        "plan_version", "plan_digest", "payload_digest", "goal_digest", "constraints_digest",
-        "thread_id", "turn_id", "generation", "host_attempt",
+    run.metadata.setdefault("decomposition_sdk_plan_history", []).append(
+        decomposition_snapshot(data, event_id, (event.get("payload") or {}).get("plan") or [])
     )
-    run.metadata.setdefault("decomposition_sdk_plan_history", []).append({
-        "event_id": event_id,
-        **{field: data[field] for field in fields},
-        "plan": copy.deepcopy((event.get("payload") or {}).get("plan") or []),
-    })
     return dict(recorded.data)
 
 

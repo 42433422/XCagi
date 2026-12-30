@@ -11,6 +11,78 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from .plugins import AnalysisPlugin, PluginResult
 
 
+def _month_start(date):
+    return date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _shipment_totals(db, start, end, *, revenue_only=False):
+    from app.db.models.shipment import ShipmentRecord as shipment
+
+    revenue = func.coalesce(func.sum(shipment.amount), 0)
+    query = (
+        db.query(revenue)
+        if revenue_only
+        else db.query(revenue.label("revenue"), func.count(shipment.id).label("count"))
+    )
+    query = query.filter(shipment.created_at >= start, shipment.created_at < end)
+    return query.scalar() if revenue_only else query.first()
+
+
+def _trend_rows(months, now, *, revenue_only=False):
+    # Historical charts keep their leading zero-width bucket and 30-day offsets.
+    # The dashboard has its own calendar-aligned reporting bounds.
+    from app.db.session import get_db
+
+    with get_db() as db:
+        for i in range(months):
+            start = _month_start(now() - timedelta(days=30 * i))
+            end = start if i == months - 1 else (start + timedelta(days=32)).replace(day=1)
+            yield (
+                start.strftime("%Y-%m"),
+                _shipment_totals(db, start, end, revenue_only=revenue_only),
+            )
+
+
+def _ranking(db, start, dimension, limit, *columns, end=None, amount_label="total"):
+    from app.db.models.shipment import ShipmentRecord as shipment
+
+    amount = func.sum(shipment.amount)
+    query = db.query(dimension, func.coalesce(amount, 0).label(amount_label), *columns)
+    query = query.filter(shipment.created_at >= start)
+    if end is not None:
+        query = query.filter(shipment.created_at < end)
+    return query.group_by(dimension).order_by(amount.desc()).limit(limit).all()
+
+
+def _stock_value(model, price):
+    from sqlalchemy import Float, cast
+
+    return func.coalesce(func.sum(cast(model.quantity, Float) * cast(price, Float)), 0.0)
+
+
+def _active_value(db, model, price):
+    return db.query(_stock_value(model, price)).filter(model.is_active == 1).scalar()
+
+
+def _stock_totals(db, model, price) -> dict[str, Any]:
+    count = db.query(func.count(model.id)).filter(model.is_active == 1).scalar()
+    value = _active_value(db, model, price)
+    return {"total_items": int(count or 0), "total_value": round(float(value or 0), 2)}
+
+
+def _material_categories(db, *columns):
+    from app.db.models.material import Material
+
+    return (
+        db.query(
+            Material.category, _stock_value(Material, Material.unit_price).label("value"), *columns
+        )
+        .filter(Material.is_active == 1)
+        .group_by(Material.category)
+        .all()
+    )
+
+
 @dataclass
 class FinancialMetrics:
     total_revenue: float = 0.0
@@ -74,8 +146,7 @@ class FinancialReportPlugin(AnalysisPlugin):
         metrics = FinancialMetrics()
 
         with get_db() as db:
-            now = datetime.now()
-            month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            month_start = _month_start(datetime.now())
 
             result = (
                 db.query(
@@ -107,65 +178,23 @@ class FinancialReportPlugin(AnalysisPlugin):
 
     def _estimate_cost(self, db) -> float:
         try:
-            from sqlalchemy import Float as SAFloat
-            from sqlalchemy import cast
-
             from app.db.models.material import Material
 
-            inv_val = (
-                db.query(
-                    func.coalesce(
-                        func.sum(
-                            cast(Material.quantity, SAFloat) * cast(Material.unit_price, SAFloat)
-                        ),
-                        0.0,
-                    )
-                )
-                .filter(Material.is_active == 1)
-                .scalar()
-            )
-
+            inv_val = _active_value(db, Material, Material.unit_price)
             return float(inv_val or 0) * 0.3
         except RECOVERABLE_ERRORS:
             return 0.0
 
     def _get_monthly_breakdown(self) -> list[dict[str, Any]]:
         try:
-            from app.db.models.shipment import ShipmentRecord
-            from app.db.session import get_db
-
-            monthly_data = []
-            with get_db() as db:
-                for i in range(6):
-                    date = datetime.now() - timedelta(days=30 * i)
-                    month_start = date.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-                    if i == 5:
-                        month_end = month_start
-                    else:
-                        next_month = month_start + timedelta(days=32)
-                        month_end = next_month.replace(day=1)
-
-                    result = (
-                        db.query(
-                            func.coalesce(func.sum(ShipmentRecord.amount), 0).label("revenue"),
-                            func.count(ShipmentRecord.id).label("count"),
-                        )
-                        .filter(
-                            ShipmentRecord.created_at >= month_start,
-                            ShipmentRecord.created_at < month_end,
-                        )
-                        .first()
-                    )
-
-                    monthly_data.append(
-                        {
-                            "month": month_start.strftime("%Y-%m"),
-                            "revenue": round(float(result.revenue or 0), 2),
-                            "order_count": int(result.count or 0),
-                        }
-                    )
-
+            monthly_data = [
+                {
+                    "month": month,
+                    "revenue": round(float(result.revenue or 0), 2),
+                    "order_count": int(result.count or 0),
+                }
+                for month, result in _trend_rows(6, datetime.now)
+            ]
             return list(reversed(monthly_data))
         except RECOVERABLE_ERRORS:
             return []
@@ -176,24 +205,16 @@ class FinancialReportPlugin(AnalysisPlugin):
             from app.db.session import get_db
 
             with get_db() as db:
-                now = datetime.now()
-                month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-                results = (
-                    db.query(
-                        ShipmentRecord.product_name,
-                        func.coalesce(func.sum(ShipmentRecord.amount), 0).label("total_revenue"),
-                        func.coalesce(func.sum(ShipmentRecord.quantity_kg), 0).label("total_qty"),
-                        func.count(ShipmentRecord.id).label("order_count"),
-                        func.coalesce(func.avg(ShipmentRecord.unit_price), 0).label("avg_price"),
-                    )
-                    .filter(ShipmentRecord.created_at >= month_start)
-                    .group_by(ShipmentRecord.product_name)
-                    .order_by(func.sum(ShipmentRecord.amount).desc())
-                    .limit(15)
-                    .all()
+                results = _ranking(
+                    db,
+                    _month_start(datetime.now()),
+                    ShipmentRecord.product_name,
+                    15,
+                    func.coalesce(func.sum(ShipmentRecord.quantity_kg), 0).label("total_qty"),
+                    func.count(ShipmentRecord.id).label("order_count"),
+                    func.coalesce(func.avg(ShipmentRecord.unit_price), 0).label("avg_price"),
+                    amount_label="total_revenue",
                 )
-
                 return [
                     {
                         "product_name": r.product_name,
@@ -213,23 +234,15 @@ class FinancialReportPlugin(AnalysisPlugin):
             from app.db.session import get_db
 
             with get_db() as db:
-                now = datetime.now()
-                month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-                results = (
-                    db.query(
-                        ShipmentRecord.purchase_unit,
-                        func.coalesce(func.sum(ShipmentRecord.amount), 0).label("total_amount"),
-                        func.count(ShipmentRecord.id).label("order_count"),
-                        func.coalesce(func.avg(ShipmentRecord.amount), 0).label("avg_order"),
-                    )
-                    .filter(ShipmentRecord.created_at >= month_start)
-                    .group_by(ShipmentRecord.purchase_unit)
-                    .order_by(func.sum(ShipmentRecord.amount).desc())
-                    .limit(10)
-                    .all()
+                results = _ranking(
+                    db,
+                    _month_start(datetime.now()),
+                    ShipmentRecord.purchase_unit,
+                    10,
+                    func.count(ShipmentRecord.id).label("order_count"),
+                    func.coalesce(func.avg(ShipmentRecord.amount), 0).label("avg_order"),
+                    amount_label="total_amount",
                 )
-
                 return [
                     {
                         "customer": r.purchase_unit,
@@ -284,93 +297,31 @@ class InventoryValuationPlugin(AnalysisPlugin):
 
     def _get_material_valuation(self) -> dict[str, Any]:
         try:
-            from sqlalchemy import Float as SAFloat
-            from sqlalchemy import cast
-
             from app.db.models.material import Material
             from app.db.session import get_db
 
             with get_db() as db:
-                total_items = (
-                    db.query(func.count(Material.id)).filter(Material.is_active == 1).scalar() or 0
-                )
-
-                total_value = (
-                    db.query(
-                        func.coalesce(
-                            func.sum(
-                                cast(Material.quantity, SAFloat)
-                                * cast(Material.unit_price, SAFloat)
-                            ),
-                            0.0,
-                        )
-                    )
-                    .filter(Material.is_active == 1)
-                    .scalar()
-                )
-
-                category_breakdown = (
-                    db.query(
-                        Material.category,
-                        func.coalesce(
-                            func.sum(
-                                cast(Material.quantity, SAFloat)
-                                * cast(Material.unit_price, SAFloat)
-                            ),
-                            0.0,
-                        ).label("value"),
-                        func.count(Material.id).label("count"),
-                    )
-                    .filter(Material.is_active == 1)
-                    .group_by(Material.category)
-                    .all()
-                )
-
-                return {
-                    "total_items": int(total_items),
-                    "total_value": round(float(total_value or 0), 2),
-                    "categories": [
-                        {
-                            "category": c[0] or "未分类",
-                            "value": round(float(c[1] or 0), 2),
-                            "count": int(c[2] or 0),
-                        }
-                        for c in category_breakdown
-                    ],
-                }
+                totals = _stock_totals(db, Material, Material.unit_price)
+                categories = _material_categories(db, func.count(Material.id).label("count"))
+                totals["categories"] = [
+                    {
+                        "category": c[0] or "未分类",
+                        "value": round(float(c[1] or 0), 2),
+                        "count": int(c[2] or 0),
+                    }
+                    for c in categories
+                ]
+                return totals
         except RECOVERABLE_ERRORS:
             return {"total_items": 0, "total_value": 0.0, "categories": []}
 
     def _get_product_valuation(self) -> dict[str, Any]:
         try:
-            from sqlalchemy import Float as SAFloat
-            from sqlalchemy import cast
-
             from app.db.models.product import Product
             from app.db.session import get_db
 
             with get_db() as db:
-                total_items = (
-                    db.query(func.count(Product.id)).filter(Product.is_active == 1).scalar() or 0
-                )
-
-                total_value = (
-                    db.query(
-                        func.coalesce(
-                            func.sum(
-                                cast(Product.quantity, SAFloat) * cast(Product.price, SAFloat)
-                            ),
-                            0.0,
-                        )
-                    )
-                    .filter(Product.is_active == 1)
-                    .scalar()
-                )
-
-                return {
-                    "total_items": int(total_items),
-                    "total_value": round(float(total_value or 0), 2),
-                }
+                return _stock_totals(db, Product, Product.price)
         except RECOVERABLE_ERRORS:
             return {"total_items": 0, "total_value": 0.0}
 

@@ -30,7 +30,7 @@
     "Apply the original bounded prefix search to the provider counter. Search backwards by whole turns for the recent window. XCAGI retains the original latest turn and its own summary cache. The last fitting probe determines the summary allowance after reserving 32 framing tokens."
   ],
   "local_sha256": {
-    "src/condense.rs": "fbb165919fa43bc3b2f6c62c8372030ba72aac33395ec8be27b50e7d49a08a4e",
+    "src/condense.rs": "c0c87f98464a342f90b5b9055bde96c30a6e9af90a61d64b48a3722dd5bcf116",
     "LICENSE.OpenHands": "14a9b631c658eee682c6c2973525fbdf808c3457176bc47513052c559cc5ce86"
   }
 }

@@ -4,10 +4,11 @@ import logging
 import uuid
 from typing import Any, cast
 
-from app.db.models import Permission, Role, User
+from app.db.models import User
 from app.db.models.permission import PERSONAL_PLAN_PERMISSIONS
 from app.db.session import get_host_db as get_db
 from app.di.registry import get_service_registry
+from app.domain.shared_services import service_failure, service_success, user_success
 from app.domain.shared_services.session_service import get_session_service
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.logging import audit_logger
@@ -35,7 +36,7 @@ class AuthService(NeuroEventPublisherMixin):
                         {"username": username, "reason": "user_not_found"},
                         success=False,
                     )
-                    return {"success": False, "message": "用户名或密码错误"}
+                    return service_failure(message="用户名或密码错误")
 
                 if not user.is_active:
                     audit_logger.audit_log(
@@ -45,7 +46,7 @@ class AuthService(NeuroEventPublisherMixin):
                         {"username": username, "reason": "account_disabled"},
                         success=False,
                     )
-                    return {"success": False, "message": "账户已被禁用"}
+                    return service_failure(message="账户已被禁用")
 
                 if not check_password_hash(user.password, password):
                     audit_logger.audit_log(
@@ -55,40 +56,25 @@ class AuthService(NeuroEventPublisherMixin):
                         {"username": username, "reason": "wrong_password"},
                         success=False,
                     )
-                    return {"success": False, "message": "用户名或密码错误"}
+                    return service_failure(message="用户名或密码错误")
 
                 user.last_login = utc_now_naive()
                 db.commit()
 
                 session_result = self.session_service.create_session(user.id)
                 if not session_result["success"]:
-                    return {"success": False, "message": "会话创建失败"}
+                    return service_failure(message="会话创建失败")
 
                 audit_logger.audit_log(
                     "auth_success", user.id, "", {"username": username, "role": user.role}
                 )
 
-                return {
-                    "success": True,
-                    "user": {
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                    "session_id": session_result["session_id"],
-                    "expires_at": session_result["expires_at"],
-                }
+                return user_success(user, session=session_result)
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("authenticate failed (error_id=%s)", err_id)
-                return {
-                    "success": False,
-                    "message": "登录失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="登录失败，请稍后重试", error_id=err_id)
 
     def logout(self, session_id: str) -> bool:
         result = self.session_service.delete_session(session_id)
@@ -105,29 +91,10 @@ class AuthService(NeuroEventPublisherMixin):
             return list(PERSONAL_PLAN_PERMISSIONS)
         if enabled():
             return existing_permissions(user)
-        from app.application.tenant_rbac_policy import (
-            TENANT_PERMISSION_CODES,
-            is_tenant_role,
-            owner_permission_for_user,
-            role_belongs_to_user,
-        )
+        from app.application.tenant_rbac_policy import login_permissions
 
         with get_db() as db:
-            if user.role == "admin" and user.tier == "admin" and user.tenant_id is None:
-                perms = db.query(Permission).all()
-                return [p.code for p in perms]
-
-            role = db.query(Role).filter(Role.name == user.role).first()
-            codes = [p.code for p in role.permissions] if role else []
-            if is_tenant_role(user.role):
-                codes = (
-                    [code for code in codes if code in TENANT_PERMISSION_CODES]
-                    if role_belongs_to_user(user.role, user.tenant_id)
-                    else []
-                )
-            if owner_permission_for_user(user) and "tenant.manage_roles" not in codes:
-                codes.append("tenant.manage_roles")
-            return list(codes)
+            return login_permissions(db, user)
 
     def has_permission(self, user: User, permission_code: str) -> bool:
         from app.db.bootstrap.guarded import enabled
@@ -145,7 +112,7 @@ class AuthService(NeuroEventPublisherMixin):
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 if not check_password_hash(user.password, old_password):
                     audit_logger.audit_log(
@@ -155,43 +122,35 @@ class AuthService(NeuroEventPublisherMixin):
                         {"reason": "wrong_old_password"},
                         success=False,
                     )
-                    return {"success": False, "message": "原密码错误"}
+                    return service_failure(message="原密码错误")
 
                 user.password = generate_password_hash(new_password)
                 db.commit()
                 audit_logger.audit_log("change_password", user_id, "", {"username": user.username})
-                return {"success": True, "message": "密码修改成功"}
+                return service_success(message="密码修改成功")
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("change_password failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "密码修改失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="密码修改失败，请稍后重试", error_id=err_id)
 
     def reset_password(self, user_id: int, new_password: str) -> dict[str, Any]:
         with get_db() as db:
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if not user:
-                    return {"success": False, "message": "用户不存在"}
+                    return service_failure(message="用户不存在")
 
                 user.password = generate_password_hash(new_password)
                 db.commit()
                 self.session_service.delete_user_sessions(user_id)
                 audit_logger.audit_log("reset_password", user_id, "", {"username": user.username})
-                return {"success": True, "message": "密码已重置，请使用新密码登录"}
+                return service_success(message="密码已重置，请使用新密码登录")
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
                 logger.exception("reset_password failed (error_id=%s user_id=%s)", err_id, user_id)
-                return {
-                    "success": False,
-                    "message": "密码重置失败，请稍后重试",
-                    "error_id": err_id,
-                }
+                return service_failure(message="密码重置失败，请稍后重试", error_id=err_id)
 
 
 def get_auth_service() -> AuthService:

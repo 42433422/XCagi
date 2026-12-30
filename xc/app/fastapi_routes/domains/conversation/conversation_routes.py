@@ -8,6 +8,7 @@ import os
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -164,7 +165,7 @@ def conversations_delete(request: Request, session_id: str):
         return {"success": success}
     except RECOVERABLE_ERRORS as e:
         logger.error("conversations delete: %s", e)
-        return JSONResponse({"success": False, "message": "删除会话失败"}, status_code=500)
+        return route_failure(500, message="删除会话失败")
 
 
 @router.put("/api/conversations/{session_id}/title")
@@ -192,7 +193,7 @@ def ai_analyze_export(export_id: str):
             char for char in str(export_id)[:64] if char.isalnum() or char in {"-", "_"}
         )
         if not safe_export_id or safe_export_id != export_id:
-            return JSONResponse({"success": False, "message": "导出编号无效"}, status_code=400)
+            return route_failure(400, message="导出编号无效")
         service = get_data_analysis_service()
         upload_root = os.path.realpath(os.path.abspath(get_upload_dir()))
         output_path = os.path.realpath(
@@ -200,7 +201,7 @@ def ai_analyze_export(export_id: str):
         )
         upload_prefix = upload_root.rstrip(os.sep) + os.sep
         if output_path != upload_root and not output_path.startswith(upload_prefix):
-            return JSONResponse({"success": False, "message": "导出编号无效"}, status_code=400)
+            return route_failure(400, message="导出编号无效")
         success = service.export_to_excel({}, output_path)
         if success and os.path.exists(output_path):
             return FileResponse(
@@ -208,10 +209,10 @@ def ai_analyze_export(export_id: str):
                 filename=f"分析报告_{safe_export_id[:8]}.xlsx",
                 media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-        return JSONResponse({"success": False, "message": "导出失败"}, status_code=500)
+        return route_failure(500, message="导出失败")
     except RECOVERABLE_ERRORS:
         logger.exception("analysis export failed")
-        return JSONResponse({"success": False, "message": "导出失败"}, status_code=500)
+        return route_failure(500, message="导出失败")
 
 
 @router.post("/api/ai/message/save")
@@ -223,22 +224,22 @@ def ai_message_save(request: Request, body: dict = Body(default_factory=dict)):
 
     service = get_conversation_app_service()
     if not body:
-        return JSONResponse({"success": False, "message": "请求数据不能为空"}, status_code=400)
+        return route_failure(400, message="请求数据不能为空")
     session_id = body.get("session_id")
     role = body.get("role")
     content = body.get("content")
     intent = body.get("intent", "")
     metadata = body.get("metadata", "")
     if not session_id:
-        return JSONResponse({"success": False, "message": "会话 ID 不能为空"}, status_code=400)
+        return route_failure(400, message="会话 ID 不能为空")
     if not role:
-        return JSONResponse({"success": False, "message": "角色不能为空"}, status_code=400)
+        return route_failure(400, message="角色不能为空")
     if role in ("ai", "bot"):
         role = "assistant"
     if role not in ("user", "assistant", "system"):
-        return JSONResponse({"success": False, "message": f"无效的角色：{role}"}, status_code=400)
+        return route_failure(400, message=f"无效的角色：{role}")
     if not content:
-        return JSONResponse({"success": False, "message": "消息内容不能为空"}, status_code=400)
+        return route_failure(400, message="消息内容不能为空")
 
     user_id_str, scope = _history_identity(request)
     body = {**body, "user_id": user_id_str, "role": role}

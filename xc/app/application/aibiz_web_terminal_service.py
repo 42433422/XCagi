@@ -37,6 +37,7 @@ from app.application.aibiz_surface_images import (
 from app.application.aibiz_surface_images import (
     transform_png_view as _transform_png_view,  # noqa: F401
 )
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,7 @@ async def serve_surface_image(
         authorization = await _resolve_market_authorization(request)
     except RuntimeError:
         logger.exception("market authorization resolution failed")
-        return JSONResponse({"success": False, "message": "市场授权暂不可用"}, status_code=500)
+        return JSONResponse(service_failure(message="市场授权暂不可用"), status_code=500)
 
     raw = await _load_surface_png_bytes(
         lane, index, prefer_remote=prefer_remote, authorization=authorization
@@ -162,8 +163,8 @@ async def serve_surface_image(
         return _png_http_response(raw, view=view)
 
     if not authorization:
-        return JSONResponse({"success": False, "message": "需要 market 会话"}, status_code=401)
-    return JSONResponse({"success": False, "message": "截图不存在"}, status_code=404)
+        return JSONResponse(service_failure(message="需要 market 会话"), status_code=401)
+    return JSONResponse(service_failure(message="截图不存在"), status_code=404)
 
 
 async def build_terminal_payload(
@@ -183,7 +184,7 @@ async def build_terminal_payload(
     except RECOVERABLE_ERRORS:
         logger.exception("market surface proxy unavailable")
         return JSONResponse(
-            {"success": False, "message": "市场代理暂不可用"},
+            service_failure(message="市场代理暂不可用"),
             status_code=500,
         )
 
@@ -191,7 +192,7 @@ async def build_terminal_payload(
         authorization = await _resolve_market_authorization(request)
     except RuntimeError:
         logger.exception("market authorization resolution failed")
-        return JSONResponse({"success": False, "message": "市场授权暂不可用"}, status_code=500)
+        return JSONResponse(service_failure(message="市场授权暂不可用"), status_code=500)
 
     surface, surface_note = await _resolve_surface_audit(
         lane, refresh=refresh, authorization=authorization, compact=compact
@@ -213,18 +214,17 @@ async def build_terminal_payload(
                 "surface_audit_note": surface_note,
                 "android_audit": surface.get("android_audit"),
             }
-            return {"success": True, "data": guest_data}
+            return service_success(data=guest_data)
         return JSONResponse(
-            {
-                "success": False,
-                "message": "需要 market 会话，或配置 XCAGI_AIBIZ_MARKET_USER / XCAGI_AIBIZ_MARKET_PASSWORD（未配置时自动尝试演示账号 xcagi-enterprise-demo）；P-W 亦需今日 surface-audit 缓存或远端 MODstore",
-                "data": {
+            service_failure(
+                message="需要 market 会话，或配置 XCAGI_AIBIZ_MARKET_USER / XCAGI_AIBIZ_MARKET_PASSWORD（未配置时自动尝试演示账号 xcagi-enterprise-demo）；P-W 亦需今日 surface-audit 缓存或远端 MODstore",
+                data={
                     "terminal": terminal,
                     "lane": lane,
                     "workflow_node": workflow_node,
                     "market_base_url": _market_base_url(),
                 },
-            },
+            ),
             status_code=401,
         )
 
@@ -242,7 +242,7 @@ async def build_terminal_payload(
         "surface_audit_note": surface_note,
         "android_audit": surface.get("android_audit"),
     }
-    return {"success": True, "data": authorized_data}
+    return service_success(data=authorized_data)
 
 
 async def fetch_surface_page_payload(
@@ -259,7 +259,7 @@ async def fetch_surface_page_payload(
         authorization = await _resolve_market_authorization(request)
     except RuntimeError:
         logger.exception("market authorization resolution failed")
-        return JSONResponse({"success": False, "message": "市场授权暂不可用"}, status_code=500)
+        return JSONResponse(service_failure(message="市场授权暂不可用"), status_code=500)
 
     if lane in ("P-App", "P-S") or not authorization:
         try:
@@ -270,13 +270,10 @@ async def fetch_surface_page_payload(
                 list(local.get("pages") or []) if isinstance(local.get("pages"), list) else []
             )
             if index >= len(pages or []):
-                return JSONResponse(
-                    {"success": False, "message": "index out of range"}, status_code=404
-                )
+                return JSONResponse(service_failure(message="index out of range"), status_code=404)
             page = pages[index] if isinstance(pages[index], dict) else {}
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "lane": lane,
                     "index": index,
                     "total": len(pages or []),
@@ -292,11 +289,11 @@ async def fetch_surface_page_payload(
                             "screenshot_saved",
                         )
                     },
-                },
-            }
+                }
+            )
         except RECOVERABLE_ERRORS:
             logger.exception("surface audit capture failed")
-            return JSONResponse({"success": False, "message": "界面巡检暂不可用"}, status_code=500)
+            return JSONResponse(service_failure(message="界面巡检暂不可用"), status_code=500)
 
     from app.application.market_account import _proxy_json
 
@@ -311,12 +308,9 @@ async def fetch_surface_page_payload(
     if surface_raw.get("_error_response"):
         return cast("dict[str, Any] | JSONResponse", surface_raw["_error_response"])
     if surface_raw.get("success") and isinstance(surface_raw.get("data"), dict):
-        return {"success": True, "data": surface_raw["data"]}
+        return service_success(data=surface_raw["data"])
     return JSONResponse(
-        {
-            "success": False,
-            "message": str(surface_raw.get("message") or "surface page unavailable"),
-        },
+        service_failure(message=str(surface_raw.get("message") or "surface page unavailable")),
         status_code=502,
     )
 

@@ -15,7 +15,6 @@ import ipaddress
 import json
 import math
 import os
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -26,6 +25,7 @@ from filelock import FileLock, Timeout
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.trace import StatusCode
+from xcagi_core import write_private
 
 from app.security.log_redaction import redact_log_text
 from app.utils.deployment import env_flag
@@ -157,21 +157,7 @@ def span_projection(span: ReadableSpan) -> dict[str, Any]:
 
 def _write(path: Path, value: Any) -> None:
     """Replace only this delivery checkpoint after fsync; readers never see halves."""
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".delivery-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    write_private(path, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
 class UnconfirmedBatch(Exception):

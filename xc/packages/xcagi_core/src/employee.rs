@@ -2,6 +2,10 @@
 #[cfg(feature = "python")]
 mod continuity;
 pub mod dispatch;
+#[cfg(feature = "python")]
+mod knowledge;
+#[cfg(feature = "python")]
+mod slots;
 pub mod workspace;
 #[cfg(feature = "python")]
 use pyo3::{
@@ -136,21 +140,74 @@ pub fn employee_handoff_actions(
     grant: Vec<String>,
     legacy: bool,
 ) -> Option<Vec<(String, String)>> {
-    let allowed = grant
-        .iter()
-        .map(String::as_str)
-        .collect::<indexmap::IndexSet<_>>();
-    let wildcard = legacy && allowed.contains("*");
+    let allowed = grant.iter().map(String::as_str).collect();
     scope
         .iter()
         .map(|token| {
-            let (tool, action) = token.split_once('.')?;
-            if tool.is_empty() || action.is_empty() || action.contains('.') {
-                return None;
-            }
-            (wildcard || grants_action(&allowed, token, tool)).then(|| (tool.into(), action.into()))
+            handoff_action(token, &allowed, legacy)
+                .map(|(tool, action)| (tool.into(), action.into()))
         })
         .collect()
+}
+
+fn handoff_action<'a>(
+    token: &'a str,
+    allowed: &indexmap::IndexSet<&str>,
+    legacy: bool,
+) -> Option<(&'a str, &'a str)> {
+    let (tool, action) = token.split_once('.')?;
+    (!tool.is_empty()
+        && !action.is_empty()
+        && !action.contains('.')
+        && ((legacy && allowed.contains("*")) || grants_action(allowed, token, tool)))
+    .then_some((tool, action))
+}
+
+// As in Codex agent/control/spawn.rs, live authority cannot exceed the
+// original parent profile. A target-specific task grant is an extra ceiling.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_handoff_grants(
+    scope: Vec<String>,
+    frozen: &Bound<'_, PyDict>,
+    live: &Bound<'_, PyDict>,
+    grants: &Bound<'_, PyAny>,
+    target: &str,
+) -> PyResult<bool> {
+    use pyo3::types::PyFrozenSet;
+    let covers = |row: &Bound<'_, PyDict>, key: &str, legacy| -> PyResult<bool> {
+        let Some(raw) = row.get_item(key)? else {
+            return Ok(true);
+        };
+        if !(raw.is_instance_of::<PyList>()
+            || raw.is_instance_of::<PyTuple>()
+            || raw.is_instance_of::<PySet>()
+            || raw.is_instance_of::<PyFrozenSet>())
+        {
+            return Ok(false);
+        }
+        let mut grant = Vec::new();
+        for item in raw.try_iter()? {
+            let item = item?;
+            if !item.is_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            grant.push(item.extract::<String>()?);
+        }
+        let allowed = grant.iter().map(String::as_str).collect();
+        Ok(scope
+            .iter()
+            .all(|token| handoff_action(token, &allowed, legacy).is_some()))
+    };
+    for source in [frozen, live] {
+        if !covers(source, "employee_tool_allowlist", false)? {
+            return Ok(false);
+        }
+    }
+    match grants.cast::<PyDict>() {
+        Ok(task) => covers(task, target, true),
+        Err(_) => Ok(true),
+    }
 }
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -199,6 +256,41 @@ pub fn employee_tool_intersection(layers: Vec<Vec<String>>) -> Option<Vec<String
         allowed = Some(next);
     }
     allowed.map(|names| names.into_iter().map(str::to_owned).collect())
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_explicit_tools<'py>(
+    config: &Bound<'py, PyDict>,
+    manifest: &Bound<'py, PyDict>,
+) -> PyResult<Option<Vec<String>>> {
+    use crate::context::View;
+    let actions = config.as_any().field("actions")?;
+    let agent = actions.field("agent")?;
+    let pack = manifest.as_any().field("employee_config_v2")?;
+    let mut layers = Vec::new();
+    for layer in [config.as_any(), &actions, &agent, &pack, manifest.as_any()] {
+        if let Some(items) = layer.get("tools")? {
+            let Some(names) = items.list() else {
+                return Ok(Some(Vec::new()));
+            };
+            let tools = names.filter(View::is_string).map(|s| s.extract::<String>());
+            layers.push(tools.collect::<PyResult<_>>()?);
+        }
+    }
+    Ok(employee_tool_intersection(layers))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_read_only(manifest: &Bound<'_, PyDict>, config: &Bound<'_, PyDict>) -> PyResult<bool> {
+    use crate::context::View;
+    let agent = config.as_any().field("actions")?.field("agent")?;
+    let pack = manifest.as_any().field("employee_config_v2")?;
+    let read_only = |policy: Bound<'_, PyAny>| policy.field("read_only")?.truthy();
+    Ok(read_only(agent.field("workspace")?)?
+        || read_only(config.as_any().field("workspace_policy")?)?
+        || read_only(pack.field("workspace_policy")?)?)
 }
 
 // Existing hints only select from the actor's visible registry, and only
@@ -1093,6 +1185,8 @@ fn employee_failure<'py>(
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     continuity::register(m)?;
+    knowledge::register(m)?;
+    slots::register(m)?;
     dispatch::register(m)?;
     m.add_class::<workspace::EmployeePathGlob>()?;
     native_functions!(m;
@@ -1118,8 +1212,9 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
     native_functions!(m;
         employee_memory_owner, employee_run_source, employee_memory_matches,
-        employee_observation_scope, employee_observation, employee_handoff_actions,
+        employee_observation_scope, employee_observation, employee_handoff_actions, employee_handoff_grants,
         employee_handoff_pending, employee_tool_intersection, employee_default_tools,
+        employee_explicit_tools, employee_read_only,
         employee_conversation, employee_flag, memory_options, perception_file,
         perception_options,
     )

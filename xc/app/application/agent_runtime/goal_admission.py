@@ -8,15 +8,20 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cache, partial
 from itertools import pairwise
 from typing import Any
 
 from xcagi_core import (
     InventoryLedger,
+    clone_contract,
+    inventory_event,
+    inventory_freeze_error,
+    inventory_pristine,
     inventory_request_allowed,
     review_input_identity,
     review_segment_items,
-    segment_proof_error,
+    segment_checkpoint_error,
 )
 
 from app.application.agent_runtime.verification_budget import (
@@ -50,7 +55,7 @@ from app.domain.task_lifecycle.goal_review_models import (
     goal_inventory_response,
     goal_review_spans,
     inventory_obligations,
-    reviewed_inventory_obligations,
+    validate_inventory_assessment,
     validate_inventory_goals,
 )
 from app.infrastructure.xiaox.binding import XiaoxBindingError
@@ -59,6 +64,14 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 INVENTORY_KEY = "runtime_goal_inventory_task"
 INVENTORY_HEADER = "x-xcagi-goal-inventory-job"
+_inventory_changed = partial(AgentRuntimeContractError, "goal_inventory_changed")
+_inventory_unavailable = partial(AgentRuntimeContractError, "goal_inventory_unavailable")
+
+
+@cache
+def _inventory_schema(model):
+    # Static Pydantic definitions only. The payload and source evidence are rebuilt per call.
+    return model.model_json_schema()
 
 
 def _inventory_request(
@@ -87,7 +100,7 @@ def _inventory_request(
         "host_scope": contract["scope"],
         "source_catalogue": goal_source_catalogue(contract, answers),
         "answers": answers,
-        "output_schema": schema.model_json_schema(),
+        "output_schema": _inventory_schema(schema),
     }
     if source_batch is not None:
         payload["source_batch"] = source_batch
@@ -128,7 +141,7 @@ def _inventory_request(
 def _raw_inventory_contract(run: Any) -> dict:
     validate_runtime_goal(run)
     raw = {
-        key: copy.deepcopy(value)
+        key: clone_contract(value)
         for key, value in run.metadata["runtime_goal_contract"].items()
         if key not in {"obligations", "digest"}
     }
@@ -156,17 +169,7 @@ def _inventory_phase(phase: str, batch: int | None) -> str:
 
 
 def _before_goal_execution(run: Any, metadata: dict, ledger: InventoryLedger) -> None:
-    if (
-        metadata.get("calls")
-        or metadata.get("thread_id")
-        or run.tool_calls
-        or any(
-            step.attempt_count or step.status in {"completed", "failed", "running"}
-            for step in run.steps
-        )
-        or any(event.event_type == "runtime.xiaox.turn.started" for event in run.events)
-        or ledger.foreign
-    ):
+    if not inventory_pristine(run, metadata, ledger):
         raise AgentRuntimeContractError(
             "goal_inventory_legacy_missing",
             "原任务已执行但没有执行前义务清单；保留原回执，不得补签或重做业务",
@@ -179,19 +182,19 @@ def _inventory_call(
     try:
         return ledger.original(_inventory_phase(phase, batch), job, digest, canonical_digest)
     except BlockingIOError as exc:
-        raise AgentRuntimeContractError(
-            "goal_inventory_unavailable", "原义务核验调用或计量尚未结清，不能重复请求"
-        ) from exc
+        raise _inventory_unavailable("原义务核验调用或计量尚未结清，不能重复请求") from exc
     except ValueError as exc:
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "义务清单缺少唯一原模型网关已结算输入、身份与响应证据"
-        ) from exc
+        raise _inventory_changed("义务清单缺少唯一原模型网关已结算输入、身份与响应证据") from exc
 
 
 def _inventory_source(call: tuple[str, dict]) -> dict:
     key, row = call
     fields = ("inventory_request_digest", "inventory_wire_digest", "inventory_response_digest")
     return {"request_id": key, **{field: row[field] for field in fields}}
+
+
+def _start_identity(job: dict) -> dict:
+    return {key: job[key] for key in ("job_id", "goal_digest", "input_digest")}
 
 
 def _freeze_identity(job: dict, contract: dict) -> dict:
@@ -207,7 +210,7 @@ def _inventory_job(run: Any, metadata: dict) -> tuple[dict, dict, InventoryLedge
     raw = _raw_inventory_contract(run)
     job = run.metadata.get(INVENTORY_KEY)
     if not isinstance(job, dict) or job.get("version") != INVENTORY_VERSION:
-        raise AgentRuntimeContractError("goal_inventory_unavailable", "缺少宿主持久义务核验阶段")
+        raise _inventory_unavailable("缺少宿主持久义务核验阶段")
     answers = job.get("answers")
     if (
         not isinstance(answers, list)
@@ -215,17 +218,9 @@ def _inventory_job(run: Any, metadata: dict) -> tuple[dict, dict, InventoryLedge
         or job.get("goal_digest") != raw["digest"]
         or job.get("input_digest") != canonical_digest(_inventory_input(raw, answers))
         or job.get("job_id") != _inventory_job_id(run, job["input_digest"])
-        or not any(
-            event.event_type == "runtime.goal.inventory.started"
-            and all(
-                event.data.get(key) == job[key] for key in ("job_id", "goal_digest", "input_digest")
-            )
-            for event in run.events
-        )
+        or not inventory_event(run.events, "runtime.goal.inventory.started", _start_identity(job))
     ):
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "宿主原始义务输入或核验身份已改变"
-        )
+        raise _inventory_changed("宿主原始义务输入或核验身份已改变")
     completed = {call.call_id for call in run.llm_calls if call.status == "completed"}
     return raw, job, InventoryLedger(metadata.get("model_requests") or {}, job["job_id"], completed)
 
@@ -241,7 +236,7 @@ def _batch_position(raw: dict, job: dict) -> tuple[Sequence[list[dict] | None], 
         or type(index) is not int
         or not 0 <= index < len(batches)
     ):
-        raise AgentRuntimeContractError("goal_inventory_changed", "原义务批次身份无效")
+        raise _inventory_changed("原义务批次身份无效")
     return batches, index
 
 
@@ -251,7 +246,7 @@ def _extracted_inventory(
     request = _inventory_request(raw, job["answers"], "extract", source_batch=spans)
     call = _inventory_call(ledger, job, "extract", batch, canonical_digest(request))
     if call is None:
-        raise AgentRuntimeContractError("goal_inventory_unavailable", "原义务提取尚未结算")
+        raise _inventory_unavailable("原义务提取尚未结算")
     return call, goal_inventory_response(call[1]["inventory_response"])
 
 
@@ -260,25 +255,20 @@ def prepare_goal_inventory(run: Any, metadata: dict) -> dict:
     if run.metadata.get("runtime_goal_contract", {}).get("obligations") is not None:
         require_goal_inventory(run)
         run.metadata[INVENTORY_KEY]["generation"] = metadata.get("generation")
-        return copy.deepcopy(run.metadata[INVENTORY_KEY])
+        return clone_contract(run.metadata[INVENTORY_KEY])
     if run.metadata.get(INVENTORY_KEY) is not None:
         _, job, ledger = _inventory_job(run, metadata)
         _before_goal_execution(run, metadata, ledger)
         if job.get("state") != "running":
-            raise AgentRuntimeContractError(
-                "goal_inventory_unavailable", "原义务核验未通过，不能重新生成替代清单"
-            )
+            raise _inventory_unavailable("原义务核验未通过，不能重新生成替代清单")
         metadata["active_phase"] = "goal_inventory"
         job["generation"] = metadata.get("generation")
-        return copy.deepcopy(job)
+        return clone_contract(job)
     raw = _raw_inventory_contract(run)
     ledger = InventoryLedger(metadata.get("model_requests") or {}, "", set())
     _before_goal_execution(run, metadata, ledger)
-    if not any(
-        event.event_type == "runtime.goal.bound" and event.data.get("goal_digest") == raw["digest"]
-        for event in run.events
-    ):
-        raise AgentRuntimeContractError("goal_inventory_unavailable", "原始目标尚未由宿主冻结")
+    if not inventory_event(run.events, "runtime.goal.bound", {"goal_digest": raw["digest"]}):
+        raise _inventory_unavailable("原始目标尚未由宿主冻结")
     answers = goal_answers(run)
     input_digest = canonical_digest(_inventory_input(raw, answers))
     batches = _inventory_batches(raw, answers)
@@ -303,11 +293,8 @@ def prepare_goal_inventory(run: Any, metadata: dict) -> dict:
         job.update(batch=0, batch_count=len(batches))
     run.metadata[INVENTORY_KEY] = job
     metadata["active_phase"] = "goal_inventory"
-    run.add_event(
-        "runtime.goal.inventory.started",
-        data={key: job[key] for key in ("job_id", "goal_digest", "input_digest")},
-    )
-    return copy.deepcopy(job)
+    run.add_event("runtime.goal.inventory.started", data=_start_identity(job))
+    return clone_contract(job)
 
 
 def _inventory_request_context(run, metadata, body, job_id, raw, job, ledger):
@@ -316,21 +303,17 @@ def _inventory_request_context(run, metadata, body, job_id, raw, job, ledger):
     spans = batches[batch or 0]
     _before_goal_execution(run, metadata, ledger)
     if not inventory_request_allowed(job, metadata, body, job_id):
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "模型请求不属于当前宿主只读义务核验阶段"
-        )
-    goals = draft = None
+        raise _inventory_changed("模型请求不属于当前宿主只读义务核验阶段")
+    goals = None
     if job["phase"] == "review":
         _, draft = _extracted_inventory(ledger, raw, job, batch, spans)
         goals = inventory_obligations(raw, draft, job["answers"], source_batch=spans)
     expected = _inventory_request(raw, job["answers"], job["phase"], goals, source_batch=spans)
     digest = canonical_digest(expected)
     if job.get("request") != expected or job.get("request_digest") != digest:
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "模型请求改变了原始义务输入或只读核验规则"
-        )
+        raise _inventory_changed("模型请求改变了原始义务输入或只读核验规则")
     call = _inventory_call(ledger, job, job["phase"], batch, digest)
-    return batches, batch, draft, call
+    return batches, batch, goals, call
 
 
 def inventory_request_context(run: Any, metadata: dict, body: dict, job_id: str) -> dict:
@@ -351,9 +334,7 @@ def inventory_request_context(run: Any, metadata: dict, body: dict, job_id: str)
     except AgentRuntimeContractError:
         raise
     except (ValueError, TypeError, KeyError) as exc:
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "原义务输入或源响应结构无效"
-        ) from exc
+        raise _inventory_changed("原义务输入或源响应结构无效") from exc
 
 
 def _inventory_commitment(ledger, raw, job, batches, current) -> tuple[dict, set[str]]:
@@ -367,16 +348,10 @@ def _inventory_commitment(ledger, raw, job, batches, current) -> tuple[dict, set
         request = _inventory_request(raw, job["answers"], "review", candidate, source_batch=spans)
         assessed = _inventory_call(ledger, job, "review", batch, canonical_digest(request))
         if assessed is None:
-            raise AgentRuntimeContractError("goal_inventory_changed", "原义务完整性复核响应缺失")
-        goals.extend(
-            reviewed_inventory_obligations(
-                raw,
-                draft,
-                goal_inventory_response(assessed[1]["inventory_response"]),
-                job["answers"],
-                source_batch=spans,
-            )
-        )
+            raise _inventory_changed("原义务完整性复核响应缺失")
+        review = goal_inventory_response(assessed[1]["inventory_response"])
+        validate_inventory_assessment(candidate, review, spans is not None)
+        goals.extend(candidate)
         sources["extract"].append(_inventory_source(extracted))
         sources["review"].append(_inventory_source(assessed))
         ids.update((extracted[0], assessed[0]))
@@ -401,11 +376,11 @@ def advance_goal_inventory(run: Any, metadata: dict) -> dict:
         require_goal_inventory(run)
     else:
         _advance_inventory(run, metadata, raw, job, ledger)
-    return copy.deepcopy(job)
+    return clone_contract(job)
 
 
 def _advance_inventory(run: Any, metadata: dict, raw: dict, job: dict, ledger: InventoryLedger) -> bool:
-    batches, batch, draft, call = _inventory_request_context(
+    batches, batch, candidate, call = _inventory_request_context(
         run, metadata, job["request"], job["job_id"], raw, job, ledger
     )
     if call is None:
@@ -420,9 +395,9 @@ def _advance_inventory(run: Any, metadata: dict, raw: dict, job: dict, ledger: I
                 phase = "review"
                 request = _inventory_request(raw, answers, phase, goals, source_batch=spans)
             else:
-                reviewed_inventory_obligations(raw, draft, response, answers, source_batch=spans)
+                assert batch is not None and candidate is not None
+                validate_inventory_assessment(candidate, response, True)
                 phase = "extract"
-                assert batch is not None
                 request = _inventory_request(raw, answers, phase, source_batch=batches[batch + 1])
                 job["batch"] = batch + 1
             job.update(phase=phase, request=request, request_digest=canonical_digest(request))
@@ -439,10 +414,7 @@ def _advance_inventory(run: Any, metadata: dict, raw: dict, job: dict, ledger: I
         require_goal_inventory(run)
         return True
     except (ValueError, TypeError, KeyError) as exc:
-        raise AgentRuntimeContractError(
-            "goal_inventory_unavailable",
-            "独立义务提取或完整性复核未通过；保留原输入与响应，不得执行",
-        ) from exc
+        raise _inventory_unavailable("独立义务提取或完整性复核未通过；保留原输入与响应，不得执行") from exc
 
 
 def _require_goal_inventory(run: Any) -> dict:
@@ -451,43 +423,23 @@ def _require_goal_inventory(run: Any) -> dict:
     raw, job, ledger = _inventory_job(run, metadata)
     inventory = run.metadata["runtime_goal_contract"].get("obligations")
     if job.get("state") != "frozen" or not isinstance(inventory, dict):
-        raise AgentRuntimeContractError(
-            "goal_inventory_unavailable", "原始逐项目标尚未在执行前冻结"
-        )
+        raise _inventory_unavailable("原始逐项目标尚未在执行前冻结")
     batches, index = _batch_position(raw, job)
     expected, ids = _inventory_commitment(ledger, raw, job, batches, index)
     if inventory != expected or job.get("inventory_digest") != expected["digest"]:
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "冻结义务清单与原独立模型证据不一致"
-        )
+        raise _inventory_changed("冻结义务清单与原独立模型证据不一致")
     frozen = _freeze_identity(job, run.metadata["runtime_goal_contract"])
-    positions = [
-        i for i, event in enumerate(run.events)
-        if event.event_type == "runtime.goal.inventory.frozen"
-        and all(event.data.get(key) == value for key, value in frozen.items())
-    ]
-    if len(positions) != 1:
-        raise AgentRuntimeContractError("goal_inventory_changed", "缺少唯一执行前冻结凭据")
     valid_phases = [
         _inventory_phase(phase, position if index is not None else None)
         for position in range(len(batches))
         for phase in ("extract", "review")
     ]
     allowed = ids.union(ledger.safe_failures(valid_phases))
-    completed = set()
-    for event in run.events[: positions[0]]:
-        if event.event_type == "runtime.model.completed":
-            completed.add(event.data.get("request_id"))
-        elif event.event_type == "runtime.xiaox.turn.started" or (
-            event.event_type == "runtime.model.started" and event.data.get("request_id") not in allowed
-        ):
-            break
-    else:
-        if completed == ids:
-            return copy.deepcopy(inventory)
-    raise AgentRuntimeContractError(
-        "goal_inventory_changed", "义务清单不是在原执行前依据独立已结算响应冻结"
-    )
+    error = inventory_freeze_error(run.events, frozen, ids, allowed)
+    if error:
+        message = "缺少唯一执行前冻结凭据" if error == "identity" else "义务清单不是在原执行前依据独立已结算响应冻结"
+        raise _inventory_changed(message)
+    return clone_contract(inventory)
 
 
 def require_goal_inventory(run: Any) -> dict:
@@ -496,9 +448,7 @@ def require_goal_inventory(run: Any) -> dict:
     except AgentRuntimeContractError:
         raise
     except (ValueError, TypeError, KeyError) as exc:
-        raise AgentRuntimeContractError(
-            "goal_inventory_changed", "原始义务清单或原SQL模型证据结构无效"
-        ) from exc
+        raise _inventory_changed("原始义务清单或原SQL模型证据结构无效") from exc
 
 
 def inventory_recovery_ready(run: Any) -> bool:
@@ -573,7 +523,7 @@ def trusted_runtime_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
     if not isinstance(raw, dict):
         raise XiaoxBindingError("runtime_identity_required", "运行需要可信登录身份")
-    context = copy.deepcopy(raw)
+    context = clone_contract(raw)
     actor = _bound_actor(context)
     if company_platform_host() and not company_control_session(context["_actor_authorization"]):
         raise XiaoxBindingError("desktop_host_required", "客户任务须由主运行电脑执行")
@@ -817,7 +767,7 @@ def prepare_runtime_goal(
     existing = run.metadata.get("runtime_goal_contract")
     if existing is not None:
         validate_runtime_goal(run)
-        return RuntimeGoal(contract=copy.deepcopy(existing))
+        return RuntimeGoal(contract=clone_contract(existing))
     context = binding.context
     from app.infrastructure.xiaox.hierarchy_tools import (
         narrow_hierarchy_actions,
@@ -840,7 +790,7 @@ def prepare_runtime_goal(
             and "attachment_upload_ids" in attached
             and (context_keys is None or "attachment_upload_ids" in context_keys)
         ):
-            context["attachment_upload_ids"] = copy.deepcopy(attached["attachment_upload_ids"])
+            context["attachment_upload_ids"] = clone_contract(attached["attachment_upload_ids"])
     try:
         _context, artifacts = resolve_attachment_context(context)
     except AttachmentInputError as exc:
@@ -982,7 +932,7 @@ def restore_review_segments(
             plan=plan,
             identity=input_identity,
         )
-        responses = copy.deepcopy(checkpoint["responses"])
+        responses = clone_contract(checkpoint["responses"])
         if replay and any(row["digest"] == replay["response_digest"] for row in responses):
             replay = None
     remaining = len(plan["groups"]) - len(responses) - int(replay is not None)
@@ -1010,40 +960,13 @@ def validate_saved_review_segments(
     changed = "goal_verification_evidence_changed"
     invalid = "分段核验检查点不属于原核验任务。"
     mismatch = "分段核验检查点与原目标或原响应不一致。"
-    if (
-        not isinstance(checkpoint, dict)
-        or set(checkpoint) != {"input", "plan_digest", "responses", "digest"}
-        or not isinstance(checkpoint["responses"], list)
-        or (
-            plan is not None
-            and (
-                checkpoint["input"] != identity
-                or checkpoint["plan_digest"] != plan["digest"]
-                or len(checkpoint["responses"]) > len(plan["groups"])
-            )
-        )
-        or checkpoint["digest"]
-        != canonical_digest({key: value for key, value in checkpoint.items() if key != "digest"})
-    ):
-        raise XiaoxBindingError(changed, invalid if plan is None else mismatch)
-    if (
-        checkpoint["input"] != review_input_identity(job)
-        or not isinstance(job.get("input_digest"), str)
-        or not job["input_digest"]
-        or job.get("version") != VERIFIER_VERSION
-    ):
-        raise XiaoxBindingError(changed, invalid)
-    error = segment_proof_error(
-        job,
-        metadata.get("model_requests") or {},
-        checkpoint["responses"],
-        VERIFIER_VERSION,
-        canonical_digest,
-        plan is not None,
-    )
+    policy = (VERIFIER_VERSION, canonical_digest, review_input_identity)
+    error = segment_checkpoint_error(job, metadata, checkpoint, plan, identity, policy)
     if error:
-        if error == "shape" and plan is not None:
+        if error in {"envelope", "shape"} and plan is not None:
             raise XiaoxBindingError(changed, mismatch)
+        if error in {"envelope", "job"}:
+            raise XiaoxBindingError(changed, invalid)
         if error in {"id", "shape"}:
             raise XiaoxBindingError(changed, "分段核验缺少原响应身份。")
         raise XiaoxBindingError(changed, "分段核验响应缺少唯一已结算的原请求证明。")

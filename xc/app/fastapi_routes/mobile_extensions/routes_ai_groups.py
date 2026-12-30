@@ -22,6 +22,7 @@ from app.application.mobile_extensions.protocols import (
     UserDependency,
 )
 from app.fastapi_routes._route_helpers import require_execution_host
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.mobile_git_branches import (
     branch_context_from_body as _mobile_branch_context_from_body,
 )
@@ -50,10 +51,7 @@ logger = logging.getLogger(__name__)
 
 def _group_value_error_response(exc: ValueError) -> JSONResponse:
     status = 404 if str(exc) == "群不存在" else 400
-    return JSONResponse(
-        format_mobile_response(None, "AI 群组请求无效", success=False, code=status),
-        status_code=status,
-    )
+    return mobile_error("AI 群组请求无效", status)
 
 
 @dataclass(frozen=True)
@@ -114,10 +112,7 @@ class GroupRoutes:
                 return format_mobile_response(data={"branches": branches})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_git_branches")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_git_branches = mobile_git_branches
 
@@ -131,9 +126,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 groups = await asyncio.to_thread(
                     self._service(request, meta).list_groups, user_id=uid
@@ -141,10 +134,7 @@ class GroupRoutes:
                 return format_mobile_response(data={"groups": groups})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_groups_list")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_groups_list = mobile_ai_groups_list
 
@@ -158,9 +148,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 from app.mod_sdk.super_employee_market import filter_group_candidates
 
@@ -177,10 +165,7 @@ class GroupRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_group_candidates")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_group_candidates = mobile_ai_group_candidates
 
@@ -196,9 +181,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 group = self._service(request, meta).create_group(user_id=uid, name=body.name)
                 return format_mobile_response(data={"group": group})
@@ -206,10 +189,7 @@ class GroupRoutes:
                 return _group_value_error_response(exc)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_groups_create")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_groups_create = mobile_ai_groups_create
 
@@ -226,9 +206,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 messages = self._service(request, meta).get_messages(
                     user_id=uid, group_id=group_id, limit=limit
@@ -236,10 +214,7 @@ class GroupRoutes:
                 return format_mobile_response(data={"messages": messages})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_group_messages")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_group_messages = mobile_ai_group_messages
 
@@ -257,9 +232,7 @@ class GroupRoutes:
             require_execution_host(request)
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 
@@ -295,10 +268,7 @@ class GroupRoutes:
                 return _group_value_error_response(exc)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_group_post")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_group_post = mobile_ai_group_post
 
@@ -315,9 +285,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 from app.mod_sdk.super_employee_market import required_group_member_mod
 
@@ -340,10 +308,7 @@ class GroupRoutes:
                 return _group_value_error_response(exc)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_group_add_member")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_group_add_member = mobile_ai_group_add_member
 
@@ -360,9 +325,7 @@ class GroupRoutes:
                 return err
             uid = ports.mobile_group_uid(request, user)
             if uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             try:
                 group = self._service(request, meta).remove_member(
                     user_id=uid, group_id=group_id, employee_id=employee_id
@@ -372,10 +335,7 @@ class GroupRoutes:
                 return _group_value_error_response(exc)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_ai_group_remove_member")
-                return JSONResponse(
-                    format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("AI 群组服务暂不可用", 500)
 
         self.mobile_ai_group_remove_member = mobile_ai_group_remove_member
 
@@ -465,9 +425,7 @@ class GroupRoutes:
             return error
         uid = self.ports.mobile_group_uid(request, user)
         if uid <= 0:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-            )
+            return mobile_error("未授权", 401)
         try:
             service = self._service(request, meta)
             if action == "toggle_pinned":
@@ -489,7 +447,4 @@ class GroupRoutes:
             return _group_value_error_response(exc)
         except RECOVERABLE_ERRORS:
             logger.exception(operation)
-            return JSONResponse(
-                format_mobile_response(None, "AI 群组服务暂不可用", success=False, code=500),
-                status_code=500,
-            )
+            return mobile_error("AI 群组服务暂不可用", 500)

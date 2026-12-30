@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus.bus import get_neuro_bus
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
 from app.neuro_bus.domains.report_domain import (
@@ -124,12 +125,7 @@ async def handle_monthly_summary_requested(event: NeuroEvent, *, bus=None) -> di
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": str(exc),
-            "stage": "import",
-            "tenant_id": tenant_id,
-        }
+        return service_failure(error=str(exc), stage="import", tenant_id=tenant_id)
 
     try:
         result = gen_fn(tenant_id, year, month)
@@ -148,12 +144,7 @@ async def handle_monthly_summary_requested(event: NeuroEvent, *, bus=None) -> di
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": str(exc),
-            "stage": "generate",
-            "tenant_id": tenant_id,
-        }
+        return service_failure(error=str(exc), stage="generate", tenant_id=tenant_id)
 
     if not result.get("success"):
         error_msg = result.get("error") or "generate_monthly_finance_summary returned failure"
@@ -171,12 +162,7 @@ async def handle_monthly_summary_requested(event: NeuroEvent, *, bus=None) -> di
             parent=event,
             priority=EventPriority.HIGH,
         )
-        return {
-            "success": False,
-            "error": error_msg,
-            "stage": "business",
-            "tenant_id": tenant_id,
-        }
+        return service_failure(error=error_msg, stage="business", tenant_id=tenant_id)
 
     generated_event_id = _publish_event(
         REPORT_MONTHLY_SUMMARY_GENERATED,
@@ -200,14 +186,13 @@ async def handle_monthly_summary_requested(event: NeuroEvent, *, bus=None) -> di
         generated_event_id,
     )
 
-    return {
-        "success": True,
-        "tenant_id": tenant_id,
-        "year": year,
-        "month": month,
-        "summary": result.get("summary", {}),
-        "generated_event_id": generated_event_id,
-    }
+    return service_success(
+        tenant_id=tenant_id,
+        year=year,
+        month=month,
+        summary=result.get("summary", {}),
+        generated_event_id=generated_event_id,
+    )
 
 
 # ---------------------------------------------------------------------------

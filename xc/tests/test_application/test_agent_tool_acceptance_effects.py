@@ -70,6 +70,15 @@ def _execute(step, actor, **extra):
     return AgentToolExecutor().execute(step, runtime_context=_ctx(actor, **extra))
 
 
+def _start(orchestrator, actor, task_id, message, *nodes, **extra):
+    return orchestrator.start_run_from_plan(
+        user_id=str(actor.user_id),
+        message=message,
+        plan=_plan(list(nodes), task_id),
+        runtime_context=_ctx(actor, task_id=task_id, **extra),
+    )
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -429,21 +438,11 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     assert created.metadata["approval_receipt"]["tool_call_id"] == created.tool_calls[0].call_id
     assert _rows(factory, 421)[0][1:] == ("PAYEE", "100", "", 421)
 
-    waiting = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="改金额",
-        plan=_plan(
-            [
-                _write_node(
-                    "tamper",
-                    "update",
-                    {"id": _rows(factory, 421)[0][0], "changes": {"contact_phone": "100"}},
-                )
-            ],
-            "tamper",
-        ),
-        runtime_context=_ctx(actor, task_id="tamper"),
-    )
+    def pending(task, message, operation="delete", **extra):
+        payload = {"id": _rows(factory, 421)[0][0], **extra}
+        return _start(orchestrator, actor, task, message, _write_node(task, operation, payload))
+
+    waiting = pending("tamper", "改金额", "update", changes={"contact_phone": "100"})
     assert waiting.steps[0].risk == "medium"
     grant = issue_approval_grant(waiting, principal_id=str(actor.user_id))
     waiting.steps[0].params["payload"]["changes"]["contact_phone"] = "1000"
@@ -455,15 +454,7 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
         validate_approval_grant(grant["grant"], run=waiting, principal_id=str(actor.user_id))
     assert _rows(factory, 421)[0][2] == "100"
 
-    rejected = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="拒绝删除",
-        plan=_plan(
-            [_write_node("reject", "delete", {"id": _rows(factory, 421)[0][0]})],
-            "reject",
-        ),
-        runtime_context=_ctx(actor, task_id="reject"),
-    )
+    rejected = pending("reject", "拒绝删除")
     decision = orchestrator.reject_waiting_step(
         rejected.run_id, rejector="auditor", reason="金额不符"
     )
@@ -475,12 +466,7 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     assert decision.to_dict()["approval_status"] == "rejected"
     assert len(_rows(factory, 421)) == 1
 
-    cancelled = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="取消",
-        plan=_plan([_write_node("cancel", "delete", {"id": _rows(factory, 421)[0][0]})], "cancel"),
-        runtime_context=_ctx(actor, task_id="cancel"),
-    )
+    cancelled = pending("cancel", "取消")
     issued = issue_approval_grant(cancelled, principal_id=str(actor.user_id))
     orchestrator.cancel_run(cancelled.run_id, requested_by=str(actor.user_id))
     assert (
@@ -493,14 +479,7 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
         )
     assert len(_rows(factory, 421)) == 1
 
-    expired_run = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="超时",
-        plan=_plan(
-            [_write_node("timeout", "delete", {"id": _rows(factory, 421)[0][0]})], "timeout"
-        ),
-        runtime_context=_ctx(actor, task_id="timeout"),
-    )
+    expired_run = pending("timeout", "超时")
     token = issue_approval_grant(expired_run, principal_id=str(actor.user_id))["grant"]
     claims = jwt.decode(token, options={"verify_signature": False}, algorithms=["HS256"])
     claims["exp"] = 1
@@ -563,12 +542,15 @@ def test_idempotency_concurrency_restart_and_unknown_claim(business, local_tools
 
     from app.application.agent_orchestrator.tool_permission import begin_idempotent_replay
 
-    key, replayed = begin_idempotent_replay(
-        _ctx(actor, task_id="unknown-task"),
-        "business_db",
-        "write",
-        {"idempotency_key": "unknown", "entity": "customers"},
-    )
+    def unknown_claim():
+        return begin_idempotent_replay(
+            _ctx(actor, task_id="unknown-task"),
+            "business_db",
+            "write",
+            {"idempotency_key": "unknown", "entity": "customers"},
+        )
+
+    key, replayed = unknown_claim()
     assert key and replayed is None
     drop_process_idempotency_memory()
     report = recover_idempotent_claims()
@@ -580,12 +562,7 @@ def test_idempotency_concurrency_restart_and_unknown_claim(business, local_tools
     ).fetchone()
     connection.close()
     assert stored is not None and not stored[0]
-    _key, blocked = begin_idempotent_replay(
-        _ctx(actor, task_id="unknown-task"),
-        "business_db",
-        "write",
-        {"idempotency_key": "unknown", "entity": "customers"},
-    )
+    _key, blocked = unknown_claim()
     assert blocked["outcome"] == "unknown" and blocked["retryable"] is False
 
 
@@ -609,17 +586,13 @@ def test_timeout_cancel_and_interruption_do_not_mark_success(business, local_too
         orchestrator, actor, "create", {"customer_name": "PARTIAL"}, task_id="partial"
     )
     assert created.status == "completed"
-    waiting = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="第二步",
-        plan=_plan(
-            [
-                _read_node("done", "PARTIAL"),
-                _write_node("later", "delete", {"id": _rows(factory, 421)[0][0]}),
-            ],
-            "partial-2",
-        ),
-        runtime_context=_ctx(actor, task_id="partial-2"),
+    waiting = _start(
+        orchestrator,
+        actor,
+        "partial-2",
+        "第二步",
+        _read_node("done", "PARTIAL"),
+        _write_node("later", "delete", {"id": _rows(factory, 421)[0][0]}),
     )
     assert any(item.status == "completed" for item in waiting.steps)
     assert any(item.status == "waiting_user" for item in waiting.steps)
@@ -635,18 +608,12 @@ def test_timeout_cancel_and_interruption_do_not_mark_success(business, local_too
 def test_errors_are_not_reported_as_success(business, local_tools, monkeypatch):
     actor, _other, repo, _factory = business
     orchestrator = AgentOrchestrator(repository=repo)
-    invalid = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="坏参数",
-        plan=_plan(
-            [
-                WorkflowNode(
-                    node_id="bad", tool_id="business_db", action="read", params={"entity": 1}
-                )
-            ],
-            "bad-json",
-        ),
-        runtime_context=_ctx(actor, task_id="bad-json"),
+    invalid = _start(
+        orchestrator,
+        actor,
+        "bad-json",
+        "坏参数",
+        WorkflowNode(node_id="bad", tool_id="business_db", action="read", params={"entity": 1}),
     )
     _assert_preflight_blocked(invalid)
 
@@ -731,26 +698,22 @@ def test_trace_handoff_and_audit_isolation(business, local_tools):
         execution_ids.append(event.data["execution_id"])
     assert len(set(execution_ids)) == 3
 
-    secret_run = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="密钥",
-        plan=_plan(
-            [
-                WorkflowNode(
-                    node_id="secret",
-                    tool_id="business_db",
-                    action="read",
-                    params={
-                        "entity": "customers",
-                        "keyword": "none",
-                        "password": "p@ss",
-                        "api_key": "sk-live",
-                    },
-                )
-            ],
-            "secret",
+    secret_run = _start(
+        orchestrator,
+        actor,
+        "secret",
+        "密钥",
+        WorkflowNode(
+            node_id="secret",
+            tool_id="business_db",
+            action="read",
+            params={
+                "entity": "customers",
+                "keyword": "none",
+                "password": "p@ss",
+                "api_key": "sk-live",
+            },
         ),
-        runtime_context=_ctx(actor, task_id="secret"),
     )
     _assert_preflight_blocked(secret_run)
     assert "additionalProperties" in secret_run.error
@@ -811,24 +774,21 @@ def test_real_effects_match_database_file_and_failure_status(
     actor, _other, repo, factory = business
     orchestrator = AgentOrchestrator(repository=repo)
     executions = []
+
+    def write(task, operation, **payload):
+        done = _approved_write(orchestrator, actor, operation, payload, task_id=task)
+        executions.append(done)
+        assert done.status == "completed"
+        return done
+
     for index in range(10):
-        created = _approved_write(
-            orchestrator,
-            actor,
-            "create",
-            {"customer_name": f"ROW{index:02d}", "contact_phone": "010"},
-            task_id=f"row-{index}",
+        created = write(
+            f"row-{index}", "create", customer_name=f"ROW{index:02d}", contact_phone="010"
         )
-        executions.append(created)
-        assert created.status == "completed" and created.tool_calls[0].output["success"] is True
+        assert created.tool_calls[0].output["success"] is True
     rows = _rows(factory, 421)
     assert len(rows) == 10
-    listed = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="核对",
-        plan=_plan([_read_node("all")], "count"),
-        runtime_context=_ctx(actor, task_id="count", parent_task_id="count"),
-    )
+    listed = _start(orchestrator, actor, "count", "核对", _read_node("all"), parent_task_id="count")
     executions.append(listed)
     assert listed.status == "completed"
     assert sorted(row["customer_name"] for row in listed.tool_calls[0].output["data"]) == [
@@ -837,84 +797,59 @@ def test_real_effects_match_database_file_and_failure_status(
     assert [name for _id, name, *_rest in rows] == [f"ROW{index:02d}" for index in range(10)]
 
     target = rows[3]
-    updated = _approved_write(
-        orchestrator,
-        actor,
-        "update",
-        {"id": target[0], "changes": {"contact_phone": "999"}},
-        task_id="update-one",
-    )
-    executions.append(updated)
-    assert updated.status == "completed"
+    write("update-one", "update", id=target[0], changes={"contact_phone": "999"})
     refreshed = _rows(factory, 421)
     changed = next(row for row in refreshed if row[0] == target[0])
     assert changed[1] == target[1] and changed[2] == "999"
     assert sum(row[2] == "999" for row in refreshed) == 1
 
-    deleted = _approved_write(
-        orchestrator,
-        actor,
-        "delete",
-        {"id": target[0]},
-        task_id="delete-one",
-    )
-    executions.append(deleted)
-    assert deleted.status == "completed"
+    deleted = write("delete-one", "delete", id=target[0])
     assert deleted.metadata["approval_receipt"]["tool_call_id"] == deleted.tool_calls[0].call_id
     remaining = _rows(factory, 421)
     assert target[0] not in [row[0] for row in remaining]
     assert len(remaining) == 9
 
     for index in range(17):
-        follow = orchestrator.start_run_from_plan(
-            user_id=str(actor.user_id),
-            message="再查",
-            plan=_plan([_read_node(f"q{index}", f"ROW{index % 9:02d}")], f"q-{index}"),
-            runtime_context=_ctx(actor, task_id=f"q-{index}"),
+        follow = _start(
+            orchestrator,
+            actor,
+            f"q-{index}",
+            "再查",
+            _read_node(f"q{index}", f"ROW{index % 9:02d}"),
         )
         executions.append(follow)
         assert follow.status == "completed" and follow.tool_calls[0].output["success"] is True
     assert len(executions) >= 30
     assert len({item.run_id for item in executions}) == len(executions)
 
-    failed = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="失败",
-        plan=_plan(
-            [WorkflowNode(node_id="bad", tool_id="business_db", action="read", params={})],
-            "fail-one",
-        ),
-        runtime_context=_ctx(actor, task_id="fail-one"),
+    failed = _start(
+        orchestrator,
+        actor,
+        "fail-one",
+        "失败",
+        WorkflowNode(node_id="bad", tool_id="business_db", action="read", params={}),
     )
     _assert_preflight_blocked(failed)
     assert len(_rows(factory, 421)) == 9
-    again = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="失败后的正常任务",
-        plan=_plan([_read_node("ok", "ROW00")], "after-fail"),
-        runtime_context=_ctx(actor, task_id="after-fail"),
-    )
+    again = _start(orchestrator, actor, "after-fail", "失败后的正常任务", _read_node("ok", "ROW00"))
     assert again.status == "completed" and again.tool_calls[0].output["success"] is True
 
-    exported = orchestrator.start_run_from_plan(
-        user_id=str(actor.user_id),
-        message="导出",
-        plan=_plan(
-            [
-                WorkflowNode(
-                    node_id="export",
-                    tool_id="excel_analysis",
-                    action="export",
-                    params={
-                        "file_path": "customers.csv",
-                        "rows": [{"code": "ROW00", "phone": "010"}],
-                    },
-                    risk="low",
-                )
-            ],
-            "export",
+    exported = _start(
+        orchestrator,
+        actor,
+        "export",
+        "导出",
+        WorkflowNode(
+            node_id="export",
+            tool_id="excel_analysis",
+            action="export",
+            params={
+                "file_path": "customers.csv",
+                "rows": [{"code": "ROW00", "phone": "010"}],
+            },
+            risk="low",
         ),
-        runtime_context=_ctx(actor, task_id="export", workspace_root=str(tmp_path)),
+        workspace_root=str(tmp_path),
     )
     assert exported.status == "waiting_user"
     issue_approval_grant(exported, principal_id=str(actor.user_id))

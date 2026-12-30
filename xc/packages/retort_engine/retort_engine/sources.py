@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import shutil
@@ -6,15 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from retort_engine.git_status import _is_github_name
 from retort_engine.models import ExternalProjectRef
-
-
-def _is_github_name(value: str) -> bool:
-    return (
-        bool(value)
-        and len(value) <= 100
-        and all(char.isalnum() or char in "-_." for char in value)
-    )
 
 
 @dataclass(frozen=True)

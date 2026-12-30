@@ -12,16 +12,16 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from datetime import date, datetime
 from decimal import Decimal
-from multiprocessing.connection import wait
 from pathlib import Path
 from typing import Any, cast
 
 import psutil
-from xcagi_core import worker_environment, worker_interruption, worker_stream_frame
+from xcagi_core import worker_acknowledged as _worker_acknowledged
+from xcagi_core import worker_environment, worker_interruption, worker_stream_drain, worker_wait
 
 from app.application.agent_orchestrator.worker_process_lifecycle import (
     OwnedWorker,
@@ -35,7 +35,6 @@ from app.utils.deployment import env_flag
 
 _PAYLOAD_LIMIT = 8 * 1024 * 1024
 _STREAM_FRAME_LIMIT = 256 * 1024
-_RESOURCE_POLL_SECONDS = 0.1
 
 
 def _worker_failure(code: str, **details: Any) -> dict[str, Any]:
@@ -145,16 +144,10 @@ class _WorkerProcessSupervisor:
         )
 
     def wait_event(self, event, deadline):
-        while True:
-            self.check()
-            remaining = max(0, deadline - time.monotonic())
-            if event.wait(
-                min(remaining, _RESOURCE_POLL_SECONDS) if self.memory_guard else remaining
-            ):
-                self.check()
-                return True
-            if time.monotonic() >= deadline:
-                return False
+        if not worker_wait(event.wait, deadline, time.monotonic, self.check if self.memory_guard else None):
+            return False
+        self.check()
+        return True
 
     def close(self):
         if self._closed:
@@ -220,20 +213,11 @@ def _relay_stream(connection, lifetime, drained, failed, stopped, *, keep_connec
     """Deliver in order without letting an observer disable process deadlines."""
     from app.utils.operational_errors import BOUNDARY_ERRORS
 
-    publishers = {
-        "note": lifetime.publish_note,
-        "delta": lifetime.publish_delta,
-        "tool": lifetime.publish_tool_record,
-    }
     try:
-        while not stopped.is_set():
-            kind, value = worker_stream_frame(json.loads(connection.recv_bytes(_STREAM_FRAME_LIMIT)))
-            if kind == "end":
-                if value:
-                    failed.set()
-                break
-            if not stopped.is_set():
-                publishers[kind](value)
+        if worker_stream_drain(
+            connection.recv_bytes, _STREAM_FRAME_LIMIT, json.loads, stopped.is_set, lifetime
+        ):
+            failed.set()
     except BOUNDARY_ERRORS:
         if not stopped.is_set():
             failed.set()
@@ -362,7 +346,7 @@ def _worker_start(
     if initialize and os.name != "nt":
         os.setsid()
     control.send_bytes(b"r")
-    if not start.wait(max(0, deadline - time.monotonic())):
+    if not worker_wait(start.wait, deadline, time.monotonic):
         return False
     if monitored_memory and previous_as is not None:
         import resource
@@ -456,7 +440,7 @@ def _worker(
         return worker_client
 
     try:
-        data = json.loads(payload)
+        data = payload if browser else json.loads(payload)
         step = agent_step_from_dict(data["step"])
         context = data["context"]
         context.pop("durable_elt_batch", None)
@@ -595,18 +579,14 @@ def _reap(process, *, observed=(), allow_exited_root: bool = False) -> bool:
         # Freeze parents before collecting descendants to stop ordinary spawn races.
         for _ in range(2):
             for parent in [root, *observed]:
-                try:
+                with suppress(psutil.NoSuchProcess):
                     if parent is not root:
                         parent.suspend()
                     for child in parent.children(recursive=True):
                         if child not in children:
                             children.append(child)
-                        try:
+                        with suppress(psutil.NoSuchProcess):
                             child.suspend()
-                        except psutil.NoSuchProcess:
-                            continue
-                except psutil.NoSuchProcess:
-                    continue
         tree_collected = status == psutil.STATUS_STOPPED or (
             allow_exited_root and status in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
         )
@@ -639,11 +619,7 @@ def _reap(process, *, observed=(), allow_exited_root: bool = False) -> bool:
 
 def _supervise_worker(target, executor, args, connections, lifecycle):
     supervise_worker(
-        target,
-        executor,
-        args,
-        connections,
-        lifecycle,
+        target, executor, args, connections, lifecycle,
         reap=_reap,
         namespace_matches=_process_namespace_matches,
         adopt=_enable_orphan_adoption,
@@ -762,48 +738,6 @@ def _accept_result(result, deadline) -> dict[str, Any]:
     return cast(dict[str, Any], result["output"])
 
 
-def _worker_acknowledged(
-    control, process, marker: bytes, deadline: float, *, renew=None, memory_guard=None, retained=None
-) -> tuple[bool, bool]:
-    """Wake on an acknowledgement or worker exit without reaping the process."""
-    sentinel = process.sentinel
-    interval = 0.2 if retained else _RESOURCE_POLL_SECONDS if memory_guard else math.inf
-    while True:
-        if retained and (retained.lost or time.monotonic() >= deadline):
-            raise TimeoutError("browser worker deadline or lifetime ended")
-        if memory_guard is not None:
-            memory_guard.check()
-        remaining = max(0, deadline - time.monotonic())
-        readable = wait((control, sentinel), timeout=min(remaining, interval))
-        if retained:
-            retained._check_memory()
-        if not readable and (memory_guard or retained) and time.monotonic() < deadline:
-            continue
-        exited = sentinel in readable
-        # A receipt can already be buffered when the sentinel becomes readable.
-        if control not in readable and not (exited and not retained and control.poll()):
-            return False, exited
-        try:
-            frame = control.recv_bytes(1)
-        except EOFError:
-            if retained:
-                raise  # A retained worker must keep the endpoint open across calls.
-            # The child's control endpoint can close just before its sentinel fires.
-            while not exited and time.monotonic() < deadline:
-                if memory_guard is not None:
-                    memory_guard.check()
-                remaining = max(0, deadline - time.monotonic())
-                exited = bool(wait((sentinel,), timeout=min(remaining, _RESOURCE_POLL_SECONDS)))
-            return False, exited
-        if frame == marker:
-            if memory_guard is not None:
-                memory_guard.check()
-            return True, exited
-        deadline = renew(frame) if renew is not None else 0.0
-        if not deadline:
-            return False, exited
-
-
 def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]:
     from app.application.tool_execution_deadline import remaining_invocation_seconds
     from app.domain.task_lifecycle.tool_timeouts import (
@@ -846,17 +780,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
     spec = get_tool_action_spec(step.tool_id, step.action)
-    surface_claim = (
-        capture_worker_claim()
-        if elt_claim is None
-        and catalog_claim is None
-        and (
-            step.tool_id in {"browser", "aiopen"}
-            or spec is None
-            or not spec.is_read_only_call(step.params or {})
-        )
-        else None
-    )
+    surface_claim = None
+    if elt_claim is None and catalog_claim is None and (
+        step.tool_id in {"browser", "aiopen"} or spec is None or not spec.is_read_only_call(step.params or {})
+    ):
+        surface_claim = capture_worker_claim()
     # Darwin aliases RLIMIT_AS to RLIMIT_RSS and may reject setrlimit.
     # Keep sampling descendants even when the worker cannot set an OS cap.
     memory_limit = (
@@ -931,7 +859,6 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             else (False, False)
         )
         if ready and not exited and time.monotonic() < deadline:
-            supervisor.check()
             supervisor.release(start)
             armed = True
             renew = renew_file_deadline if file_deadlines else None
@@ -939,9 +866,8 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             early_exit = not done and exited and process.exited() and time.monotonic() < deadline
             if done:
                 result = _read_result(folder)
-                if (
-                    relay is not None and not supervisor.wait_event(drained, deadline)
-                ) or failed.is_set():
+                delivered = relay is None or supervisor.wait_event(drained, deadline)
+                if not delivered or failed.is_set():
                     result["output"] = {
                         "outcome": "unknown",
                         "error_code": "tool_stream_receipt_failed",

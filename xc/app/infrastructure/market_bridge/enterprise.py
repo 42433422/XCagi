@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from xcagi_core import ordered_mod_ids
 
 from app.application.market_bridge.protocols import EnsureEnterprise, JsonObject, ProxyJSON
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -50,18 +51,16 @@ class EnterpriseAccounts:
         except (TypeError, ValueError):
             uid = 0
         if uid <= 0:
-            return {
-                "success": False,
-                "message": "修茈市场注册成功但未返回用户ID，无法标记企业账号",
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message="修茈市场注册成功但未返回用户ID，无法标记企业账号",
+                market_base_url=self.base_url(),
+            )
         internal_key = self.internal_key()
         if not internal_key:
-            return {
-                "success": False,
-                "message": "未配置 XCAGI_MARKET_INTERNAL_API_KEY，无法标记市场企业账号",
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message="未配置 XCAGI_MARKET_INTERNAL_API_KEY，无法标记市场企业账号",
+                market_base_url=self.base_url(),
+            )
         body: dict[str, Any] = {
             "market_user_id": uid,
             "company": (company or "").strip(),
@@ -78,57 +77,48 @@ class EnterpriseAccounts:
             return_error_payload=True,
         )
         if isinstance(payload, JSONResponse):
-            return {
-                "success": False,
-                "message": "市场服务不可用，无法标记企业账号",
-                "status_code": int(getattr(payload, "status_code", 502) or 502),
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message="市场服务不可用，无法标记企业账号",
+                status_code=int(getattr(payload, "status_code", 502) or 502),
+                market_base_url=self.base_url(),
+            )
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 502)
             raw = payload.get("payload")
-            return {
-                "success": False,
-                "message": self.error_message(raw, status_code) or "市场企业标记失败",
-                "status_code": status_code,
-                "raw": raw,
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message=self.error_message(raw, status_code) or "市场企业标记失败",
+                status_code=status_code,
+                raw=raw,
+                market_base_url=self.base_url(),
+            )
         if not isinstance(payload, dict):
-            return {
-                "success": False,
-                "message": "市场企业标记返回格式异常",
-                "raw": payload,
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message="市场企业标记返回格式异常", raw=payload, market_base_url=self.base_url()
+            )
         is_enterprise = self.truthy(payload.get("is_enterprise")) or self.truthy(
             payload.get("market_is_enterprise")
         )
         if not (payload.get("ok") or payload.get("success")) or not is_enterprise:
-            return {
-                "success": False,
-                "message": str(
-                    payload.get("message") or payload.get("detail") or "市场企业标记失败"
-                ),
-                "raw": payload,
-                "market_base_url": self.base_url(),
-            }
-        return {
-            "success": True,
-            "market_user_id": uid,
-            "username": str(payload.get("username") or username or "").strip(),
-            "is_enterprise": True,
-            "mod_ids": [
+            return service_failure(
+                message=str(payload.get("message") or payload.get("detail") or "市场企业标记失败"),
+                raw=payload,
+                market_base_url=self.base_url(),
+            )
+        return service_success(
+            market_user_id=uid,
+            username=str(payload.get("username") or username or "").strip(),
+            is_enterprise=True,
+            mod_ids=[
                 str(x).strip()
                 for x in payload.get("mod_ids") or requested_mod_ids
                 if str(x or "").strip()
             ],
-            "added_mod_ids": [
+            added_mod_ids=[
                 str(x).strip() for x in payload.get("added_mod_ids") or [] if str(x or "").strip()
             ],
-            "raw": payload,
-            "market_base_url": self.base_url(),
-        }
+            raw=payload,
+            market_base_url=self.base_url(),
+        )
 
     def mod_ids(self, industry_id: str) -> list[str]:
         """Resolve the MODstore entitlements implied by a selected industry."""
@@ -171,9 +161,9 @@ class EnterpriseAccounts:
         sid = str(session_id or "").strip()
         mod_ids = self.industry_mods(industry_id)
         if not mod_ids:
-            return {"success": True, "mod_ids": [], "added_mod_ids": []}
+            return service_success(mod_ids=[], added_mod_ids=[])
         if not sid:
-            return {"success": False, "message": "缺少登录会话，无法写入市场行业权限"}
+            return service_failure(message="缺少登录会话，无法写入市场行业权限")
         market_user_id: int | None = None
         try:
             meta = self.session_meta(sid) or {}
@@ -188,5 +178,5 @@ class EnterpriseAccounts:
             token = await self.resolve_token(sid)
             market_user_id = self.claim_user_id(token)
         if market_user_id is None:
-            return {"success": False, "message": "当前会话没有市场用户ID，无法写入市场行业权限"}
+            return service_failure(message="当前会话没有市场用户ID，无法写入市场行业权限")
         return await self.ensure_profile(market_user_id, mod_ids=mod_ids)

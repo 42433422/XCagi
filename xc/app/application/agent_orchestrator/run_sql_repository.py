@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Hashable
+from contextlib import contextmanager
 from dataclasses import asdict
+from operator import attrgetter
 from typing import Any, Protocol, cast
 
 from sqlalchemy import JSON, String, Table, and_, case, func, literal, or_, select, text
@@ -17,10 +19,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from xcagi_core import (
     check_complexity_commit,
-    child_receipt_updates,
-    event_delta,
-    merge_actions,
-    merge_run_events,
+    clone_contract,
+    commit_run_history,
+    complexity_changes,
+    hierarchy_change,
     planning_replacement,
     preserve_llm_receipts,
     queue_enqueue,
@@ -41,6 +43,7 @@ from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
     RunEvent,
+    same_run_snapshot,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_record_mapping import (
@@ -51,7 +54,10 @@ from app.application.agent_orchestrator.run_record_mapping import (
 from app.application.agent_orchestrator.run_state_dimensions import (
     _run_evidence_snapshot as _run_evidence_snapshot,
 )
-from app.application.agent_orchestrator.run_state_dimensions import assert_no_active_success
+from app.application.agent_orchestrator.run_state_dimensions import (
+    assert_no_active_success,
+    control_command_matches,
+)
 from app.application.agent_orchestrator.run_state_dimensions import (
     valid_control_update as valid_control_update,
 )
@@ -241,88 +247,16 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
     from app.domain.task_lifecycle.replanning import preserve_replanning_evidence
 
     preserve_replanning_evidence(run, previous, cas=cas)
-    key, event_type = "runtime_hierarchy", "runtime.hierarchy.revised"
-    prior = previous.metadata.get(key) if previous else None
-    current = run.metadata.get(key)
-    owner_key, owner_event = "runtime_hierarchy_owner_run_id", "runtime.hierarchy.owner"
-    old_owner = previous.metadata.get(owner_key) if previous else None
-    if not cas:
-        if old_owner is None:
-            run.metadata.pop(owner_key, None)
-        else:
-            run.metadata[owner_key] = old_owner
-        if prior is None:
-            run.metadata.pop(key, None)
-        else:
-            run.metadata[key] = copy.deepcopy(prior)
-        if previous is not None and (prior is not None or old_owner is not None):
-            # All hierarchy actions publish through the binding CAS; ordinary
-            # stale saves cannot erase their calls or free their reservations.
-            previous_runtime = previous.metadata.get("xiaox_runtime") or {}
-            runtime = run.metadata.setdefault("xiaox_runtime", {})
-            runtime["calls"] = copy.deepcopy(previous_runtime.get("calls") or {})
-            run.metadata["reserved_cost_units"] = previous.metadata.get("reserved_cost_units", 0)
-        protected = (event_type, owner_event)
-        original = {
-            (row.event_type, row.event_id)
-            for row in (previous.events if previous else ())
-            if row.event_type in protected
-        }
-        run.events = [
-            row for row in run.events
-            if row.event_type not in protected or (row.event_type, row.event_id) in original
-        ]
+    event = hierarchy_change(run, previous, cas, _RUNEVENT)
+    if event is None:
         return
-    new_owner = run.metadata.get(owner_key)
-    new_owner_events = event_delta(
-        previous, run, owner_event, layout=_RUNEVENT, changed="persisted hierarchy owner event cannot change"
-    )
-    if old_owner is not None and new_owner != old_owner:
-        raise ValueError("original hierarchy owner cannot change")
-    if new_owner != old_owner:
-        if len(new_owner_events) != 1 or any(
-            new_owner_events[0].data.get(field) != expected
-            for field, expected in (("root_run_id", run.run_id), ("owner_run_id", new_owner))
-        ):
-            raise ValueError("hierarchy owner requires original root SQL event")
-    elif new_owner_events:
-        raise ValueError("duplicate hierarchy owner event")
-    new_events = event_delta(
-        previous, run, event_type, layout=_RUNEVENT, changed="persisted hierarchy revision cannot change"
-    )
-    if previous and prior:
-        calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-        for call_id, original in (
-            (previous.metadata.get("xiaox_runtime") or {}).get("calls", {}).items()
-        ):
-            if original.get("goal_node_id") and any(
-                calls.get(call_id, {}).get(field) != original.get(field)
-                for field in (
-                    "goal_node_id",
-                    "hierarchy_plan_version",
-                    "hierarchy_parent_node_id",
-                    "narrowed_allowed_actions",
-                    "context_keys",
-                    "repair_source_node_ids",
-                    "fingerprint",
-                    "child_task_id",
-                )
-            ):
-                raise ValueError("issued hierarchy action identity cannot change")
-    if current == prior:
-        if new_events:
-            raise ValueError("hierarchy revision event requires a committed plan change")
-        return
-    if previous is None or current is None or len(new_events) != 1:
-        raise ValueError("hierarchy revision requires the original snapshot CAS and event")
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        canonical_digest,
-        validate_runtime_goal,
-    )
+    assert previous is not None
+    prior = previous.metadata.get("runtime_hierarchy")
+    current = run.metadata.get("runtime_hierarchy")
+    from app.domain.task_lifecycle import agent_runtime_contract as contract
     from app.domain.task_lifecycle.hierarchy import derive_run_hierarchy
 
-    validate_runtime_goal(previous)
-    event = new_events[0]
+    contract.validate_runtime_goal(previous)
     runtime = previous.metadata.get("xiaox_runtime") or {}
     proposal = event.data.get("proposal")
     if not isinstance(proposal, dict):
@@ -332,40 +266,22 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         expected != current
         or event.run_id != run.run_id
         or event.data.get("version") != expected["version"]
-        or event.data.get("previous_digest") != canonical_digest(prior)
-        or event.data.get("plan_digest") != canonical_digest(expected)
+        or event.data.get("previous_digest") != contract.canonical_digest(prior)
+        or event.data.get("plan_digest") != contract.canonical_digest(expected)
     ):
         raise ValueError("hierarchy plan must derive from its original revision and goal")
 
 
 def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -> None:
     """Keep classification history on the original run; only its CAS advances it."""
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        canonical_digest,
-        validate_runtime_goal,
-    )
+    added = complexity_changes(run, previous, cas, _RUNEVENT)
+    if added is None:
+        return
+    from app.domain.task_lifecycle import agent_runtime_contract as contract
     from app.domain.task_lifecycle.task_complexity import TASK_COMPLEXITY_PROTOCOL
 
-    keys = (
-        "task_complexity",
-        "task_complexity_config",
-        "task_complexity_feedback",
-        "task_complexity_reassessment",
-    )
-    added = event_delta(
-        previous, run, "runtime.complexity.", prefix=True, layout=_RUNEVENT, changed="task complexity history cannot change"
-    )
-    if not cas:
-        if added:
-            raise ValueError("task complexity observations require the original run CAS")
-        for key in keys:
-            if key in previous.metadata:
-                run.metadata[key] = copy.deepcopy(previous.metadata[key])
-            else:
-                run.metadata.pop(key, None)
-        return
     check_complexity_commit(
-        run, previous, added, TASK_COMPLEXITY_PROTOCOL, validate_runtime_goal, canonical_digest
+        run, previous, added, TASK_COMPLEXITY_PROTOCOL, contract.validate_runtime_goal, contract.canonical_digest
     )
 
 
@@ -431,16 +347,12 @@ def preserve_run_evidence(
         == "continuation_pending"
         and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
     )
-    projected_xiaox = False
     if allow_verified_xiaox_recovery:
         from app.infrastructure.xiaox.receipt_projection import valid_receipt_projection_update
 
         # The paired SQL boundary has fenced the original queue and child rows.
         # Recompute its precise projection before any receipt merge changes it.
-        projected_xiaox = valid_receipt_projection_update(
-            run, previous, verified_child_recovery=settled_xiaox
-        )
-        if not projected_xiaox:
+        if not valid_receipt_projection_update(run, previous, verified_child_recovery=settled_xiaox):
             raise LegacyTransitionError(
                 "Xiaox recovery requires the verified original receipt projection"
             )
@@ -451,13 +363,11 @@ def preserve_run_evidence(
     )
 
     preserve_verification_receipts(run, previous, submitted_approval=submitted_approval)
-    if (run.run_id, run.user_id, run.created_at, tenant_id_of_run(run), mod_id_of_run(run)) != (
-        previous.run_id,
-        previous.user_id,
-        previous.created_at,
-        tenant_id_of_run(previous),
-        mod_id_of_run(previous),
-    ):
+
+    def identity(item):
+        return item.run_id, item.user_id, item.created_at, tenant_id_of_run(item), mod_id_of_run(item)
+
+    if identity(run) != identity(previous):
         raise ValueError("run identity cannot change")
     if (task_id := _explicit_task_id(previous)) and _explicit_task_id(run) != task_id:
         raise LegacyTransitionError("run task identity cannot change")
@@ -485,65 +395,9 @@ def preserve_run_evidence(
 
     settled_para = allow_planning_replacement and can_settle(run, previous)
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    if old.get("non_retryable") and not (
-        settled_pending or settled_para or settled_xiaox or allow_plan_revision
-    ):
-        run.metadata["non_retryable"] = True
-    recovery = {
-        **(
-            {}
-            if settled_pending or settled_para or settled_xiaox
-            else copy.deepcopy(old.get("recovery") or {})
-        ),
-        **(run.metadata.get("recovery") or {}),
-    }
-    if (old.get("recovery") or {}).get("state") == "manual_reconciliation_required" and not (
-        settled_para or settled_xiaox
-    ):
-        recovery["state"] = "manual_reconciliation_required"
-    if recovery:
-        run.metadata["recovery"] = recovery
-    interruption = old.get("stream_interruption")
-    if interruption:
-        incoming = run.metadata.get("stream_interruption") or interruption
-        state = copy.deepcopy(interruption if not interruption.get("worker_pending") else incoming)
-        state.update(business_outcome="unknown", replay_allowed=False)
-        run.metadata["stream_interruption"] = state
-        run.metadata["non_retryable"] = True
-        run.metadata.setdefault("recovery", {}).update(
-            state="manual_reconciliation_required", stream_interruption=copy.deepcopy(state)
-        )
-        run.final_output["stream_interruption"] = copy.deepcopy(state)
-    audit = {item["sequence"]: copy.deepcopy(item) for item in old.get("stream_tool_audit", [])}
-    for item in run.metadata.get("stream_tool_audit", []):
-        if item["sequence"] in audit and audit[item["sequence"]] != item:
-            raise ValueError("stream tool receipt sequence already has different evidence")
-        audit[item["sequence"]] = item
-    if audit:
-        run.metadata["stream_tool_audit"] = [audit[key] for key in sorted(audit)]
-    if "receipt" in previous.final_output:
-        run.final_output.setdefault("receipt", copy.deepcopy(previous.final_output["receipt"]))
-    originals = old.get("child_results") or {}
-    incoming = run.metadata.get("child_results")
-    children = child_receipt_updates(
-        run.run_id, tenant_id_of_run(run), originals, incoming, AGENT_TERMINAL_STATES
-    ) if incoming else {}
-    if originals and children:
-        # Keep SQL order and shared references, copying only retained evidence.
-        merged = {**originals, **children}
-        memo = {id(originals): merged}
-        for key, value in originals.items():
-            if key not in children:
-                merged[key] = copy.deepcopy(value, memo)
-        children = merged
-    if originals or children:
-        run.metadata["child_results"] = children or copy.deepcopy(originals)
-    if not allow_safe_retry and previous.status in AGENT_TERMINAL_STATES and "control" in old:
-        # A delayed whole-run save may contribute receipts, but it cannot erase
-        # or replace the command that permanently stopped the original run.
-        run.metadata["control"] = copy.deepcopy(old["control"])
     from app.application.agent_orchestrator.result_verification import (
         preview_continuation_params,
+        project_verification,
     )
 
     # Keep the last call, including a later non-preview attempt on the same step.
@@ -554,55 +408,48 @@ def preserve_run_evidence(
             return copy.deepcopy(item)
         if getattr(replacement, "attempt_count", 0) <= getattr(item, "attempt_count", 0):
             observation = None if step else unchanged_receipt_observation(item, replacement)
-            replacement.__dict__.update(copy.deepcopy(item.__dict__))
+            replacement.__dict__.update(clone_contract(item.__dict__))
             if observation is not None:
                 replacement.metadata["verification"] = observation
 
-    merge_actions(run=run, previous=previous, latest=latest, revising=allow_plan_revision,
-                  settled=settled_para, preview=preview_continuation_params, restore=restore)
-    run.events = merge_run_events(previous.events, run.events, None if private_snapshot else copy.deepcopy)
-    if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
-        (previous.status in AGENT_TERMINAL_STATES and run.status != previous.status)
-        or (previous.status == "unknown" and run.status != previous.status)
-        or (
-            previous.status in {"paused", "blocked"}
-            and run.status in {"queued", "planning", "running", "retrying"}
-            and (
-                old.get("stream_interruption")
-                or old.get("non_retryable")
-                or (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-            )
-        )
-    ):
-        run.status, run.error = previous.status, previous.error
-        run.final_output = {**run.final_output, **copy.deepcopy(previous.final_output)}
-    if run.status == "cancelled" and (
-        run.metadata.get("non_retryable")
-        or recovery.get("state") == "manual_reconciliation_required"
-    ):
-        run.error = "任务已停止继续执行；已有调用结果仍需人工核对"
-    if any(call.metadata.get("verification_contract") for call in run.tool_calls):
-        from app.application.agent_orchestrator.result_verification import project_verification
-
-        # The visible verdict follows the receipts actually retained above,
-        # including rejected attempts to rewrite an unknown execution.
-        project_verification(run)
-    if allow_checkpoint_recovery:
-        if canonicalize("agent", previous.status) != "running" or run.status != "queued":
-            raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
-    elif not (
-        projected_xiaox
-        or (
-            settled_pending
-            and previous.status == "blocked"
-            and canonicalize("agent", run.status) == "succeeded"
-        )
-    ):
+    error = commit_run_history(
+        run, previous, tenant_id_of_run(run), AGENT_TERMINAL_STATES, latest,
+        preview_continuation_params, restore, None if private_snapshot else copy.deepcopy,
+        project_verification, retry=allow_safe_retry, revision=allow_plan_revision,
+        para=settled_para, reconciled=settled_xiaox, pending=settled_pending,
+        verified=allow_verified_xiaox_recovery, checkpoint=allow_checkpoint_recovery,
+    )
+    if error == "checkpoint":
+        raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
+    if error == "transition":
         assert_legacy_transition(
             "agent", previous.status, run.status, retryable=allow_safe_retry or allow_plan_revision
         )
     _preserve_llm_receipts(run, previous)
     return True
+
+
+def _prepare_run_write(
+    run, previous, requested_status, require_requested_status, *,
+    session=None, incoming_limit=None, catalog_fenced=False, **admission,
+):
+    """Reconcile and sequence under the store's lock. SQL owns a private decoded snapshot."""
+    merged = preserve_run_evidence(run, previous, private_snapshot=session is not None, **admission)
+    if incoming_limit is not None and "xiaox_runtime" in run.metadata:
+        # Keep the incoming active-time reduction even if phase restoration replaced the runtime.
+        run.metadata["xiaox_runtime"].setdefault("runtime_config", {})["max_active_seconds"] = incoming_limit
+    if catalog_fenced:
+        run.status = "cancelled"  # The signed fence supersedes status, not the original receipt.
+    original_output = clone_contract(run.final_output) if session is not None else None
+    validate_preserved_result(run, previous, requested_status, require_requested_status)
+    run_terminal_metrics.record_state_transition(
+        run, previous, requested_status=requested_status, session=session,
+        original_output=original_output, merged=merged,
+    )
+    if session is not None:
+        run_terminal_metrics.record_terminal_transition(run, previous, session)
+    sequence_run_events(run)
+    run.touch()
 
 
 def _run_schema_tables() -> tuple[Table, ...]:
@@ -641,14 +488,57 @@ def _matches_task(run: AgentRun, wanted: str) -> bool:
     return isinstance(context, dict) and str(context.get("task_id") or "") == wanted
 
 
+_archive_revision = attrgetter("active_run_id", "attempt", "status", "updated_at")
+
+
+def _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches):
+    """Check payload authority before paging, including rows predating scope columns."""
+    return (
+        run for run in runs
+        if run is not None
+        and (tenant_id is None or tenant_id_of_run(run) == tenant_id)
+        and (mod_id is None or mod_id_of_run(run) == mod_id)
+        and (runtime_scope is None or runtime_scope.matches(run))
+        and (matches is None or matches(run))
+    )
+
+
+# The audit stream always uses the newest command. Once the root is
+# cancelled, only an active cancellation can own the remaining child cursor.
+_command_order = attrgetter("created_at", "command_id")
+
+
+def _cancelled(run) -> bool:
+    return run is not None and run.status == "cancelled"
+
+
 class _RunOperations(Protocol):
-    """Shared stream validation and cursors. Each store owns snapshot reads and CAS."""
+    """Stores bind native scope scans and stream CAS to their own read/write fences."""
 
     def get(self, run_id: str) -> AgentRun | None: ...
 
     def save_if_unchanged(
         self, run: AgentRun, previous: AgentRun, *, require_uncontrolled: bool = False
     ) -> bool: ...
+
+    def _identity_rows(self, user, **filters) -> Any: ...
+
+    def list_run_scopes(
+        self, *, user_id: str, task_ids: set[str] | None = None
+    ) -> dict[str, list[tuple[str, str, str]]]:
+        if task_ids is not None and not task_ids:
+            return {}
+        with self._identity_rows(str(user_id or ""), task_ids=task_ids) as rows:
+            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
+
+    def recent_task_refs(
+        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
+    ) -> list[tuple[str, str, str]]:
+        limit = max(0, int(limit))
+        if not limit:
+            return []
+        with self._identity_rows(user_id, tenant=tenant_id, limit=limit) as rows:
+            return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, limit))
 
     def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return valid_stream_interruption_update(run, previous) and self.save_if_unchanged(
@@ -910,7 +800,6 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             return False
         from sqlalchemy import inspect
 
-        from app.application.agent_orchestrator.run_state_dimensions import control_command_matches
         from app.application.agent_orchestrator.task_dispatcher import (
             current_worker_execution_repository,
         )
@@ -978,7 +867,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         if run.run_id != previous.run_id:
             return False
         # An unchanged poll still validates the entire read set but does not publish.
-        if skip_unchanged and (run is previous or run.to_dict() == previous.to_dict()):
+        if skip_unchanged and (run is previous or same_run_snapshot(run, previous)):
             return self._lock_expected(db, run, previous, require_uncontrolled) is not None
         try:
             self.save_in_session(
@@ -1011,7 +900,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             lock_subtask_parent(db, run)
         record = self._lock_run_record(db, run.run_id)
         current = self._record_to_run(record) if record is not None else None
-        if current is None or current.to_dict() != expected.to_dict():
+        if current is None or not same_run_snapshot(current, expected):
             return None
         if require_uncontrolled and control_stops_execution(self._latest_control_record(db, run.run_id)):
             return None
@@ -1120,39 +1009,14 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         incoming_limit = (
             (run.metadata.get("xiaox_runtime") or {}).get("runtime_config") or {}
         ).get("max_active_seconds")
-        # Both lock paths materialize a fresh run from this transaction's JSON.
-        merged = preserve_run_evidence(
-            run,
-            previous,
-            private_snapshot=True,
-            allow_safe_retry=allow_safe_retry,
-            allow_planning_replacement=allow_planning_replacement,
+        _prepare_run_write(
+            run, previous, requested_status, require_requested_status,
+            session=db, incoming_limit=incoming_limit, catalog_fenced=catalog_fenced,
+            allow_safe_retry=allow_safe_retry, allow_planning_replacement=allow_planning_replacement,
             allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
             allow_checkpoint_recovery=checkpoint_recovery_at is not None,
             allow_plan_revision=allow_plan_revision,
         )
-        if incoming_limit is not None and "xiaox_runtime" in run.metadata:
-            # 显式收窄的原任务活动时长必须保留，宿主在准入时按原事实判定耗尽。
-            run.metadata["xiaox_runtime"].setdefault("runtime_config", {})["max_active_seconds"] = (
-                incoming_limit
-            )
-        if catalog_fenced:
-            # A signed permanent dispatch fence supersedes a previous failure;
-            # the generic terminal-state guard still retains its original receipt.
-            run.status = "cancelled"
-        original_output = copy.deepcopy(run.final_output)
-        validate_preserved_result(run, previous, requested_status, require_requested_status)
-        run_terminal_metrics.record_state_transition(
-            run,
-            previous,
-            requested_status=requested_status,
-            session=db,
-            original_output=original_output,
-            merged=merged,
-        )
-        run_terminal_metrics.record_terminal_transition(run, previous, db)
-        sequence_run_events(run)
-        run.touch()
         from app.domain.task_lifecycle.results import STATE_DIMENSION_FIELDS
 
         snapshot = run.to_dict()
@@ -1180,6 +1044,24 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
 
             record = db.get(AgentRunRecord, str(run_id or ""))
             return self._record_to_run(record) if record is not None else None
+
+    @contextmanager
+    def lease_parents(self):
+        """Follow only requested parent edges using one connection and the normal decoder."""
+        from sqlalchemy import bindparam
+
+        from app.db.models.agent import AgentRunRecord as Row
+
+        with self._session_scope(read_only=True) as db:
+            self._ensure_schema(session=db)
+            conn = db.connection()
+            query = select(Row.run_id, Row.payload_json).where(Row.run_id == bindparam("parent_id"))
+
+            def read(parent_id: str) -> AgentRun | None:
+                row = conn.execute(query, {"parent_id": parent_id}).first()
+                return self._record_to_run(row) if row is not None else None
+
+            yield read
 
     def get_many(
         self, run_ids: list[str], *, observed: dict[str, str] | None = None, _decode=None
@@ -1234,24 +1116,15 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                 return [
                     run for record in records if (run := self._record_to_run(record)) is not None
                 ]
-            result: list[AgentRun] = []
             if limit <= 0:
-                return result
+                return []
             _use_total_cost_cursor_plan(db)
-            # Older rows store tenant only in their JSON payload. Filter before
-            # applying the public limit, without loading all rows at once.
-            for record in query.yield_per(100):
-                run = self._record_to_run(record)
-                if (
-                    run is not None
-                    and (tenant_id is None or tenant_id_of_run(run) == tenant_id)
-                    and (mod_id is None or mod_id_of_run(run) == mod_id)
-                    and (runtime_scope is None or runtime_scope.matches(run))
-                    and (matches is None or matches(run))
-                ):
-                    result.append(run)
-                    if len(result) >= limit:
-                        break
+            runs = (self._record_to_run(record) for record in query.yield_per(100))
+            result: list[AgentRun] = []
+            for run in _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches):
+                result.append(run)
+                if len(result) >= limit:
+                    break
             return result
 
     def list_task_runs(self, *, user_id: str, task_id: str) -> list[AgentRun]:
@@ -1289,31 +1162,14 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         with self._session_scope(read_only=True) as db:
             return db.get_bind()
 
-    def _identities(self, db, user, **filters):
+    @contextmanager
+    def _identity_rows(self, user, **filters):
         def legacy(row):
             run = self._record_to_run(row)
             return run_identity(run, recent="limit" in filters) if run is not None else None
 
-        return identity_rows(db, user, legacy, **filters)
-
-    def list_run_scopes(
-        self, *, user_id: str, task_ids: set[str] | None = None
-    ) -> dict[str, list[tuple[str, str, str]]]:
-        if task_ids is not None and not task_ids:
-            return {}
         with super().transaction(read_only=True) as db:
-            rows = self._identities(db, str(user_id or ""), task_ids=task_ids)
-            return cast(dict[str, list[tuple[str, str, str]]], task_run_scopes(rows, task_ids))
-
-    def recent_task_refs(
-        self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
-    ) -> list[tuple[str, str, str]]:
-        limit = max(0, int(limit))
-        if not limit:
-            return []
-        with super().transaction(read_only=True) as db:
-            rows = self._identities(db, user_id, tenant=tenant_id, limit=limit)
-            return cast(list[tuple[str, str, str]], recent_run_refs(rows, tenant_id, limit))
+            yield identity_rows(db, user, legacy, **filters)
 
     def task_keys(self, *, user_id: str) -> set[tuple[str, str]]:
         """Existing (tenant_id, task_id) pairs so callers need no per-run lookup."""
@@ -1440,12 +1296,10 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             if archived_at:
                 target = target.filter(AgentTaskRecord.status.in_(AGENT_TERMINAL_STATES))
             if expected_task is not None:
-                target = target.filter(
-                    func.coalesce(AgentTaskRecord.active_run_id, "") == expected_task.active_run_id,
-                    AgentTaskRecord.attempt == expected_task.attempt,
-                    AgentTaskRecord.status == expected_task.status,
-                    AgentTaskRecord.updated_at == expected_task.updated_at,
-                )
+                active, *fields = _archive_revision(AgentTaskRecord)
+                columns = (func.coalesce(active, ""), *fields)
+                expected = _archive_revision(expected_task)
+                target = target.filter(*(col == value for col, value in zip(columns, expected, strict=True)))
             # Compare and write together so a retry cannot replace the run between checks.
             updated = target.update(
                 {
@@ -1501,7 +1355,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                     func.row_number()
                     .over(
                         partition_by=Command.run_id,
-                        order_by=(Command.created_at.desc(), Command.command_id.desc()),
+                        order_by=tuple(col.desc() for col in _command_order(Command)),
                     )
                     .label("position"),
                 )
@@ -1532,7 +1386,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
 
         run = db.get(AgentRunRecord, str(run_id or ""))
         return SQLAlchemyAgentRunRepository._latest_control_record(
-            db, run_id, cancel_only=run is not None and run.status == "cancelled"
+            db, run_id, cancel_only=_cancelled(run)
         )
 
     @staticmethod
@@ -1542,7 +1396,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         query = db.query(Command).filter_by(run_id=str(run_id or ""))
         if cancel_only:
             query = query.filter_by(action="cancel").filter(Command.status.in_(("requested", "applied")))
-        return query.order_by(Command.created_at.desc(), Command.command_id.desc()).first()
+        return query.order_by(*(col.desc() for col in _command_order(Command))).first()
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""
@@ -1556,14 +1410,12 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             record.status = str(status or "requested")
             record.applied_at = str(applied_at or "") or None
         with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentTaskCommandRecord
-
             updated = db.get(AgentTaskCommandRecord, str(command_id or ""))
             return self._command_record_to_model(updated) if updated is not None else None
 
     def clear(self) -> None:
         with super().transaction() as db:
-            from sqlalchemy import or_, tuple_
+            from sqlalchemy import tuple_
 
             from app.application.agent_orchestrator.catalog_authority_retention import (
                 catalog_retention,
@@ -1598,10 +1450,10 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                 synchronize_session=False
             )
 
-    def _ensure_schema(self) -> None:
+    def _ensure_schema(self, *, session: Session | None = None) -> None:
         from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema
 
-        ensure_execution_schema(self, tables_for_repository=_run_schema_tables)
+        ensure_execution_schema(self, tables_for_repository=_run_schema_tables, session=session)
 
     @staticmethod
     def _task_record_values(task: AgentTask) -> dict:

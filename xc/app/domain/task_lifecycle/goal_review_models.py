@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from xcagi_core import (
     goal_review_schemas,
     goal_source_spans,
+    inventory_review_valid,
     obligation_mismatches,
     owned_uploads,
     plan_review_text,
@@ -173,20 +174,17 @@ def reviewed_inventory_obligations(
     source_batch: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     obligations = inventory_obligations(contract, draft, answers, source_batch=source_batch)
-    schema = GoalInventoryReview if source_batch is None else GoalInventoryBatchReview
-    review = schema.model_validate(assessment)
-    identities = [row.goal_id for row in review.obligations]
-    if (
-        len(identities) != len(set(identities))
-        or set(identities) != {row["goal_id"] for row in obligations}
-        or review.omissions
-        or review.unresolved
-        or any(row.verdict != "supported" for row in review.obligations)
-    ):
+    validate_inventory_assessment(obligations, assessment, source_batch is not None)
+    return obligations
+
+
+def validate_inventory_assessment(obligations: list[dict[str, Any]], assessment: Any, batched: bool) -> None:
+    """Review only the just-bound original draft, never candidate IDs from a request."""
+    schema = GoalInventoryBatchReview if batched else GoalInventoryReview
+    if not inventory_review_valid(obligations, schema.model_validate(assessment)):
         raise ValueError(
             "Independent goal inventory review found omitted or unsupported obligations"
         )
-    return obligations
 
 
 def validate_inventory_goals(

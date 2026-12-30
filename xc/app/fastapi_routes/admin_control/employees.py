@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.application.admin_control.protocols import ErrorPolicy
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 # Bound an HTTP observer, including time queued for the shared I/O pool. This
 # does not cancel the scheduler or promise that a blocked filesystem read ends.
@@ -26,7 +27,7 @@ class LocalEmployees:
         from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
 
         if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         state = request.app.state
         worker = getattr(state, "local_duty_graph_health_worker", None)
         if worker is None or worker.done():
@@ -75,13 +76,9 @@ class LocalEmployees:
         if tenant_id is None and not (
             is_platform_admin(principal.user) and principal.metadata.get("account_kind") == "admin"
         ):
-            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+            return route_failure(403, message="缺少可信租户")
         context = _trusted_context(request, int(principal.user.id), tenant_id)
-        return {
-            "success": True,
-            "source": "local",
-            "jobs": get_employee_cron_jobs(runtime_context=context),
-        }
+        return route_success(source="local", jobs=get_employee_cron_jobs(runtime_context=context))
 
     async def local_employee_cron_job_run(
         self,
@@ -121,53 +118,37 @@ class LocalEmployees:
         if tenant_id is None and not (
             is_platform_admin(principal.user) and principal.metadata.get("account_kind") == "admin"
         ):
-            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+            return route_failure(403, message="缺少可信租户")
         window = {key: body[key] for key in ("effective_start", "effective_end") if key in body}
         if window and body.get("schedule_enabled") is not True:
-            return JSONResponse(
-                {"success": False, "message": "有效期仅适用于启用定时登记"}, status_code=400
-            )
+            return route_failure(400, message="有效期仅适用于启用定时登记")
         registration = body.get("schedule_enabled")
         notice = body.get("notify_on_execution_failure")
         result_notice = body.get("notify_on_result_ready")
         if "notify_on_result_ready" in body and (
             registration is not True or type(result_notice) is not bool
         ):
-            return JSONResponse(
-                {"success": False, "message": "结果提醒须在本人启用的定时登记中明确选择"},
-                status_code=400,
-            )
+            return route_failure(400, message="结果提醒须在本人启用的定时登记中明确选择")
         if "notify_on_execution_failure" in body and (
             registration is not True or type(notice) is not bool
         ):
-            return JSONResponse(
-                {"success": False, "message": "失败提醒须在本人启用的定时登记中明确选择"},
-                status_code=400,
-            )
+            return route_failure(400, message="失败提醒须在本人启用的定时登记中明确选择")
         if "monthly_rule" in body and (
             registration is not True or not isinstance(body["monthly_rule"], str)
         ):
-            return JSONResponse(
-                {"success": False, "message": "月度规则仅供启用登记时确认"}, status_code=400
-            )
+            return route_failure(400, message="月度规则仅供启用登记时确认")
         if "schedule_rule" in body and (
             registration is not True
             or not isinstance(body["schedule_rule"], str)
             or not body["schedule_rule"]
             or len(body["schedule_rule"]) > 128
         ):
-            return JSONResponse(
-                {"success": False, "message": "计划摘要仅供启用登记时确认"}, status_code=400
-            )
+            return route_failure(400, message="计划摘要仅供启用登记时确认")
         if "schedule_enabled" in body:
             if type(registration) is not bool:
-                return JSONResponse(
-                    {"success": False, "message": "schedule_enabled 必须是布尔值"}, status_code=400
-                )
+                return route_failure(400, message="schedule_enabled 必须是布尔值")
             if any(key in body for key in ("task", "input_data", "workspace_root")):
-                return JSONResponse(
-                    {"success": False, "message": "定时登记不接受单次任务参数"}, status_code=400
-                )
+                return route_failure(400, message="定时登记不接受单次任务参数")
             from app.application.employee_runtime.scheduler import set_employee_cron_registration
 
             with owned_tenant_scope(tenant_id) if tenant_id else tenant_scope(None):
@@ -194,16 +175,11 @@ class LocalEmployees:
             return result
         raw_input = body.get("input_data")
         if raw_input is not None and not isinstance(raw_input, dict):
-            return JSONResponse(
-                {"success": False, "message": "input_data 必须是对象"}, status_code=400
-            )
+            return route_failure(400, message="input_data 必须是对象")
         server_workspace = str(workspace_root())
         requested_workspace = str(body.get("workspace_root") or "").strip()
         if requested_workspace and requested_workspace != server_workspace:
-            return JSONResponse(
-                {"success": False, "message": "员工工作区必须使用服务器配置"},
-                status_code=403,
-            )
+            return route_failure(403, message="员工工作区必须使用服务器配置")
         payload = dict(raw_input or {})
         for reserved in (
             "_runtime_context",
@@ -247,10 +223,10 @@ class LocalEmployees:
         from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
 
         if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         pid = str(employee_id or "").strip()
         if not pid:
-            return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
+            return route_failure(400, message="employee_id 必填")
         return build_local_employee_status(pid)
 
     async def local_employee_manifest(self, request: Request, employee_id: str):
@@ -259,13 +235,11 @@ class LocalEmployees:
         from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
 
         if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
+            return route_failure(401, message="请先登录")
         pid = str(employee_id or "").strip()
         if not pid:
-            return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
+            return route_failure(400, message="employee_id 必填")
         row = read_local_employee_manifest(pid)
         if not row:
-            return JSONResponse(
-                {"success": False, "message": f"员工包不存在: {pid}"}, status_code=404
-            )
+            return route_failure(404, message=f"员工包不存在: {pid}")
         return row

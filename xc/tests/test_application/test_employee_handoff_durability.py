@@ -542,9 +542,9 @@ def _exercise_startup_handoff(
             monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
             observe = dispatcher._recover_outcome
 
-            def observe_handoff(kind, module, function, cursor, observer, stopped):
+            def observe_handoff(kind, observer, stopped):
                 if kind == "handoff":
-                    return observe(kind, module, function, cursor, observer, stopped)
+                    return observe(kind, observer, stopped)
                 observer.finished_at = time.monotonic()
 
             monkeypatch.setattr(dispatcher, "_recover_outcome", observe_handoff)
@@ -897,7 +897,7 @@ def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
 def test_known_failed_child_remains_failed_without_another_dispatch(handoff_env, monkeypatch):
     from app.application.agent_orchestrator.tool_permission import _LIVE_OWNERS
 
-    live_before = set(_LIVE_OWNERS)
+    live_before = dict(_LIVE_OWNERS)
     calls = []
 
     def fail(self, step, *, runtime_context):
@@ -970,27 +970,21 @@ def test_inflight_handoff_reads_original_child_then_accepts_its_late_receipt(
         {"status": "blocked", "final_output": {"reconciliation_required": True}},
     ],
 )
-def test_handoff_readback_cannot_clear_an_unknown_parent_snapshot(handoff_env, snapshot):
-    from app.application.employee_runtime.handoff_commit import _child_receipt
-
+def test_handoff_readback_cannot_clear_an_unknown_parent_snapshot(handoff_env, snapshot, monkeypatch):
     first = _commit(handoff_env)
     assert first["success"], first
-    repository = handoff_env.repository()
-    parent = repository.get(first["parent_run_id"])
-    child = repository.get(first["child_run_id"])
-    parent.metadata["child_results"][child.run_id].update(snapshot)
-    result = _child_receipt(
-        parent,
-        child,
-        task_id=handoff_env.context["task_id"],
-        tenant_id="11",
-        user_id="11",
-        target=handoff_env.body["target"],
-        delegated=handoff_env.body["permissions"],
-        tool_id=handoff_env.body["delegated_tool"],
-        action=handoff_env.body["delegated_action"],
-        params=handoff_env.body["delegated_params"],
-    )
+    read = SQLAlchemyAgentRunRepository.get
+
+    def with_snapshot(repository, run_id):
+        run = read(repository, run_id)
+        if run_id == first["parent_run_id"]:
+            run.metadata["child_results"][first["child_run_id"]].update(snapshot)
+        return run
+
+    monkeypatch.setattr(SQLAlchemyAgentRunRepository, "get", with_snapshot)
+    result = _commit(handoff_env)
+    assert result["child_run_id"] == first["child_run_id"]
+    assert result["retryable"] is False
     assert result["success"] is False
     assert result["reconciliation_required"] is True
 

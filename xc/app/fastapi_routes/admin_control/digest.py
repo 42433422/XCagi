@@ -16,6 +16,7 @@ from app.application.admin_control.protocols import (
     LocalProxy,
     MarketProxy,
 )
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 
 class DigestReader:
@@ -191,9 +192,7 @@ class DigestReader:
                     remote = await self._remote_digest(path)
                     if remote is not None:
                         return remote
-                return JSONResponse(
-                    {"success": False, "message": "摘要服务暂时不可用"}, status_code=502
-                )
+                return route_failure(502, message="摘要服务暂时不可用")
         proxied = await self._proxy(
             request,
             method,
@@ -230,16 +229,13 @@ class DigestReader:
             self._errors.logger.debug(
                 "digest-identity: upstream 404, returning empty code payload for HTML fallback"
             )
-            return {
-                "success": True,
-                "data": {
-                    "code": "",
-                    "expires_at": "",
-                    "valid": False,
-                    "daily_digest_id": None,
-                    "digest_api_base": api_base,
-                },
-            }
+            return route_success(data={
+                "code": "",
+                "expires_at": "",
+                "valid": False,
+                "daily_digest_id": None,
+                "digest_api_base": api_base,
+            })
         if isinstance(out, dict):
             return self._inject_digest_base(out, api_base)
         return out
@@ -336,7 +332,7 @@ class DigestReader:
     async def _workbench_session(self, request: Request, session_id: str):
         sid = "".join(ch for ch in str(session_id or "") if ch.isalnum())[:64]
         if not sid:
-            return JSONResponse({"success": False, "message": "session_id 必填"}, status_code=400)
+            return route_failure(400, message="session_id 必填")
         return await self._proxy(request, "GET", f"/api/workbench/sessions/{sid}")
 
 

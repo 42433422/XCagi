@@ -429,7 +429,9 @@ def test_real_worker_keeps_captured_model_credentials_off_disk(browser, monkeypa
                 for path in folder.rglob("*")
                 if path.is_file()
             )
-            assert json.loads(frames[0])["llm_scope"]["api_key"] == secret
+            frame = json.loads(frames[0])
+            assert frame["llm_scope"]["api_key"] == secret
+            assert json.loads(frame["payload"])["business_db_url"] == ""
         finally:
             if process.is_running():
                 process.resume()

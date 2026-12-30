@@ -20,6 +20,7 @@ from app.application.task_conversation_store import (
     durable_user_id,
     task_conversation_store,
 )
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.conversation.conversation_routes import conversations_active
 from app.request_active_mod_ctx import (
     get_request_active_mod_id,
@@ -151,7 +152,7 @@ def conversations_save_message(
     ):
         raise HTTPException(status_code=422, detail="invalid client_message_id")
     if not session_id or not content.strip():
-        return {"success": True, "saved": False, "message": "empty session_id or content"}
+        return route_success(saved=False, message="empty session_id or content")
 
     resolved_user_id = _xcagi_request_user_id(request, body.get("user_id"))
     scope = _xcagi_resolve_session_scope(resolved_user_id, body.get("mod_id"))
@@ -193,15 +194,14 @@ def conversations_save_message(
             },
             domain="conversation",
         )
-        return {
-            "success": True,
-            "saved": True,
-            "message_id": message_id,
-            "client_message_id": client_message_id,
-            "revision": expected_revision,
-            "mod_id": mod_id,
-            "durable": True,
-        }
+        return route_success(
+            saved=True,
+            message_id=message_id,
+            client_message_id=client_message_id,
+            revision=expected_revision,
+            mod_id=mod_id,
+            durable=True,
+        )
 
     now = time.time()
     msg = {
@@ -227,7 +227,7 @@ def conversations_save_message(
                         raise HTTPException(
                             status_code=409, detail="消息标识与原消息不匹配，请核对原记录"
                         )
-                    return {"success": True, "saved": True, "durable": False, "mod_id": mod_id}
+                    return route_success(saved=True, durable=False, mod_id=mod_id)
         rec["messages"].append(msg)
         rec["updated_ts"] = now
 
@@ -244,7 +244,7 @@ def conversations_save_message(
         domain="conversation",
     )
 
-    return {"success": True, "saved": True, "durable": False, "mod_id": mod_id}
+    return route_success(saved=True, durable=False, mod_id=mod_id)
 
 
 @router.get("/conversations/sessions")
@@ -297,13 +297,12 @@ def conversations_sessions_list(
             )
         )
     rows.sort(key=lambda x: x[0], reverse=True)
-    return {
-        "success": True,
-        "mod_id": scope[1],
-        "sessions": [r[1] for r in rows[offset : offset + int(limit)]],
-        "has_more": len(rows) > offset + int(limit),
-        "next_offset": offset + min(max(0, len(rows) - offset), int(limit)),
-    }
+    return route_success(
+        mod_id=scope[1],
+        sessions=[r[1] for r in rows[offset : offset + int(limit)]],
+        has_more=len(rows) > offset + int(limit),
+        next_offset=offset + min(max(0, len(rows) - offset), int(limit)),
+    )
 
 
 @router.post("/conversations/sessions/clear")
@@ -318,13 +317,7 @@ def conversations_sessions_clear(
     numeric_user_id = durable_user_id(scope[0])
     if numeric_user_id is not None:
         deleted = task_conversation_store.clear_sessions(user_id=numeric_user_id)
-        return {
-            "success": True,
-            "deleted": deleted,
-            "mod_id": scope[1],
-            "all_mods": clear_all_mods,
-            "message": "ok",
-        }
+        return route_success(deleted=deleted, mod_id=scope[1], all_mods=clear_all_mods, message="ok")
     with _conversation_lock:
         if clear_all_mods:
             target_scopes = [key for key in list(_xcagi_user_sessions.keys()) if key[0] == scope[0]]
@@ -336,19 +329,13 @@ def conversations_sessions_clear(
         else:
             removed = _xcagi_user_sessions.pop(scope, None)
             deleted = len(removed) if isinstance(removed, dict) else 0
-    return {
-        "success": True,
-        "deleted": deleted,
-        "mod_id": scope[1],
-        "all_mods": clear_all_mods,
-        "message": "ok",
-    }
+    return route_success(deleted=deleted, mod_id=scope[1], all_mods=clear_all_mods, message="ok")
 
 
 @router.post("/ai/conversation/new")
 def ai_conversation_new(body: dict = Body(default_factory=dict)) -> dict:
     sid = str(body.get("session_id") or "").strip() or uuid.uuid4().hex
-    return {"success": True, "data": {"session_id": sid}}
+    return route_success(data={"session_id": sid})
 
 
 router.get(
@@ -446,12 +433,7 @@ def conversations_delete(
                         _xcagi_user_sessions.pop(key, None)
                     deleted = True
                     break
-    return {
-        "success": True,
-        "deleted": deleted,
-        "id": cid,
-        "mod_id": scope[1],
-    }
+    return route_success(deleted=deleted, id=cid, mod_id=scope[1])
 
 
 @router.delete("/conversations/{conversation_id}/messages/{message_id}", response_model=None)
@@ -473,9 +455,7 @@ def conversations_delete_message(
     scope = _xcagi_resolve_session_scope(_xcagi_request_user_id(request, user_id), mod_id)
     numeric_user_id = durable_user_id(scope[0])
     if numeric_user_id is None:
-        return JSONResponse(
-            {"success": False, "message": "请先登录后再访问会话。"}, status_code=401
-        )
+        return route_failure(401, message="请先登录后再访问会话。")
     principal = require_agent_principal(request, x_user_id=None)
     if principal.user_id != str(numeric_user_id):
         raise HTTPException(status_code=403, detail="会话归属与登录用户不一致")
@@ -496,9 +476,9 @@ def conversations_delete_message(
             require_rollback_permission=authorize_rollback,
         )
     except PermissionError:
-        return JSONResponse({"success": False, "message": "无权撤回该消息。"}, status_code=403)
+        return route_failure(403, message="无权撤回该消息。")
     except ConversationRevisionError as exc:
-        return JSONResponse({"success": False, "message": str(exc)}, status_code=409)
+        return route_failure(409, message=str(exc))
     except EltError as exc:
         logger.info("conversation business rollback: %s", exc.code)
         return JSONResponse(
@@ -507,7 +487,7 @@ def conversations_delete_message(
         )
     except RECOVERABLE_ERRORS as exc:
         logger.error("conversations delete message: %s", exc)
-        return JSONResponse({"success": False, "message": "撤回消息失败"}, status_code=500)
+        return route_failure(500, message="撤回消息失败")
 
 
 @router.get("/conversations/turns/{turn_id}/reconcile")
@@ -531,14 +511,11 @@ def conversations_turn_reconcile(
     except RECOVERABLE_ERRORS as exc:
         logger.error("conversations turn reconcile: %s", exc)
         raise HTTPException(status_code=500, detail="核对结果失败") from exc
-    return {
-        "success": True,
-        "execution": {
-            "idempotency_key": str(turn_id or "").strip(),
-            "intent": "chat_turn",
-            **effect,
-        },
-    }
+    return route_success(execution={
+        "idempotency_key": str(turn_id or "").strip(),
+        "intent": "chat_turn",
+        **effect,
+    })
 
 
 @router.post("/conversations/{conversation_id}/messages")

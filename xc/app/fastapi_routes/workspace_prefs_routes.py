@@ -39,6 +39,7 @@ from app.application.tenant_workspace_prefs import (
     workspace_prefs_revision,
 )
 from app.domain.identity import autonomy_facts
+from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import (
     get_logged_in_user,
     resolve_session_user,
@@ -371,7 +372,7 @@ def get_workspace_prefs_endpoint(request: Request) -> dict[str, Any]:
     try:
         user = resolve_session_user(request)
         if user is None:
-            return {"success": True, "data": {}, "owner_id": None, "revision": 0}
+            return route_success(data={}, owner_id=None, revision=0)
         owner_id = resolve_workspace_owner_id(request, user)
         prefs = get_workspace_prefs(owner_id, strict=True) if owner_id else {}
         try:
@@ -380,14 +381,13 @@ def get_workspace_prefs_endpoint(request: Request) -> dict[str, Any]:
             # Legacy incomplete ownership cannot revoke reads or certify new AI actions.
             logger.warning("workspace life ownership is not yet verified", exc_info=True)
             identity = None
-        return {
-            "success": True,
-            "data": prefs,
-            "owner_id": owner_id,
-            "revision": workspace_prefs_revision(prefs),
-            "life_identity": identity,
-            "life_identity_status": "verified_binding" if identity is not None else "unverified",
-        }
+        return route_success(
+            data=prefs,
+            owner_id=owner_id,
+            revision=workspace_prefs_revision(prefs),
+            life_identity=identity,
+            life_identity_status="verified_binding" if identity is not None else "unverified",
+        )
     except RECOVERABLE_ERRORS as exc:
         logger.exception("get_workspace_prefs_endpoint failed")
         raise HTTPException(503, "当前工作区身份或状态无法核验，请稍后重试") from exc
@@ -494,13 +494,12 @@ async def patch_workspace_prefs_endpoint(body: WorkspacePrefsPatch, request: Req
             session_id,
             selected_industry_id,
         )
-        return {
-            "success": True,
-            "data": prefs,
-            "owner_id": owner_id,
-            "revision": workspace_prefs_revision(prefs),
-            "market_entitlements": market_entitlements,
-        }
+        return route_success(
+            data=prefs,
+            owner_id=owner_id,
+            revision=workspace_prefs_revision(prefs),
+            market_entitlements=market_entitlements,
+        )
     except HTTPException:
         raise
     except WorkspacePrefsVersionConflict as exc:

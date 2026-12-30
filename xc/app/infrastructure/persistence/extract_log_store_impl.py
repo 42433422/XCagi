@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.db.session import get_db
 from app.domain.excel.ports import ExtractLogStorePort
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -57,16 +58,12 @@ class SQLAlchemyExtractLogStore(ExtractLogStorePort):
                 end = start + per_page
                 paginated_logs = logs[start:end]
 
-                return {
-                    "success": True,
-                    "data": paginated_logs,
-                    "total": total,
-                    "page": page,
-                    "per_page": per_page,
-                }
+                return service_success(
+                    data=paginated_logs, total=total, page=page, per_page=per_page
+                )
         except RECOVERABLE_ERRORS as e:
             logger.error("获取提取日志列表失败：%s", e)
-            return {"success": False, "message": f"获取失败：{str(e)}", "data": [], "total": 0}
+            return service_failure(message=f"获取失败：{str(e)}", data=[], total=0)
 
     def find_by_id(self, log_id: int) -> dict[str, Any] | None:
         try:
@@ -111,20 +108,20 @@ class SQLAlchemyExtractLogStore(ExtractLogStorePort):
                 log_id = result.lastrowid
                 db.commit()
 
-                return {"success": True, "message": "提取日志创建成功", "log_id": log_id}
+                return service_success(message="提取日志创建成功", log_id=log_id)
         except RECOVERABLE_ERRORS as e:
             logger.error("创建提取日志失败：%s", e)
-            return {"success": False, "message": f"创建失败：{str(e)}"}
+            return service_failure(message=f"创建失败：{str(e)}")
 
     def delete(self, log_id: int) -> dict[str, Any]:
         try:
             with get_db() as db:
                 db.execute(text("DELETE FROM extract_logs WHERE id = :id"), {"id": log_id})
                 db.commit()
-                return {"success": True, "message": "提取日志删除成功"}
+                return service_success(message="提取日志删除成功")
         except RECOVERABLE_ERRORS as e:
             logger.error("删除提取日志失败：%s", e)
-            return {"success": False, "message": f"删除失败：{str(e)}"}
+            return service_failure(message=f"删除失败：{str(e)}")
 
     def clear_old(self, days: int = 30) -> dict[str, Any]:
         try:
@@ -140,11 +137,9 @@ class SQLAlchemyExtractLogStore(ExtractLogStorePort):
                 deleted_count = result.rowcount
                 db.commit()
 
-                return {
-                    "success": True,
-                    "message": f"已清理 {deleted_count} 条旧日志",
-                    "deleted_count": deleted_count,
-                }
+                return service_success(
+                    message=f"已清理 {deleted_count} 条旧日志", deleted_count=deleted_count
+                )
         except RECOVERABLE_ERRORS as e:
             logger.error("清理旧日志失败：%s", e)
-            return {"success": False, "message": f"清理失败：{str(e)}"}
+            return service_failure(message=f"清理失败：{str(e)}")

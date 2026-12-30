@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.application.mobile_extensions.protocols import MobilePrincipal, UserDependency
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -179,10 +180,7 @@ class TaskRoutes:
             return summary
 
         def _unauthorized() -> JSONResponse:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401),
-                status_code=401,
-            )
+            return mobile_error("未授权", 401)
 
         def _scope(user: MobilePrincipal) -> tuple[str, str]:
             return str(user.id), str(getattr(user, "tenant_id", "") or "")
@@ -213,12 +211,7 @@ class TaskRoutes:
                 items = await run_in_threadpool(list_items, user_id, tenant_id, limit, include_archived)
                 return format_mobile_response({"items": items, "count": len(items)})
             except RECOVERABLE_ERRORS:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "任务列表加载失败，请稍后重试", success=False, code=500
-                    ),
-                    status_code=500,
-                )
+                return mobile_error("任务列表加载失败，请稍后重试", 500)
 
         @router.get("/tasks/{task_id}", response_model=None)
         async def mobile_task_detail(
@@ -236,16 +229,8 @@ class TaskRoutes:
                             scoped_summary(task, ports.get_run, user_id, tenant_id)
                         )
             except RECOVERABLE_ERRORS:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "任务加载失败，请稍后重试", success=False, code=500
-                    ),
-                    status_code=500,
-                )
-            return JSONResponse(
-                format_mobile_response(None, "任务不存在或无权查看", success=False, code=404),
-                status_code=404,
-            )
+                return mobile_error("任务加载失败，请稍后重试", 500)
+            return mobile_error("任务不存在或无权查看", 404)
 
         self.mobile_task_list = mobile_task_list
         self.mobile_task_detail = mobile_task_detail

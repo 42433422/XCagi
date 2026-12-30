@@ -23,8 +23,8 @@ import sys
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -111,24 +111,14 @@ def install_system_voice(request: Request) -> Any:
         {"success": False, "message": ...}  非 Windows / 远程客户端 / UAC 被拒 / ShellExecute 失败等
     """
     if not _is_local_request(request):
-        return JSONResponse(
-            {
-                "success": False,
-                "reason": "remote_client",
-                "message": "检测到你是通过局域网访问 FHD，自动安装只能在运行服务端的本机进行。请在你自己的电脑上按说明手动安装。",
-            },
-            status_code=501,
+        return route_failure(
+            501,
+            reason="remote_client",
+            message="检测到你是通过局域网访问 FHD，自动安装只能在运行服务端的本机进行。请在你自己的电脑上按说明手动安装。",
         )
 
     if sys.platform != "win32":
-        return JSONResponse(
-            {
-                "success": False,
-                "platform": sys.platform,
-                "message": "自动安装仅支持 Windows。请改用“下载离线包”以获得跨平台本地语音。",
-            },
-            status_code=501,
-        )
+        return route_failure(501, platform=sys.platform, message="自动安装仅支持 Windows。请改用“下载离线包”以获得跨平台本地语音。")
 
     try:
         import ctypes
@@ -153,18 +143,14 @@ def install_system_voice(request: Request) -> Any:
                 msg = "已取消：用户在 UAC 对话框点了“否”。"
             else:
                 msg = f"启动提权安装失败（ShellExecute={code}）。"
-            return JSONResponse({"success": False, "code": code, "message": msg}, status_code=400)
+            return route_failure(400, code=code, message=msg)
 
-        return {
-            "success": True,
-            "message": (
+        return route_success(
+            message=(
                 "已弹出管理员授权。请在 UAC 对话框点“是”，"
                 "然后在自动打开的 PowerShell 窗口观察安装进度，完成后重启浏览器即可。"
             ),
-        }
+        )
     except RECOVERABLE_ERRORS:  # pragma: no cover — ctypes/系统调用异常
         logger.exception("install_system_voice failed")
-        return JSONResponse(
-            {"success": False, "message": "无法启动安装，请稍后重试"},
-            status_code=500,
-        )
+        return route_failure(500, message="无法启动安装，请稍后重试")

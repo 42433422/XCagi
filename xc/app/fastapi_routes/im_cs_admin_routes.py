@@ -6,10 +6,10 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request
-from fastapi.responses import JSONResponse
 
 from app.application.im_app_service import ImApplicationService, ensure_im_tables
 from app.db import HostSessionLocal, get_host_engine
+from app.fastapi_routes._route_helpers import route_failure
 from app.infrastructure.auth.dependencies import CurrentUser, require_identified_user
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -59,14 +59,12 @@ def im_cs_inbox(request: Request, user: CurrentUser = Depends(require_identified
     db = HostSessionLocal()
     try:
         if not _is_admin_customer_service_session(request, db):
-            return JSONResponse(
-                {"success": False, "message": "需要管理端客服会话"}, status_code=403
-            )
+            return route_failure(403, message="需要管理端客服会话")
         items = ImApplicationService(db).list_cs_inbox()
         return {"success": True, "conversations": items}
     except RECOVERABLE_ERRORS:
         logger.exception("im_cs_inbox")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -82,14 +80,12 @@ def im_cs_inbox_messages(
     db = HostSessionLocal()
     try:
         if not _is_admin_customer_service_session(request, db):
-            return JSONResponse(
-                {"success": False, "message": "需要管理端客服会话"}, status_code=403
-            )
+            return route_failure(403, message="需要管理端客服会话")
         messages = ImApplicationService(db).cs_inbox_messages(conversation_id)
         return {"success": True, "messages": messages}
     except RECOVERABLE_ERRORS:
         logger.exception("im_cs_inbox_messages")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -106,12 +102,10 @@ def im_cs_inbox_reply(
     db = HostSessionLocal()
     try:
         if not _is_admin_customer_service_session(request, db):
-            return JSONResponse(
-                {"success": False, "message": "需要管理端客服会话"}, status_code=403
-            )
+            return route_failure(403, message="需要管理端客服会话")
         text = str(body.get("body") or "").strip()
         if not text:
-            return JSONResponse({"success": False, "message": "消息不能为空"}, status_code=400)
+            return route_failure(400, message="消息不能为空")
         from app.application.enterprise_cs_automation import (
             EnterpriseCsAutomationService,
         )
@@ -128,10 +122,10 @@ def im_cs_inbox_reply(
         )
         return {"success": True, **result}
     except (ValueError, PermissionError):
-        return JSONResponse({"success": False, "message": "消息参数无效"}, status_code=400)
+        return route_failure(400, message="消息参数无效")
     except RECOVERABLE_ERRORS:
         logger.exception("im_cs_inbox_reply")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()
 
@@ -148,9 +142,7 @@ def im_cs_inbox_mode(
     db = HostSessionLocal()
     try:
         if not _is_admin_customer_service_session(request, db):
-            return JSONResponse(
-                {"success": False, "message": "需要管理端客服会话"}, status_code=403
-            )
+            return route_failure(403, message="需要管理端客服会话")
         from app.application.enterprise_cs_automation import (
             EnterpriseCsAutomationService,
         )
@@ -168,9 +160,9 @@ def im_cs_inbox_mode(
             "客服会话不存在": "客服会话不存在",
             "user_id required": "user_id required",
         }.get(str(exc), "客服模式暂时无法更新")
-        return JSONResponse({"success": False, "message": message}, status_code=400)
+        return route_failure(400, message=message)
     except RECOVERABLE_ERRORS:
         logger.exception("im_cs_inbox_mode")
-        return JSONResponse({"success": False, "message": _IM_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_IM_UNAVAILABLE)
     finally:
         db.close()

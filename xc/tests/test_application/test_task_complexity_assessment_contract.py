@@ -28,18 +28,9 @@ def test_empty_assess_task_returns_a_query_not_a_committed_assessment(setup):
 
 
 def test_empty_assessment_feedback_crosses_original_mcp_wire(setup):
-    from fastapi.testclient import TestClient
+    from tests.test_application.test_xiaox_mcp_tools import _mcp_client, _tool_call
 
-    from tests.test_application.test_xiaox_mcp_tools import (
-        MCP_PATH,
-        _initialize_mcp,
-        _mcp_app,
-        _tool_call,
-    )
-
-    app, headers = _mcp_app(setup)
-    with TestClient(app) as client:
-        _initialize_mcp(client, MCP_PATH, headers)
+    with _mcp_client(setup) as (client, headers):
         result = _tool_call(client, headers, 1, "assess_task")
     assert result["isError"] is False
     response = result["structuredContent"]

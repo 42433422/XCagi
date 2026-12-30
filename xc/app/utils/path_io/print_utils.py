@@ -9,6 +9,7 @@ import tempfile as tempfile
 import time
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.printer_cups_mixin import PrinterCupsMixin
 from app.utils.path_io.printer_file_mixin import PrinterFileMixin
@@ -181,13 +182,13 @@ class PrinterUtils(PrinterCupsMixin, PrinterFileMixin):
         try:
             if not printer_name:
                 logger.error("未指定打印机名称，拒绝打印")
-                return {"success": False, "message": "未指定打印机名称，无法打印"}
+                return service_failure(message="未指定打印机名称，无法打印")
             validated_file = self._resolve_allowed_print_path(file_path)
             if validated_file is None:
-                return {"success": False, "message": "文件不存在或不在允许的打印目录中"}
+                return service_failure(message="文件不存在或不在允许的打印目录中")
             file_path = validated_file
             if not os.path.exists(file_path):
-                return {"success": False, "message": "文件不存在"}
+                return service_failure(message="文件不存在")
 
             _, ext = os.path.splitext(file_path)
             ext = ext.lower()
@@ -270,7 +271,7 @@ class PrinterUtils(PrinterCupsMixin, PrinterFileMixin):
 
         except RECOVERABLE_ERRORS:
             logger.exception("打印文件失败")
-            return {"success": False, "message": "打印失败"}
+            return service_failure(message="打印失败")
 
     def get_default_printer(self) -> str | None:
         if not self._is_print_backend_available():
@@ -293,18 +294,12 @@ class PrinterUtils(PrinterCupsMixin, PrinterFileMixin):
                 None,
             )
             if printer is None:
-                return {
-                    "success": False,
-                    "available": False,
-                    "printer": printer_name,
-                    "message": "打印机不存在或当前不可用",
-                }
-            return {
-                "success": True,
-                "available": True,
-                "printer": printer_name,
-                "status": printer.get("status") or "未知",
-            }
+                return service_failure(
+                    available=False, printer=printer_name, message="打印机不存在或当前不可用"
+                )
+            return service_success(
+                available=True, printer=printer_name, status=printer.get("status") or "未知"
+            )
         try:
             hprinter = win32print.OpenPrinter(printer_name)
 
@@ -314,21 +309,13 @@ class PrinterUtils(PrinterCupsMixin, PrinterFileMixin):
 
             win32print.ClosePrinter(hprinter)
 
-            return {
-                "success": True,
-                "available": True,
-                "printer": printer_name,
-                "status": status_text,
-            }
+            return service_success(available=True, printer=printer_name, status=status_text)
 
         except RECOVERABLE_ERRORS as e:
             logger.error("测试打印机失败: %s", e)
-            return {
-                "success": False,
-                "available": False,
-                "printer": printer_name,
-                "message": "打印机可用性检查失败",
-            }
+            return service_failure(
+                available=False, printer=printer_name, message="打印机可用性检查失败"
+            )
 
     def get_document_printer(self) -> str | None:
         """获取发货单打印机"""

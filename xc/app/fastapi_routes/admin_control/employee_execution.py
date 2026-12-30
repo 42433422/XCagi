@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.application.admin_control.employee_run import EmployeeWork
 from app.application.admin_control.protocols import ErrorPolicy, JsonObject
+from app.fastapi_routes._route_helpers import route_failure, route_success
 
 from .employee_backend import EmployeePrincipal, trusted_tenant
 
@@ -88,30 +89,25 @@ class EmployeeExecution:
         )
         pid = str(employee_id or "").strip()
         if not pid:
-            return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
+            return route_failure(400, message="employee_id 必填")
         task = str(body.get("task") or "").strip()
         if not task:
-            return JSONResponse({"success": False, "message": "task 必填"}, status_code=400)
+            return route_failure(400, message="task 必填")
         try:
             request_key = _request_key(body, request)
             if not request_key:
                 raise HTTPException(status_code=400, detail="员工执行需要稳定请求标识")
         except HTTPException as exc:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error_code": "task_identity_required",
-                    "execution_state": "not_started",
-                    "retryable": False,
-                    "message": str(exc.detail),
-                },
-                status_code=400,
+            return route_failure(
+                400,
+                error_code="task_identity_required",
+                execution_state="not_started",
+                retryable=False,
+                message=str(exc.detail),
             )
         raw_input = body.get("input_data")
         if raw_input is not None and (not isinstance(raw_input, dict)):
-            return JSONResponse(
-                {"success": False, "message": "input_data 必须是对象"}, status_code=400
-            )
+            return route_failure(400, message="input_data 必须是对象")
         payload = dict(raw_input or {})
         for key in ("approved_write", "allow_write", "write_token", "approval_token"):
             if key in body and key not in payload:
@@ -123,7 +119,7 @@ class EmployeeExecution:
             user_id = 0
         tenant_id = trusted_tenant(meta)
         if tenant_id is None and not _platform_employee(principal, pid):
-            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+            return route_failure(403, message="缺少可信租户")
         from app.infrastructure.workspace import workspace_root
 
         # The authenticated local-execution route uses the configured host workspace,
@@ -131,9 +127,7 @@ class EmployeeExecution:
         server_workspace = str(workspace_root())
         requested_workspace = str(body.get("workspace_root") or "").strip()
         if requested_workspace and requested_workspace != server_workspace:
-            return JSONResponse(
-                {"success": False, "message": "员工工作区必须使用服务器配置"}, status_code=403
-            )
+            return route_failure(403, message="员工工作区必须使用服务器配置")
         payload["workspace_root"] = server_workspace
         for reserved in (
             "_runtime_context",
@@ -176,14 +170,11 @@ class EmployeeExecution:
         try:
             return await run_in_threadpool(execute)
         except UnifiedTaskConflictError:
-            return JSONResponse(
-                {
-                    "success": False,
-                    "execution_state": "blocked",
-                    "retryable": False,
-                    "message": "原请求标识已绑定不同员工、输入或授权范围，未再次执行。",
-                },
-                status_code=409,
+            return route_failure(
+                409,
+                execution_state="blocked",
+                retryable=False,
+                message="原请求标识已绑定不同员工、输入或授权范围，未再次执行。",
             )
 
     async def local_management_coverage(self, request: Request):
@@ -219,9 +210,9 @@ class EmployeeExecution:
         tenant_id = trusted_tenant(principal.metadata)
         pid = str(employee_id or "").strip()
         if tenant_id is None and not (idempotency_key and _platform_employee(principal, pid)):
-            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+            return route_failure(403, message="缺少可信租户")
         if not pid:
-            return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
+            return route_failure(400, message="employee_id 必填")
         if idempotency_key:
             from app.application.admin_control.employee_run import read_employee_receipt
             from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
@@ -240,29 +231,21 @@ class EmployeeExecution:
                 with tenant_scope(tenant_id):
                     receipt = await run_in_threadpool(read_employee_receipt, pid, key, context)
             except UnifiedTaskConflictError:
-                return JSONResponse(
-                    {"success": False, "message": "原请求授权范围不匹配"}, status_code=409
-                )
+                return route_failure(409, message="原请求授权范围不匹配")
             if receipt is None:
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "execution_state": "unknown",
-                        "retryable": False,
-                        "requires_reconciliation": True,
-                        "idempotency_key": key,
-                        "message": "尚未找到原请求回执，未创建或执行新任务。",
-                    },
-                    status_code=404,
+                return route_failure(
+                    404,
+                    execution_state="unknown",
+                    retryable=False,
+                    requires_reconciliation=True,
+                    idempotency_key=key,
+                    message="尚未找到原请求回执，未创建或执行新任务。",
                 )
             return receipt
         from app.application.employee_runtime.run_ledger import expire_employee_approvals
 
         expire_employee_approvals(tenant_id=tenant_id, employee_id=pid)
-        return {
-            "success": True,
-            "data": list_employee_run_logs(pid, tenant_id=tenant_id, limit=limit),
-        }
+        return route_success(data=list_employee_run_logs(pid, tenant_id=tenant_id, limit=limit))
 
     async def local_employee_decision(
         self,
@@ -289,7 +272,7 @@ class EmployeeExecution:
         )
         tenant_id = trusted_tenant(meta)
         if tenant_id is None:
-            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+            return route_failure(403, message="缺少可信租户")
         decision = str(body.get("decision") or "")
         try:
             actor = str(int(getattr(user, "id", 0) or 0))
@@ -322,32 +305,24 @@ class EmployeeExecution:
                     receipt = None
                 if receipt is None:
                     raise ValueError("无法核对原任务回执")
-                return JSONResponse(
-                    {
-                        "success": False,
-                        "run_id": run_id,
-                        "decision_scope": "agent_run",
-                        "agent_run_id": receipt["run_id"],
-                        "task_id": receipt["task_id"],
-                        "execution_state": receipt["execution_state"],
-                        "run_url": f"/api/agent/runs/{receipt['run_id']}",
-                        "approval_workspace_url": "/api/approval/requests",
-                        "message": "请在审批工作台核对原任务并提交决定。",
-                    },
-                    status_code=409,
+                return route_failure(
+                    409,
+                    run_id=run_id,
+                    decision_scope="agent_run",
+                    agent_run_id=receipt["run_id"],
+                    task_id=receipt["task_id"],
+                    execution_state=receipt["execution_state"],
+                    run_url=f"/api/agent/runs/{receipt['run_id']}",
+                    approval_workspace_url="/api/approval/requests",
+                    message="请在审批工作台核对原任务并提交决定。",
                 )
         except EmployeeRunNotFound:
-            return JSONResponse(
-                {"success": False, "message": "员工执行记录不存在"}, status_code=404
-            )
+            return route_failure(404, message="员工执行记录不存在")
         except ValueError:
-            return JSONResponse(
-                {"success": False, "message": "审批决定无效或任务状态已变化"}, status_code=409
-            )
-        return {
-            "success": True,
-            "run_id": int(run_id),
-            "decision": decision,
-            "decision_scope": "historical_employee_log",
-            "execution_approved": False,
-        }
+            return route_failure(409, message="审批决定无效或任务状态已变化")
+        return route_success(
+            run_id=int(run_id),
+            decision=decision,
+            decision_scope="historical_employee_log",
+            execution_approved=False,
+        )

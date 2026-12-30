@@ -15,6 +15,7 @@ from app.db.models.finance import FinancialTransaction
 from app.db.models.purchase import PurchaseOrder, Supplier
 from app.db.models.shipment import ShipmentRecord
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.time import as_date, utc_now_naive
 
@@ -94,15 +95,14 @@ def _posted_financial_transaction(db, transaction_type, reference_type, referenc
 
 
 def _finance_commit_unconfirmed(receipt: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "success": False,
-        "outcome": "unknown",
-        "retryable": False,
-        "reconciliation_required": True,
-        "error_code": "finance_commit_unconfirmed",
-        "candidate_transaction_id": receipt["id"],
-        "message": "财务流水提交结果待核对，请核对原任务及候选流水，勿重复提交。",
-    }
+    return service_failure(
+        outcome="unknown",
+        retryable=False,
+        reconciliation_required=True,
+        error_code="finance_commit_unconfirmed",
+        candidate_transaction_id=receipt["id"],
+        message="财务流水提交结果待核对，请核对原任务及候选流水，勿重复提交。",
+    )
 
 
 def _committed_finance_receipt(action: str, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -118,11 +118,9 @@ def _committed_finance_receipt(action: str, receipt: dict[str, Any]) -> dict[str
         ) is True
     except RECOVERABLE_ERRORS:
         logger.debug("neuro_notify_transaction_changed skipped", exc_info=True)
-    return {
-        "success": True,
-        "data": receipt,
-        "event_delivery": {"status": "queued" if accepted else "unconfirmed"},
-    }
+    return service_success(
+        data=receipt, event_delivery={"status": "queued" if accepted else "unconfirmed"}
+    )
 
 
 class FinanceAppService:
@@ -185,11 +183,10 @@ class FinanceAppService:
                 FinancialTransaction.currency, FinancialTransaction.transaction_type
             ).all():
                 if not currency or not currency.strip():
-                    return {
-                        "success": False,
-                        "error_code": "manual_currency_missing",
-                        "message": "所选期间有手工收付款缺少币种，无法汇总。",
-                    }
+                    return service_failure(
+                        error_code="manual_currency_missing",
+                        message="所选期间有手工收付款缺少币种，无法汇总。",
+                    )
                 totals = manual_by_currency.setdefault(currency, {"receipt": 0.0, "payment": 0.0})
                 totals[kind] = float(amount)
             cny = manual_by_currency.get("CNY", {})
@@ -197,9 +194,8 @@ class FinanceAppService:
             gross_profit = total_revenue - total_cost
             gross_margin = (gross_profit / total_revenue * 100) if total_revenue else 0.0
 
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "total_revenue": total_revenue,
                     "total_cost": total_cost,
                     "gross_profit": round(gross_profit, 2),
@@ -213,8 +209,8 @@ class FinanceAppService:
                         "start": start_date.isoformat() if start_date else None,
                         "end": end_date.isoformat() if end_date else None,
                     },
-                },
-            }
+                }
+            )
 
     # ── 应收账款 ─────────────────────────────────────────────────
 
@@ -247,13 +243,9 @@ class FinanceAppService:
                 .limit(per_page)
                 .all()
             )
-            return {
-                "success": True,
-                "data": [i.to_dict() for i in items],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(
+                data=[i.to_dict() for i in items], total=total, page=page, per_page=per_page
+            )
 
     # ── 应付账款 ─────────────────────────────────────────────────
 
@@ -309,13 +301,7 @@ class FinanceAppService:
                     }
                 )
 
-            return {
-                "success": True,
-                "data": data,
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(data=data, total=total, page=page, per_page=per_page)
 
     # ── 收支流水（手工凭证 CRUD）────────────────────────────────────
 
@@ -348,26 +334,22 @@ class FinanceAppService:
                 .limit(per_page)
                 .all()
             )
-            return {
-                "success": True,
-                "data": [i.to_dict() for i in items],
-                "total": total,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(
+                data=[i.to_dict() for i in items], total=total, page=page, per_page=per_page
+            )
 
     def get_transaction(self, txn_id: int) -> dict[str, Any]:
         with get_db() as db:
             txn = db.query(FinancialTransaction).filter(FinancialTransaction.id == txn_id).first()
             if not txn:
-                return {"success": False, "message": "凭证不存在"}
-            return {"success": True, "data": txn.to_dict()}
+                return service_failure(message="凭证不存在")
+            return service_success(data=txn.to_dict())
 
     def create_transaction(self, data: dict[str, Any]) -> dict[str, Any]:
         try:
             amount = _valid_finance_amount(data["amount"])
         except (KeyError, ValueError) as exc:
-            return {"success": False, "message": str(exc)}
+            return service_failure(message=str(exc))
         receipt = None
         reference_type = reference_id = None
         try:
@@ -385,16 +367,13 @@ class FinanceAppService:
                     )
                     if posted is not None:
                         if not _same_financial_posting(posted, data, amount):
-                            return {
-                                "success": False,
-                                "error_code": "finance_reference_conflict",
-                                "message": "该业务单据已有不同金额、币种或交易方的原始流水",
-                            }
-                        return {
-                            "success": True,
-                            "message": "该业务单据已登记，未重复入账",
-                            "data": posted.to_dict(),
-                        }
+                            return service_failure(
+                                error_code="finance_reference_conflict",
+                                message="该业务单据已有不同金额、币种或交易方的原始流水",
+                            )
+                        return service_success(
+                            message="该业务单据已登记，未重复入账", data=posted.to_dict()
+                        )
                 txn = FinancialTransaction(
                     transaction_type=data["transaction_type"],
                     amount=amount,
@@ -424,24 +403,21 @@ class FinanceAppService:
                     if raced is None:
                         raise
                     if not _same_financial_posting(raced, data, amount):
-                        return {
-                            "success": False,
-                            "error_code": "finance_reference_conflict",
-                            "message": "并发写入的原始流水与本请求金额、币种或交易方冲突",
-                        }
-                    return {
-                        "success": True,
-                        "message": "该业务单据已登记，未重复入账",
-                        "data": raced.to_dict(),
-                    }
+                        return service_failure(
+                            error_code="finance_reference_conflict",
+                            message="并发写入的原始流水与本请求金额、币种或交易方冲突",
+                        )
+                    return service_success(
+                        message="该业务单据已登记，未重复入账", data=raced.to_dict()
+                    )
             except RECOVERABLE_ERRORS as e:
                 logger.error("finance reference read failed: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
         except RECOVERABLE_ERRORS as e:
             if receipt is not None:
                 return _finance_commit_unconfirmed(receipt)
             logger.error("create_transaction failed: %s", e)
-            return {"success": False, "message": str(e)}
+            return service_failure(message=str(e))
 
         return _committed_finance_receipt("created", receipt)
 
@@ -450,18 +426,17 @@ class FinanceAppService:
             try:
                 _valid_finance_amount(data["amount"])
             except ValueError as exc:
-                return {"success": False, "message": str(exc)}
+                return service_failure(message=str(exc))
         receipt = None
         try:
             with get_db() as db:
                 txn = _lock_transaction(db, txn_id)
                 if not txn:
-                    return {"success": False, "message": "凭证不存在"}
+                    return service_failure(message="凭证不存在")
                 if txn.journal_entry_id is not None or txn.status in _FINAL_FINANCE_STATUSES:
-                    return {
-                        "success": False,
-                        "message": "已过账或已关联会计凭证的财务流水不可直接修改，请走冲销",
-                    }
+                    return service_failure(
+                        message="已过账或已关联会计凭证的财务流水不可直接修改，请走冲销"
+                    )
                 if (
                     txn.reference_type
                     and txn.reference_id is not None
@@ -470,15 +445,9 @@ class FinanceAppService:
                         for key in ("amount", "currency", "reference_type", "reference_id")
                     )
                 ):
-                    return {
-                        "success": False,
-                        "message": "业务单据绑定的金额、币种及原单据引用不可改写",
-                    }
+                    return service_failure(message="业务单据绑定的金额、币种及原单据引用不可改写")
                 if data.get("status") in _FINAL_FINANCE_STATUSES:
-                    return {
-                        "success": False,
-                        "message": "财务流水不能直接标记已过账，需原财务记账流程",
-                    }
+                    return service_failure(message="财务流水不能直接标记已过账，需原财务记账流程")
 
                 for k, v in data.items():
                     if k in _FINANCE_UPDATABLE_FIELDS and v is not None:
@@ -495,7 +464,7 @@ class FinanceAppService:
             if receipt is not None:
                 return _finance_commit_unconfirmed(receipt)
             logger.error("update_transaction failed: %s", e)
-            return {"success": False, "message": str(e)}
+            return service_failure(message=str(e))
 
         return _committed_finance_receipt("updated", receipt)
 
@@ -504,16 +473,15 @@ class FinanceAppService:
             try:
                 txn = _lock_transaction(db, txn_id)
                 if not txn:
-                    return {"success": False, "message": "凭证不存在"}
+                    return service_failure(message="凭证不存在")
                 if (
                     txn.journal_entry_id is not None
                     or txn.status in _FINAL_FINANCE_STATUSES
                     or (txn.reference_type and txn.reference_id is not None)
                 ):
-                    return {
-                        "success": False,
-                        "message": "已过账或有关联单据的流水禁止硬删除，请走原会计冲销",
-                    }
+                    return service_failure(
+                        message="已过账或有关联单据的流水禁止硬删除，请走原会计冲销"
+                    )
                 _txn_id = txn.id
                 _txn_amount = float(txn.amount or 0)
                 _txn_type = txn.transaction_type or ""
@@ -532,11 +500,11 @@ class FinanceAppService:
                     )
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_transaction_changed skipped", exc_info=True)
-                return {"success": True, "message": "凭证已删除"}
+                return service_success(message="凭证已删除")
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 logger.error("delete_transaction failed: %s", e)
-                return {"success": False, "message": str(e)}
+                return service_failure(message=str(e))
 
     # ── 月度趋势 ────────────────────────────────────────────────
 
@@ -581,7 +549,7 @@ class FinanceAppService:
                         "profit": round(revenue - cost, 2),
                     }
                 )
-            return {"success": True, "data": months, "year": target_year}
+            return service_success(data=months, year=target_year)
 
 
 def _parse_dt(value: Any) -> datetime | None:

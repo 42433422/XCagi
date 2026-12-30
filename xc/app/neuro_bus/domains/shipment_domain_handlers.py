@@ -8,6 +8,7 @@ import logging
 from typing import Any
 
 from app.bootstrap import get_shipment_application_service_core
+from app.domain.shared_services import service_success
 from app.neuro_bus.bus import get_neuro_bus
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
 from app.neuro_bus.command_gateway import try_complete_command_reply
@@ -81,11 +82,9 @@ class ShipmentDomainHandlers:
             event.payload.get("quantity"),
         )
 
-        result: dict[str, Any] = {
-            "success": True,
-            "shipment_id": event.payload.get("shipment_id"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            shipment_id=event.payload.get("shipment_id"), actions=[]
+        )
 
         try:
             # 1. 记录操作
@@ -170,11 +169,9 @@ class ShipmentDomainHandlers:
             event.payload.get("record_count", 0),
         )
 
-        result: dict[str, Any] = {
-            "success": True,
-            "file_path": event.payload.get("file_path"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            file_path=event.payload.get("file_path"), actions=[]
+        )
 
         try:
             # 1. 记录导出
@@ -209,11 +206,9 @@ class ShipmentDomainHandlers:
             len(event.payload.get("items", [])),
         )
 
-        result: dict[str, Any] = {
-            "success": True,
-            "shipment_id": event.payload.get("shipment_id"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            shipment_id=event.payload.get("shipment_id"), actions=[]
+        )
 
         try:
             # 1. 执行库存扣减

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from app.application import kellai_binding_app_service as kellai_binding_app
+from app.fastapi_routes._route_helpers import route_success
 
 
 class OwnerContactChallenge(BaseModel):
@@ -23,29 +24,23 @@ def register_owner_contact_routes(router: APIRouter, owner_context) -> None:
     def start_owner_challenge(request: Request, body: OwnerContactChallenge):
         from app.application.kellai_owner_contact import begin_owner_contact
 
-        return {
-            "success": True,
-            "data": begin_owner_contact(
-                owner_context(request, mutation=True), body.run_id, body.step_id
-            ),
-        }
+        return route_success(data=begin_owner_contact(
+            owner_context(request, mutation=True), body.run_id, body.step_id
+        ))
 
 
     @router.post("/owner-contact/confirm")
     def verify_owner_challenge(request: Request, body: OwnerContactConfirmation):
         from app.application.kellai_owner_contact import confirm_owner_contact
 
-        return {
-            "success": True,
-            "data": confirm_owner_contact(
-                owner_context(request, mutation=True), body.challenge_id, body.provider_id
-            ),
-        }
+        return route_success(data=confirm_owner_contact(
+            owner_context(request, mutation=True), body.challenge_id, body.provider_id
+        ))
 
 
     @router.get("/owner-contact")
     def owner_contact(request: Request):
-        return {"success": True, "data": kellai_binding_app.owner_contact_for(owner_context(request))}
+        return route_success(data=kellai_binding_app.owner_contact_for(owner_context(request)))
 
 
     @router.delete("/owner-contact")
@@ -53,4 +48,4 @@ def register_owner_contact_routes(router: APIRouter, owner_context) -> None:
         from app.application.kellai_owner_contact import revoke_owner_contact
 
         revoke_owner_contact(owner_context(request, mutation=True))
-        return {"success": True}
+        return route_success()

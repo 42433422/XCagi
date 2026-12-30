@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from xcagi_core import queue_worker_turn, runtime_request_key
 
+from app.application.agent_orchestrator.run_models import same_run_snapshot
 from app.application.ai_chat.chat_delivery_validation import (
     _delivery_scope,
     valid_chat_queue_metadata,
@@ -73,7 +74,7 @@ def _delivery_manifest(repository: AgentRunRepository, run: AgentRun) -> tuple[d
     store._validate_authority(run, native)
     rows = [{"call_id": key, **value} for key, value in _mapping(native.get("calls")).items()]
     binding = store.get(run.run_id)
-    if binding.run.to_dict() != run.to_dict():
+    if not same_run_snapshot(binding.run, run):
         raise XiaoxBindingError("delivery_changed", "交付版本已变化")
     snapshots = {run.run_id: run}
     for row in rows:
@@ -268,7 +269,7 @@ def decide_delivery(
         for source in snapshots.values():
             record = db.get(AgentRunRecord, source.run_id)
             reloaded = repository._record_to_run(record) if record is not None else None
-            if record is None or reloaded is None or reloaded.to_dict() != source.to_dict():
+            if record is None or reloaded is None or not same_run_snapshot(reloaded, source):
                 raise XiaoxBindingError("delivery_changed", "签收时原成果已变化")
             if (
                 db.query(AgentRunRecord)
@@ -812,7 +813,7 @@ def reconcile_queued_chat_reply(
             or not valid_chat_queue_metadata(run)
             or run.metadata.get("runtime_type") != "xiaox"
             or _delegated_child_run(run)
-            or (observed is not None and run.to_dict() != observed.to_dict())
+            or (observed is not None and not same_run_snapshot(run, observed))
         ):
             return False
         saved_tenant = (run.metadata.get("runtime_context") or {}).get("tenant_id")

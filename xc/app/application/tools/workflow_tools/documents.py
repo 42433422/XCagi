@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from app.application.tools.workflow_tools.contracts import Payload
+from app.domain.shared_services import service_failure, service_success
 
 
 def _cell_text(value: object) -> object:
@@ -106,15 +107,14 @@ def _fill_from_template(args: Payload, runtime_context: Payload | None) -> Paylo
             runtime_context=runtime_context,
         )
     except ValueError as error:
-        return {"success": False, "error": "template_fill_failed", "message": str(error)}
+        return service_failure(error="template_fill_failed", message=str(error))
     output_format = str(filled.get("output_format") or "xlsx")
-    return {
-        "success": True,
-        "message": f"已按模板《{filled['template_name']}》写入 {filled['row_count']} 行真实数据。",
-        "file_name": filled["file_name"],
-        "output_format": output_format,
-        "content": filled["content"],
-        "template": {
+    return service_success(
+        message=f"已按模板《{filled['template_name']}》写入 {filled['row_count']} 行真实数据。",
+        file_name=filled["file_name"],
+        output_format=output_format,
+        content=filled["content"],
+        template={
             "template_id": filled.get("template_id"),
             "template_name": filled.get("template_name"),
             "template_type": filled.get("template_type"),
@@ -124,7 +124,7 @@ def _fill_from_template(args: Payload, runtime_context: Payload | None) -> Paylo
             "unmapped_labels": filled.get("unmapped_labels"),
             "unfilled_placeholders": filled.get("unfilled_placeholders") or [],
         },
-    }
+    )
 
 
 def generate_office_document(
@@ -181,7 +181,7 @@ def generate_office_document(
             runtime_context=runtime_context,
         )
     if not request:
-        return {"success": False, "error": "missing_user_request"}
+        return service_failure(error="missing_user_request")
     content, name = generate(request, output_format)
     return _store_result(
         content,
@@ -237,16 +237,13 @@ def _store_result(
     if published is not None:
         artifact.update(published, artifact_type="office_document")
         artifact["metadata"] = {**metadata, **published["metadata"]}
-    return {
-        "success": True,
-        "message": (
-            f"已生成《{name}》。可在原任务中重新下载此版本。"
-            if published is not None
-            else f"已生成《{name}》。请让用户在浏览器打开以下路径下载（一次性有效，勿泄露 token）："
-        ),
-        "pickup_token": token,
-        "file_name": name,
-        "download_url": url,
-        "artifacts": [artifact],
-        "assistant_hint": "将 download_url 原样写入回复（可做成 Markdown 链接）；不要再次调用 generate_office_document，除非用户明确要求重新生成。",
-    }
+    return service_success(
+        message=f"已生成《{name}》。可在原任务中重新下载此版本。"
+        if published is not None
+        else f"已生成《{name}》。请让用户在浏览器打开以下路径下载（一次性有效，勿泄露 token）：",
+        pickup_token=token,
+        file_name=name,
+        download_url=url,
+        artifacts=[artifact],
+        assistant_hint="将 download_url 原样写入回复（可做成 Markdown 链接）；不要再次调用 generate_office_document，除非用户明确要求重新生成。",
+    )

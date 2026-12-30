@@ -6,36 +6,40 @@ from app.application.workflow.clarification_node import build_clarify_node
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
 
-def test_named_quote_answer_stops_at_write_approval():
-    params = {"items": [{"model_number": "A100", "quantity": 2, "unit_price": 50}]}
-    question = build_clarify_node(
-        "请提供客户名称",
-        ambient={
-            "target_node_id": "quote",
-            "clarification": {"reason": "missing_required", "missing_fields": ["customer_name"]},
-        },
-    )
-    quote = WorkflowNode(node_id="quote", tool_id="sales", action="quote", params=params)
+def _missing_input(node, prompt, field, *, message, plan_id, intent):
+    detail = {"reason": "missing_required", "missing_fields": [field]}
+    question = build_clarify_node(prompt, ambient={"target_node_id": node.node_id, "clarification": detail})
     orchestrator = AgentOrchestrator(repository=InMemoryAgentRunRepository())
     run = orchestrator.start_run_from_plan(
-        user_id="owner",
-        message="报价",
-        plan=PlanGraph(plan_id="named-quote", intent="sales", nodes=[question, quote]),
+        user_id="owner", message=message, plan=PlanGraph(plan_id=plan_id, intent=intent, nodes=[question, node])
+    )
+
+    def stage(parameters):
+        orchestrator.stage_clarification_answer(
+            run.run_id, step_id=run.steps[0].step_id, parameters=parameters, requested_by="owner"
+        )
+
+    def answer(parameters):
+        stage(parameters)
+        continued = orchestrator.execute_dispatched_run(run.run_id)
+        assert continued.status == continued.steps[1].status == "waiting_user"
+        assert continued.tool_calls == []
+        return continued
+
+    return run, stage, answer
+
+
+def test_named_quote_answer_stops_at_write_approval():
+    params = {"items": [{"model_number": "A100", "quantity": 2, "unit_price": 50}]}
+    quote = WorkflowNode(node_id="quote", tool_id="sales", action="quote", params=params)
+    run, _, answer = _missing_input(
+        quote, "请提供客户名称", "customer_name", message="报价", plan_id="named-quote", intent="sales"
     )
     assert run.final_output["clarification"]["fields"] == [
         {"key": "customer_name", "label": "客户名称", "type": "string"}
     ]
-    orchestrator.stage_clarification_answer(
-        run.run_id,
-        step_id=run.steps[0].step_id,
-        parameters={"customer_name": "客户甲"},
-        requested_by="owner",
-    )
-    continued = orchestrator.execute_dispatched_run(run.run_id)
-    assert continued.status == "waiting_user"
-    assert continued.steps[1].status == "waiting_user"
+    continued = answer({"customer_name": "客户甲"})
     assert continued.steps[1].params == {**params, "customer_name": "客户甲"}
-    assert continued.tool_calls == []
     observed = [
         event.data for event in continued.events if event.event_type == "observation.recorded"
     ]
@@ -107,43 +111,14 @@ def test_shipment_nested_answer_requires_approval_and_rejects_other_fields():
         "unit_name": "客户甲",
         "products": [{"product_name": "产品甲", "quantity_tins": 2, "unit_price": 50}],
     }
-    question = build_clarify_node(
-        "请提供规格",
-        ambient={
-            "target_node_id": "shipment",
-            "clarification": {
-                "reason": "missing_required",
-                "missing_fields": ["products.0.tin_spec"],
-            },
-        },
-    )
-    shipment = WorkflowNode(
-        node_id="shipment", tool_id="shipment_records", action="create", params=params
-    )
-    orchestrator = AgentOrchestrator(repository=InMemoryAgentRunRepository())
-    run = orchestrator.start_run_from_plan(
-        user_id="owner",
-        message="发货",
-        plan=PlanGraph(plan_id="shipment-clarify", intent="shipment", nodes=[question, shipment]),
+    shipment = WorkflowNode(node_id="shipment", tool_id="shipment_records", action="create", params=params)
+    _, stage, answer = _missing_input(
+        shipment, "请提供规格", "products.0.tin_spec", message="发货", plan_id="shipment-clarify", intent="shipment"
     )
     with pytest.raises(ClarificationAnswerError):
-        orchestrator.stage_clarification_answer(
-            run.run_id,
-            step_id=run.steps[0].step_id,
-            parameters={"products.1.tin_spec": 20},
-            requested_by="owner",
-        )
-    orchestrator.stage_clarification_answer(
-        run.run_id,
-        step_id=run.steps[0].step_id,
-        parameters={"products.0.tin_spec": 20},
-        requested_by="owner",
-    )
-    continued = orchestrator.execute_dispatched_run(run.run_id)
-    assert continued.status == "waiting_user"
-    assert continued.steps[1].status == "waiting_user"
+        stage({"products.1.tin_spec": 20})
+    continued = answer({"products.0.tin_spec": 20})
     assert continued.steps[1].params["products"][0]["tin_spec"] == 20
-    assert continued.tool_calls == []
 
 
 def _runtime_target_run(tool_id, action, params, source_outputs=None):
@@ -295,6 +270,7 @@ def test_runtime_selection_preserves_destination_and_source_projection(
 def test_explicit_workbook_answer_preflight_keeps_original_run_and_scope(monkeypatch, case):
     from copy import deepcopy
     from types import SimpleNamespace
+
     from app.application.agent_orchestrator import attachment_inputs, clarification
 
     upload_id = "12345678-1234-1234-1234-123456789abc"

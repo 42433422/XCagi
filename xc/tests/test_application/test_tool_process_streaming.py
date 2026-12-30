@@ -43,21 +43,16 @@ class StreamingExecutor:
         publish_stream_note("正在识别销售明细")
         for delta in ("已读取", " ", "第一行\n"):
             publish_stream_delta(delta)
-        record = {"node_id": step.node_id, "tool_id": step.tool_id}
-        publish_stream_tool_record({**record, "phase": "started", "action": step.action})
+
+        def emit(phase, **fields):
+            record = {"node_id": step.node_id, "tool_id": step.tool_id, "phase": phase, **fields}
+            publish_stream_tool_record(record)
+
+        emit("started", action=step.action)
         if step.action == "flood":
             for _ in range(128):  # Bounded burst; still exceeds the pipe buffer.
                 publish_stream_note("持续进度" * 8192)
-        publish_stream_tool_record(
-            {
-                **record,
-                "phase": "progress",
-                "label": "正在写入",
-                "progress": 50,
-                "processed_rows": 1,
-                "total_rows": 2,
-            }
-        )
+        emit("progress", label="正在写入", progress=50, processed_rows=1, total_rows=2)
         if step.action == "handshake":
             # Finishing depends on receipt in the parent, not on a timing guess.
             while not (folder / "observed").exists():
@@ -65,19 +60,12 @@ class StreamingExecutor:
         (folder / "effect").write_text("committed once")
         if step.action == "exit_without_receipt":
             os._exit(7)
+        oversized = step.action == "oversized"
+        preview = "x" * tool_process._STREAM_FRAME_LIMIT if oversized else "committed once"
         try:
-            publish_stream_tool_record(
-                {
-                    **record,
-                    "phase": "finished",
-                    "success": True,
-                    "output_preview": "x" * tool_process._STREAM_FRAME_LIMIT
-                    if step.action == "oversized"
-                    else "committed once",
-                }
-            )
+            emit("finished", success=True, output_preview=preview)
         except StreamReceiptPersistenceError:
-            if step.action != "oversized":
+            if not oversized:
                 raise
         return {"success": True, "pid": os.getpid(), "tenant_id": runtime_context["tenant_id"]}
 
@@ -195,7 +183,7 @@ def test_backpressure_and_blocked_observer_cannot_disable_hard_deadline(tmp_path
     assert settled.wait(2)  # The relay releases ownership after the observer returns.
 
 
-@pytest.mark.parametrize("failed_phase", ["progress", "finished"])
+@pytest.mark.parametrize("failed_phase", ["progress", "finished", "oversized"])
 def test_observation_failure_only_requires_reconciliation_for_terminal_receipts(
     tmp_path, failed_phase
 ):
@@ -205,8 +193,9 @@ def test_observation_failure_only_requires_reconciliation_for_terminal_receipts(
         if record["phase"] == failed_phase:
             raise OSError("receipt store unavailable")
 
-    lifetime.observe_tools(failed_storage)
-    result = run_tool(tmp_path, lifetime, "receipt")
+    if failed_phase != "oversized":
+        lifetime.observe_tools(failed_storage)
+    result = run_tool(tmp_path, lifetime, "oversized" if failed_phase == "oversized" else "receipt")
     assert (tmp_path / "effect").read_text() == "committed once"
     if failed_phase == "progress":
         assert result["success"] is True
@@ -214,7 +203,8 @@ def test_observation_failure_only_requires_reconciliation_for_terminal_receipts(
     else:
         assert result["outcome"] == "unknown" and result["retryable"] is False
         assert result["error_code"] == "tool_stream_receipt_failed"
-        assert lifetime.reason == "tool_receipt_persistence_failed"
+        if failed_phase == "finished":
+            assert lifetime.reason == "tool_receipt_persistence_failed"
         result = result["reconciliation_evidence"]
         assert result["success"] is True
     assert not psutil.pid_exists(result["pid"])
@@ -232,15 +222,10 @@ def test_descendant_inheriting_pipe_does_not_delay_a_completed_tool(tmp_path):
     assert not psutil.pid_exists(child) or psutil.Process(child).status() == psutil.STATUS_ZOMBIE
 
 
-def test_oversized_terminal_receipt_does_not_lose_committed_result_evidence(tmp_path):
-    result = run_tool(tmp_path, StreamLifetime(), "oversized")
-    assert result["outcome"] == "unknown" and result["retryable"] is False
-    assert result["error_code"] == "tool_stream_receipt_failed"
-    assert result["reconciliation_evidence"]["success"] is True
-    assert (tmp_path / "effect").read_text() == "committed once"
-
-
-@pytest.mark.parametrize("frame", [None, b'{"kind":"end","value":0}', b'{"kind":"tool","value":[]}'])
+@pytest.mark.parametrize(
+    "frame",
+    [None, b'{"kind":"end","value":0}', b'{"kind":"tool","value":[]}', b'{"kind":"?","value":false}'],
+)
 def test_eof_without_completion_marker_is_not_a_confirmed_receipt(frame):
     receiver, sender = multiprocessing.get_context("spawn").Pipe(duplex=False)
     lifetime = StreamLifetime()

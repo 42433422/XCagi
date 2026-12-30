@@ -63,6 +63,7 @@ from app.application.dataset_rag.vector_index import (
     _embedding_metadata,
     document_embedding_count,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.document_parsing.file_scan import FileScanBlocked, admit_file
 from app.infrastructure.rag import RetrievedChunk
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -161,12 +162,9 @@ class DocumentLifecycle:
         try:
             normalized_acl = normalize_document_acl(base_metadata.get(ACL_METADATA_KEY))
         except ValueError as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": str(exc),
-                "error_code": "dataset_ingest_failed",
-            }
+            return service_failure(
+                dataset_id=dataset_key, message=str(exc), error_code="dataset_ingest_failed"
+            )
         if normalized_acl:
             base_metadata[ACL_METADATA_KEY] = normalized_acl
         else:
@@ -202,7 +200,7 @@ class DocumentLifecycle:
             if base_metadata.get(AUTHORITY_KEY) != expected_document_snapshot["metadata"].get(
                 AUTHORITY_KEY
             ):
-                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
+                return service_failure(error_code="dataset_source_authority_unavailable")
         grid_src = None
         try:
             if text.strip():
@@ -356,11 +354,11 @@ class DocumentLifecycle:
                     previous, state.chunks, doc_id, tenant_key, access_context
                 )
                 if conflict:
-                    return {"success": False, "error_code": conflict}
+                    return service_failure(error_code=conflict)
                 if expected_document_snapshot is not None and (
                     previous is None or previous.to_dict() != expected_document_snapshot
                 ):
-                    return {"success": False, "error_code": "dataset_source_changed_during_refresh"}
+                    return service_failure(error_code="dataset_source_changed_during_refresh")
                 if previous is not None:
                     if idempotency_key:
                         if (
@@ -368,7 +366,7 @@ class DocumentLifecycle:
                             and previous.metadata.get("ingest_fingerprint") == fingerprint
                         ):
                             return document_output(previous, state)
-                        return {"success": False, "error_code": "dataset_document_conflict"}
+                        return service_failure(error_code="dataset_document_conflict")
                 # 同租户的纯文本/外部抓取复用相同正文；文件上传保留原指纹幂等，
                 # 避免换 source 或混入内联文本时被跨来源去重吞掉。
                 if (
@@ -403,7 +401,7 @@ class DocumentLifecycle:
                     expected_source_version is not None
                     and latest_version != expected_source_version
                 ):
-                    return {"success": False, "error_code": "dataset_source_version_conflict"}
+                    return service_failure(error_code="dataset_source_version_conflict")
                 # Only the latest file version is idempotent; restoring older content
                 # must create a new version. Explicit IDs/versions and inline text are unchanged.
                 if (
@@ -437,7 +435,7 @@ class DocumentLifecycle:
                         # Do not disclose a restricted latest version or silently create
                         # a new version for an otherwise identical file retry.
                         if not document_object_visible(duplicate, state.chunks, access_context):
-                            return {"success": False, "error_code": "dataset_document_not_found"}
+                            return service_failure(error_code="dataset_document_not_found")
                         return document_output(duplicate, state, duplicate=True)
                 if auto_version:
                     document.version = latest_version + 1
@@ -462,12 +460,12 @@ class DocumentLifecycle:
                     None,
                 )
                 if previous_source is not None and previous_source.document_id != doc_id:
-                    return {"success": False, "error_code": "dataset_chunk_review_required"}
+                    return service_failure(error_code="dataset_chunk_review_required")
                 if previous is not None and previous.disabled_chunk_keys:
                     if not previous.disabled_chunk_keys.issubset(
                         chunk_key(c) for c in retrieved_chunks
                     ):
-                        return {"success": False, "error_code": "dataset_chunk_review_required"}
+                        return service_failure(error_code="dataset_chunk_review_required")
                     document.disabled_chunk_keys = previous.disabled_chunk_keys
                 if expected_content_hash is not None:
                     # Validate the final normalized rollback version before publishing.
@@ -479,10 +477,9 @@ class DocumentLifecycle:
                         if document_content_hash != expected_content_hash:
                             raise ValueError("rollback content digest changed")
                     except ValueError:
-                        return {
-                            "success": False,
-                            "error_code": "dataset_version_text_integrity_unavailable",
-                        }
+                        return service_failure(
+                            error_code="dataset_version_text_integrity_unavailable"
+                        )
                 grid_sidecar.set_doc_grid(self._parser, grid_src, self._repository.storage_path, dataset_key, doc_id, document.metadata)
                 state.elt_deletions.pop(doc_id, None)
                 state.documents[doc_id] = document
@@ -500,35 +497,29 @@ class DocumentLifecycle:
                 self._repository._persist_locked()
                 return document_output(document, state)
         except FileScanBlocked as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "error_code": "dataset_file_scan_blocked",
-                "message": str(exc),
-                "file_scan": exc.receipt,
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                error_code="dataset_file_scan_blocked",
+                message=str(exc),
+                file_scan=exc.receipt,
+            )
         except DatasetSnapshotCapacityError:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": "知识库存储超过支持容量，原已提交数据保持不变，请联系管理员处理",
-                "error_code": "dataset_storage_capacity_exceeded",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                message="知识库存储超过支持容量，原已提交数据保持不变，请联系管理员处理",
+                error_code="dataset_storage_capacity_exceeded",
+            )
         except DatasetSnapshotError:
             logger.exception("dataset snapshot failed during document ingestion")
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": "无法确认知识库存储状态",
-                "error_code": "dataset_storage_unavailable",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                message="无法确认知识库存储状态",
+                error_code="dataset_storage_unavailable",
+            )
         except _DATASET_DOWNLOAD_ERRORS as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "message": str(exc),
-                "error_code": "dataset_ingest_failed",
-            }
+            return service_failure(
+                dataset_id=dataset_key, message=str(exc), error_code="dataset_ingest_failed"
+            )
 
     def delete_document(
         self,
@@ -549,12 +540,9 @@ class DocumentLifecycle:
             return denied
 
         def deleted(count: int) -> dict[str, Any]:
-            return {
-                "success": True,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "deleted_chunks": count,
-            }
+            return service_success(
+                dataset_id=dataset_key, document_id=doc_key, deleted_chunks=count
+            )
 
         digest = document_readback.elt_deletion_digest(
             dataset_key, doc_key, expected_version, expected_metadata, context
@@ -606,26 +594,25 @@ class DocumentLifecycle:
                 if document_readback.elt_deletion_confirmed(state, payload, doc_key, digest):
                     return deleted(0)
                 if not orphans or state is None or expected_metadata is None:
-                    return {
-                        "success": False,
-                        "dataset_id": dataset_key,
-                        "document_id": doc_key,
-                        "message": "document not found",
-                        "error_code": "dataset_document_not_found",
-                    }
+                    return service_failure(
+                        dataset_id=dataset_key,
+                        document_id=doc_key,
+                        message="document not found",
+                        error_code="dataset_document_not_found",
+                    )
                 if expected_version is not None or context is None or not context.tenant_id:
-                    return {"success": False, "error_code": "dataset_document_conflict"}
+                    return service_failure(error_code="dataset_document_conflict")
                 for metadata in orphans:
                     if metadata.get("tenant_id") != context.tenant_id or not document_visible_to(
                         metadata, context
                     ):
-                        return {"success": False, "error_code": "dataset_document_not_found"}
+                        return service_failure(error_code="dataset_document_not_found")
                     if (
                         metadata.get("local_file") is not True
                         or type(metadata.get("grant_id")) is not int
                         or any(metadata.get(k) != v for k, v in expected_metadata.items())
                     ):
-                        return {"success": False, "error_code": "dataset_document_conflict"}
+                        return service_failure(error_code="dataset_document_conflict")
             else:
                 document = state.documents[doc_key]
                 denied = _ensure_tenant_allowed(
@@ -639,7 +626,7 @@ class DocumentLifecycle:
                     and not document_visible_to(chunk.metadata, context)
                     for chunk in state.chunks
                 ):
-                    return {"success": False, "error_code": "dataset_document_not_found"}
+                    return service_failure(error_code="dataset_document_not_found")
                 if (
                     expected_version is not None
                     and document.version != expected_version
@@ -653,7 +640,7 @@ class DocumentLifecycle:
                         )
                     )
                 ):
-                    return {"success": False, "error_code": "dataset_document_conflict"}
+                    return service_failure(error_code="dataset_document_conflict")
             persisted = False
             try:
                 state.documents.pop(doc_key, None)
@@ -691,7 +678,7 @@ class DocumentLifecycle:
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
         if context is None or not context.actor_id or context.mod_id:
-            return {"success": False, "error_code": "dataset_permission_denied"}
+            return service_failure(error_code="dataset_permission_denied")
         denied = _ensure_dataset_permission(
             context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
         )
@@ -705,7 +692,7 @@ class DocumentLifecycle:
                 or document is None
                 or not document_visible_to(document.metadata, context)
             ):
-                return {"success": False, "error_code": "dataset_document_not_found"}
+                return service_failure(error_code="dataset_document_not_found")
             denied = _ensure_tenant_allowed(
                 context, document.tenant_id, dataset_id=dataset_key, operation="set_chunk_enabled"
             )
@@ -722,7 +709,7 @@ class DocumentLifecycle:
                     for c in state.chunks
                 )
             ):
-                return {"success": False, "error_code": "dataset_chunk_conflict"}
+                return service_failure(error_code="dataset_chunk_conflict")
             changed = (key in document.disabled_chunk_keys) == enabled
             if changed or state.index.get("vector_backend_sync_status") == "failed":
                 try:
@@ -735,7 +722,7 @@ class DocumentLifecycle:
                     self._repository._persist_locked()
                 except (OSError, RuntimeError, ValueError):
                     self._repository.lock.revision = None
-                    return {"success": False, "error_code": "dataset_storage_unavailable"}
+                    return service_failure(error_code="dataset_storage_unavailable")
             status = state.index.get("vector_backend_sync_status")
             return {
                 "success": status != "failed",
@@ -762,13 +749,12 @@ class DocumentLifecycle:
         doc_key = document_id.strip()
         context = _coerce_access_context(access_context)
         if context is None or not context.actor_id.strip():
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "error_code": "dataset_permission_denied",
-                "message": "update_document_acl requires an actor context",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                error_code="dataset_permission_denied",
+                message="update_document_acl requires an actor context",
+            )
         denied = _ensure_dataset_permission(
             context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
         )
@@ -777,24 +763,22 @@ class DocumentLifecycle:
         try:
             normalized = normalize_document_acl(acl)
         except ValueError as exc:
-            return {
-                "success": False,
-                "dataset_id": dataset_key,
-                "document_id": doc_key,
-                "message": str(exc),
-                "error_code": "dataset_acl_invalid",
-            }
+            return service_failure(
+                dataset_id=dataset_key,
+                document_id=doc_key,
+                message=str(exc),
+                error_code="dataset_acl_invalid",
+            )
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             document = state.documents.get(doc_key) if state is not None else None
             if state is None or document is None:
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "document_id": doc_key,
-                    "message": "document not found",
-                    "error_code": "dataset_document_not_found",
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    document_id=doc_key,
+                    message="document not found",
+                    error_code="dataset_document_not_found",
+                )
             denied = _ensure_tenant_allowed(
                 context,
                 document.tenant_id,
@@ -805,13 +789,12 @@ class DocumentLifecycle:
                 denied["document_id"] = doc_key
                 return denied
             if not document_visible_to(document.metadata, context):
-                return {
-                    "success": False,
-                    "dataset_id": dataset_key,
-                    "document_id": doc_key,
-                    "message": "document not found",
-                    "error_code": "dataset_document_not_found",
-                }
+                return service_failure(
+                    dataset_id=dataset_key,
+                    document_id=doc_key,
+                    message="document not found",
+                    error_code="dataset_document_not_found",
+                )
             metadata = dict(document.metadata or {})
             if normalized:
                 metadata[ACL_METADATA_KEY] = normalized
@@ -834,13 +817,9 @@ class DocumentLifecycle:
             self._vector._sync_vector_index_locked(state)
             self._vector._refresh_index_metadata(state)
             self._repository._persist_locked()
-        return {
-            "success": True,
-            "dataset_id": dataset_key,
-            "document_id": doc_key,
-            "document": document.to_dict(),
-            "acl": normalized,
-        }
+        return service_success(
+            dataset_id=dataset_key, document_id=doc_key, document=document.to_dict(), acl=normalized
+        )
 
     def diff_versions(
         self,

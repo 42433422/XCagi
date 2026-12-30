@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.print_agent_helpers import (
     run_print_agent as _run_print_agent,
 )
@@ -76,27 +77,17 @@ def get_printers():
         return JSONResponse(result)
     except RECOVERABLE_ERRORS:
         logger.exception("获取打印机列表失败")
-        return JSONResponse(
-            {
-                "success": False,
-                "message": _PRINT_UNAVAILABLE,
-                "printers": [],
-            },
-            status_code=500,
-        )
+        return route_failure(500, message=_PRINT_UNAVAILABLE, printers=[])
 
 
 @router.get("/printer-selection")
 def get_printer_selection():
     try:
         selection = _svc().get_printer_selection()
-        return JSONResponse({"success": True, "selection": selection})
+        return JSONResponse(route_success(selection=selection))
     except RECOVERABLE_ERRORS:
         logger.exception("获取打印机选择失败")
-        return JSONResponse(
-            {"success": False, "message": _PRINT_UNAVAILABLE},
-            status_code=500,
-        )
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.put("/printer-selection")
@@ -114,10 +105,7 @@ def save_printer_selection(
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("保存打印机选择失败")
-        return JSONResponse(
-            {"success": False, "message": _PRINT_UNAVAILABLE},
-            status_code=500,
-        )
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/default")
@@ -127,7 +115,7 @@ def get_default_printer():
         return JSONResponse(result)
     except RECOVERABLE_ERRORS:
         logger.exception("获取默认打印机失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.post("/document")
@@ -136,10 +124,10 @@ def print_document(request: Request, data: dict[str, Any] = Body(default_factory
         file_path = data.get("file_path", "")
         use_automation = data.get("use_automation", False)
         if not file_path:
-            return JSONResponse({"success": False, "message": "文件路径不能为空"}, status_code=400)
+            return route_failure(400, message="文件路径不能为空")
         resolved_file = _resolve_print_input_path(file_path)
         if resolved_file is None:
-            return JSONResponse({"success": False, "message": "文件不存在"}, status_code=400)
+            return route_failure(400, message="文件不存在")
         result, status = _run_print_agent(
             request=request,
             action="print_document",
@@ -153,7 +141,7 @@ def print_document(request: Request, data: dict[str, Any] = Body(default_factory
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("打印文档失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.post("/label")
@@ -166,11 +154,9 @@ def print_label(request: Request, data: dict[str, Any] = Body(default_factory=di
         except RECOVERABLE_ERRORS:
             copies = 0
         if not file_path:
-            return JSONResponse({"success": False, "message": "文件路径不能为空"}, status_code=400)
+            return route_failure(400, message="文件路径不能为空")
         if copies < 1 or copies > 100:
-            return JSONResponse(
-                {"success": False, "message": "打印份数必须在1-100之间"}, status_code=400
-            )
+            return route_failure(400, message="打印份数必须在1-100之间")
 
         result, status = _run_print_agent(
             request=request,
@@ -185,7 +171,7 @@ def print_label(request: Request, data: dict[str, Any] = Body(default_factory=di
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("打印标签失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.post("/test")
@@ -193,9 +179,7 @@ def test_printer_post(request: Request, data: dict[str, Any] = Body(default_fact
     try:
         printer_name = data.get("printer_name", "")
         if not printer_name:
-            return JSONResponse(
-                {"success": False, "message": "打印机名称不能为空"}, status_code=400
-            )
+            return route_failure(400, message="打印机名称不能为空")
         result, status = _run_print_agent(
             request=request,
             action="test",
@@ -205,7 +189,7 @@ def test_printer_post(request: Request, data: dict[str, Any] = Body(default_fact
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("测试打印机失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/validate")
@@ -215,10 +199,7 @@ def validate_printer_separation():
         return JSONResponse({"success": True, **result})
     except RECOVERABLE_ERRORS:
         logger.exception("验证打印机分离失败")
-        return JSONResponse(
-            {"success": False, "valid": False, "error": _PRINT_UNAVAILABLE},
-            status_code=500,
-        )
+        return route_failure(500, valid=False, error=_PRINT_UNAVAILABLE)
 
 
 @router.get("/document-printer")
@@ -226,11 +207,11 @@ def get_document_printer():
     try:
         printer = _svc().get_document_printer()
         if printer:
-            return JSONResponse({"success": True, "printer": printer})
-        return JSONResponse({"success": False, "message": "未找到发货单打印机"})
+            return JSONResponse(route_success(printer=printer))
+        return route_failure(200, message="未找到发货单打印机")
     except RECOVERABLE_ERRORS:
         logger.exception("获取发货单打印机失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/label-printer")
@@ -238,21 +219,16 @@ def get_label_printer():
     try:
         printer = _svc().get_label_printer()
         if printer:
-            return JSONResponse({"success": True, "printer": printer})
-        return JSONResponse({"success": False, "message": "未找到标签打印机"})
+            return JSONResponse(route_success(printer=printer))
+        return route_failure(200, message="未找到标签打印机")
     except RECOVERABLE_ERRORS:
         logger.exception("获取标签打印机失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/test")
 def test_print_service_get():
-    return JSONResponse(
-        {
-            "success": True,
-            "message": "打印服务运行正常",
-        }
-    )
+    return JSONResponse(route_success(message="打印服务运行正常"))
 
 
 @router.post("/workflow/label-print/dispatch")
@@ -266,7 +242,7 @@ def workflow_label_print_dispatch(
     quantity = max(1, min(100, int(data.get("quantity") or 1)))
 
     if not model_number:
-        return JSONResponse({"success": False, "message": "model_number 不能为空"}, status_code=400)
+        return route_failure(400, message="model_number 不能为空")
 
     try:
         result, status = _run_print_agent(
@@ -282,7 +258,7 @@ def workflow_label_print_dispatch(
         return JSONResponse(result, status_code=status)
     except RECOVERABLE_ERRORS:
         logger.exception("workflow_label_print_dispatch 失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/list_labels")
@@ -292,13 +268,7 @@ def list_labels(limit: int = Query(default=2, ge=1, le=20)):
 
         labels_dir = get_resource_path("ai_assistant", "商标导出")
         if not os.path.isdir(labels_dir):
-            return JSONResponse(
-                {
-                    "success": True,
-                    "labels": [],
-                    "message": "商标导出目录不存在",
-                }
-            )
+            return JSONResponse(route_success(labels=[], message="商标导出目录不存在"))
 
         image_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
         labels: list[dict[str, str]] = []
@@ -323,12 +293,10 @@ def list_labels(limit: int = Query(default=2, ge=1, le=20)):
 
         labels.sort(key=lambda x: x.get("filename", ""), reverse=True)
         labels = labels[:limit]
-        return JSONResponse({"success": True, "labels": labels})
+        return JSONResponse(route_success(labels=labels))
     except RECOVERABLE_ERRORS:
         logger.exception("获取标签列表失败")
-        return JSONResponse(
-            {"success": False, "labels": [], "message": _PRINT_UNAVAILABLE}, status_code=500
-        )
+        return route_failure(500, labels=[], message=_PRINT_UNAVAILABLE)
 
 
 @router.get("/label/{filename}")
@@ -341,17 +309,17 @@ def serve_label_image(filename: str):
         raw_name = str(filename or "").replace("\\", "/")
         base_name = os.path.basename(raw_name)
         if not base_name or raw_name != base_name:
-            return JSONResponse({"success": False, "message": "文件名无效"}, status_code=400)
+            return route_failure(400, message="文件名无效")
         if Path(base_name).suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".bmp"}:
-            return JSONResponse({"success": False, "message": "文件名无效"}, status_code=400)
+            return route_failure(400, message="文件名无效")
         try:
             file_path = resolve_existing_file_under_root(Path(labels_dir), base_name)
         except FileNotFoundError:
             logger.warning("标签文件不存在: %s", base_name)
-            return JSONResponse({"success": False, "message": "文件不存在"}, status_code=404)
+            return route_failure(404, message="文件不存在")
         except ValueError:
-            return JSONResponse({"success": False, "message": "文件名无效"}, status_code=400)
+            return route_failure(400, message="文件名无效")
         return FileResponse(file_path, media_type="image/png")
     except RECOVERABLE_ERRORS:
         logger.exception("获取标签图片失败")
-        return JSONResponse({"success": False, "message": _PRINT_UNAVAILABLE}, status_code=500)
+        return route_failure(500, message=_PRINT_UNAVAILABLE)
