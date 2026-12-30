@@ -70,11 +70,14 @@ def _offer_support_intake(text: str, review: IntakeReview | None) -> bool:
     )
 
 
+SupportOfferRenewal = tuple[int, str, IntakeReview]
+
+
 def support_offer_followup(
     db: Session, *, session_id: int | None, owner_id: int, message: str
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, SupportOfferRenewal | None]:
     if not session_id or not _SUPPORT_CONSENT.fullmatch(message.strip()):
-        return None, None
+        return None, None, None
     session = (
         db.query(CustomerServiceSession)
         .filter_by(id=session_id, user_id=owner_id, status="open")
@@ -82,7 +85,7 @@ def support_offer_followup(
         .first()
     )
     if session is None:
-        return None, None
+        return None, None, None
     latest = (
         db.query(CustomerServiceMessage)
         .filter_by(session_id=session_id, user_id=owner_id)
@@ -91,19 +94,22 @@ def support_offer_followup(
         .all()
     )
     if len(latest) != 2:
-        return None, None
+        return None, None, None
     offer, original = latest
     if offer.role != "assistant" or original.role != "user":
-        return None, None
+        return None, None, None
     payload = json_loads(offer.payload_json, {})
     text = str(original.content or "").strip()
     age = datetime.now(timezone.utc) - offer.created_at.replace(tzinfo=timezone.utc)
-    if not timedelta() <= age <= timedelta(minutes=15) or not isinstance(payload, dict):
-        return None, None
+    if age < timedelta() or not isinstance(payload, dict):
+        return None, None, None
+    fresh = age <= timedelta(minutes=15)
     # A retry immediately after a server-authored receipt is a status read,
     # never a second intake. A different intervening topic breaks the adjacency.
     receipt = payload.get("support_intake_receipt")
     if isinstance(receipt, str) and _SUPPORT_CONSENT.fullmatch(text):
+        if not fresh:
+            return None, None, None
         ticket = (
             db.query(CustomerServiceTicket)
             .filter_by(
@@ -111,18 +117,51 @@ def support_offer_followup(
             )
             .first()
         )
-        return None, str(ticket.ticket_no) if ticket is not None else None
+        return None, str(ticket.ticket_no) if ticket is not None else None, None
     marker = payload.get("support_intake_offer")
     if (
         not isinstance(marker, dict)
-        or marker.get("source_message_id") != original.id
-        or marker.get("report_sha256") != hashlib.sha256(text.encode()).hexdigest()
         or offer.ticket_id is not None
         or original.ticket_id is not None
-        or not _offer_support_intake(text, read_chat_assessment(db, session_id, owner_id, text))
     ):
-        return None, None
-    return text, None
+        return None, None, None
+    source = original
+    if marker.get("renewed_confirmation_message_id") == original.id:
+        if not _SUPPORT_CONSENT.fullmatch(text):
+            return None, None, None
+        source = (
+            db.query(CustomerServiceMessage)
+            .filter_by(
+                id=marker.get("source_message_id"),
+                session_id=session_id,
+                user_id=owner_id,
+                role="user",
+                ticket_id=None,
+            )
+            .first()
+        )
+        if source is None:
+            return None, None, None
+    text = str(source.content or "").strip()
+    review = read_chat_assessment(db, session_id, owner_id, text)
+    if (
+        marker.get("source_message_id") != source.id
+        or marker.get("report_sha256") != hashlib.sha256(text.encode()).hexdigest()
+        or not _offer_support_intake(text, review)
+    ):
+        return None, None, None
+    if fresh:
+        return text, None, None
+    # Expired permission is never renewed by implication. Re-ask for the exact
+    # previous report, preserving its server-authored assessment and source.
+    existing = (
+        db.query(CustomerServiceTicket.id)
+        .filter_by(session_id=session_id, user_id=owner_id, closed_at=None)
+        .first()
+    )
+    if existing is not None or review is None:
+        return None, None, None
+    return None, None, (int(source.id), text, review)
 
 
 def _clear_after_sales_question(db: Session, user: User, text: str) -> tuple[str, str] | None:
@@ -155,6 +194,7 @@ def record_chat_only_reply(
     intake_review: IntakeReview | None,
     may_offer_confirmation: bool,
     support_receipt_number: str | None = None,
+    support_offer_renewal: SupportOfferRenewal | None = None,
 ) -> dict[str, Any]:
     reply = default_reply
     payload: dict[str, Any] = {
@@ -214,6 +254,22 @@ def record_chat_only_reply(
             "report_sha256": hashlib.sha256(str(original.content).encode()).hexdigest(),
         }
         reply = "我是小C。收到你遇到的具体故障。我可以先替你登记内部客服工单，交给值班人员核实，是否同意？目前尚未建单或通知研发。"
+    if support_offer_renewal is not None:
+        source_id, report, original_review = support_offer_renewal
+        payload["intake_assessment"] = {
+            "report_sha256": hashlib.sha256(report.encode()).hexdigest(),
+            "review": original_review.model_dump(),
+        }
+        payload["support_intake_offer"] = {
+            "source_message_id": source_id,
+            "report_sha256": hashlib.sha256(report.encode()).hexdigest(),
+            "renewed_confirmation_message_id": original.id,
+        }
+        reply = (
+            "我是小C。刚才的受理确认已超过15分钟，原故障还没有登记。"
+            "我可以重新为你刚才报告的故障登记内部客服工单，是否同意？"
+            "再次同意后我会告诉你工单编号。目前尚未建单或通知研发。"
+        )
     db.add(
         CustomerServiceMessage(
             session_id=original.session_id,
