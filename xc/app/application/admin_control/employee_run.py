@@ -506,6 +506,13 @@ def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
     # Execution and child reconciliation have finished. This wrapper has no
     # independent business proof; preserve all original nested child evidence.
     result.update(employee_result_validation(status="success" if state == "completed" else state))
+    if run.metadata.get("admin_employee_id") == "site-content-editor":
+        from app.application.admin_control.marketing_materials import project_marketing_materials
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+
+        materials = project_marketing_materials(run, result, get_agent_run_repository().get)
+        if materials is not None:
+            result["marketing_materials"] = materials
     return result
 
 
@@ -532,8 +539,15 @@ def _management_receipt(
     verified = (
         outcome.get("business_completed") is True and outcome.get("verified_operations") is True
     )
+    from app.application.admin_control.platform_marketing_materials import (
+        project_platform_material_request,
+    )
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+
+    pending_materials = project_platform_material_request(run, context, get_agent_run_repository().get)
     return {
         **outcome,
+        **({"marketing_materials": pending_materials} if pending_materials is not None else {}),
         "run_id": run.run_id,
         "agent_run_id": run.run_id,
         "task_id": (run.metadata.get("task_context") or {}).get("task_id"),

@@ -178,6 +178,7 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
     from app.application.aiopen.definitions import _UI_ACTION_TIMEOUTS, _UI_ACTIONS
     from app.application.tool_execution_deadline import remaining_invocation_seconds
 
+    save_artifact = action == "ui_screenshot" and params.get("save_artifact") is True
     if not supports_aiopen_step(action):
         return {"success": False, "error_code": "aiopen_agent_action_unsupported"}
     try:
@@ -192,6 +193,22 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
                 "retryable": False,
                 "message": "屏幕写入必须冻结同会话 verification，或在原任务安排同会话后续 ui_verify。",
             }
+        file_context = None
+        if save_artifact:
+            from app.application.agent_orchestrator.verification_surface import (
+                execution_surface_binding,
+            )
+
+            binding = execution_surface_binding(run, params, context)
+            if (
+                not context.get("tenant_id") or not params.get("session_id")
+                or not (params.get("ref") or params.get("selector"))
+                or any(not binding.get(key) for key in ("node_id", "call_id", "input_sha256"))
+            ):
+                raise PermissionError("screenshot file requires the original bound call and product region")
+            file_context = {**context, **{
+                key: binding[key] for key in ("node_id", "call_id", "input_sha256")
+            }}
         principal = ScreenPrincipal.from_ids(actor.id, context.get("tenant_id"))
         if principal is None:
             raise PermissionError("missing screen principal")
@@ -214,8 +231,23 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
     try:
         # This field belongs to the host's independent readback, not the page
         # action protocol. The original parameters remain frozen in its receipt.
-        wire_params = {key: value for key, value in params.items() if key != "verification"}
+        wire_params = {
+            key: value for key, value in params.items()
+            if key != "verification" and not (action == "ui_screenshot" and key == "save_artifact")
+        }
         result = _request_screen(action, wire_params, principal, timeout)
+        if save_artifact and result["success"]:
+            # Explicitly requested screenshot file: reuse the existing
+            # authenticated run artifact rather than returning raw image data.
+            try:
+                screenshot_artifact = _save_screenshot_png(result, file_context)
+            except (ValueError, PermissionError, OSError):
+                result.pop("data_url", None)
+                result.update(success=False, error_code="aiopen_screenshot_artifact_unavailable",
+                              artifacts=[], message="截图文件未能交付")
+            else:
+                result.pop("data_url", None)
+                result["artifacts"] = [screenshot_artifact]
         if action not in _READS and not result["success"]:
             # A DOM action can fail after dispatching an input/click event. A
             # negative acknowledgement alone does not prove no effect occurred.
@@ -239,3 +271,32 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
             "reconciliation_required": True,
             "message": "屏幕操作回执未确认，必须先回读原页面，不可重复提交。",
         }
+
+
+def _save_screenshot_png(result: dict, context: dict) -> dict:
+    """Persist only an explicitly requested, bounded PNG through original scope."""
+    import base64
+    import binascii
+    import io
+
+    from PIL import Image
+
+    from app.application.agent_orchestrator.artifact_files import store_scoped_run_file
+
+    data = result.get("data_url")
+    prefix = "data:image/png;base64,"
+    max_bytes = 4 * 1024 * 1024
+    if not isinstance(data, str) or not data.startswith(prefix) or len(data) > len(prefix) + 4 * ((max_bytes + 2) // 3):
+        raise ValueError("missing or oversized screenshot PNG")
+    try:
+        content = base64.b64decode(data[len(prefix):], validate=True)
+    except binascii.Error as exc:
+        raise ValueError("invalid screenshot encoding") from exc
+    if not content or len(content) > max_bytes:
+        raise ValueError("invalid screenshot size")
+    with Image.open(io.BytesIO(content)) as image:
+        if (image.format != "PNG" or image.width != result.get("width")
+            or image.height != result.get("height") or image.width * image.height > 8_000_000):
+            raise ValueError("invalid screenshot image metadata")
+        image.verify()
+    return store_scoped_run_file(content, name="product-screenshot.png", context=context)
