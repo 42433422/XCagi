@@ -494,35 +494,25 @@ def _registered_router_finance(
         return svc.update_transaction(*_update_args(params, "transaction_id"))
     if action == "delete_transaction":
         return svc.delete_transaction(int(params.get("transaction_id") or 0))
+    from app.domain.shared_services import accounting_services as ledger
+
     if action in ("ledger_query", "query_ledger"):
-        from app.domain.shared_services.accounting_services import query_financial_ledger
-
-        return query_financial_ledger(**dict(params or {}))
+        return ledger.query_financial_ledger(**dict(params or {}))
     if action == "journal_entry_create":
-        from app.domain.shared_services.accounting_services import create_journal_entry
-
-        return create_journal_entry(dict(params or {}))
+        return ledger.create_journal_entry(dict(params or {}))
     if action == "journal_entry_reverse":
-        from app.domain.shared_services.accounting_services import journal_entry_reverse
-
         entry_id = int(params.get("entry_id") or params.get("id") or 0)
         if entry_id <= 0:
             return {"success": False, "message": "缺少 entry_id"}
-        return journal_entry_reverse(entry_id, description=params.get("description"))
+        return ledger.journal_entry_reverse(entry_id, description=params.get("description"))
     if action == "aging_report":
-        from app.domain.shared_services.accounting_services import aging_report
-
         raw_type = str(params.get("account_type") or params.get("party_type") or "应收").strip()
-        if raw_type in ("应收", "receivable", "客户"):
-            party_type = "receivable"
-        elif raw_type in ("应付", "payable", "供应商"):
-            party_type = "payable"
-        else:
-            party_type = raw_type
+        party_type = {
+            "应收": "receivable", "客户": "receivable",
+            "应付": "payable", "供应商": "payable",
+        }.get(raw_type, raw_type)
         party_id = int(params.get("party_id") or params.get("customer_id") or 0)
-        return aging_report(party_type=party_type, party_id=party_id)
+        return ledger.aging_report(party_type=party_type, party_id=party_id)
     if action == "chart_seed":
-        from app.domain.shared_services.accounting_services import seed_default_chart_of_accounts
-
-        return seed_default_chart_of_accounts()
+        return ledger.seed_default_chart_of_accounts()
     return {"success": False, "message": f"未注册的 finance 动作: {action}"}

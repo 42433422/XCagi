@@ -456,7 +456,7 @@ impl GoalTree {
 }
 
 #[cfg(feature = "python")]
-fn consistent(aliases: &Row<'_>, call: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn consistent<'py>(aliases: &Row<'py>, call: &Bound<'py, PyAny>) -> PyResult<bool> {
     use crate::context::{Meter, View};
     let mut receipt = call.field("receipt")?;
     if aliases.len() == 1 && receipt.is_exact_instance_of::<PyDict>() {
@@ -465,31 +465,40 @@ fn consistent(aliases: &Row<'_>, call: &Bound<'_, PyAny>) -> PyResult<bool> {
     if !receipt.is_truthy()? {
         receipt = PyDict::new(call.py()).into_any();
     }
+    // Compare each alias with the same call. Preserve custom Mod getters.
+    let fields = [
+        "state",
+        "child_run_id",
+        "tool_id",
+        "action",
+        "hierarchy_plan_version",
+    ];
+    let expected = fields
+        .map(|field| call.field(field))
+        .into_iter()
+        .collect::<PyResult<Vec<_>>>()?;
+    let flag = |v: &Bound<'py, PyAny>, key| {
+        if v.is_exact_instance_of::<PyDict>() {
+            v.field(key)
+        } else {
+            v.call_method1("get", (key,))
+        }
+    };
     for (_, item) in aliases {
         let evidence = item.field("receipt")?;
         if !evidence.eq(&receipt)? {
             return Ok(false);
         }
-        for field in [
-            "state",
-            "child_run_id",
-            "tool_id",
-            "action",
-            "hierarchy_plan_version",
-        ] {
-            if !item.field(field)?.eq(call.field(field)?)? {
+        for (field, value) in fields.into_iter().zip(&expected) {
+            let candidate = item.field(field)?;
+            if !candidate.eq(value)? || (field == "hierarchy_plan_version" && !candidate.integer())
+            {
                 return Ok(false);
             }
         }
-        if !item.field("hierarchy_plan_version")?.integer() {
-            return Ok(false);
-        }
         // Equality would allow True to stand in for version 1 and vice versa.
         for field in ["success", "verified"] {
-            if !evidence
-                .call_method1("get", (field,))?
-                .is(&receipt.call_method1("get", (field,))?)
-            {
+            if !flag(&evidence, field)?.is(&flag(&receipt, field)?) {
                 return Ok(false);
             }
         }
