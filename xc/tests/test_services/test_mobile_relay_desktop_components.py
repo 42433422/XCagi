@@ -588,13 +588,19 @@ def test_config_component_atomic_failure_preserves_private_binding(monkeypatch, 
     original = {"relay_id": "r", "desktop_token": "private"}
     store.write(original)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    monkeypatch.setattr(
-        configuration.os, "replace", Mock(side_effect=OSError("synthetic replace failure"))
-    )
-    with pytest.raises(OSError, match="synthetic replace failure"):
+    publish = configuration.write_private
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+
+    def fail_replace(target, payload):
+        assert target == path
+        publish(occupied, payload)  # a completed temporary file cannot replace a directory
+
+    monkeypatch.setattr(configuration, "write_private", fail_replace)
+    with pytest.raises(OSError):
         store.write({"relay_id": "new"})
     assert store.read() == original
-    assert list(tmp_path.glob(".mobile_relay_*")) == []
+    assert set(tmp_path.iterdir()) == {path, occupied}
 
 
 def test_independent_executor_waits_for_correlated_result_with_fake_clock():

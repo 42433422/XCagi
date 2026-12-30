@@ -222,58 +222,43 @@ def inventory_warehouses_delete(request: Request, warehouse_id: int):
     )
 
 
+def _stock_params(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "product_id": data.get("product_id"),
+        "warehouse_id": data.get("warehouse_id"),
+        "quantity": float(data.get("quantity", 0)),
+        **{
+            key: _float_or_none(data[key]) if key == "unit_price" else data[key]
+            for key in (
+                "batch_no",
+                "location_id",
+                "unit_price",
+                "reference_type",
+                "reference_id",
+                "operator",
+                "remark",
+            )
+            if key in data
+        },
+    }
+
+
 @router.post("/api/inventory/in")
 def inventory_in(request: Request, body: dict = Body(default_factory=dict)):
-    data = body or {}
     return _run_inventory_agent(
         request=request,
         action="stock_in",
-        params={
-            "product_id": data.get("product_id"),
-            "warehouse_id": data.get("warehouse_id"),
-            "quantity": float(data.get("quantity", 0)),
-            **{
-                key: _float_or_none(data[key]) if key == "unit_price" else data[key]
-                for key in (
-                    "batch_no",
-                    "location_id",
-                    "unit_price",
-                    "reference_type",
-                    "reference_id",
-                    "operator",
-                    "remark",
-                )
-                if key in data
-            },
-        },
+        params=_stock_params(body or {}),
         route_path="/api/inventory/in",
     )
 
 
 @router.post("/api/inventory/out")
 def inventory_out(request: Request, body: dict = Body(default_factory=dict)):
-    data = body or {}
     return _run_inventory_agent(
         request=request,
         action="stock_out",
-        params={
-            "product_id": data.get("product_id"),
-            "warehouse_id": data.get("warehouse_id"),
-            "quantity": float(data.get("quantity", 0)),
-            **{
-                key: _float_or_none(data[key]) if key == "unit_price" else data[key]
-                for key in (
-                    "batch_no",
-                    "location_id",
-                    "unit_price",
-                    "reference_type",
-                    "reference_id",
-                    "operator",
-                    "remark",
-                )
-                if key in data
-            },
-        },
+        params=_stock_params(body or {}),
         route_path="/api/inventory/out",
     )
 

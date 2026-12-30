@@ -28,6 +28,19 @@ logger = logging.getLogger(__name__)
 _ACCOUNT_TIERS = ("normal", "pro", "max", "ultra")
 
 
+def _notify_tenant_updated(tenant: Tenant) -> None:
+    try:
+        from app.neuro_bus.application_neuro_bridge import neuro_notify_tenant_changed
+
+        neuro_notify_tenant_changed(
+            "updated",
+            tenant_id=str(tenant.id),
+            tenant_name=tenant.name or "",
+        )
+    except RECOVERABLE_ERRORS:
+        logger.debug("neuro_notify_tenant_changed skipped", exc_info=True)
+
+
 def _tier_rank(value: Any) -> int:
     return _ACCOUNT_TIERS.index(value) if value in _ACCOUNT_TIERS else 0
 
@@ -251,16 +264,7 @@ def sync_tenant_display_name(*, user_id: int, company_brand: str, db: Any = None
         if (tenant.name or "").strip() != brand:
             tenant.name = brand[:256]
             db.commit()
-            try:
-                from app.neuro_bus.application_neuro_bridge import neuro_notify_tenant_changed
-
-                neuro_notify_tenant_changed(
-                    "updated",
-                    tenant_id=str(tenant.id),
-                    tenant_name=tenant.name or "",
-                )
-            except RECOVERABLE_ERRORS:
-                logger.debug("neuro_notify_tenant_changed skipped", exc_info=True)
+            _notify_tenant_updated(tenant)
         return str(tenant.name or brand)
 
 
@@ -359,16 +363,7 @@ def apply_paid_plan_to_tenant(*, tenant_id: int, plan_id: str) -> bool:
         logger.info(
             "[tenant-subscription] plan applied tenant_id=%s plan_id=%s", tenant_id, plan_id
         )
-        try:
-            from app.neuro_bus.application_neuro_bridge import neuro_notify_tenant_changed
-
-            neuro_notify_tenant_changed(
-                "updated",
-                tenant_id=str(tenant.id),
-                tenant_name=tenant.name or "",
-            )
-        except RECOVERABLE_ERRORS:
-            logger.debug("neuro_notify_tenant_changed skipped", exc_info=True)
+        _notify_tenant_updated(tenant)
         return True
 
 
@@ -491,14 +486,5 @@ def apply_paid_plan_for_user(
             tenant.id,
             user.account_tier,
         )
-        try:
-            from app.neuro_bus.application_neuro_bridge import neuro_notify_tenant_changed
-
-            neuro_notify_tenant_changed(
-                "updated",
-                tenant_id=str(tenant.id),
-                tenant_name=tenant.name or "",
-            )
-        except RECOVERABLE_ERRORS:
-            logger.debug("neuro_notify_tenant_changed skipped", exc_info=True)
+        _notify_tenant_updated(tenant)
         return True

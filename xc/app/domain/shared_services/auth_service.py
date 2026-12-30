@@ -4,11 +4,11 @@ import logging
 import uuid
 from typing import Any, cast
 
-from app.db.models import Permission, Role, User
+from app.db.models import User
 from app.db.models.permission import PERSONAL_PLAN_PERMISSIONS
 from app.db.session import get_host_db as get_db
 from app.di.registry import get_service_registry
-from app.domain.shared_services import service_failure, service_success
+from app.domain.shared_services import service_failure, service_success, user_success
 from app.domain.shared_services.session_service import get_session_service
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.logging import audit_logger
@@ -69,17 +69,7 @@ class AuthService(NeuroEventPublisherMixin):
                     "auth_success", user.id, "", {"username": username, "role": user.role}
                 )
 
-                return service_success(
-                    user={
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                    session_id=session_result["session_id"],
-                    expires_at=session_result["expires_at"],
-                )
+                return user_success(user, session=session_result)
             except RECOVERABLE_ERRORS:
                 db.rollback()
                 err_id = uuid.uuid4().hex[:12]
@@ -101,29 +91,10 @@ class AuthService(NeuroEventPublisherMixin):
             return list(PERSONAL_PLAN_PERMISSIONS)
         if enabled():
             return existing_permissions(user)
-        from app.application.tenant_rbac_policy import (
-            TENANT_PERMISSION_CODES,
-            is_tenant_role,
-            owner_permission_for_user,
-            role_belongs_to_user,
-        )
+        from app.application.tenant_rbac_policy import login_permissions
 
         with get_db() as db:
-            if user.role == "admin" and user.tier == "admin" and user.tenant_id is None:
-                perms = db.query(Permission).all()
-                return [p.code for p in perms]
-
-            role = db.query(Role).filter(Role.name == user.role).first()
-            codes = [p.code for p in role.permissions] if role else []
-            if is_tenant_role(user.role):
-                codes = (
-                    [code for code in codes if code in TENANT_PERMISSION_CODES]
-                    if role_belongs_to_user(user.role, user.tenant_id)
-                    else []
-                )
-            if owner_permission_for_user(user) and "tenant.manage_roles" not in codes:
-                codes.append("tenant.manage_roles")
-            return list(codes)
+            return login_permissions(db, user)
 
     def has_permission(self, user: User, permission_code: str) -> bool:
         from app.db.bootstrap.guarded import enabled

@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from xcagi_core import write_private
 
 from app.application.desktop_relay.protocols import (
     JsonObject,
@@ -73,24 +74,7 @@ class RelayConfigStore:
     def _write_atomic(self, path: Path, text: str) -> None:
         """同目录临时文件 + fsync + os.replace，读者看不到被截断的文件。"""
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".mobile_relay_",
-                delete=False,
-            ) as stream:
-                temp_path = Path(stream.name)
-                stream.write(text)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temp_path, 0o600)
-            os.replace(temp_path, path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        write_private(path, text)
 
     def write(self, data: JsonObject) -> None:
         with self._lock:

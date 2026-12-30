@@ -419,6 +419,8 @@ pub fn checkpoint<V: Receipt>(
 pub(crate) use python::{register, settled_review_available};
 #[cfg(feature = "python")]
 mod python {
+    use super::CheckpointFields;
+    use crate::memory_graph::object;
     use crate::runtime_receipts::attr;
     use crate::verification::{child, flag, text, Row};
     use pyo3::intern;
@@ -1173,10 +1175,121 @@ mod python {
         super::failed_wait(result, id, call)
     }
 
+    // A wait pins one request. After restart, never substitute another
+    // completed request, even if its inventory phase and digest match.
+    #[pyfunction]
+    fn checkpoint_wait<'py>(
+        run: &Value<'py>,
+        rows: &Value<'py>,
+        request_id: &Value<'py>,
+        pending: bool,
+        reconcile: &Value<'py>,
+        kind: &Value<'py>,
+        digest: &Value<'py>,
+    ) -> PyResult<Option<Value<'py>>> {
+        let (key, call) = if pending {
+            let meta = attr!(run, "metadata");
+            let runtime = meta.read("xiaox_runtime")?;
+            let calls = runtime.optional("model_requests")?;
+            if reconcile.call1((run,))?.is_truthy()?
+                || meta.read("stream_interruption")?.is_truthy()?
+                || runtime.optional("waiting_input")?.is_truthy()?
+            {
+                return Ok(None);
+            }
+            let Some(key) = unique_unknown_request(&calls)?.filter(|key| !key.is_none()) else {
+                return Ok(None);
+            };
+            let call = calls.get_item(&key)?;
+            (key, call)
+        } else {
+            let result = attr!(run, "final_output").read("xiaox_result")?;
+            let runtime = attr!(run, "metadata").read("xiaox_runtime")?;
+            if !request_id.is_truthy()?
+                || !result
+                    .optional("pending_model_checkpoint")?
+                    .eq(request_id)?
+            {
+                return Ok(None);
+            }
+            let calls = runtime.optional("model_requests")?;
+            let mut call = if calls.is_truthy()? {
+                crate::agent_turn::read_field(&calls, request_id)?
+            } else {
+                calls
+            };
+            if !call.is_truthy()? {
+                call = PyDict::new(run.py()).into_any();
+            }
+            (request_id.clone(), call)
+        };
+        let phase = kind.call1((run, &call, rows))?;
+        Ok((phase.is_truthy()?
+            && (pending || settled_checkpoint(call.cast()?, phase.extract()?, digest)?))
+        .then_some(key))
+    }
+
+    #[pyfunction]
+    fn close_checkpoint<'py>(
+        run: &Value<'py>,
+        request_id: &Value<'py>,
+        call: &Value<'py>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let mut result = attr!(run, "final_output").read("xiaox_result")?;
+        if !result.is_truthy()? {
+            result = PyDict::new(py).into_any();
+        }
+        if !attr!(run, "status").eq("blocked")? || !failed_checkpoint(&result, request_id, call)? {
+            return Ok(());
+        }
+        let diagnostic = call.read("diagnostic")?;
+        let detail = |field, default: &'static str| -> PyResult<Value<'py>> {
+            if call.read("reconciled_rejection")?.is_truthy()? {
+                let value = diagnostic.optional(field)?;
+                if value.is_truthy()? {
+                    return Ok(value);
+                }
+            }
+            Ok(PyString::new(py, default).into_any())
+        };
+        let message = detail(
+            "failure_reason",
+            "已核对原模型请求的终态与计量，该请求未完成。",
+        )?;
+        let reason = detail("failure_kind", "model_checkpoint_failed")?;
+        let updates = object!(py; exit_status:"model_checkpoint_failed", execution_state:"blocked",
+            error_code:reason, error:&message, output:&message, resume_required:false, retryable:false,
+            reconciliation_required:false, needs_verification:false, settled_model_checkpoint:request_id);
+        // Snapshot all returned aliases before touching the original result.
+        let mut targets = vec![result];
+        let requests = attr!(run, "metadata").read("runtime_requests")?;
+        if requests.is_truthy()? {
+            for row in requests.call_method0("values")?.try_iter()? {
+                if let Ok(row) = row?.cast_into::<PyDict>() {
+                    if dict_field!(&row, "state").eq("returned")? {
+                        targets.push(dict_field!(&row, "result"));
+                    }
+                }
+            }
+        }
+        let pin = intern!(py, "pending_model_checkpoint");
+        for target in targets {
+            let Ok(row) = target.cast::<PyDict>() else {
+                continue;
+            };
+            if dict_field!(row, "pending_model_checkpoint").eq(request_id)? {
+                row.update(updates.as_mapping())?;
+                row.del_item(pin)?;
+            }
+        }
+        run.setattr(intern!(py, "error"), message)
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         native_functions!(m;
             phase_history, checkpoint_claim, checkpoint_exhausted, checkpoint_kind,
-            failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
+            checkpoint_wait, close_checkpoint, failed_checkpoint, original_model_response, checkpoint_matches, settled_checkpoint,
             segment_proof_error, segment_checkpoint_error, inventory_pristine, inventory_event, replay_review_call, unique_unknown_request,
         )?;
         m.add_class::<InventoryLedger>()?;

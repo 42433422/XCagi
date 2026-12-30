@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from filelock import FileLock, Timeout
+from xcagi_core import write_private
 
 from app.application import desktop_consent
 from app.desktop_automation.control_grounding import (
@@ -151,22 +152,7 @@ class ComputerUseService:
     @staticmethod
     def _write(path: Path, value: dict[str, Any]) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            with temporary.open("x", encoding="utf-8") as stream:
-                os.chmod(temporary, 0o600)
-                json.dump(value, stream, ensure_ascii=False, allow_nan=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(path)
-            if os.name != "nt":
-                directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_private(path, json.dumps(value, ensure_ascii=False, allow_nan=False))
 
     @staticmethod
     def _owner(context: dict[str, Any]) -> str:

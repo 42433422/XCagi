@@ -9,6 +9,7 @@ from typing import Any
 
 from app.db.models import User
 from app.db.session import get_db
+from app.domain.shared_services import user_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.password_hash import generate_password_hash
 
@@ -99,16 +100,7 @@ class UserApplicationService:
                     neuro_notify_user_changed("created", user_id=user.id, username=user.username)
                 except RECOVERABLE_ERRORS:
                     logger.debug("neuro_notify_user_changed skipped", exc_info=True)
-                return {
-                    "success": True,
-                    "user": {
-                        "id": user.id,
-                        "username": user.username,
-                        "display_name": user.display_name,
-                        "email": user.email,
-                        "role": user.role,
-                    },
-                }
+                return user_success(user)
             except RECOVERABLE_ERRORS as e:
                 db.rollback()
                 return {"success": False, "message": str(e)}

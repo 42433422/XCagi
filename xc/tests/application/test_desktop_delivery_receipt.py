@@ -182,7 +182,7 @@ async def test_desktop_login_finalize_reports_delivery_receipt(background, denie
         flow + "_derive_and_heal_account_kind": "enterprise",
         flow + "persist_session_account_meta": None,
         "app.application.session_account_meta.persist_session_membership_tier": None,
-        flow + "_reject_admin_on_desktop": {"success": False} if denied else None,
+        "app.application.enterprise_login_finalize.reject_admin_on_desktop": {"success": False} if denied else None,
         flow + "_is_desktop_runtime": True,
     }
     with ExitStack() as stack:

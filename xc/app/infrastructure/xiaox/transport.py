@@ -37,6 +37,7 @@ from xcagi_core import (
     wire_history,
     wire_turn,
 )
+from xcagi_core import write_private as _write_private
 
 from app.infrastructure.xiaox.launcher import (
     WindowsRuntimeJob,
@@ -134,24 +135,6 @@ class XiaoxTransportConfig:
         for value in (self.timeout_seconds, self.turn_timeout_seconds):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Xiaox timeouts must be positive and finite")
-
-
-def _write_private(path: Path, text: str) -> None:
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".xiaox-write-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 class _RuntimeClient:
@@ -406,10 +389,13 @@ class XiaoxTransport:
         self.thread_id = thread_id
         return thread_id
 
-    def _checkpoint(self, snapshot: str) -> None:
+    def _checkpoint(self, snapshot: str, *, create: bool = False) -> None:
         if any(token in snapshot for token in (self.config.provider_token, self.config.mcp_token)):
             raise XiaoxTransportError("xiaox_history_invalid", "Credential in thread history")
-        _write_private(self.runtime_dir / "binding.json", snapshot)
+        try:
+            _write_private(self.runtime_dir / "binding.json", snapshot, create_only=create)
+        except FileExistsError as exc:
+            raise XiaoxTransportError("xiaox_scope_mismatch", "Conflicting thread binding") from exc
 
     async def _open_sampling(self, resume, instructions, history):
         from .sampling_io import list_tools
@@ -425,7 +411,7 @@ class XiaoxTransport:
             options["tools"] = await list_tools(self.config)
             sampler = Sampling(self._scope_hash, thread, self.config.model, instructions or "", json.dumps(options), snapshot)
             if not resume:
-                self._checkpoint(sampler.snapshot())
+                self._checkpoint(sampler.snapshot(), create=True)
         except (ValueError, OSError) as exc:
             raise XiaoxTransportError("xiaox_history_invalid", "Invalid scoped history") from exc
         self._sampler, self.thread_id = sampler, thread

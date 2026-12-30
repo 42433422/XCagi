@@ -70,6 +70,36 @@ def _write_lock(db):
         db.execute(text("BEGIN IMMEDIATE"))
 
 
+def _add_order_items(db, order: PurchaseOrder, items_data: list[dict[str, Any]]) -> Decimal:
+    total_amount = Decimal(0)
+    for item_data in items_data:
+        product = (
+            db.query(Product).filter(Product.id == item_data.get("product_id")).first()
+        )
+        quantity, unit_price, amount = _purchase_write_line(item_data)
+        total_amount += amount
+
+        item = PurchaseOrderItem(
+            order_id=order.id,
+            product_id=item_data.get("product_id"),
+            product_name=(product.name if product else item_data.get("product_name")),
+            specification=item_data.get("specification"),
+            quantity=quantity,
+            unit=item_data.get("unit", "个"),
+            unit_price=unit_price,
+            amount=amount,
+            received_quantity=0,
+            invoiced_quantity=0,
+            status="pending",
+            remark=item_data.get("remark"),
+            created_at=datetime.now(),
+        )
+        db.add(item)
+
+    order.total_amount = _purchase_write_total(total_amount)
+    return total_amount
+
+
 class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
     """采购管理服务类"""
 
@@ -140,8 +170,6 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
         try:
             with get_db() as db:
                 order_no = data.get("order_no") or self._generate_order_no()
-                total_amount = Decimal(0)
-
                 order = PurchaseOrder(
                     order_no=order_no,
                     supplier_id=data.get("supplier_id"),
@@ -158,31 +186,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                 db.flush()
 
                 items_data = data.get("items", [])
-                for item_data in items_data:
-                    product = (
-                        db.query(Product).filter(Product.id == item_data.get("product_id")).first()
-                    )
-                    quantity, unit_price, amount = _purchase_write_line(item_data)
-                    total_amount += amount
-
-                    item = PurchaseOrderItem(
-                        order_id=order.id,
-                        product_id=item_data.get("product_id"),
-                        product_name=(product.name if product else item_data.get("product_name")),
-                        specification=item_data.get("specification"),
-                        quantity=quantity,
-                        unit=item_data.get("unit", "个"),
-                        unit_price=unit_price,
-                        amount=amount,
-                        received_quantity=0,
-                        invoiced_quantity=0,
-                        status="pending",
-                        remark=item_data.get("remark"),
-                        created_at=datetime.now(),
-                    )
-                    db.add(item)
-
-                order.total_amount = _purchase_write_total(total_amount)
+                total_amount = _add_order_items(db, order, items_data)
                 db.flush()
                 db.refresh(order)
                 receipt = self._model_to_dict(order)
@@ -247,37 +251,7 @@ class PurchaseService(PurchaseSupplierMixin, NeuroEventPublisherMixin):
                     db.query(PurchaseOrderItem).filter(
                         PurchaseOrderItem.order_id == order_id
                     ).delete()
-                    total_amount = Decimal(0)
-
-                    for item_data in data["items"]:
-                        product = (
-                            db.query(Product)
-                            .filter(Product.id == item_data.get("product_id"))
-                            .first()
-                        )
-                        quantity, unit_price, amount = _purchase_write_line(item_data)
-                        total_amount += amount
-
-                        item = PurchaseOrderItem(
-                            order_id=order.id,
-                            product_id=item_data.get("product_id"),
-                            product_name=(
-                                product.name if product else item_data.get("product_name")
-                            ),
-                            specification=item_data.get("specification"),
-                            quantity=quantity,
-                            unit=item_data.get("unit", "个"),
-                            unit_price=unit_price,
-                            amount=amount,
-                            received_quantity=0,
-                            invoiced_quantity=0,
-                            status="pending",
-                            remark=item_data.get("remark"),
-                            created_at=datetime.now(),
-                        )
-                        db.add(item)
-
-                    order.total_amount = _purchase_write_total(total_amount)
+                    _add_order_items(db, order, data["items"])
 
                 db.commit()
                 db.refresh(order)

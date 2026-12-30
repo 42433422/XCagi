@@ -5,7 +5,7 @@ use pyo3::{
     intern,
     prelude::*,
     pybacked::PyBackedStr,
-    types::{PyBool, PyDict, PySet, PyString},
+    types::{PyBool, PyDict, PyInt, PySet, PySlice, PyString},
 };
 use std::collections::{HashMap, HashSet};
 pub mod publication;
@@ -196,6 +196,97 @@ pub fn native_error_kind(variant: &str, structured: bool) -> Option<&'static str
         .map(|e| e.2)
 }
 
+/// CodexErrorInfo has distinct unit and object forms. Only a verified 422
+/// can carry XCAGI qualification details. Never retain the provider message.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn native_error_facts<'py>(
+    error: &Bound<'py, PyAny>,
+    diagnostic: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use crate::context::View;
+    let py = error.py();
+    let fields = PyDict::new(py);
+    let info = error.field("codexErrorInfo")?;
+    if info.is_string() {
+        if let Some(kind) = native_error_kind(info.extract()?, false) {
+            fields.set_item("native_error_kind", kind)?;
+        }
+        return Ok(fields);
+    }
+    let Some(info) = info.cast::<PyDict>().ok().filter(|d| d.len() == 1) else {
+        return Ok(fields);
+    };
+    let Some((variant, details)) = info.iter().next() else {
+        return Ok(fields);
+    };
+    if !variant.is_string() {
+        return Ok(fields);
+    }
+    let Some(kind) = native_error_kind(variant.extract()?, true) else {
+        return Ok(fields);
+    };
+    if !details.is_instance_of::<PyDict>() {
+        return Ok(fields);
+    }
+    fields.set_item("native_error_kind", kind)?;
+    let status = details.field("httpStatusCode")?;
+    if !status.is_exact_instance_of::<PyInt>() || !status.ge(400)? || !status.le(599)? {
+        return Ok(fields);
+    }
+    fields.set_item("native_http_status", &status)?;
+    if !status.eq(422)? {
+        return Ok(fields);
+    }
+    let text = error.field("message")?;
+    if !text.is_string() || text.len()? > 8192 {
+        return Ok(fields);
+    }
+    let start: isize = text.call_method1("find", (r#"{"detail":"#,))?.extract()?;
+    if start >= 0 {
+        let raw = text.get_item(PySlice::new(py, start, isize::MAX, 1))?;
+        let detail = diagnostic.call1((raw,))?;
+        if !detail.is_none() {
+            fields.set_item("native_error_code", detail.get_item(0)?)?;
+            let required = detail.get_item(1)?;
+            if required.is_truthy()? {
+                fields.set_item("native_required_capabilities", required)?;
+            }
+        }
+    }
+    Ok(fields)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn annotate_native_event<'py>(
+    fact: &Bound<'py, PyDict>,
+    native: &Bound<'py, PyDict>,
+    digest: &Bound<'py, PyAny>,
+    diagnostic: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    let py = fact.py();
+    fact.set_item(intern!(py, "receipt_digest"), digest.call1((native,))?)?;
+    if dict_field!(fact, "method").eq("turn/completed")?
+        && dict_field!(fact, "status").eq("failed")?
+    {
+        let fields = native_error_facts(&dict_field!(native, "error"), diagnostic)?;
+        fact.update(fields.as_mapping())?;
+    }
+    if dict_field!(fact, "item_type").eq("mcpToolCall")? {
+        let limit = PySlice::new(py, 0, 128, 1);
+        for (source, target) in [("server", "tool_id"), ("tool", "action")] {
+            match native.get_item(source)? {
+                Some(value) if value.is_truthy()? => {
+                    fact.set_item(target, value.str()?.get_item(&limit)?)?
+                }
+                _ => fact.set_item(target, "")?,
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "python")]
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     use publication::host::*;
@@ -204,6 +295,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         host_read_eligible, parallel_read_eligible, published_digest, publish_contracts,
         dispatch_window, remaining_scope_budget, child_budget,
         crate::actionable::execution_message, crate::actionable::gateway_message,
-        native_error_kind,
+        native_error_kind, native_error_facts, annotate_native_event,
     )
 }

@@ -4,10 +4,23 @@
 负责模板管理相关的用例编排
 """
 
+import os
 from typing import Any, cast
 
 from app.application.starter_template_catalog import merge_starter_templates
 from app.di.registry import get_service_registry
+
+
+def export_template_path(template_id: str) -> str | None:
+    """Resolve the first matching export template from the caller's scoped catalog."""
+    from app.application import get_template_app_service
+
+    templates = (get_template_app_service().get_templates() or {}).get("templates") or []
+    target = next((t for t in templates if str(t.get("id")) == str(template_id)), None)
+    if not target:
+        return None
+    path = str(target.get("path") or target.get("file_path") or "").strip()
+    return path if path and os.path.exists(path) else None
 
 
 def persist_workflow_preview_template(payload: dict[str, Any]) -> dict[str, Any]:

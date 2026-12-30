@@ -284,20 +284,9 @@ class SQLAlchemyMaterialRepository(MaterialRepository):
             template_path = None
             if template_id:
                 try:
-                    from app.application import get_template_app_service
+                    from app.application.template_app_service import export_template_path
 
-                    templates = (get_template_app_service().get_templates() or {}).get(
-                        "templates"
-                    ) or []
-                    target = next(
-                        (t for t in templates if str(t.get("id")) == str(template_id)), None
-                    )
-                    if target:
-                        candidate_path = str(
-                            target.get("path") or target.get("file_path") or ""
-                        ).strip()
-                        if candidate_path and os.path.exists(candidate_path):
-                            template_path = candidate_path
+                    template_path = export_template_path(template_id)
                 except RECOVERABLE_ERRORS:
                     template_path = None
 

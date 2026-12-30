@@ -37,16 +37,8 @@ def _checkpoint_kind(run: Any, call: dict, rows: list[dict]) -> str:
 
 def pending_model_checkpoint(run: Any, rows: list[dict]) -> str:
     """Only a unique host checkpoint may park independently of a native turn."""
-    runtime = run.metadata.get("xiaox_runtime") or {}
-    calls = runtime.get("model_requests") or {}
-    if (
-        requires_retry_reconciliation(run)
-        or run.metadata.get("stream_interruption")
-        or runtime.get("waiting_input")
-    ):
-        return ""
-    key = core.unique_unknown_request(calls)
-    return key if key is not None and _checkpoint_kind(run, calls[key], rows) else ""
+    key = core.checkpoint_wait(run, rows, None, True, requires_retry_reconciliation, _checkpoint_kind, canonical_digest)
+    return key if key is not None else ""
 
 
 def checkpoint_recovery_exhausted(run: Any, request_id: str) -> bool:
@@ -56,46 +48,14 @@ def checkpoint_recovery_exhausted(run: Any, request_id: str) -> bool:
 
 def settled_model_checkpoint(run: Any, rows: list[dict], request_id: str) -> bool:
     """Opening this wait requires the exact settled response, even after a restart."""
-    result = run.final_output.get("xiaox_result") or {}
-    runtime = run.metadata.get("xiaox_runtime") or {}
-    if not request_id or result.get("pending_model_checkpoint") != request_id:
-        return False
-    call = (runtime.get("model_requests") or {}).get(request_id) or {}
-    kind = _checkpoint_kind(run, call, rows)
-    return bool(kind) and core.settled_checkpoint(call, kind, canonical_digest)
+    return core.checkpoint_wait(
+        run, rows, request_id, False, requires_retry_reconciliation, _checkpoint_kind, canonical_digest
+    ) is not None
 
 
 def record_checkpoint_rejection(run: Any, request_id: str, call: dict) -> None:
     """Close only the wait that observed this exact authoritative failed request."""
-    result = run.final_output.get("xiaox_result") or {}
-    if run.status != "blocked" or not core.failed_checkpoint(result, request_id, call):
-        return
-    diagnostic = call.get("diagnostic") or {}
-    message = diagnostic.get("failure_reason") if call.get("reconciled_rejection") else None
-    reason = diagnostic.get("failure_kind") if call.get("reconciled_rejection") else None
-    message = message or "已核对原模型请求的终态与计量，该请求未完成。"
-    updates = {
-        "exit_status": "model_checkpoint_failed",
-        "execution_state": "blocked",
-        "error_code": reason or "model_checkpoint_failed",
-        "error": message,
-        "output": message,
-        "resume_required": False,
-        "retryable": False,
-        "reconciliation_required": False,
-        "needs_verification": False,
-        "settled_model_checkpoint": request_id,
-    }
-    returned = (
-        row.get("result")
-        for row in (run.metadata.get("runtime_requests") or {}).values()
-        if isinstance(row, dict) and row.get("state") == "returned"
-    )
-    for value in [result, *returned]:
-        if isinstance(value, dict) and value.get("pending_model_checkpoint") == request_id:
-            value.update(updates)
-            value.pop("pending_model_checkpoint")
-    run.error = message
+    core.close_checkpoint(run, request_id, call)
 
 
 _CHECKPOINT = "model_checkpoint_request_id"

@@ -2,38 +2,12 @@ from __future__ import annotations
 
 import re
 
-CHINESE_DIGIT_MAP = {
-    "零": "0",
-    "〇": "0",
-    "一": "1",
-    "二": "2",
-    "三": "3",
-    "四": "4",
-    "五": "5",
-    "六": "6",
-    "七": "7",
-    "八": "8",
-    "九": "9",
-    "两": "2",
-}
+from app.domain.conversation.services.chinese_number import _CN_DIGITS, cn_to_number
+
+CHINESE_DIGIT_MAP = {char: str(_CN_DIGITS[char]) for char in "零〇一二三四五六七八九两"}
 
 ASR_MODEL_SEGMENT_MAP = {
     "酒吧": "98",
-}
-
-_CN_NUMBER_MAP = {
-    "零": 0,
-    "〇": 0,
-    "一": 1,
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
 }
 
 
@@ -44,18 +18,10 @@ def parse_cn_number(token: str):
     if re.fullmatch(r"\d+(?:\.\d+)?", t):
         return float(t) if "." in t else int(t)
 
-    m = _CN_NUMBER_MAP
-    if t in m:
-        return m[t]
-    if t == "十":
-        return 10
-    if re.fullmatch(r"[一二两三四五六七八九]十", t):
-        return m[t[0]] * 10
-    if re.fullmatch(r"十[一二三四五六七八九]", t):
-        return 10 + m[t[1]]
-    if re.fullmatch(r"[一二两三四五六七八九]十[一二三四五六七八九]", t):
-        return m[t[0]] * 10 + m[t[2]]
-    return None
+    # Orders allow 两 in the tens place only, or by itself.
+    if t.endswith("十两"):
+        return None
+    return cn_to_number(t)
 
 
 def cleanup_unit_name(raw: str) -> str:

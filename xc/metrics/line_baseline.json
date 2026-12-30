@@ -1,5 +1,5 @@
 {
-  "lines": 3171422,
+  "lines": 3171281,
   "updated": "2026-12-31",
-  "note": "Unify task commits, lease and receipt decisions in Rust, drop duplicate projections, verify current employee contracts"
+  "note": "Unify checkpoints and atomic file commits with real failure tests, retire duplicate service logic"
 }

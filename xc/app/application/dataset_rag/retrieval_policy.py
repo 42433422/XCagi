@@ -17,6 +17,7 @@ from app.domain.dataset_rag.metadata_condition import (
 )
 from app.domain.dataset_rag.vector_similarity import embedding_fingerprint
 from app.infrastructure.rag import RetrievedChunk
+from app.infrastructure.rag.dataset_vector_index_utils import filter_chunk_versions
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _HIGHLIGHT_ASCII = re.compile(r"[A-Za-z0-9_]{2,}")
@@ -83,39 +84,7 @@ def _filter_chunks(
             }
         if metadata_filter:
             selected = [chunk for chunk in selected if _metadata_matches(chunk, metadata_filter)]
-    version_text = str(version or "").strip()
-    if not version_text:
-        return selected
-    if version_text.lower() == "latest":
-        latest_by_scope: dict[tuple[str, str], int] = {}
-        for chunk in selected:
-            metadata = chunk.metadata or {}
-            scope = (
-                str(metadata.get("tenant_id") or ""),
-                str(metadata.get("source") or chunk.source or ""),
-            )
-            latest_by_scope[scope] = max(
-                latest_by_scope.get(scope, 0), int(metadata.get("document_version") or 1)
-            )
-        return [
-            chunk
-            for chunk in selected
-            if int((chunk.metadata or {}).get("document_version") or 1)
-            == latest_by_scope.get(
-                (
-                    str((chunk.metadata or {}).get("tenant_id") or ""),
-                    str((chunk.metadata or {}).get("source") or chunk.source or ""),
-                ),
-                1,
-            )
-        ]
-    normalized = version_text[1:] if version_text.lower().startswith("v") else version_text
-    return [
-        chunk
-        for chunk in selected
-        if str((chunk.metadata or {}).get("document_version") or "") == normalized
-        or str((chunk.metadata or {}).get("version_label") or "") == version_text
-    ]
+    return filter_chunk_versions(selected, version)
 
 
 def _metadata_matches(chunk: RetrievedChunk, metadata_filter: dict[str, Any]) -> bool:

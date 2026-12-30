@@ -8,6 +8,8 @@ import uuid
 from copy import deepcopy
 from typing import Any
 
+from app.domain.conversation.services.chinese_number import cn_to_number
+
 from .workflow_types import Branch, PlanGraph, WorkflowNode
 
 DEFAULT_TTL_SECONDS = 1800
@@ -113,21 +115,6 @@ def make_pending_entry(
     }
 
 
-_CN_DIGITS = {
-    "零": 0,
-    "一": 1,
-    "二": 2,
-    "两": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-}
-
-
 def _chinese_ordinal(text: str) -> int | None:
     """解析「第二个 / 第2个 / 就第二个 / 第二项」等口语序号。
 
@@ -146,10 +133,7 @@ def _chinese_ordinal(text: str) -> int | None:
     raw = match.group(1)
     if raw.isdigit():
         return int(raw)
-    if "十" in raw:
-        before, _, after = raw.partition("十")
-        return (_CN_DIGITS[before] if before else 1) * 10 + (_CN_DIGITS[after] if after else 0)
-    return _CN_DIGITS[raw]
+    return cn_to_number(raw)
 
 
 def option_letter_ordinal(text: str) -> int | None:

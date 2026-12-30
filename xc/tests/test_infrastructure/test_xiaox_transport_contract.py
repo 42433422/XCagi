@@ -1047,3 +1047,25 @@ async def test_native_context_budget_compacts_only_complete_prior_turns(config, 
                 await _collect_turn(runtime, long_text)
             assert not attempted
             assert path.read_bytes() == before
+
+
+async def test_native_thread_creation_never_replaces_a_concurrent_binding(config, monkeypatch):
+    from app.infrastructure.xiaox import sampling_io
+
+    options = replace(config, sampling_limits=(65536, 2))
+    async with XiaoxTransport(options) as first, XiaoxTransport(options) as second:
+        async def catalog(_):
+            return [{"name": "task_evidence", "inputSchema": {"type": "object"}}]
+
+        async def interleave(_):
+            monkeypatch.setattr(sampling_io, "list_tools", catalog)
+            await first.start_thread()
+            return await catalog(_)
+
+        monkeypatch.setattr(sampling_io, "list_tools", interleave)
+        with pytest.raises(XiaoxTransportError) as conflict:
+            await second.start_thread()
+        assert conflict.value.code == "xiaox_scope_mismatch"
+        assert not second.thread_id
+    async with XiaoxTransport(options) as restored:
+        assert await restored.resume_thread(first.thread_id) == first.thread_id

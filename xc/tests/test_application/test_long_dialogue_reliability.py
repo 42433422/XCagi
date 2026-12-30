@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,39 +68,52 @@ def test_active_pointer_never_uses_an_authentication_session_as_conversation(mem
 
 
 @pytest.mark.parametrize("interrupt_write", [False, True])
-def test_active_pointer_temporary_file_is_private_before_writing(
+def test_active_pointer_private_publication_and_interrupted_write(
     memory_dir, monkeypatch, interrupt_write
 ):
     from app.application.ai_chat import active_conversation as active
     from app.application.task_conversation_store import task_conversation_store
 
     task_conversation_store.prepare_revision(session_id="private-pointer", user_id=1)
-    create = active.tempfile.NamedTemporaryFile
+    publish = active.write_private
     observed = []
 
-    def private_file(*args, **kwargs):
-        stream = create(*args, **kwargs)
-        observed.append(Path(stream.name))
-        assert Path(stream.name).read_bytes() == b""
-        if os.name != "nt":
-            assert stat.S_IMODE(os.fstat(stream.fileno()).st_mode) == 0o600
+    def private_file(path, ciphertext):
+        before = set(memory_dir.iterdir())
+        if not interrupt_write:
+            publish(path, ciphertext)
+        elif os.name == "posix":
+            # Limit the child only. Force a partial write followed by EFBIG.
+            script = """
+import errno, resource, signal, sys, xcagi_core
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+try:
+    xcagi_core.write_private(sys.argv[1], sys.stdin.read())
+except OSError as exc:
+    assert exc.errno == errno.EFBIG or f"(os error {errno.EFBIG})" in str(exc), exc
+else:
+    raise AssertionError("partial write published")
+"""
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", script, path], input=ciphertext, text=True, capture_output=True
+            )
+            assert result.returncode == 0, result.stderr
+        else:
+            with pytest.raises(OSError):
+                publish(memory_dir, ciphertext)
+        assert set(memory_dir.iterdir()) == (before if interrupt_write else before | {path})
+        observed.append(path)
         if interrupt_write:
-            write = stream.write
+            raise OSError("interrupted write")
 
-            def interrupted_write(ciphertext):
-                write(ciphertext[:16])
-                raise OSError("interrupted write")
-
-            stream.write = interrupted_write
-        return stream
-
-    monkeypatch.setattr(active.tempfile, "NamedTemporaryFile", private_file)
+    monkeypatch.setattr(active, "write_private", private_file)
     previous_mask = os.umask(0)
     try:
         remember_active_conversation(_ctx("private-pointer", "1"))
     finally:
         os.umask(previous_mask)
-    assert len(observed) == 1 and not observed[0].exists()
+    assert len(observed) == 1 and observed[0].exists() != interrupt_write
     if interrupt_write:
         assert active_conversation_for(1, tenant_id="1") == ""
         assert list(memory_dir.glob("*-active.json")) == []

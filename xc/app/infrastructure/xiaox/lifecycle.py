@@ -85,50 +85,20 @@ def _identity(value: Any) -> str:
 
 
 def _native_error_facts(error: Any) -> dict[str, Any]:
-    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
-    if isinstance(info, str):
-        kind = core.native_error_kind(info, False)
-        return {"native_error_kind": kind} if kind else {}
-    if not isinstance(info, dict) or len(info) != 1:
-        return {}
-    variant, details = next(iter(info.items()))
-    kind = core.native_error_kind(variant, True) if isinstance(variant, str) else None
-    if not kind or not isinstance(details, dict):
-        return {}
-    fields: dict[str, Any] = {"native_error_kind": kind}
-    status = details.get("httpStatusCode")
-    if type(status) is int and 400 <= status <= 599:
-        fields["native_http_status"] = status
-    if fields.get("native_http_status") == 422:
-        fields.update(_native_gateway_rejection(error.get("message")))
-    return fields
+    return core.native_error_facts(error, _parse_diagnostic)
 
 
-def _native_gateway_rejection(message: Any) -> dict[str, Any]:
-    """Extract the host's safe rejection code; provider prose is never persisted."""
-    if not isinstance(message, str) or len(message) > 8192:
-        return {}
-    marker = '{"detail":'
-    start = message.find(marker)
-    if start < 0:
-        return {}
+def _parse_diagnostic(raw: str) -> tuple[str, list[str]] | None:
+    """Decode the first host envelope, excluding trailing SDK transport text."""
+    from app.infrastructure.llm.response_completion import strict_json_loads
+
     try:
-        from app.infrastructure.llm.response_completion import strict_json_loads
-
-        # The SDK may append transport text after the JSON envelope. Locate its
-        # boundary, then parse that exact slice with duplicate-key rejection.
-        envelope, end = json.JSONDecoder().raw_decode(message[start:])
-        envelope = strict_json_loads(message[start : start + end])
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return {}
-    diagnostic = core.gateway_diagnostic(envelope, True)
-    if not diagnostic:
-        return {}
-    code, capabilities = diagnostic
-    return {
-        "native_error_code": code,
-        **({"native_required_capabilities": capabilities} if capabilities else {}),
-    }
+        _, end = json.JSONDecoder().raw_decode(raw)
+        envelope = strict_json_loads(raw[:end])
+    except (ValueError, RecursionError):
+        return None
+    facts: tuple[str, list[str]] | None = core.gateway_diagnostic(envelope, True)
+    return facts
 
 
 def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -136,14 +106,7 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         fact, native = core.lifecycle_fact(event, copy.deepcopy)
     except ValueError as exc:
         _conflict(str(exc))
-    fact["receipt_digest"] = canonical_digest(native)
-    if fact["method"] == "turn/completed" and fact["status"] == "failed":
-        fact.update(_native_error_facts(native.get("error")))
-    if fact["item_type"] == "mcpToolCall":
-        fact.update(
-            tool_id=str(native.get("server") or "")[:128],
-            action=str(native.get("tool") or "")[:128],
-        )
+    core.annotate_native_event(fact, native, canonical_digest, _parse_diagnostic)
     return fact, native
 
 

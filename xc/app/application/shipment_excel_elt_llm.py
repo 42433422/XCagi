@@ -171,6 +171,17 @@ _WEAK_UNIT_SUFFIXES = frozenset(
 )
 
 
+def _unit_name_looks_truncated(unit: str) -> bool:
+    text = str(unit or "").strip()
+    if not text:
+        return True
+    if text.lower() in _WEAK_UNIT_SUFFIXES:
+        return True
+    if " " not in text and re.fullmatch("[A-Za-z.]{1,6}", text):
+        return True
+    return False
+
+
 def unit_name_is_weak(unit: str, *, fallback: str = "") -> bool:
     """客户名是否弱到需要 LLM / 规则再抽（文件名、单号、空）。"""
     u = str(unit or "").strip()
@@ -182,9 +193,7 @@ def unit_name_is_weak(unit: str, *, fallback: str = "") -> bool:
     low = u.lower()
     if low.startswith(("net_", "form_")):
         return True
-    if low in _WEAK_UNIT_SUFFIXES:
-        return True
-    if " " not in u and re.fullmatch(r"[A-Za-z.]{1,6}", u):
+    if _unit_name_looks_truncated(u):
         return True
     # 单号冒充客户名：PO: xxx / Buyer PO / DKJ-PO-…
     if re.match(r"(?i)^(buyer\s*)?po\s*[:：#]?", u) or re.search(

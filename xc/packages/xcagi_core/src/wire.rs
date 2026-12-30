@@ -7,6 +7,31 @@ use serde_json::{json, Value};
 mod history;
 pub use history::History;
 
+// Codex 0.171.0 core-plugins/remote/share/local_paths + rollout/recorder.
+// A new binding must win the filesystem claim before it can own any turns.
+#[cfg(feature = "python")]
+#[pyfunction(signature = (path, text, *, create_only=false))]
+fn write_private(path: std::path::PathBuf, text: &str, create_only: bool) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(text.as_bytes())?;
+    // Match os.fsync on Unix. sync_all requests a full device flush on macOS.
+    #[cfg(unix)]
+    rustix::fs::fsync(tmp.as_file())?;
+    #[cfg(not(unix))]
+    tmp.as_file().sync_all()?;
+    if create_only {
+        tmp.persist_noclobber(&path)
+    } else {
+        tmp.persist(&path)
+    }
+    .map_err(|err| err.error)?;
+    #[cfg(unix)]
+    rustix::fs::fsync(std::fs::File::open(parent)?)?;
+    Ok(())
+}
+
 // Codex tools/orchestrator checks the effective workspace profile for each
 // attempt. A resumed XCAGI turn must also retain exactly its original grant.
 #[cfg(feature = "python")]
@@ -678,7 +703,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("XIAOX_PROVIDER", PROVIDER)?;
     native_functions!(m;
         wire_workspace, py_wire_config, py_linux_reexec, thread_binding, wire_thread,
-        wire_thread_id,
+        wire_thread_id, write_private,
     )?;
     m.add("CODEX_PROTOCOL_VERSION", PROTOCOL)?;
     m.add("NATIVE_TRANSPORT", NATIVE)?;

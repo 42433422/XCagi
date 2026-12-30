@@ -9,29 +9,11 @@ from typing import Any
 from app.application.shipment_elt_profile import (
     ShipmentEltProfile,
 )
+from app.application.shipment_excel_elt_llm import (
+    _unit_name_looks_truncated as _unit_name_looks_truncated,
+)
 
 from .layout import _joined_row
-
-_CORP_SUFFIX_ONLY = frozenset(
-    {
-        "ltd",
-        "ltd.",
-        "limited",
-        "inc",
-        "inc.",
-        "llc",
-        "pte",
-        "pte.",
-        "co",
-        "co.",
-        "corp",
-        "corp.",
-        "gmbh",
-        "公司",
-        "有限公司",
-        "股份有限公司",
-    }
-)
 
 _BUYER_CELL_LABEL = re.compile(
     "^(?:to|bill\\s*to|sold\\s*to|ship\\s*to|consignee|customer|buyer|购货单位|客户名称|客户|采购单位|收货单位|收货方|买方)\\s*[:：]?$",
@@ -47,17 +29,6 @@ _ATTN_CELL_LABEL = re.compile("^(?:attn|attention|联系人)\\s*[:：]?$", re.IG
 _ORDER_INLINE = re.compile(
     "(?is)^(?:do\\s*no|invoice\\s*no|buyer\\s*po|po\\s*ref|订单号|订单编号|单号)\\s*[:：]?\\s*([A-Za-z0-9\\-_/]+)"
 )
-
-
-def _unit_name_looks_truncated(unit: str) -> bool:
-    text = str(unit or "").strip()
-    if not text:
-        return True
-    if text.lower() in _CORP_SUFFIX_ONLY:
-        return True
-    if " " not in text and re.fullmatch("[A-Za-z.]{1,6}", text):
-        return True
-    return False
 
 
 def _extract_adjacent_buyer_meta(ws, header_row: int) -> dict[str, str]:

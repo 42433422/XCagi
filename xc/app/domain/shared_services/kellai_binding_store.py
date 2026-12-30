@@ -6,11 +6,12 @@ import json
 import os
 import re
 import secrets
-import tempfile
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from xcagi_core import write_private
 
 from app.desktop_runtime.desktop_runtime_paths import ensure_desktop_dirs
 from app.domain.browser_policy import canonical_origin
@@ -112,21 +113,7 @@ def _read() -> dict[str, Any]:
 def _write(value: dict[str, Any]) -> None:
     path = _store_path()
     _secure(value, rewrite=False)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".kellai-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-        if os.name == "posix":
-            directory = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    write_private(path, json.dumps(value, ensure_ascii=False))
 
 
 def _secure(state, *, rewrite=True):
