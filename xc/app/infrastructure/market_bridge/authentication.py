@@ -15,6 +15,7 @@ from app.application.market_bridge.protocols import (
     ProxyJSON,
 )
 from app.domain.app_pure.market_auth_payloads import sms_auth_unavailable
+from app.domain.shared_services import service_failure, service_success
 
 
 @dataclass
@@ -69,16 +70,14 @@ class Authentication:
             "POST", "/api/auth/register", json_body=register_body, return_error_payload=True
         )
         if isinstance(payload, JSONResponse):
-            return {"success": False, "message": "市场服务不可用"}
+            return service_failure(message="市场服务不可用")
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 400)
             raw_error = payload.get("payload")
             if status_code >= 400:
-                return {
-                    "success": False,
-                    "message": self.error_message(raw_error, status_code),
-                    "raw": raw_error,
-                }
+                return service_failure(
+                    message=self.error_message(raw_error, status_code), raw=raw_error
+                )
         normalized = await self.normalize_auth(payload)
         normalized["market_user_id"] = self.user_id(payload)
         return normalized
@@ -87,7 +86,7 @@ class Authentication:
         """Request a registration code from the canonical market identity service."""
         email_norm = (email or "").strip().lower()
         if not email_norm or "@" not in email_norm:
-            return {"success": False, "message": "请填写有效邮箱", "status_code": 400}
+            return service_failure(message="请填写有效邮箱", status_code=400)
         payload = await self.proxy(
             "POST",
             "/api/auth/send-register-code",
@@ -95,23 +94,22 @@ class Authentication:
             return_error_payload=True,
         )
         if isinstance(payload, JSONResponse):
-            return {"success": False, "message": "市场服务不可用", "status_code": 502}
+            return service_failure(message="市场服务不可用", status_code=502)
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 502)
             raw = payload.get("payload")
-            return {
-                "success": False,
-                "message": self.error_message(raw, status_code) or "发送验证码失败",
-                "status_code": status_code,
-            }
+            return service_failure(
+                message=self.error_message(raw, status_code) or "发送验证码失败",
+                status_code=status_code,
+            )
         message = str(payload.get("message") or "") if isinstance(payload, dict) else ""
-        return {"success": True, "message": message or "验证码已发送"}
+        return service_success(message=message or "验证码已发送")
 
     async def send_reset_code(self, email: str) -> dict[str, Any]:
         """Request password-reset verification email from the configured market server."""
         email_norm = (email or "").strip().lower()
         if not email_norm or "@" not in email_norm:
-            return {"success": False, "message": "请填写有效邮箱"}
+            return service_failure(message="请填写有效邮箱")
         payload = await self.proxy(
             "POST",
             "/api/auth/send-reset-password-code",
@@ -119,35 +117,33 @@ class Authentication:
             return_error_payload=True,
         )
         if isinstance(payload, JSONResponse):
-            return {"success": False, "message": "市场服务不可用"}
+            return service_failure(message="市场服务不可用")
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 502)
             raw = payload.get("payload")
-            return {
-                "success": False,
-                "message": self.error_message(raw, status_code) or "无法连接修茈市场发送验证码",
-                "market_base_url": self.base_url(),
-            }
+            return service_failure(
+                message=self.error_message(raw, status_code) or "无法连接修茈市场发送验证码",
+                market_base_url=self.base_url(),
+            )
         msg = ""
         if isinstance(payload, dict):
             msg = str(payload.get("message") or "").strip()
-        return {
-            "success": True,
-            "message": msg or "若该邮箱已注册，将收到验证码邮件",
-            "market_base_url": self.base_url(),
-            "raw": payload,
-        }
+        return service_success(
+            message=msg or "若该邮箱已注册，将收到验证码邮件",
+            market_base_url=self.base_url(),
+            raw=payload,
+        )
 
     async def reset_password(self, email: str, code: str, new_password: str) -> dict[str, Any]:
         """Reset password on market server using email verification code."""
         email_norm = (email or "").strip().lower()
         code_s = (code or "").strip()
         if not email_norm or "@" not in email_norm:
-            return {"success": False, "message": "请填写有效邮箱"}
+            return service_failure(message="请填写有效邮箱")
         if len(code_s) < 4:
-            return {"success": False, "message": "请填写验证码"}
+            return service_failure(message="请填写验证码")
         if len(new_password or "") < 6:
-            return {"success": False, "message": "新密码至少 6 个字符"}
+            return service_failure(message="新密码至少 6 个字符")
         payload = await self.proxy(
             "POST",
             "/api/auth/reset-password",
@@ -155,22 +151,19 @@ class Authentication:
             return_error_payload=True,
         )
         if isinstance(payload, JSONResponse):
-            return {"success": False, "message": "市场服务不可用"}
+            return service_failure(message="市场服务不可用")
         if isinstance(payload, dict) and payload.get("__proxy_error__"):
             status_code = int(payload.get("status_code") or 400)
             raw = payload.get("payload")
-            return {
-                "success": False,
-                "message": self.error_message(raw, status_code) or "重置失败",
-                "raw": raw,
-            }
+            return service_failure(
+                message=self.error_message(raw, status_code) or "重置失败", raw=raw
+            )
         if isinstance(payload, dict) and payload.get("success") is False:
-            return {
-                "success": False,
-                "message": str(payload.get("message") or payload.get("detail") or "重置失败"),
-                "raw": payload,
-            }
-        return {"success": True, "message": "密码已重置", "raw": payload}
+            return service_failure(
+                message=str(payload.get("message") or payload.get("detail") or "重置失败"),
+                raw=payload,
+            )
+        return service_success(message="密码已重置", raw=payload)
 
     async def send_phone_code(self, phone: str) -> dict[str, Any]:
         """Retain the legacy contract; setting SMS_PROVIDER cannot enable SMS."""

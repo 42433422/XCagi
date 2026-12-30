@@ -5,6 +5,10 @@ from typing import Any, Literal, TypeVar
 
 _Row = dict[str, Any]
 _Scan = tuple[str, str | None, str, str]
+NATIVE_TRANSPORT: str
+CLI_TRANSPORT: str
+def wire_transport(metadata: _Row) -> str | None: ...
+def employee_handoff_scope(permissions: list[Any], task: _Row, source: str, tool: str, action: str) -> tuple[list[str], list[tuple[str, str, bool]], str]: ...
 ROUTING_ACTIONS: tuple[str, str, str]
 ROUTING_FEATURE_DIM: int
 

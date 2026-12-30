@@ -17,6 +17,7 @@ from app.application.agent_orchestrator.unified_task import (
     scoped_tasks,
     task_scope_matches,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -64,11 +65,7 @@ def _task_row(task: Any, active: Any, executions: dict, principal) -> dict:
 def query_tasks(action: str, params: dict, context: dict) -> dict:
     validation = validate_tool_call("tasks", action, params)
     if not validation.ok:
-        return {
-            "success": False,
-            "error_code": validation.error_code,
-            "message": validation.message,
-        }
+        return service_failure(error_code=validation.error_code, message=validation.message)
     try:
         denial = actor_tool_denial("tasks", action, context, params)
         if denial is not None:
@@ -88,7 +85,7 @@ def query_tasks(action: str, params: dict, context: dict) -> dict:
                 task_id=params["task_id"],
             )
             if task is None or not task_scope_matches(orchestrator, task, principal):
-                return {"success": False, "error_code": "task_not_found", "data": [], "count": 0}
+                return service_failure(error_code="task_not_found", data=[], count=0)
             tasks = [task]
         else:
             tasks = scoped_tasks(
@@ -101,8 +98,8 @@ def query_tasks(action: str, params: dict, context: dict) -> dict:
         executions = get_task_execution_repository().list_for_run_ids(ids)
         runs = repository.get_many(ids)
         rows = [_task_row(task, runs.get(task.active_run_id), executions, principal) for task in tasks]
-        return {"success": True, "data": rows, "count": len(rows)}
+        return service_success(data=rows, count=len(rows))
     except AgentModAuthorizationError:
-        return {"success": False, "error_code": "task_read_not_authorized", "data": [], "count": 0}
+        return service_failure(error_code="task_read_not_authorized", data=[], count=0)
     except RECOVERABLE_ERRORS:
-        return {"success": False, "error_code": "task_read_unavailable", "data": [], "count": 0}
+        return service_failure(error_code="task_read_unavailable", data=[], count=0)

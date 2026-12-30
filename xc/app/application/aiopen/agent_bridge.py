@@ -15,6 +15,7 @@ from xcagi_core import SCREEN_READS as _READS
 
 from app.application.tools.surface_authority import require_surface_authority
 from app.domain.aiopen.principal import ScreenPrincipal
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -180,19 +181,18 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
 
     save_artifact = action == "ui_screenshot" and params.get("save_artifact") is True
     if not supports_aiopen_step(action):
-        return {"success": False, "error_code": "aiopen_agent_action_unsupported"}
+        return service_failure(error_code="aiopen_agent_action_unsupported")
     try:
         actor, run = require_surface_authority(
             "aiopen", action, params, context, approval_required=action not in _READS
         )
         if action not in _READS and not _has_downstream_verification(run, params, context):
-            return {
-                "success": False,
-                "error_code": "aiopen_agent_verification_required",
-                "execution_status": "not_started",
-                "retryable": False,
-                "message": "屏幕写入必须冻结同会话 verification，或在原任务安排同会话后续 ui_verify。",
-            }
+            return service_failure(
+                error_code="aiopen_agent_verification_required",
+                execution_status="not_started",
+                retryable=False,
+                message="屏幕写入必须冻结同会话 verification，或在原任务安排同会话后续 ui_verify。",
+            )
         file_context = None
         if save_artifact:
             from app.application.agent_orchestrator.verification_surface import (
@@ -221,13 +221,12 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
         # Account-scoped, exact-action, expiring keys use the existing shared key registry.
         # Environment/service keys cannot grant a screen identity.
     except (ValueError, PermissionError, TimeoutError):
-        return {
-            "success": False,
-            "error_code": "aiopen_agent_not_authorized",
-            "execution_status": "not_started",
-            "retryable": False,
-            "message": "屏幕操作未绑定当前任务、账号或审批，未执行。",
-        }
+        return service_failure(
+            error_code="aiopen_agent_not_authorized",
+            execution_status="not_started",
+            retryable=False,
+            message="屏幕操作未绑定当前任务、账号或审批，未执行。",
+        )
     try:
         # This field belongs to the host's independent readback, not the page
         # action protocol. The original parameters remain frozen in its receipt.
@@ -262,15 +261,14 @@ def execute_aiopen_step(action: str, params: dict, context: dict) -> dict:
             "verified": action == "ui_verify" and result["success"],
         }
     except RECOVERABLE_ERRORS:
-        return {
-            "success": False,
-            "error_code": "aiopen_agent_receipt_unknown",
-            "run_id": run.run_id,
-            "outcome": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-            "message": "屏幕操作回执未确认，必须先回读原页面，不可重复提交。",
-        }
+        return service_failure(
+            error_code="aiopen_agent_receipt_unknown",
+            run_id=run.run_id,
+            outcome="unknown",
+            retryable=False,
+            reconciliation_required=True,
+            message="屏幕操作回执未确认，必须先回读原页面，不可重复提交。",
+        )
 
 
 def _save_screenshot_png(result: dict, context: dict) -> dict:

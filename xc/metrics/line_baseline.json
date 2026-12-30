@@ -1,5 +1,5 @@
 {
-  "lines": 3171592,
+  "lines": 3171476,
   "updated": "2026-12-31",
-  "note": "Unify tool discovery, employee scope, goal dependency scheduling and shared service responses"
+  "note": "Unify handoff grants for dispatch and verification, route fresh XCAGI turns to Rust and remove repeated responses"
 }

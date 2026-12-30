@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from xcagi_core import CLI_TRANSPORT as CLI_TRANSPORT
+from xcagi_core import NATIVE_TRANSPORT as NATIVE_TRANSPORT
 from xcagi_core import PROJECTION_STATES, qualification_evidence
 from xcagi_core import QUALIFICATION_CHECKS as QUALIFICATION_CHECKS
 
@@ -28,8 +30,6 @@ from app.infrastructure.llm.response_completion import strict_json_loads, termin
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
 
 CODEX_VERSION = "0.171.0"
-NATIVE_TRANSPORT = "xcagi-responses-v1"
-CLI_TRANSPORT = "codex-app-server"
 
 
 class RuntimePolicyError(ValueError):
@@ -409,7 +409,7 @@ class RuntimeSettings:
     surfaces: tuple[str, ...] = ("chat", "employee")
     route: ModelRoute | None = None
     runtime_root: Path | None = None
-    codex_bin: str | None = None
+    codex_bin: str | None = None  # Historical CLI resumes only.
     turn_timeout_seconds: int = 300
     qualification_file: Path | None = None
     authorized_fallbacks: tuple[RuntimeSettings, ...] = ()
@@ -474,7 +474,7 @@ class RuntimeSettings:
 
     @property
     def runtime_transport(self) -> str:
-        return NATIVE_TRANSPORT if self.codex_bin is None else CLI_TRANSPORT
+        return NATIVE_TRANSPORT
 
     def execution_routes(self) -> tuple[ModelRoute, ...]:
         """Validate credentials for this account's frozen routes without probe calls."""

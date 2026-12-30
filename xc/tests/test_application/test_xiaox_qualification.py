@@ -17,8 +17,14 @@ from fastapi.responses import StreamingResponse
 
 from app.infrastructure.xiaox import qualification as qualification
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
-from app.infrastructure.xiaox.policy import QUALIFICATION_CHECKS, ModelRoute, RuntimeSettings
+from app.infrastructure.xiaox.policy import (
+    NATIVE_TRANSPORT,
+    QUALIFICATION_CHECKS,
+    ModelRoute,
+    RuntimeSettings,
+)
 from tests.fixtures import xiaox_http_runtime as fixture
+from tests.fixtures.xiaox_posix_runtime import pinned_cli
 
 
 def route(**kwargs):
@@ -516,12 +522,22 @@ def test_market_direct_counter_proof_does_not_fabricate_litellm_headers(
     "maximum, budget, extra_reads, schema_expected",
     [(1024, 8, 0, False), (4000, 24, 0, True), (4000, 6, 0, False), (4000, 24, 4, False)],
 )
-@pytest.mark.parametrize("native", [True, False], ids=["rust", "cli"])
+@pytest.mark.parametrize("mode", ["rust", "rust-with-cli-path", "cli"])
 def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
-    tmp_path, maximum, budget, extra_reads, schema_expected, native
+    tmp_path, maximum, budget, extra_reads, schema_expected, mode, monkeypatch
 ):
-    """Native and explicit CLI, real MCP/SQLite, synthetic model, no certificate."""
+    """Compare the native probe with legacy CLI threads without publishing a certificate."""
     qualification.verify_installation()
+    if mode == "cli":
+        binary = pinned_cli()
+
+        def reference_leg(args, before_compact):
+            config, *rest = args
+            assert config.sampling_limits and config.codex_bin is None
+            legacy = replace(config, codex_bin=binary, sampling_limits=None, request_fits_context=None)
+            return asyncio.run(qualification._probe_leg(legacy, *rest, before_compact))
+
+        monkeypatch.setattr(qualification, "_native_leg", reference_leg)
     probe = probe_at(tmp_path)
     upstream, calls = FastAPI(), []
 
@@ -559,7 +575,7 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         settings = RuntimeSettings(
             route=bound,
             runtime_root=tmp_path,
-            codex_bin=None if native else fixture.pinned_cli(),
+            codex_bin=None if mode == "rust" else str(tmp_path / "retired-cli"),
             turn_timeout_seconds=30,
             qualification_file=tmp_path / "must-not-exist.json",
         )
@@ -605,7 +621,7 @@ def test_real_cli_forced_compaction_restart_same_thread_without_probe_replay(
         }
     assert all(body["max_output_tokens"] == min(maximum, 2048) for body in calls)
     assert probe.recovery["first_process_id"] != probe.recovery["second_process_id"]
-    if native:
+    if mode != "cli":
         assert probe.recovery["thread_id"].startswith("xcagi-")
         assert calls[3]["tools"] == []
         assert calls[4]["input"][1]["content"][0]["text"] == "Fixture receipt verified."
@@ -619,7 +635,7 @@ def test_failed_cold_vision_keeps_same_route_available_for_text(tmp_path, monkey
     from app.application.agent_runtime.configuration import RuntimeSetupError, _qualified_settings
     from tests.fixtures.xiaox_http_runtime import _observe_capability_probe
 
-    settings = _settings(tmp_path, base_url="http://127.0.0.1:19112/v1")
+    settings = replace(_settings(tmp_path, base_url="http://127.0.0.1:19112/v1"), codex_bin="retired-cli")
     original_probe = qualification._probe_vision
     probes = []
 
@@ -647,6 +663,9 @@ def test_failed_cold_vision_keeps_same_route_available_for_text(tmp_path, monkey
 
     certificate = settings.qualification_file
     original = certificate.read_bytes()
+    receipt = json.loads(original)
+    evidence = json.loads(Path(receipt["evidence_refs"][0]).read_text())
+    assert receipt["runtime_transport"] == evidence["runtime_transport"] == NATIVE_TRANSPORT
     assert json.loads(certificate.with_name("setup-attempt.json").read_text())["state"] == "passed"
     vision_certificate = settings.vision_qualification_file()
     assert (

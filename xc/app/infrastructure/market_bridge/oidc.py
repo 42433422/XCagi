@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.application.market_bridge.protocols import JsonObject, NormalizeAuth, ProxyJSON
+from app.domain.shared_services import service_failure, service_success
 
 
 def _oidc_identity_from_profile(profile: dict[str, Any]) -> tuple[str, str, str]:
@@ -35,11 +36,9 @@ class OIDCBridge:
         market_base = self.base_url()
         username, email, oidc_sub = self.profile_identity(profile or {})
         if not username and (not email):
-            return {
-                "success": False,
-                "message": "OIDC 未返回可用于市场同步的身份字段",
-                "market_base_url": market_base,
-            }
+            return service_failure(
+                message="OIDC 未返回可用于市场同步的身份字段", market_base_url=market_base
+            )
         oidc_tok = self.normalize_token(oidc_access_token or "")
         if oidc_tok:
             me_payload = await self.proxy(
@@ -50,22 +49,20 @@ class OIDCBridge:
                 raw_out: dict[str, Any] = dict(me_payload) if isinstance(me_payload, dict) else {}
                 if user_blob and (not isinstance(raw_out.get("user"), dict)):
                     raw_out["user"] = user_blob
-                return {
-                    "success": True,
-                    "market_base_url": market_base,
-                    "token": oidc_tok,
-                    "refresh_token": "",
-                    "is_enterprise": is_enterprise,
-                    "is_market_admin": is_market_admin,
-                    "raw": raw_out,
-                }
+                return service_success(
+                    market_base_url=market_base,
+                    token=oidc_tok,
+                    refresh_token="",
+                    is_enterprise=is_enterprise,
+                    is_market_admin=is_market_admin,
+                    raw=raw_out,
+                )
         internal_key = self.internal_key()
         if not internal_key:
-            return {
-                "success": False,
-                "message": "未配置 XCAGI_MARKET_INTERNAL_API_KEY，SSO 会话无法自动绑定修茈市场 token",
-                "market_base_url": market_base,
-            }
+            return service_failure(
+                message="未配置 XCAGI_MARKET_INTERNAL_API_KEY，SSO 会话无法自动绑定修茈市场 token",
+                market_base_url=market_base,
+            )
         payload = await self.proxy(
             "POST",
             "/api/auth/internal/sso-issue-token",
@@ -85,10 +82,9 @@ class OIDCBridge:
             if not isinstance(raw, dict):
                 raw = {}
             msg = str(raw.get("detail") or raw.get("message") or "市场 SSO 桥接失败")
-            return {
-                "success": False,
-                "message": msg,
-                "status_code": int(payload.get("status_code") or 502),
-                "market_base_url": market_base,
-            }
+            return service_failure(
+                message=msg,
+                status_code=int(payload.get("status_code") or 502),
+                market_base_url=market_base,
+            )
         return await self.normalize_auth(payload, market_base=market_base)

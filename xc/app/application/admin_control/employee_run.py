@@ -27,6 +27,7 @@ from app.application.agent_orchestrator.unified_task import (
     publish_task_run,
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
+from app.domain.shared_services import service_failure
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
 from app.domain.task_lifecycle.employee_work import EmployeeBackend, EmployeeWork
 from app.domain.task_lifecycle.results import (
@@ -634,11 +635,7 @@ def execute_admitted_employee(
     from app.mod_sdk.duty_roster import is_retired_duty_employee_id
 
     if is_retired_duty_employee_id(work.employee_id):
-        return {
-            "success": False,
-            "error_code": "employee_retired",
-            "execution_state": "not_started",
-        }
+        return service_failure(error_code="employee_retired", execution_state="not_started")
     task_id = employee_task_id(context, work.idempotency_key)
     if (
         source in {"admin_employee_execute", "employee_pack"}
@@ -678,12 +675,11 @@ def execute_admitted_employee(
             try:
                 result = dispatch_management_employee(selected, context, task_id=task_id)
             except UnifiedTaskError as exc:
-                return {
-                    "success": False,
-                    "error_code": "invalid_employee_dispatch",
-                    "execution_state": "not_started",
-                    "message": str(exc),
-                }
+                return service_failure(
+                    error_code="invalid_employee_dispatch",
+                    execution_state="not_started",
+                    message=str(exc),
+                )
             if result.get("error_code") == "request_conflict":
                 raise UnifiedTaskConflictError("原请求绑定了不同的派工")
             if result.get("error_code"):

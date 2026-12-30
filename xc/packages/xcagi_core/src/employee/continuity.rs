@@ -72,6 +72,65 @@ fn employee_continuity_resume(status: &str, control: &Obj<'_>) -> PyResult<(bool
     ))
 }
 
+// Codex agent/control/spawn.rs bounds a requested profile by parent authority.
+// Here every proposed action must be covered before any live permission check.
+// Keep duplicate entries and their order. Only the delegated action sees params.
+type HandoffScope<'py> = (
+    Bound<'py, PyList>,
+    Vec<(String, String, bool)>,
+    &'static str,
+);
+
+#[pyfunction]
+fn employee_handoff_scope<'py>(
+    permissions: &Bound<'py, PyList>,
+    task: &Obj<'py>,
+    source: &str,
+    tool: &str,
+    action: &str,
+) -> PyResult<HandoffScope<'py>> {
+    let py = task.py();
+    let reject = |message| Ok((PyList::empty(py), vec![], message));
+    let grant = match task.field("grants")?.cast::<PyDict>() {
+        Ok(grants) => grants.get_item(source)?,
+        Err(_) => None,
+    };
+    let Some(grant) = grant.filter(|v| v.is_list()) else {
+        return reject("父任务没有可委托的工具范围");
+    };
+    if !grant.is_truthy()? {
+        return reject("父任务没有可委托的工具范围");
+    }
+    let mut allowed = Vec::with_capacity(permissions.len());
+    for raw in permissions.as_any().try_iter()? {
+        let raw = raw?;
+        allowed.push(if raw.is_truthy()? {
+            trim(raw.str()?.extract()?).to_owned()
+        } else {
+            String::new()
+        });
+    }
+    let grant = grant
+        .try_iter()?
+        .map(|v| v?.str()?.extract::<String>())
+        .collect::<PyResult<_>>()?;
+    let scope = PyList::new(py, &allowed)?;
+    let Some(actions) = super::employee_handoff_actions(allowed, grant, true) else {
+        return reject("父员工不能委托该工具");
+    };
+    let mut included = false;
+    let mut checks = Vec::with_capacity(actions.len());
+    for (name, op) in actions {
+        let selected = name == tool && op == action;
+        included |= selected;
+        checks.push((name, op, selected));
+    }
+    if !included {
+        return reject("要执行的工具不在本次委托范围内");
+    }
+    Ok((scope, checks, ""))
+}
+
 #[pyfunction]
 fn employee_history_allowed(
     task: &Obj<'_>,
@@ -367,5 +426,6 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         employee_continuity_bound, employee_history_allowed,
         employee_ledger_state, employee_ledger_pollution, employee_ledger_duplicates,
         employee_ledger_orphans, employee_continuity_failure, employee_continuity_projection,
+        employee_handoff_scope,
     )
 }

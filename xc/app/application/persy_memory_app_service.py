@@ -44,6 +44,7 @@ from app.application.user_memory.relation_retrieval import (
     select_effective_records,
     snapshot_at,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.user_memory_service import (
     UserMemoryService,
     get_user_memory_service,
@@ -71,7 +72,7 @@ def _listed_rows(result: dict[str, Any]) -> list:
 
 
 def _invalid_query(code: str, message: str) -> dict[str, Any]:
-    return {"success": False, "message": message, "error_code": code, "memories": [], "chunks": []}
+    return service_failure(message=message, error_code=code, memories=[], chunks=[])
 
 
 class PersyMemoryApplicationService(PersyMemoryGraphMixin):
@@ -118,18 +119,10 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 verify_only=True,
             )
         except (PermissionError, ValueError, TypeError):
-            return {
-                "success": False,
-                "error_code": "persy_erp_fact_source_denied",
-                "candidate": None,
-            }
+            return service_failure(error_code="persy_erp_fact_source_denied", candidate=None)
         claim = build_erp_field_claim(snapshot, field)
         if claim is None:
-            return {
-                "success": False,
-                "error_code": "persy_erp_fact_source_unavailable",
-                "candidate": None,
-            }
+            return service_failure(error_code="persy_erp_fact_source_unavailable", candidate=None)
         owner_id = _memory_owner_id(access, "user")
         proposed = self.memory_service.propose_memory_candidate(
             owner_id,
@@ -168,11 +161,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             return {**access, "created_count": 0}
         normalized_scope = str(scope or "user").strip().lower()
         if normalized_scope not in {"user", "tenant", "global_preference"}:
-            return {
-                "success": False,
-                "created_count": 0,
-                "error_code": "persy_memory_invalid_scope",
-            }
+            return service_failure(created_count=0, error_code="persy_memory_invalid_scope")
         owner_id = _memory_owner_id(access, normalized_scope)
         return self._capture_for_owner(
             owner_id=owner_id,
@@ -293,7 +282,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         if not owner:
             return _scope_denied()
         if scope not in AUTO_REVIEW_SCOPES or not _enabled("XCAGI_MEMORY_AUTO_REVIEW"):
-            return {"success": True, "enabled": False, "examined": 0, "activated": 0}
+            return service_success(enabled=False, examined=0, activated=0)
         rows = sorted(
             (
                 row
@@ -328,15 +317,14 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 logger.warning("Historical memory review requires retry", exc_info=True)
                 outcome["reason"] = "retry_required"
             results.append(outcome)
-        return {
-            "success": True,
-            "enabled": True,
-            "scope": scope,
-            "examined": len(selected),
-            "activated": activated,
-            "next_cursor": str(selected[-1]["memory_id"]) if len(rows) > bounded else None,
-            "results": results,
-        }
+        return service_success(
+            enabled=True,
+            scope=scope,
+            examined=len(selected),
+            activated=activated,
+            next_cursor=str(selected[-1]["memory_id"]) if len(rows) > bounded else None,
+            results=results,
+        )
 
     def auto_review_pending(
         self,
@@ -350,7 +338,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
         if isinstance(access, dict):
             return access
         if scope not in {"user", "tenant", "global_preference"}:
-            return {"success": False, "error_code": "persy_memory_invalid_scope"}
+            return service_failure(error_code="persy_memory_invalid_scope")
         return self._review_pending_owner(access, scope, limit=limit, after=after)
 
     def _review_history_on_capture(
@@ -489,11 +477,10 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             return access
         requested_status = str(status or "").strip().lower()
         if requested_status and requested_status not in _LISTABLE_STATUSES:
-            return {
-                "success": False,
-                "message": f"unsupported memory status: {requested_status}",
-                "error_code": "persy_memory_invalid_status",
-            }
+            return service_failure(
+                message=f"unsupported memory status: {requested_status}",
+                error_code="persy_memory_invalid_status",
+            )
         requested_type = str(memory_type or "").strip().lower()
         rows: list[dict[str, Any]] = []
         with self._lock:
@@ -505,11 +492,10 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                         memory_type=requested_type or None,
                     )
                 except ValueError:
-                    return {
-                        "success": False,
-                        "message": "memory status or type filter is invalid",
-                        "error_code": "persy_memory_invalid_filter",
-                    }
+                    return service_failure(
+                        message="memory status or type filter is invalid",
+                        error_code="persy_memory_invalid_filter",
+                    )
                 rows.extend(
                     _public_memory_record(record, scope_name)
                     for record in records
@@ -531,16 +517,15 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             )
 
             visible = [sanitize_erp_memory_view(row, access) for row in visible]
-        return {
-            "success": True,
-            "memories": visible,
-            "summary": {
+        return service_success(
+            memories=visible,
+            summary={
                 "total": len(rows),
                 "active": sum(1 for row in rows if row.get("status") == PERSY_MEMORY_ACTIVE),
                 "pending": sum(1 for row in rows if row.get("status") == PERSY_MEMORY_PENDING),
                 "returned": len(visible),
             },
-        }
+        )
 
     def clear_memories(
         self,
@@ -579,11 +564,7 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
             if not result.get("success"):
                 return result
             deleted += 1
-        return {
-            "success": True,
-            "dataset_id": "persy-knowledge",
-            "deleted_memories": deleted,
-        }
+        return service_success(dataset_id="persy-knowledge", deleted_memories=deleted)
 
     def query(
         self,
@@ -731,32 +712,29 @@ class PersyMemoryApplicationService(PersyMemoryGraphMixin):
                 for _, row, _, owner in hits:
                     self.memory_service.record_memory_recall(owner, str(row.get("memory_id") or ""))
         memories, chunks = persy_projection(hits, review_only) if hits else ([], [])
-        return {
-            "success": True,
-            "query": query_text,
-            "memories": memories,
-            "chunks": chunks,
-            "retriever": "persy_memory_relation_v2"
+        return service_success(
+            query=query_text,
+            memories=memories,
+            chunks=chunks,
+            retriever="persy_memory_relation_v2"
             if max_hops > 0
             else "persy_memory_lexical_strength_v1",
-            "as_of": instant.isoformat() if instant is not None else None,
-            "historical_review_only": review_only,
-            "effective_at": business_time.isoformat() if business_time is not None else None,
-            "temporal_unavailable_count": unavailable,
-            "relation_conflicts": conflicts[:50],
-            "relation_conflict_count": len(conflicts),
-            "revalidation_dropped": dropped,
-            "erp_revalidation_dropped": erp_revalidation_dropped,
-            "coverage_complete": (
-                not traversal_truncated
-                and unavailable == 0
-                and dropped == 0
-                and erp_revalidation_dropped == 0
-                and int((listed.get("summary") or {}).get("total") or 0)
-                <= len(listed.get("memories") or [])
-            ),
-            "relation_traversal_truncated": traversal_truncated,
-        }
+            as_of=instant.isoformat() if instant is not None else None,
+            historical_review_only=review_only,
+            effective_at=business_time.isoformat() if business_time is not None else None,
+            temporal_unavailable_count=unavailable,
+            relation_conflicts=conflicts[:50],
+            relation_conflict_count=len(conflicts),
+            revalidation_dropped=dropped,
+            erp_revalidation_dropped=erp_revalidation_dropped,
+            coverage_complete=not traversal_truncated
+            and unavailable == 0
+            and dropped == 0
+            and erp_revalidation_dropped == 0
+            and int((listed.get("summary") or {}).get("total") or 0)
+            <= len(listed.get("memories") or []),
+            relation_traversal_truncated=traversal_truncated,
+        )
 
 
 _persy_memory_service: PersyMemoryApplicationService | None = None

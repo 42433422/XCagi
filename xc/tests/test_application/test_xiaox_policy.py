@@ -556,7 +556,9 @@ def test_qualification_cannot_cross_executors_or_relabel_its_evidence(tmp_path):
     cli = replace(settings, codex_bin="/managed/cli")
     receipt = synthetic_qualification(route, tmp_path, native=False)
     path.write_text(json.dumps(receipt))
-    assert cli.require_qualified() == route
+    assert cli.runtime_transport == settings.runtime_transport
+    with pytest.raises(RuntimePolicyError):
+        cli.require_qualified()
     with pytest.raises(RuntimePolicyError):
         settings.require_qualified()
     path.write_text(json.dumps({**receipt, "runtime_transport": settings.runtime_transport}))

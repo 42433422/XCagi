@@ -428,7 +428,7 @@ async def run_runtime_task_async(
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
-            parent.metadata["runtime_transport"] = settings.runtime_transport
+            parent.metadata["runtime_transport"] = NATIVE_TRANSPORT
             if native_workspace:
                 parent.metadata["runtime_native_workspace"] = True
                 developer_instructions += (
@@ -547,6 +547,10 @@ async def run_runtime_task_async(
                 requests = run.metadata.setdefault("runtime_requests", {})
                 if _bound_request(run, request_key, digest) is not None:
                     return
+                transport = xcagi_core.wire_transport(run.metadata)
+                if transport is None:
+                    raise XiaoxBindingError("runtime_changed", "原任务的运行时绑定缺失或不一致")
+                run.metadata["runtime_transport"] = transport
                 if len(requests) >= 256:
                     raise XiaoxBindingError("request_limit", "运行任务已达到续跑请求上限")
                 # Old bindings authorize only their original model. Normalize
@@ -571,6 +575,7 @@ async def run_runtime_task_async(
                     return _duplicate_result(
                         claimed.run, claimed.run.metadata["runtime_requests"][request_key], repository
                     )
+                parent = claimed.run
         if admitted:
             publish_admitted_chat_run(resolved_id, str(context["turn_id"]), queued=queued)
         if queued:
@@ -613,7 +618,7 @@ async def run_runtime_task_async(
             model_config["max_model_calls"] = min(
                 route.max_model_calls, interactive["model_calls"]
             )
-        native = parent.metadata.get("runtime_transport") == NATIVE_TRANSPORT
+        native = parent.metadata["runtime_transport"] == NATIVE_TRANSPORT
         with LocalRuntimeServer(app) as server:
             config = XiaoxTransportConfig(
                 runtime_root=settings.runtime_root,
@@ -625,7 +630,7 @@ async def run_runtime_task_async(
                 mcp_token="placeholder-runtime-grant",  # replaced before transport starts
                 context_window=route.context_window,
                 auto_compact_token_limit=route.context_window - route.max_output_tokens,
-                codex_bin=settings.codex_bin,
+                codex_bin=None if native else settings.codex_bin,
                 turn_timeout_seconds=turn_seconds,
                 native_workspace=native_workspace,
                 read_window=store.read_window if gate is None else None,

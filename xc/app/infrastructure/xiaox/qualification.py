@@ -502,11 +502,8 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             mcp_token=mcp_token,
             context_window=route.context_window,
             mcp_tools=("execute_action", "task_evidence"),
-            codex_bin=settings.codex_bin,
-            request_fits_context=native_context_budget(route, output_tokens=min(route.max_output_tokens, 2048))
-            if settings.runtime_transport == NATIVE_TRANSPORT else None,
-            sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12))
-            if settings.runtime_transport == NATIVE_TRANSPORT else None,
+            request_fits_context=native_context_budget(route, output_tokens=min(route.max_output_tokens, 2048)),
+            sampling_limits=(route.max_request_bytes, min(route.max_model_calls, 12)),
             turn_timeout_seconds=settings.turn_timeout_seconds,
         )
         instructions = (
@@ -521,10 +518,7 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
 
         async def leg(policy, text, thread=None):
             probe.model_deadline = time.monotonic() + settings.turn_timeout_seconds
-            args = config, policy, text, thread
-            if config.sampling_limits:
-                return await asyncio.to_thread(_native_leg, args, before_compact)
-            return await _probe_leg(*args, before_compact)
+            return await asyncio.to_thread(_native_leg, (config, policy, text, thread), before_compact)
 
         thread_id, first_pid, compact = await leg(
             instructions,
@@ -621,10 +615,7 @@ def qualify_runtime(
         ):
             raise _QualificationError("runtime_qualification_config_invalid")
         host_identity = qualification_host_identity()
-        if settings.runtime_transport == NATIVE_TRANSPORT:
-            verify_installation()
-        else:
-            launcher.verify_installation()
+        verify_installation()
         if vision:
             _, base_evidence = settings._qualified_evidence()
             result["checks"] = base_evidence[0]["checks"]
@@ -674,7 +665,7 @@ def qualify_runtime(
             "created_at": datetime.now(UTC).isoformat(),
             "host_build": build_identity(),
             "codex_version": CODEX_VERSION,
-            "runtime_transport": settings.runtime_transport,
+            "runtime_transport": NATIVE_TRANSPORT,
             "host_identity": host_identity,
             "route_identity": route.identity,
             "route": route.runtime_identity(),
@@ -702,7 +693,7 @@ def qualify_runtime(
                         "schema": "xcmax.runtime-qualification.v1",
                         "model_kind": "real",
                         "codex_version": CODEX_VERSION,
-                        "runtime_transport": settings.runtime_transport,
+                        "runtime_transport": NATIVE_TRANSPORT,
                         "host_identity": host_identity,
                         "route_identity": route.identity,
                         "checks": result["checks"],

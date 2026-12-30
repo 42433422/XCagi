@@ -24,6 +24,7 @@ from typing import Any, cast
 from app.application.sales.order_lock import lock_sales_order
 from app.db.models import JournalEntry
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shared_services.accounting_services import (
     create_credit_note_entry,
     create_sale_invoice_entry,
@@ -86,25 +87,23 @@ def invoice(
         # transaction lock serializes receipts, invoices and sales credit notes.
         order = lock_sales_order(ctx, order_id)
         if order is None:
-            return {"success": False, "message": f"销售订单不存在: id={order_id}"}
+            return service_failure(message=f"销售订单不存在: id={order_id}")
 
         # Reject cancelled orders without repairing contradictory historical postings.
         if order.state == "cancel":
-            return {
-                "success": False,
-                "error_code": "invoice_order_cancelled",
-                "message": "订单已取消，禁止开票；如已有凭证，请先核对",
-            }
+            return service_failure(
+                error_code="invoice_order_cancelled",
+                message="订单已取消，禁止开票；如已有凭证，请先核对",
+            )
 
         # Bind explicit customer identity before either first posting or replay.
         if partner_id is not None and (
             type(partner_id) is not int or partner_id != order.customer_id
         ):
-            return {
-                "success": False,
-                "error_code": "invoice_reconciliation_required",
-                "message": "开票客户与原销售订单不一致，须核对，禁止开票",
-            }
+            return service_failure(
+                error_code="invoice_reconciliation_required",
+                message="开票客户与原销售订单不一致，须核对，禁止开票",
+            )
 
         existing = find_sale_invoice_entry(ctx, order_id)
         if existing is not None:
@@ -132,24 +131,19 @@ def invoice(
             except (InvalidOperation, TypeError, ValueError):
                 matching = False
             if not matching:
-                return {
-                    "success": False,
-                    "error_code": "invoice_reconciliation_required",
-                    "message": "原开票凭证与订单或请求不一致，须核对，禁止重复开票",
-                }
-            return {
-                "success": True,
-                "message": f"订单 {order_id} 已开票，跳过重复开票",
-                "duplicate": True,
-                "entry_id": existing.id,
-                "data": existing.to_dict(),
-            }
+                return service_failure(
+                    error_code="invoice_reconciliation_required",
+                    message="原开票凭证与订单或请求不一致，须核对，禁止重复开票",
+                )
+            return service_success(
+                message=f"订单 {order_id} 已开票，跳过重复开票",
+                duplicate=True,
+                entry_id=existing.id,
+                data=existing.to_dict(),
+            )
 
         if find_sale_invoice_entry(ctx, order_id, posted_only=False) is not None:
-            return {
-                "success": False,
-                "message": f"订单 {order_id} 存在未过账销售凭证，请核对后再开票",
-            }
+            return service_failure(message=f"订单 {order_id} 存在未过账销售凭证，请核对后再开票")
 
         # With the order lock held, validate even a ledger with no currently active invoice.
         # A genuinely reversed sale may be invoiced again once its exact counter-entry is present.
@@ -158,11 +152,10 @@ def invoice(
         except (InvalidOperation, TypeError, ValueError):
             history_matches = False
         if not history_matches:
-            return {
-                "success": False,
-                "error_code": "invoice_reconciliation_required",
-                "message": "订单历史开票或冲销凭证不一致，须核对后再开票",
-            }
+            return service_failure(
+                error_code="invoice_reconciliation_required",
+                message="订单历史开票或冲销凭证不一致，须核对后再开票",
+            )
 
         result = create_sale_invoice_entry(
             order_id,
@@ -195,13 +188,10 @@ def credit_note(
     with get_db() as db:
         order = lock_sales_order(db, order_id)
         if order is None:
-            return {"success": False, "message": f"销售订单不存在: id={order_id}"}
+            return service_failure(message=f"销售订单不存在: id={order_id}")
         original = find_sale_invoice_entry(db, order_id)
         if original is None:
-            return {
-                "success": False,
-                "message": f"订单 {order_id} 尚未开票，无法生成贷项通知单",
-            }
+            return service_failure(message=f"订单 {order_id} 尚未开票，无法生成贷项通知单")
 
         result = create_credit_note_entry(
             original.id,

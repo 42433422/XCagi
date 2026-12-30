@@ -22,6 +22,7 @@ from app.domain.autonomy.browser_policy import (
     BROWSER_OBSERVATIONS,
     browser_action_allowed,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.mcp.client import (
     RESOURCE_ACTIONS,
     McpToolInfo,
@@ -286,13 +287,12 @@ def input_status(*, include_managed: bool = False) -> dict[str, Any]:
                     for name, spec in sorted(actions.items())
                 ],
             })
-        return {
-            "success": True,
-            "enabled": enabled,
-            "sampled_at": float(_CACHE["at"]) if fresh else None,
-            "management": "operator_configuration",
-            "servers": rows,
-        }
+        return service_success(
+            enabled=enabled,
+            sampled_at=float(_CACHE["at"]) if fresh else None,
+            management="operator_configuration",
+            servers=rows,
+        )
 
 
 def _snapshot(now: float | None = None) -> tuple[dict[str, Any], dict[str, McpServerConfig]]:
@@ -348,38 +348,32 @@ def call_mcp_tool(
         from app.application.tools.mcp.input_grants import live_input_allowed
 
         if not live_input_allowed(runtime_context or {}, tool_id, action):
-            return {"success": False, "error_code": "mcp_input_scope_denied", "retryable": False}
+            return service_failure(error_code="mcp_input_scope_denied", retryable=False)
     try:
         tools, servers = _snapshot()
     except BOUNDARY_ERRORS as exc:
-        return {"success": False, "message": f"外部工具不可用：{exc}"}
+        return service_failure(message=f"外部工具不可用：{exc}")
     if not mcp_enabled():
-        return {"success": False, "message": "外部 MCP 工具已停用"}
+        return service_failure(message="外部 MCP 工具已停用")
     config = servers.get(str(tool_id))
     if config is None or str(action) not in tools.get(str(tool_id), {}).get("actions", {}):
-        return {"success": False, "message": f"外部工具或动作未注册：{tool_id}.{action}"}
+        return service_failure(message=f"外部工具或动作未注册：{tool_id}.{action}")
     arguments = {
         key: value for key, value in dict(params or {}).items() if not str(key).startswith("_")
     }
     if config.browser:
         if not browser_action_allowed(str(action), arguments):
-            return {
-                "success": False,
-                "error_code": "mcp_browser_action_rejected",
-                "message": "浏览器动作或参数超出已启用的页面操作范围",
-                "retryable": False,
-            }
+            return service_failure(
+                error_code="mcp_browser_action_rejected",
+                message="浏览器动作或参数超出已启用的页面操作范围",
+                retryable=False,
+            )
     spec = tools[str(tool_id)]["actions"][str(action)]
     from app.application.agent_orchestrator.tool_spec import validate_schema_object
 
     valid, message = validate_schema_object(spec.get("input_schema") or {}, arguments)
     if not valid:
-        return {
-            "success": False,
-            "error_code": "mcp_arguments_invalid",
-            "message": message,
-            "retryable": False,
-        }
+        return service_failure(error_code="mcp_arguments_invalid", message=message, retryable=False)
     if config.browser and action not in BROWSER_OBSERVATIONS:
         try:
             from app.application.agent_orchestrator.verification_surface import (
@@ -410,34 +404,31 @@ def call_mcp_tool(
             ):
                 raise PermissionError("browser has no original frozen postcondition")
         except (ValueError, PermissionError):
-            return {
-                "success": False,
-                "error_code": "mcp_browser_verification_required",
-                "execution_status": "not_started",
-                "retryable": False,
-                "message": "浏览器动作缺少当前账号的原审批、页面观察或有效后置条件，未执行。",
-            }
+            return service_failure(
+                error_code="mcp_browser_verification_required",
+                execution_status="not_started",
+                retryable=False,
+                message="浏览器动作缺少当前账号的原审批、页面观察或有效后置条件，未执行。",
+            )
         arguments.pop("verification", None)
         valid, message = validate_schema_object(spec.get("wire_input_schema") or {}, arguments)
         if not valid:
-            return {
-                "success": False,
-                "error_code": "mcp_arguments_invalid",
-                "execution_status": "not_started",
-                "message": message,
-                "retryable": False,
-            }
+            return service_failure(
+                error_code="mcp_arguments_invalid",
+                execution_status="not_started",
+                message=message,
+                retryable=False,
+            )
     options: dict[str, Any] = {"retry_safe": spec.get("idempotent") is True}
     if config.session_mode == "persistent":
         context = dict(runtime_context or {})
         scope = mcp_session_scope(context)
         if not scope:
-            return {
-                "success": False,
-                "error_code": "mcp_session_scope_required",
-                "message": "有状态工具需要服务端企业、用户与运行身份",
-                "retryable": False,
-            }
+            return service_failure(
+                error_code="mcp_session_scope_required",
+                message="有状态工具需要服务端企业、用户与运行身份",
+                retryable=False,
+            )
         options["session_scope"] = scope
         if action not in RESOURCE_ACTIONS:
             options["expected_contract"] = spec["mcp_contract_sha256"]
@@ -455,21 +446,19 @@ def call_mcp_tool(
                 else list((context.get("node_outputs") or {}).values())
             )
         except (PermissionError, ValueError):
-            return {
-                "success": False,
-                "error_code": "mcp_session_scope_required",
-                "execution_status": "not_started",
-                "retryable": False,
-            }
+            return service_failure(
+                error_code="mcp_session_scope_required",
+                execution_status="not_started",
+                retryable=False,
+            )
         original_session = worker_session_id(outputs, config.name)
         if original_session is None:
-            return {
-                "success": False,
-                "error_code": "mcp_session_lost",
-                "message": "原任务包含不一致的浏览器会话，需核对后重新开始",
-                "retryable": False,
-                "reconciliation_required": True,
-            }
+            return service_failure(
+                error_code="mcp_session_lost",
+                message="原任务包含不一致的浏览器会话，需核对后重新开始",
+                retryable=False,
+                reconciliation_required=True,
+            )
         if original_session:
             options["expected_session_id"] = original_session
     if tool_id == MANAGED_INPUT_TOOL:
@@ -482,7 +471,7 @@ def call_mcp_tool(
             )
 
         if not still_managed() or spec.get("read_only") is not True:
-            return {"success": False, "error_code": "mcp_input_scope_denied", "retryable": False}
+            return service_failure(error_code="mcp_input_scope_denied", retryable=False)
         options.update(
             expected_contract=spec.get("mcp_contract_sha256"),
             confirm_catalog_config=still_managed,

@@ -410,6 +410,32 @@ def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_
     assert store.get(binding.run_id).metadata["generation"] == 1
 
 
+@pytest.mark.parametrize("marker", ["codex-app-server", None, "invalid"])
+def test_unstarted_task_cannot_select_a_second_executor(setup_gateway, marker):
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+
+    state = setup_gateway
+    run_id = asyncio.run(state.invoke(**_PAUSED_OPTIONS))["run_id"]
+    store = XiaoxBindingStore(state.repository)
+    def historical(run, metadata):
+        assert metadata["generation"] == 0
+        if marker is None:
+            run.metadata.pop("runtime_transport")
+        else:
+            run.metadata["runtime_transport"] = marker
+
+    store.update(run_id, historical)
+    _apply_resume(state, store, run_id, str(state.actor.user_id))
+    result = _resume_turn(state, run_id, "resume-old", completion_mode="auto")
+    if marker == "invalid":
+        assert result["error_code"] == "runtime_changed"
+        assert not state.calls and not state.servers
+        assert store.get(run_id).metadata["generation"] == 0
+    else:
+        assert state.calls[0]["config"].sampling_limits
+        assert store.get(run_id).run.metadata["runtime_transport"] == "xcagi-responses-v1"
+
+
 def test_same_request_reuses_persisted_result_and_different_content_conflicts(setup_gateway):
     state = setup_gateway
     first = asyncio.run(state.invoke())

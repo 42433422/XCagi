@@ -8,6 +8,7 @@ from sqlalchemy import inspect as sa_inspect
 
 from app.db.models import ShipmentRecord
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shipment.ports import ShipmentRecordCommandPort
 from app.infrastructure.lookups import resolve_purchase_unit
 from app.infrastructure.tenant_scope import apply_tenant_filter, tenant_id_for_write
@@ -51,24 +52,21 @@ class SQLAlchemyShipmentRecordCommand(ShipmentRecordCommandPort):
             with get_db() as db:
                 inspector = sa_inspect(db.bind)
                 if "shipment_records" not in inspector.get_table_names():
-                    return {"success": False, "message": "数据库表不存在"}
+                    return service_failure(message="数据库表不存在")
 
                 count = _scoped_records(db).count()
                 _scoped_records(db).delete()
                 _clear_import_fingerprints(db)
                 db.commit()
 
-            return {
-                "success": True,
-                "message": f"已清空所有订单，共 {count} 条记录",
-            }
+            return service_success(message=f"已清空所有订单，共 {count} 条记录")
         except RECOVERABLE_ERRORS as e:
-            return {"success": False, "message": f"清空失败：{str(e)}"}
+            return service_failure(message=f"清空失败：{str(e)}")
 
     def clear_by_unit(self, purchase_unit: str) -> dict[str, Any]:
         try:
             if not purchase_unit:
-                return {"success": False, "message": "purchase_unit 不能为空"}
+                return service_failure(message="purchase_unit 不能为空")
 
             # 统一单位名：清理按规范名执行
             try:
@@ -81,7 +79,7 @@ class SQLAlchemyShipmentRecordCommand(ShipmentRecordCommandPort):
             with get_db() as db:
                 inspector = sa_inspect(db.bind)
                 if "shipment_records" not in inspector.get_table_names():
-                    return {"success": False, "message": "数据库表不存在"}
+                    return service_failure(message="数据库表不存在")
 
                 count = (
                     _scoped_records(db)
@@ -129,13 +127,11 @@ class SQLAlchemyShipmentRecordCommand(ShipmentRecordCommandPort):
                     _clear_import_fingerprints(db, shipment_ids=ids)
                     db.commit()
 
-            return {
-                "success": True,
-                "message": f"已清理 {purchase_unit} 的出货记录",
-                "deleted_orders": int(count or 0),
-            }
+            return service_success(
+                message=f"已清理 {purchase_unit} 的出货记录", deleted_orders=int(count or 0)
+            )
         except RECOVERABLE_ERRORS as e:
-            return {"success": False, "message": f"清理失败：{str(e)}"}
+            return service_failure(message=f"清理失败：{str(e)}")
 
     def update_record(
         self,
@@ -149,11 +145,11 @@ class SQLAlchemyShipmentRecordCommand(ShipmentRecordCommandPort):
             with get_db() as db:
                 inspector = sa_inspect(db.bind)
                 if "shipment_records" not in inspector.get_table_names():
-                    return {"success": False, "message": "数据库表不存在"}
+                    return service_failure(message="数据库表不存在")
 
                 record = _scoped_records(db).filter(ShipmentRecord.id == record_id).first()
                 if not record:
-                    return {"success": False, "message": f"记录 {record_id} 不存在"}
+                    return service_failure(message=f"记录 {record_id} 不存在")
 
                 if unit_name:
                     record.purchase_unit = unit_name
@@ -181,25 +177,25 @@ class SQLAlchemyShipmentRecordCommand(ShipmentRecordCommandPort):
                 record.updated_at = datetime.now()
                 db.commit()
 
-            return {"success": True, "message": "出货记录已更新"}
+            return service_success(message="出货记录已更新")
         except RECOVERABLE_ERRORS as e:
-            return {"success": False, "message": f"更新失败：{str(e)}"}
+            return service_failure(message=f"更新失败：{str(e)}")
 
     def delete_record(self, record_id: int) -> dict[str, Any]:
         try:
             with get_db() as db:
                 inspector = sa_inspect(db.bind)
                 if "shipment_records" not in inspector.get_table_names():
-                    return {"success": False, "message": "数据库表不存在"}
+                    return service_failure(message="数据库表不存在")
 
                 record = _scoped_records(db).filter(ShipmentRecord.id == record_id).first()
                 if not record:
-                    return {"success": False, "message": f"记录 {record_id} 不存在"}
+                    return service_failure(message=f"记录 {record_id} 不存在")
 
                 db.delete(record)
                 _clear_import_fingerprints(db, shipment_ids=[record_id])
                 db.commit()
 
-            return {"success": True, "message": "出货记录已删除"}
+            return service_success(message="出货记录已删除")
         except RECOVERABLE_ERRORS as e:
-            return {"success": False, "message": f"删除失败：{str(e)}"}
+            return service_failure(message=f"删除失败：{str(e)}")

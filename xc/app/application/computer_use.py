@@ -37,6 +37,7 @@ from app.domain.autonomy.computer_use_policy import (
     normalize_computer_effect,
 )
 from app.domain.browser_receipt import evidence_hash as _fingerprint
+from app.domain.shared_services import service_failure, service_success
 from app.utils.deployment import env_flag, is_desktop_mode
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -112,11 +113,9 @@ class ComputerUseService:
         try:
             return self._profiles.register_profile(profile)
         except ProfileStoreUnavailable:
-            return {
-                "success": False,
-                "error_code": "desktop_profiles_unavailable",
-                "error": "应用档案无法读取或保存",
-            }
+            return service_failure(
+                error_code="desktop_profiles_unavailable", error="应用档案无法读取或保存"
+            )
 
     def profile_driver_available(self) -> bool:
         return self._mac.is_available()
@@ -258,7 +257,7 @@ class ComputerUseService:
         if not context.get("user_id"):
             return _failure("computer_permission_denied", "桌面动作需要已登录账号")
         if action == "list":
-            return {"success": True, "data": {"profiles": self.list_profiles()}}
+            return service_success(data={"profiles": self.list_profiles()})
         app_id = str(params.get("app_id") or "")
         if action == "open_app":
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -279,11 +278,11 @@ class ComputerUseService:
         profile = self.get_profile(app_id)
         if profile is None:
             message = f"未登记应用档案：{app_id}"
-            return {"success": False, "error": message, "message": message}
+            return service_failure(error=message, message=message)
         bundle = profile.get("mac_bundle_id") or ""
         if not bundle or not self.profile_driver_available():
             message = "需要 macOS 驱动与档案中的 mac_bundle_id"
-            return {"success": False, "error": message, "message": message}
+            return service_failure(error=message, message=message)
         if target is not None and target != {"app_id": app_id, "mac_bundle_id": bundle}:
             return _failure(
                 "desktop_app_target_changed", "应用档案与原审批目标不同，请重新选择应用"
@@ -520,12 +519,7 @@ class ComputerUseService:
             return _failure("computer_receipt_not_found", "当前账号没有此执行回执")
         if action == "computer_stop" and record.get("state") == "running":
             self._write(self._path(owner, "stop", request_id), {"requested_at": time.time()})
-            return {
-                "success": True,
-                "status": "stop_requested",
-                "request_id": request_id,
-                "stopped": False,
-            }
+            return service_success(status="stop_requested", request_id=request_id, stopped=False)
         result = record.get("result")
         if (
             record.get("state") != "finished"

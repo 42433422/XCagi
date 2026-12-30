@@ -370,6 +370,22 @@ def test_forged_handoff_identity_is_rejected(employee_workspace, signed_handoff_
     )
 
 
+def test_handoff_checks_entire_scope_before_marking_delegated_parameters():
+    from xcagi_core import employee_handoff_scope
+
+    def compile_scope(permissions):
+        return employee_handoff_scope(
+            permissions, {"grants": {"sender": ["db.read", "sales"]}}, "sender", "db", "read"
+        )
+
+    allowed, checks, error = compile_scope([" sales.query ", "db.read", "sales.query"])
+    assert not error and allowed == ["sales.query", "db.read", "sales.query"]
+    assert checks == [("sales", "query", False), ("db", "read", True), ("sales", "query", False)]
+    for invalid in (["db.read", "db.write"], ["sales.query"], ["db.read", "*"]):
+        allowed, checks, error = compile_scope(invalid)
+        assert error and not allowed and not checks
+
+
 def test_permission_order_does_not_change_the_delegated_call(
     tmp_path: Path, signed_handoff_actor
 ) -> None:

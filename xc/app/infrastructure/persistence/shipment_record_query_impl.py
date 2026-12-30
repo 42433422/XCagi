@@ -10,6 +10,7 @@ from sqlalchemy import inspect as sa_inspect
 from app.db.models import ShipmentRecord
 from app.db.session import get_db
 from app.db.shipment_order_lookup import order_number_digest, shipment_order_number
+from app.domain.shared_services import service_failure, service_success
 from app.domain.shipment.ports import ShipmentRecordQueryPort
 from app.infrastructure.lookups import resolve_purchase_unit
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -105,13 +106,7 @@ class SQLAlchemyShipmentRecordQuery(ShipmentRecordQueryPort):
             with get_db() as db:
                 inspector = sa_inspect(db.bind)
                 if "shipment_records" not in inspector.get_table_names():
-                    return {
-                        "success": True,
-                        "data": [],
-                        "total": 0,
-                        "page": page,
-                        "per_page": per_page,
-                    }
+                    return service_success(data=[], total=0, page=page, per_page=per_page)
 
                 query = db.query(ShipmentRecord)
 
@@ -140,22 +135,11 @@ class SQLAlchemyShipmentRecordQuery(ShipmentRecordQueryPort):
 
                 rows = [_record_to_dict(record) for record in records]
 
-            return {
-                "success": True,
-                "data": rows,
-                "total": int(total),
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_success(data=rows, total=int(total), page=page, per_page=per_page)
         except _QUERY_ERRORS as e:
-            return {
-                "success": False,
-                "message": f"查询失败：{str(e)}",
-                "data": [],
-                "total": 0,
-                "page": page,
-                "per_page": per_page,
-            }
+            return service_failure(
+                message=f"查询失败：{str(e)}", data=[], total=0, page=page, per_page=per_page
+            )
 
     def search_shipments(self, query: str) -> list[dict[str, Any]]:
         try:

@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks, HTTPException
 from app.application.desktop_admin_gate import reject_admin_on_desktop
 from app.application.tenant_rbac_app_service import TenantIdentityError
 from app.domain.auth import AccountKind
+from app.domain.shared_services import service_failure
 from app.infrastructure.billing.saas_plans import PERSONAL_PLAN_ID
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -301,11 +302,9 @@ async def finalize_enterprise_login(
             }
     except TenantIdentityError as exc:
         flow.delete_session_quiet(str(session_id))
-        return {
-            "success": False,
-            "message": str(exc),
-            "error": {"code": "TENANT_IDENTITY_REJECTED", "message": str(exc)},
-        }
+        return service_failure(
+            message=str(exc), error={"code": "TENANT_IDENTITY_REJECTED", "message": str(exc)}
+        )
     except RECOVERABLE_ERRORS as exc:
         result["market_account"] = {
             "success": False,
@@ -379,11 +378,9 @@ async def finalize_enterprise_login(
                 if isinstance(exc, TenantIdentityError)
                 else "暂时无法核验小C工作区，请重试。"
             )
-            return {
-                "success": False,
-                "message": message,
-                "error": {"code": "SOLUTION_HANDOFF_FAILED", "message": message},
-            }
+            return service_failure(
+                message=message, error={"code": "SOLUTION_HANDOFF_FAILED", "message": message}
+            )
     if background_tasks is not None and membership_sync is not None:
         background_tasks.add_task(membership_sync)
     if (

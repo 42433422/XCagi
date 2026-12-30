@@ -7,6 +7,7 @@ from sqlalchemy import inspect
 
 from app.db.models import Product as ProductModel
 from app.db.session import get_db
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.repositories.product_query_helpers import apply_product_filters
 from app.infrastructure.tenant_scope import apply_tenant_filter
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -31,12 +32,7 @@ class ProductExportMixin:
             with get_db() as db:
                 inspector = inspect(db.bind)
                 if "products" not in inspector.get_table_names():
-                    return {
-                        "success": False,
-                        "message": "产品表不存在",
-                        "file_path": None,
-                        "filename": None,
-                    }
+                    return service_failure(message="产品表不存在", file_path=None, filename=None)
 
                 query = apply_tenant_filter(db.query(ProductModel), ProductModel)
                 query = apply_product_filters(query, unit_name=unit_name, keyword=keyword)
@@ -114,17 +110,9 @@ class ProductExportMixin:
 
                 wb.save(file_path)
 
-                return {
-                    "success": True,
-                    "file_path": str(file_path),
-                    "filename": filename,
-                    "count": len(products),
-                }
+                return service_success(
+                    file_path=str(file_path), filename=filename, count=len(products)
+                )
 
         except RECOVERABLE_ERRORS:
-            return {
-                "success": False,
-                "message": "导出失败",
-                "file_path": None,
-                "filename": None,
-            }
+            return service_failure(message="导出失败", file_path=None, filename=None)

@@ -10,6 +10,7 @@ from uuid import UUID
 from fastapi.responses import JSONResponse
 
 from app.application.market_bridge.protocols import ProxyJSON
+from app.domain.shared_services import service_failure, service_success
 
 
 @dataclass
@@ -65,9 +66,7 @@ class MarketDiagnostics:
         password = str(body.get("password") or self.new_id().hex[:12])
         email = str(body.get("email") or f"{username}@xcagi.local").strip()
         if len(password) < 6:
-            return JSONResponse(
-                {"success": False, "message": "password 至少 6 位"}, status_code=400
-            )
+            return JSONResponse(service_failure(message="password 至少 6 位"), status_code=400)
         payload = await self.register_open(username, password, email)
         if isinstance(payload, JSONResponse):
             return payload
@@ -82,25 +81,22 @@ class MarketDiagnostics:
                 )
             else:
                 return JSONResponse(
-                    {
-                        "success": False,
-                        "message": self.error_message(raw_error, status_code),
-                        "data": raw_error,
-                    },
+                    service_failure(
+                        message=self.error_message(raw_error, status_code), data=raw_error
+                    ),
                     status_code=status_code,
                 )
         token = self.access_token(payload)
         if not token:
             return JSONResponse(
-                {"success": False, "message": "账号创建成功但未返回 token", "data": payload},
+                service_failure(message="账号创建成功但未返回 token", data=payload),
                 status_code=502,
             )
         overview = await self.proxy(
             "GET", "/api/account/bootstrap", authorization=token, return_error_payload=True
         )
-        return {
-            "success": True,
-            "data": {
+        return service_success(
+            data={
                 "market_base_url": self.base_url(),
                 "username": username,
                 "email": email,
@@ -110,5 +106,5 @@ class MarketDiagnostics:
                 "overview": overview.get("payload")
                 if isinstance(overview, dict) and overview.get("__proxy_error__")
                 else overview,
-            },
-        }
+            }
+        )

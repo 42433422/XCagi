@@ -494,26 +494,15 @@ def _authorized_scope(
     delegated_call: tuple[str, str, dict[str, Any]],
     bindings: dict[str, Any],
 ) -> tuple[list[str], dict[str, Any] | None]:
-    grants = task.get("grants")
-    grant = grants.get(identity["employee_id"]) if isinstance(grants, dict) else None
-    if not isinstance(grant, list) or not grant:
-        return [], _rejected("handoff_unauthorized", "父任务没有可委托的工具范围")
     tool_id, action, params = delegated_call
-    allowed = [str(raw or "").strip() for raw in permissions]
-    actions = core.employee_handoff_actions(allowed, list(map(str, grant)), True)
-    if actions is None:
-        return [], _rejected("handoff_unauthorized", "父员工不能委托该工具")
-    delegated = f"{tool_id}.{action}"
-    if delegated not in allowed:
-        return [], _rejected("handoff_unauthorized", "要执行的工具不在本次委托范围内")
+    allowed, checks, reason = core.employee_handoff_scope(
+        permissions, task, identity["employee_id"], tool_id, action
+    )
+    if reason:
+        return [], _rejected("handoff_unauthorized", reason)
     context = {**bindings, **identity, "employee_id": target, "employee_tool_allowlist": list(allowed)}
-    for token, (tool, operation) in zip(allowed, actions, strict=True):
-        denial = actor_tool_denial(
-            tool,
-            operation,
-            context,
-            params=params if token == delegated else None,
-        )
+    for tool, operation, selected in checks:
+        denial = actor_tool_denial(tool, operation, context, params=params if selected else None)
         if denial is not None:
             return [], _rejected(
                 str(denial.get("error_code") or "handoff_unauthorized"),

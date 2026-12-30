@@ -16,6 +16,7 @@ from app.application.market_bridge.protocols import (
     RefreshWallet,
     RequestAuthorization,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -70,10 +71,10 @@ class AccountViews:
             authorization = await self.resolved_auth(request, body)
         except RECOVERABLE_ERRORS as exc:
             self.logger.exception("market_account_overview: resolve authorization failed")
-            return {"success": True, "data": self.degraded(f"读取市场令牌失败：{exc}")}
+            return service_success(data=self.degraded(f"读取市场令牌失败：{exc}"))
         if not authorization:
             return JSONResponse(
-                {"success": False, "message": "尚未绑定市场账号；请重新登录软件以自动同步"},
+                service_failure(message="尚未绑定市场账号；请重新登录软件以自动同步"),
                 status_code=401,
             )
         cache_key = self.cache_key(authorization)
@@ -84,7 +85,7 @@ class AccountViews:
                 if self.clock() - stored_at <= self.cache_ttl():
                     cached_overview = dict(cached_data)
                     cached_overview.setdefault("market_base_url", self.base_url())
-                    return {"success": True, "data": cached_overview}
+                    return service_success(data=cached_overview)
                 self.cache.pop(cache_key, None)
         try:
             payload = await self.proxy(
@@ -152,16 +153,16 @@ class AccountViews:
             if sync_warning and (not data.get("sync_warning")):
                 data["sync_warning"] = sync_warning
             self.cache[cache_key] = (self.clock(), dict(data))
-            return {"success": True, "data": data}
+            return service_success(data=data)
         except RECOVERABLE_ERRORS as exc:
             self.logger.exception("market_account_overview failed")
-            return {"success": True, "data": self.degraded(f"账户概览异常：{exc}")}
+            return service_success(data=self.degraded(f"账户概览异常：{exc}"))
 
     async def catalog(self, request: Request, body: dict[str, Any]) -> Any:
         authorization = await self.resolved_auth(request, body)
         if not authorization:
             return JSONResponse(
-                {"success": False, "message": "尚未绑定市场账号；请重新登录软件以自动同步"},
+                service_failure(message="尚未绑定市场账号；请重新登录软件以自动同步"),
                 status_code=401,
             )
         refresh = "1" if bool(body.get("refresh")) else "0"
@@ -177,26 +178,24 @@ class AccountViews:
             status_code = int(payload.get("status_code") or 502)
             raw_error = payload.get("payload")
             msg = self.error_message(raw_error, status_code)
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "degraded": True,
                     "providers": [],
                     "sync_warning": msg,
                     "market_base_url": self.base_url(),
-                },
-            }
+                }
+            )
         if not isinstance(payload, dict):
-            return {
-                "success": True,
-                "data": {
+            return service_success(
+                data={
                     "degraded": True,
                     "providers": [],
                     "sync_warning": "模型目录返回格式异常",
                     "market_base_url": self.base_url(),
-                },
-            }
-        return {"success": True, "data": {**payload, "market_base_url": self.base_url()}}
+                }
+            )
+        return service_success(data={**payload, "market_base_url": self.base_url()})
 
     async def legacy(self, authorization: str) -> dict[str, Any]:
         """Compose account overview from older market APIs when /api/account/bootstrap is not deployed."""
@@ -245,18 +244,17 @@ class AccountViews:
             if isinstance(wallet_data.get("wallet"), dict)
             else wallet_data
         )
-        return {
-            "success": True,
-            "user": user,
-            "wallet": wallet_obj,
-            "plan": plan_data.get("plan"),
-            "membership": plan_data.get("membership"),
-            "quotas": plan_data.get("quotas") or [],
-            "llm": {
+        return service_success(
+            user=user,
+            wallet=wallet_obj,
+            plan=plan_data.get("plan"),
+            membership=plan_data.get("membership"),
+            quotas=plan_data.get("quotas") or [],
+            llm={
                 "providers": llm_data.get("providers") or [],
                 "fernet_configured": llm_data.get("fernet_configured"),
                 "byok_configured_count": len(
                     [p for p in llm_data.get("providers") or [] if p.get("has_user_override")]
                 ),
             },
-        }
+        )

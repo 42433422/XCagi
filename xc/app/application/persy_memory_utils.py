@@ -13,6 +13,7 @@ import xcagi_core
 
 from app.application.dataset_rag.access_policy import _has_dataset_permission
 from app.application.dataset_rag.models import DatasetAccessContext
+from app.domain.shared_services import service_failure
 
 PERSY_MEMORY_PENDING = "pending"
 PERSY_MEMORY_ACTIVE = "active"
@@ -420,11 +421,9 @@ def review_explicit_capture(
 
 
 def _scope_denied() -> dict[str, Any]:
-    return {
-        "success": False,
-        "message": "trusted Persy memory scope is required",
-        "error_code": "persy_memory_scope_missing",
-    }
+    return service_failure(
+        message="trusted Persy memory scope is required", error_code="persy_memory_scope_missing"
+    )
 
 
 def _memory_access(
@@ -436,12 +435,11 @@ def _memory_access(
         return _scope_denied()
     if _has_dataset_permission(access, permission):
         return access
-    return {
-        "success": False,
-        "message": f"{permission} permission is required",
-        "error_code": "dataset_permission_denied",
-        "required_permission": permission,
-    }
+    return service_failure(
+        message=f"{permission} permission is required",
+        error_code="dataset_permission_denied",
+        required_permission=permission,
+    )
 
 
 def _clean_memory_part(value: Any, limit: int) -> str:

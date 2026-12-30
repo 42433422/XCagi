@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 from fastapi.dependencies.utils import get_flat_params
 from pydantic import TypeAdapter
 
+from app.domain.shared_services import service_failure
 from app.http.route_inventory import iter_effective_routes
 
 _worker_app = ContextVar("mod_worker_app", default=None)
@@ -395,11 +396,7 @@ async def _invoke(app, request, method, path, query=None, body=None):
             if isinstance(data, dict) and "success" in data
             else {"success": True, "data": data}
         )
-    return {
-        "success": False,
-        "error_code": "mod_query_failed",
-        "status": response.status_code,
-    }
+    return service_failure(error_code="mod_query_failed", status=response.status_code)
 
 
 def verify_mod_effect(step, output, context):
@@ -457,7 +454,7 @@ async def execute_mod_action(tool_id, action, params, context, *, managed=False)
 
     checked = validate_tool_call(tool_id, action, params, require_exact_input=True)
     if not checked.ok:
-        return {"success": False, "error_code": checked.error_code, "message": checked.message}
+        return service_failure(error_code=checked.error_code, message=checked.message)
     denied = actor_tool_denial(tool_id, action, context, params)
     if denied:
         return denied
@@ -466,7 +463,7 @@ async def execute_mod_action(tool_id, action, params, context, *, managed=False)
     if (tool_id, action) not in authorized_tool_specs(
         context, specs={(tool_id, action): checked.spec}
     ):
-        return {"success": False, "error_code": "mod_permission_denied"}
+        return service_failure(error_code="mod_permission_denied")
     for mid, meta, app, route, name in _mounted(tool_id[5:]):
         if tool_id != "mod__" + mid or name != action:
             continue
@@ -477,23 +474,19 @@ async def execute_mod_action(tool_id, action, params, context, *, managed=False)
             authorize(request, mid)
             spec = _actions(meta)[action]
             if not spec["read_only"] and not managed:
-                return {"success": False, "error_code": "approval_scope_required"}
+                return service_failure(error_code="approval_scope_required")
             query = dict(params)
             body = query.pop("body", None)
             path = route.path
             for field in route.original_route.dependant.path_params:
                 value = str(query.pop(field.alias, ""))
                 if not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
-                    return {"success": False, "error_code": "invalid_path_parameter"}
+                    return service_failure(error_code="invalid_path_parameter")
                 path = re.sub(r"\{" + re.escape(field.alias) + r"(?::int)?\}", value, path)
             return await _invoke(app, request, spec["method"], path, query, body)
         except (PermissionError, HTTPException, ValueError):
             break
-    return {
-        "success": False,
-        "error_code": "mod_unavailable",
-        "message": "模块未加载或账号权限已变更",
-    }
+    return service_failure(error_code="mod_unavailable", message="模块未加载或账号权限已变更")
 
 
 def mod_capability_cards(mod_id: str, runtime_context: dict[str, Any] | None = None):

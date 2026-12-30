@@ -11,6 +11,7 @@ from typing import Any
 from fastapi.responses import JSONResponse
 
 from app.application.market_bridge.protocols import JsonObject, ProxyJSON
+from app.domain.shared_services import service_failure, service_success
 from app.infrastructure.billing.saas_plans import PERSONAL_PLAN_ID
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -60,15 +61,14 @@ def _demo_market_login_payload(shim: dict[str, Any], *, market_base_url: str) ->
             "is_enterprise": True,
             "is_admin": False,
         }
-    return {
-        "success": True,
-        "market_base_url": market_base_url,
-        "token": str(shim.get("token") or "").strip(),
-        "refresh_token": str(shim.get("refresh_token") or "").strip(),
-        "is_enterprise": bool(shim.get("is_enterprise")),
-        "is_market_admin": bool(shim.get("is_market_admin")),
-        "raw": raw_out,
-    }
+    return service_success(
+        market_base_url=market_base_url,
+        token=str(shim.get("token") or "").strip(),
+        refresh_token=str(shim.get("refresh_token") or "").strip(),
+        is_enterprise=bool(shim.get("is_enterprise")),
+        is_market_admin=bool(shim.get("is_market_admin")),
+        raw=raw_out,
+    )
 
 
 @dataclass
@@ -99,23 +99,18 @@ class AuthPayloads:
             code = str(err.get("code") or "").strip()
             if status_code >= 500 and (not code):
                 code = "MARKET_AUTH_UNAVAILABLE"
-            return {
-                "success": False,
-                "message": message,
-                "status_code": status_code,
-                "error_code": code
+            return service_failure(
+                message=message,
+                status_code=status_code,
+                error_code=code
                 or ("MARKET_AUTH_UNAVAILABLE" if status_code >= 500 else "MARKET_AUTH_FAILED"),
-                "raw": raw_body,
-                "market_base_url": market_base or self.base_url(),
-            }
+                raw=raw_body,
+                market_base_url=market_base or self.base_url(),
+            )
         token = self.access_token(payload)
         refresh = self.refresh_token(payload)
         if not token:
-            return {
-                "success": False,
-                "message": "市场登录成功但未返回 access_token",
-                "raw": payload,
-            }
+            return service_failure(message="市场登录成功但未返回 access_token", raw=payload)
         me = await self.proxy(
             "GET", "/api/auth/me", authorization=f"Bearer {token}", return_error_payload=True
         )

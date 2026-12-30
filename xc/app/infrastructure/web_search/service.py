@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import idna
 
 from app.domain.browser_policy import MAX_WEB_SEARCH_EVIDENCE_URL_LENGTH, canonical_origin
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
@@ -240,13 +241,12 @@ async def kitten_web_search(
                 raise ValueError("expected one to five domains")
             domains = tuple(dict.fromkeys(_domain(name) for name in include_domains))
         except (UnicodeError, ValueError):
-            return {
-                "success": False,
-                "hits": [],
-                "provider": None,
-                "scope": {"status": "invalid", "requested": [], "used": []},
-                "message": "请填写 1 至 5 个域名，不含网址、端口或通配符。",
-            }
+            return service_failure(
+                hits=[],
+                provider=None,
+                scope={"status": "invalid", "requested": [], "used": []},
+                message="请填写 1 至 5 个域名，不含网址、端口或通配符。",
+            )
     result = await _search(query, user_key, max_results, domains)
     if domains:
         hits = result["hits"]
@@ -276,54 +276,39 @@ async def _search(
             else int(os.environ.get("WEB_SEARCH_MAX_RESULTS", str(_DEFAULT_MAX_RESULTS)))
         )
     except ValueError:
-        return {
-            "success": False,
-            "hits": [],
-            "provider": provider or None,
-            "message": "WEB_SEARCH_MAX_RESULTS 配置无效，未执行联网检索。",
-        }
+        return service_failure(
+            hits=[],
+            provider=provider or None,
+            message="WEB_SEARCH_MAX_RESULTS 配置无效，未执行联网检索。",
+        )
     mr = max(1, min(mr, 10))
 
     if provider in ("", "none", "off", "0", "false"):
-        return {
-            "success": False,
-            "hits": [],
-            "provider": None,
-            "message": "联网搜索未配置（WEB_SEARCH_PROVIDER）",
-        }
+        return service_failure(
+            hits=[], provider=None, message="联网搜索未配置（WEB_SEARCH_PROVIDER）"
+        )
 
     if not q:
-        return {"success": False, "hits": [], "provider": provider, "message": "查询为空"}
+        return service_failure(hits=[], provider=provider, message="查询为空")
 
     if not _rate_allow(user_key):
-        return {
-            "success": False,
-            "hits": [],
-            "provider": provider,
-            "message": "搜索过于频繁，请稍后再试",
-        }
+        return service_failure(hits=[], provider=provider, message="搜索过于频繁，请稍后再试")
 
     tavily_key = (os.environ.get("TAVILY_API_KEY") or "").strip()
     serp_key = (os.environ.get("SERPAPI_API_KEY") or "").strip()
 
     if domains and not (provider == "tavily" or (provider == "auto" and tavily_key)):
-        return {
-            "success": False,
-            "hits": [],
-            "provider": provider,
-            "scope_status": "unsupported",
-            "message": "当前搜索服务不支持限定来源，未执行联网检索。",
-        }
+        return service_failure(
+            hits=[],
+            provider=provider,
+            scope_status="unsupported",
+            message="当前搜索服务不支持限定来源，未执行联网检索。",
+        )
     try:
         if provider == "tavily" or (provider == "auto" and tavily_key):
             provider = "tavily"
             if not tavily_key:
-                return {
-                    "success": False,
-                    "hits": [],
-                    "provider": "tavily",
-                    "message": "缺少 TAVILY_API_KEY",
-                }
+                return service_failure(hits=[], provider="tavily", message="缺少 TAVILY_API_KEY")
             hits = (
                 await _tavily_search(q, tavily_key, mr, include_domains=domains)
                 if domains
@@ -331,38 +316,30 @@ async def _search(
             )
         elif provider in ("serpapi", "serp"):
             if not serp_key:
-                return {
-                    "success": False,
-                    "hits": [],
-                    "provider": "serpapi",
-                    "message": "缺少 SERPAPI_API_KEY",
-                }
+                return service_failure(hits=[], provider="serpapi", message="缺少 SERPAPI_API_KEY")
             hits = await _serpapi_search(q, serp_key, mr)
         elif provider == "auto":
             if serp_key:
                 provider = "serpapi"
                 hits = await _serpapi_search(q, serp_key, mr)
             else:
-                return {
-                    "success": False,
-                    "hits": [],
-                    "provider": None,
-                    "message": "auto 模式需配置 TAVILY_API_KEY 或 SERPAPI_API_KEY",
-                }
+                return service_failure(
+                    hits=[],
+                    provider=None,
+                    message="auto 模式需配置 TAVILY_API_KEY 或 SERPAPI_API_KEY",
+                )
         else:
-            return {
-                "success": False,
-                "hits": [],
-                "provider": provider,
-                "message": f"未知 WEB_SEARCH_PROVIDER={provider}，支持 tavily | serpapi | auto",
-            }
+            return service_failure(
+                hits=[],
+                provider=provider,
+                message=f"未知 WEB_SEARCH_PROVIDER={provider}，支持 tavily | serpapi | auto",
+            )
 
-        return {
-            "success": True,
-            "hits": [{"title": h.title, "url": h.url, "snippet": h.snippet} for h in hits],
-            "provider": provider,
-            "query": q,
-        }
+        return service_success(
+            hits=[{"title": h.title, "url": h.url, "snippet": h.snippet} for h in hits],
+            provider=provider,
+            query=q,
+        )
     except RECOVERABLE_ERRORS as e:
         logger.warning("web search failed: %s", e)
-        return {"success": False, "hits": [], "provider": provider, "message": str(e)}
+        return service_failure(hits=[], provider=provider, message=str(e))
