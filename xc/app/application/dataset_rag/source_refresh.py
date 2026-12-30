@@ -9,11 +9,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
-    DATASET_WRITE_PERMISSION,
     _coerce_access_context,
-    _ensure_dataset_permission,
     _ensure_tenant_allowed,
-    _resolve_tenant_for_access,
+    _write_tenant,
 )
 from app.application.dataset_rag.document_lifecycle import DocumentLifecycle
 from app.application.dataset_rag.document_parser import normalize_chunk_config
@@ -89,18 +87,7 @@ class DatasetSourceRefresh:
         dataset_key = _clean_key(dataset_id, default="default")
         doc_key = str(document_id or "").strip()
         context = _coerce_access_context(access_context)
-        denied = _ensure_dataset_permission(
-            context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
-        )
-        if denied is not None:
-            return denied
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         with self._repository.lock:
@@ -320,18 +307,7 @@ class DatasetSourceRefresh:
 
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
-        denied = _ensure_dataset_permission(
-            context, DATASET_WRITE_PERMISSION, dataset_id=dataset_key
-        )
-        if denied is not None:
-            return denied
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         with self._repository.lock:

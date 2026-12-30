@@ -6,7 +6,12 @@ import operator
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
-from xcagi_core import WorkflowSchedule, workflow_advance, workflow_release
+from xcagi_core import (
+    WorkflowSchedule,
+    workflow_node_step,
+    workflow_route,
+    workflow_schedule_update,
+)
 
 from app.application.workflow.ports import CheckpointStore
 from app.application.workflow.workflow_types import (
@@ -38,17 +43,6 @@ class LangGraphConstructionMixin:
 
     if TYPE_CHECKING:
 
-        def _execute_node(
-            self, node: WorkflowNode, state: dict[str, Any], max_retries: int
-        ) -> NodeExecutionResult: ...
-        @staticmethod
-        def _failure_is_local(node: WorkflowNode, result: NodeExecutionResult) -> bool: ...
-        @staticmethod
-        def _settled_node_success(success: bool, output: dict[str, Any]) -> bool: ...
-        @staticmethod
-        def _trace_entry(result: NodeExecutionResult) -> dict[str, Any]: ...
-        def _result_dict(self, result: NodeExecutionResult) -> dict[str, Any]: ...
-        def _emit_state_update(self, result: NodeExecutionResult) -> None: ...
         def _to_run_result(
             self, plan: PlanGraph, final_state: dict[str, Any]
         ) -> WorkflowRunResult: ...
@@ -409,37 +403,10 @@ class LangGraphConstructionMixin:
         nodes = {node.node_id: node for node in plan.nodes}
 
         def schedule(state: dict[str, Any]) -> dict[str, Any]:
-            decision = workflow_advance(topology, state, nodes, StepOutputs)
-            if decision is None:
-                return {"next_node": "__end__"}
-            target, newly_blocked, missing = decision
-            if missing:
-                return {
-                    "next_node": "__end__",
-                    "blocked": newly_blocked,
-                    "failure": {
-                        "node_id": target,
-                        "error": "条件路由缺少已执行节点的结果证据",
-                        "recovery_hint": "检查 checkpoint 中的路由输出后再恢复。",
-                    },
-                    "workflow_status": {"state": "blocked", "message": "路由证据不完整"},
-                }
-            if target is None:
-                return {
-                    "next_node": "__end__",
-                    "blocked": newly_blocked,
-                    "failure": {
-                        "node_id": schedule_id,
-                        "error": "LangGraph 无法找到满足依赖与路由条件的后续节点",
-                        "recovery_hint": "计划已暂停；请检查依赖和分支证据后重新规划。",
-                    },
-                    "workflow_status": {"state": "blocked", "message": "计划执行进入死端"},
-                }
-            return {"next_node": target, "blocked": newly_blocked}
+            return workflow_schedule_update(topology, state, nodes, StepOutputs)
 
         def route(state: dict[str, Any]) -> str:
-            target = str(state.get("next_node") or "__end__")
-            return target if target in nodes else "__end__"
+            return cast(str, workflow_route(state, nodes, None, StepOutputs))
 
         # The state schema is generated at runtime, so its TypedDict is not static.
         cast(Any, graph).add_node(schedule_id, schedule)
@@ -455,11 +422,7 @@ class LangGraphConstructionMixin:
     @staticmethod
     def _make_route_fn(nid: str, successors: list[str]) -> Any:
         def route(state: dict[str, Any]) -> Any:
-            return (
-                successors
-                if workflow_release(state, nid, StepOutputs) and successors
-                else "__end__"
-            )
+            return workflow_route(state, successors, nid, StepOutputs)
 
         return route
 
@@ -472,47 +435,9 @@ class LangGraphConstructionMixin:
         effective_schema: StateSchema | None = None,
     ) -> Any:
         nid = node.node_id
+        call = (node, gate, max_retries)
 
         def fn(state: dict[str, Any]) -> dict[str, Any]:
-            if nid in (state.get("blocked") or []) or nid in (state.get("executed") or []):
-                return {}
-            node_state = {**state, "_langgraph_node_id": nid}
-            result = gate.execute(node, self._execute_node, node_state, max_retries)
-            update: dict[str, Any] = {
-                "executed": [nid],
-                "results": [self._result_dict(result)],
-                "node_outputs": {nid: result.output},
-                "workflow_trace": [self._trace_entry(result)],
-            }
-            if result.success:
-                update["workflow_status"] = {"state": "running", "last_node": nid}
-                # Keep declaration order and validate one detached contribution per node.
-                if effective_schema is not None and effective_schema.fields and self._settled_node_success(
-                    result.success, result.output
-                ):
-                    effective_schema.contribute(update, result.output, _INTERNAL_CHANNELS)
-            else:
-                isolated, update["blocked"] = topology.failure(
-                    nid,
-                    self._failure_is_local(node, result),
-                    set(state.get("executed") or ()),
-                    set(state.get("blocked") or ()),
-                )
-                update["failure"] = {
-                    "node_id": nid,
-                    "error": result.error,
-                    "recovery_hint": result.recovery_hint,
-                    **({"isolated": True} if isolated else {"halt": True}),
-                }
-                update["workflow_status"] = {
-                    "state": "failed",
-                    "failed_node_id": nid,
-                    "message": result.error,
-                    "recovery_hint": result.recovery_hint,
-                }
-            self._emit_state_update(result)
-            return update
+            return workflow_node_step(topology, state, nid, self, call, effective_schema, _INTERNAL_CHANNELS)
 
         return fn
-
-    # -- node execution ----------------------------------------------------------

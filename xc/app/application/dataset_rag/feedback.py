@@ -13,7 +13,7 @@ from app.application.dataset_rag.access_policy import (
     DATASET_ADMIN_PERMISSION,
     DATASET_READ_PERMISSION,
     _dataset_permission_denied,
-    _resolve_tenant_for_access,
+    _read_tenant,
 )
 from app.application.dataset_rag.document_acl import document_visible_to
 from app.application.dataset_rag.models import DatasetAccessContext, _utc_now_iso
@@ -167,13 +167,7 @@ def feedback_tenant(
                 context=context,
             )
         tenant_id = context.tenant_id
-    return _resolve_tenant_for_access(
-        context,
-        tenant_id,
-        required_permission=DATASET_READ_PERMISSION,
-        default_without_context="",
-        dataset_id=dataset_id,
-    )
+    return _read_tenant(context, tenant_id, dataset_id=dataset_id)
 
 
 def _source_document_ids(citations: list[dict[str, Any]] | None) -> list[str]:

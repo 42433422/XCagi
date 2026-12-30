@@ -1,8 +1,10 @@
 """Concurrent reads reserve the same unchanged per-run budget atomically."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
+
+import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
@@ -16,7 +18,8 @@ from app.domain.task_lifecycle.budget import (
 )
 
 
-def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
+@pytest.mark.parametrize("delayed", [False, True])
+def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch, delayed):
     dependencies = RuntimeDependencies(
         action_spec=get_tool_action_spec,
         validate=validate_tool_call,
@@ -42,13 +45,16 @@ def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
     run = AgentRun(user_id="1", message="two reads", steps=steps)
     run.metadata["ai_cost_budget_units"] = 1
     runner.repository.save(run)
-    gate = Barrier(2)
+    gate, verified = Barrier(2), Event()
 
     def execute(step):
         # Both scheduler callbacks legitimately passed before either was billed.
         assert budget_exceeded_payload(run, additional_cost_units=1) is None
         gate.wait(timeout=3)
+        if delayed and step is steps[1]:
+            assert verified.wait(timeout=5)
         runner.execute_step(run, step, runtime_context={}, node_outputs={})
+        verified.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(execute, steps))
@@ -57,3 +63,6 @@ def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
     assert len(run.tool_calls) == 1
     assert run.metadata["ai_cost_units_total"] == 1
     assert run.metadata["ai_cost_budget_units"] == 1
+    # The synthetic executor supplied no independent readback. A late budget
+    # denial cannot reopen or fail the blocked run.
+    assert run.status == runner.repository.get(run.run_id).status == "blocked"

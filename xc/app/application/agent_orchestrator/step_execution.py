@@ -226,7 +226,6 @@ class StepExecution:
         step.status = "running"
         step.started_at = utc_now_iso()
         step.finished_at, step.error, step.duration_ms = "", "", 0
-        run.status = "running"
         attempt_count = step.attempt_count
         spec = self.dependencies.action_spec(step.tool_id, step.action)
         # Parallel scheduler prechecks can observe the same remaining credit.
@@ -245,7 +244,8 @@ class StepExecution:
                 step.error = str(denial["message"])
                 step.output = {"success": False, **denial, "retryable": False}
                 step.finished_at = utc_now_iso()
-                run.status, run.error = "failed", step.error
+                # A sibling may still be awaiting verification. Only the graph
+                # can settle the run after all admitted callbacks return.
                 run.metadata["ai_cost_budget_exceeded"] = True
                 step.duration_ms = max(0, int((time.perf_counter() - started) * 1000))
                 run.add_event(
@@ -261,6 +261,8 @@ class StepExecution:
                 )
                 self.repository.save(run)
                 return
+            if run.status in {"queued", "planning", "retrying"}:
+                run.status = "running"
             tool_call = ToolCall(
                 step_id=step.step_id, node_id=step.node_id, tool_id=step.tool_id, action=step.action,
                 params=copy.deepcopy(step.params or {}),

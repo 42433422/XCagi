@@ -6,10 +6,9 @@ import logging
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
-    DATASET_READ_PERMISSION,
-    DATASET_WRITE_PERMISSION,
     _coerce_access_context,
-    _resolve_tenant_for_access,
+    _read_tenant,
+    _write_tenant,
 )
 from app.application.dataset_rag.feedback import DatasetFeedbackStore, feedback_tenant
 from app.application.dataset_rag.models import DatasetAccessContext, _clean_key
@@ -97,14 +96,7 @@ class DatasetQualityReview:
     ) -> dict[str, Any]:
         """Questions that retrieved no usable evidence, most frequent first."""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         rows = self._query_gaps.list(dataset_id=dataset_key, tenant_id=tenant_key, limit=limit)
@@ -118,14 +110,7 @@ class DatasetQualityReview:
         access_context: DatasetAccessContext | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         removed = self._query_gaps.clear(dataset_id=dataset_key, tenant_id=tenant_key)

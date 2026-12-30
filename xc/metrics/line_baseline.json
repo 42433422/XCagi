@@ -1,5 +1,5 @@
 {
-  "lines": 3171281,
+  "lines": 3170961,
   "updated": "2026-12-31",
-  "note": "Unify checkpoints and atomic file commits with real failure tests, retire duplicate service logic"
+  "note": "Unify graph preflight, dispatch and completion in Rust and retire redundant service forwarding"
 }

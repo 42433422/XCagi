@@ -15,7 +15,8 @@ from app.application.dataset_rag.access_policy import (
     _coerce_access_context,
     _ensure_dataset_permission,
     _ensure_tenant_allowed,
-    _resolve_tenant_for_access,
+    _read_tenant,
+    _write_tenant,
 )
 from app.application.dataset_rag.chunk_context import (
     _attach_document_contexts,
@@ -310,13 +311,7 @@ class DatasetRetrieval:
         expand_section: bool = False,
     ) -> dict[str, Any]:
         dataset_key = _clean_key(dataset_id, default="default")
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"chunks": [], "citations": [], "answer": ""})
             return denied
@@ -591,13 +586,7 @@ class DatasetRetrieval:
         """Return one document's chunks (ACL filtered) for preview and hit testing."""
         dataset_key = _clean_key(dataset_id, default="default")
         doc_key = (document_id or "").strip()
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"document": None, "chunks": [], "total": 0})
             return denied
@@ -695,13 +684,7 @@ class DatasetRetrieval:
         """Replace the dataset synonym groups (empty mapping clears them)."""
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            "",
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(context, "", dataset_id=dataset_key)
         if denied is not None:
             return denied
         try:
@@ -751,14 +734,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """按租户读取问答对（问题参与召回，答案作为引用证据）。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"pairs": [], "total": 0})
             return denied
@@ -778,14 +754,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """写入问答对；默认整租户替换，``replace=False`` 时按问题+答案追加去重。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         try:
@@ -834,14 +803,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """清空当前租户的问答对，其它租户不受影响。"""
         dataset_key = _clean_key(dataset_id, default="default")
-        context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_WRITE_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _write_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         removed = 0
@@ -870,13 +832,7 @@ class DatasetRetrieval:
     ) -> dict[str, Any]:
         """Build a bounded, explainable graph from persisted documents and chunks."""
         dataset_key = _clean_key(dataset_id, default="default")
-        tenant_key, denied = _resolve_tenant_for_access(
-            access_context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(access_context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             denied.update({"nodes": [], "edges": [], "stats": {}})
             return denied

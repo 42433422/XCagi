@@ -203,23 +203,6 @@ def customer_name_question(message: str, context: dict[str, Any]) -> str:
     return f"你说的「{name}」是之前提到的「{similar[0]}」吗？请回复正确的客户名称和查询需求。"
 
 
-def _clearable_dataset_ids(tenant: str, access: Any) -> list[str]:
-    """Dataset ids the caller may clear, including the Persy memory dataset."""
-    ids: set[str] = {"persy-knowledge"}
-    try:
-        from app.application.dataset_rag_app_service import get_dataset_rag_app_service
-
-        catalog = get_dataset_rag_app_service().status(
-            tenant_id=tenant, access_context=access, include_documents=False
-        )
-        datasets = catalog.get("datasets") if catalog.get("success") else {}
-        if isinstance(datasets, dict):
-            ids.update(str(dataset_id) for dataset_id in datasets)
-    except RECOVERABLE_ERRORS:
-        logger.warning("chat clearable dataset lookup unavailable", exc_info=True)
-    return sorted(ids)
-
-
 def personal_evidence(owner: str, message: str, context: dict[str, Any]) -> str:
     """Shared by authorized chat, task planning and verified private inboxes."""
     from app.application.agent_runtime.chat import xiaox_admin

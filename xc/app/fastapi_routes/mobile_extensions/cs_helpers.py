@@ -51,32 +51,6 @@ def _mobile_cs_source_name(user: Any) -> str:
     return f"手机端 {display}"
 
 
-def _coerce_user_cs_reply(result: dict[str, Any], fallback: str) -> str:
-    data = result.get("data") if isinstance(result, dict) else None
-    if isinstance(data, dict):
-        error = str(data.get("error") or "").strip()
-        if data.get("ok") is False or error:
-            logger.info("user-cs employee returned non-fatal error for mobile cs: %s", error[:200])
-            return fallback
-        items = data.get("items")
-        if isinstance(items, list) and items:
-            first = items[0]
-            if isinstance(first, dict):
-                for key in ("message_text", "reply", "answer", "summary"):
-                    val = str(first.get(key) or "").strip()
-                    if val:
-                        return val
-            elif isinstance(first, str) and first.strip():
-                return first.strip()
-        summary = str(data.get("summary") or "").strip()
-        if summary:
-            return summary
-    error = str((result or {}).get("error") or "").strip() if isinstance(result, dict) else ""
-    if error:
-        logger.info("user-cs employee failed for mobile cs: %s", error[:200])
-    return fallback
-
-
 def _strip_markdown_json_fence(text: str) -> str:
     if not text.startswith("```"):
         return text

@@ -13,9 +13,11 @@ from xcagi_core import (
 )
 from xcagi_core import (
     catalog_terminal_matches,
+    execution_plan,
     plan_approvals,
     plan_dispatch_step,
-    plan_preflight,
+    plan_reconcile,
+    resume_plan_error,
 )
 
 from app.application.agent_orchestrator.clarification import (
@@ -118,50 +120,8 @@ def _execution_registry(context: dict[str, Any], plan: PlanGraph | None = None) 
     )
 
 
-def _audit_plan(
-    plan: PlanGraph, active: list[AgentStep], context: dict[str, Any], *, executing: AgentRun | None = None
-) -> tuple[str, dict[str, AgentStep] | None, set[str] | None, Any, Any]:
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-    from app.application.workflow.planning_graph_policy import validate_required_params
-
-    def validate() -> str | None:
-        registry = _execution_registry(context, plan)
-        if executing is not None:
-            from app.application.agent_orchestrator.decomposition_quality import (
-                record_plan_preflight,
-            )
-
-            return record_plan_preflight(executing, plan, registry)
-        return validate_required_params(plan, registry)
-
-    return plan_preflight(plan, active, context, actor_tool_denial, validate)
-
-
 def _mark_prior_effects_for_reconciliation(run: AgentRun, error_code: str) -> list[str]:
-    """Prevent replay when a resumed graph is rejected after unsafe work completed."""
-    unsafe: list[str] = []
-    for step in run.steps:
-        if step.status != "completed":
-            continue
-        spec = get_tool_action_spec(step.tool_id, step.action)
-        if not step.idempotent or spec is None or spec.idempotent is not True:
-            unsafe.append(step.step_id)
-    if not unsafe:
-        return []
-    previous = run.metadata.get("recovery")
-    previous_ids = (
-        previous.get("step_ids", [])
-        if isinstance(previous, dict) and previous.get("state") == "manual_reconciliation_required"
-        else []
-    )
-    unsafe = sorted({str(item) for item in (*previous_ids, *unsafe) if str(item)})
-    run.metadata["non_retryable"] = True
-    run.metadata["recovery"] = {
-        "state": "manual_reconciliation_required",
-        "error_code": str(error_code or "workflow_plan_rejected"),
-        "step_ids": unsafe,
-    }
-    return unsafe
+    return plan_reconcile(run, error_code, get_tool_action_spec)
 
 
 def _verified_catalog_terminal(run: AgentRun, step: AgentStep) -> dict[str, Any] | None:
@@ -624,16 +584,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return "持久化执行计划缺失或标识不匹配，拒绝续跑"
         if validate_plan_graph(plan):
             return "持久化执行计划图校验失败，拒绝续跑"
-        reason, *_ = _audit_plan(plan, active_plan_steps(run), context)
-        return {
-            "": "",
-            "nodes": "持久化计划与执行步骤不一致，拒绝续跑",
-            "call": "持久化计划参数或依赖已变化，拒绝续跑",
-            "denied": "计划权限复核未通过，拒绝续跑",
-            "invalid": "计划不再符合当前工具注册表或参数契约，拒绝续跑",
-            "approvals": "计划审批节点清单无效，拒绝续跑",
-            "policy": "计划风险或幂等属性与当前工具契约不一致，拒绝续跑",
-        }[reason]
+        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+        from app.application.workflow.planning_graph_policy import validate_required_params
+
+        return resume_plan_error(
+            plan, active_plan_steps(run), context, actor_tool_denial,
+            lambda: validate_required_params(plan, _execution_registry(context, plan)),
+        )
 
     def continue_after_clarification(
         self,
@@ -982,113 +939,23 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             self._repo.save(run)
             return
 
-        # LangGraph schedules nodes; StepExecution retains permission, idempotency, billing, approval and audit.
+        from app.application.agent_orchestrator.decomposition_quality import record_plan_preflight
         from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
         approved = str(approved_step_id or "").strip()
         plan = self._durable_plan(run)
-        if plan is None or not plan.nodes:
-            run.status, run.error = "blocked", "持久化计划图缺失，拒绝执行"
-            _mark_prior_effects_for_reconciliation(run, "workflow_plan_missing")
-            run.add_event("workflow.graph_rejected", run.error, {"run_id": run.run_id})
+
+        def review() -> str | None:
+            return record_plan_preflight(run, plan, _execution_registry(runtime_context, plan))
+
+        bindings = execution_plan(
+            run, plan, active_steps, runtime_context,
+            (actor_tool_denial, review, get_tool_action_spec), (plan_to_dict, canonical_hash),
+        )
+        if bindings is None or plan is None:
             self._repo.save(run)
             return
-
-        def reject_plan(message: str, reason: str, *, graph=False, audit_message="", **details: Any) -> None:
-            run.status, run.error = "blocked", message
-            unsafe = _mark_prior_effects_for_reconciliation(run, reason)
-            if not graph:
-                details["execution_started"] = False
-            run.add_event(
-                "workflow.graph_rejected" if graph else "workflow.plan_audit_rejected",
-                audit_message or message,
-                {
-                    "run_id": run.run_id,
-                    **details,
-                    "reconciliation_required": bool(unsafe),
-                    "completed_non_idempotent_step_ids": unsafe,
-                },
-            )
-            self._repo.save(run)
-
-        failure, steps_by_node, approval_ids, node, detail = _audit_plan(
-            plan, active_steps, runtime_context, executing=run
-        )
-        if failure == "nodes" or steps_by_node is None:
-            reject_plan("计划图节点与已保存执行步骤不一致，拒绝执行", "workflow_node_set_mismatch", graph=True)
-            return
-        if failure == "call":
-            reject_plan(
-                "计划节点与已持久化执行步骤不一致，拒绝执行",
-                "workflow_plan_mismatch", node_id=node.node_id,
-            )
-            return
-
-        if failure == "denied":
-            step, denial = steps_by_node[node.node_id], detail
-            code = str(denial.get("error_code") or "tool_permission_denied")
-            run.status, run.error = "blocked", str(denial.get("message") or "权限校验失败")
-            call = {"tool_id": node.tool_id, "action": node.action}
-            reason = {
-                **call,
-                "reason": str(denial.get("reason") or code),
-                "user_id": str(runtime_context.get("user_id") or ""),
-            }
-            # Never overwrite a previously executed receipt on preflight refusal.
-            if step.status in {"pending", "waiting_user"}:
-                step.error = run.error
-                step.output = {
-                    **reason,
-                    "success": False,
-                    "error_code": code,
-                    "message": run.error,
-                    "task_id": run.run_id,
-                }
-            run.add_event(
-                "tool.permission_denied",
-                run.error,
-                {**reason, "step_id": step.step_id, "execution_started": False},
-            )
-            reject_plan(
-                run.error, code, audit_message="完整计划权限预检未通过，未执行任何节点",
-                **call, node_id=node.node_id, error_code=code,
-            )
-            return
-        if failure == "invalid":
-            reject_plan(f"执行前计划审核未通过：{detail}", "workflow_plan_audit_rejected")
-            return
-        if failure == "approvals" or approval_ids is None:
-            reject_plan("审批计划节点清单无效，拒绝执行", "approval_plan_invalid")
-            return
-        if failure == "policy":
-            step = steps_by_node[node.node_id]
-            reject_plan(
-                "计划风险/幂等策略与持久化执行步骤不一致，拒绝执行",
-                "workflow_policy_mismatch", node_id=node.node_id,
-                expected_risk="high" if node.node_id in approval_ids else node.risk,
-                step_risk=step.risk, plan_idempotent=node.idempotent, step_idempotent=step.idempotent,
-            )
-            return
-        if failure:
-            raise ValueError(f"unexpected plan audit result: {failure}")
-        nodes_by_id = {node.node_id: node for node in plan.nodes}
-        for node_id in approval_ids:
-            nodes_by_id[node_id].risk = "high"
-
-        audited_plan = plan_to_dict(plan)
-        run.add_event(
-            "workflow.plan_audited",
-            "完整计划已通过服务端注册表和参数预检",
-            {
-                "run_id": run.run_id,
-                "plan_sha256": canonical_hash(audited_plan),
-                "node_count": len(plan.nodes),
-                "execution_started": False,
-                "permissions_preflighted": True,
-                "approval_required_node_ids": sorted(approval_ids),
-            },
-        )
-        run.metadata["plan"] = audited_plan
+        steps_by_node, approval_ids, nodes_by_id = bindings
         stopped_for_interaction = False
         waiting_for_enterprise_readback = False
 
@@ -1336,8 +1203,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     scope=f"{tool_id}.{action}",
                 )
                 if budget is not None:
-                    self._mark_budget_exceeded(run, step, budget, node_outputs=outputs)
-                    return service_failure(error_code="budget_exceeded", message=run.error)
+                    step.status, step.error = "failed", str(budget["message"])
+                    run.add_event("budget.exceeded", step.error, {**budget, **step_identity(step)})
+                    return service_failure(error_code="budget_exceeded", message=step.error)
                 self._execute_step(run, step, runtime_context=runtime_context, node_outputs=outputs)
                 if run.status == "blocked":
                     # A frozen-contract denial is a host fence. Preserve the
@@ -1473,96 +1341,31 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.add_event("workflow.graph_rejected", run.error, {"run_id": run.run_id})
             self._repo.save(run)
             return
-        for node_id, output in (graph_result.final_context.get("node_outputs") or {}).items():
-            if node_id in steps_by_node and isinstance(output, dict):
-                step = steps_by_node[node_id]
-                business_outcome = output.get("business_outcome")
-                node_outputs[node_id] = (
-                    dict(business_outcome) if isinstance(business_outcome, dict) else output
-                )
-                if step.tool_id == "clarify" and output.get("requires_confirmation"):
-                    pause_for_clarification(run, step, node_outputs)
-                    step.output = {**output, **step.output}
-                    run.final_output = {"clarification": {"step_id": step.step_id, **step.output}}
-                    stopped_for_interaction = True
-        if waiting_for_enterprise_readback:
-            pause_for_enterprise_readback()
-        if stopped_for_interaction or run.status in {"waiting_user", "blocked"}:
-            self._repo.save(run)
-            if run.status == "blocked" and (
-                (run.metadata.get("recovery") or {}).get("state") != "result_pending"
-                or any(
-                    execution_result_outcome_unknown(call.output, include_execution=True)
-                    for call in run.tool_calls
-                )
-            ):
-                self._remember_run_outcome_for(run)
-                self._repo.save(run)
-            return
-        if not graph_result.success:
-            failed = next((item for item in active_steps if item.status == "failed"), None)
-            run.status = "failed"
-            run.error = run.error or (
-                failed.error if failed else graph_result.message or "workflow graph failed"
-            )
+
+        from xcagi_core import finish_workflow
+
+        def clarify(step: AgentStep, output: dict[str, Any]) -> None:
+            pause_for_clarification(run, step, node_outputs)
+            step.output = {**output, **step.output}
+            run.final_output = {"clarification": {"step_id": step.step_id, **step.output}}
+
+        def compensate() -> None:
             from app.application.agent_orchestrator.compensation import apply_failure_compensations
             from app.application.agent_orchestrator.plan_revision_execution import (
                 record_local_failures,
             )
 
-            affected = record_local_failures(run, plan)
             apply_failure_compensations(
-                self, run, plan=plan, runtime_context=runtime_context, affected_node_ids=affected
+                self, run, plan=plan, runtime_context=runtime_context,
+                affected_node_ids=record_local_failures(run, plan),
             )
-            budget_event = next(
-                (event for event in reversed(run.events) if event.event_type == "budget.exceeded"),
-                None,
-            )
-            if failed is not None and budget_event is not None:
-                # The normal cost refresh recomputes the actual spent amount (zero
-                # for a preflight rejection); preserve the fact that the requested
-                # operation was blocked because its projected cost crossed budget.
-                self._mark_budget_exceeded(
-                    run, failed, dict(budget_event.data), node_outputs=node_outputs
-                )
-                self._repo.save(run)
-                return
-            self._usage.refresh_run_cost_metadata(run)
-            self._usage.refresh_repair_metadata(run)
-            self._project_execution(run, node_outputs, failure=failed.step_id if failed else "")
-            self._knowledge.stage_terminal_feedback(run)
-            self._repo.save(run)
-            self._remember_run_outcome_for(run)
-            self._repo.save(run)
-            return
-        executed_nodes = set(graph_result.final_context.get("executed") or [])
-        for step in active_steps:
-            if step.status == "pending" and step.node_id not in executed_nodes:
-                step.status = "skipped"
-                step.error = "条件路由未选中该步骤"
-                run.add_event(
-                    "step.skipped", step.error, {"step_id": step.step_id, "node_id": step.node_id}
-                )
-        if self._apply_requested_control(run):
-            return
-        verification = project_verification(run)
-        if verification["accepted"] is not True:
-            run.status, run.error = "blocked", "独立结果核验尚未通过，请先核验原执行回执"
-            _mark_prior_effects_for_reconciliation(run, "result_verification_required")
-            run.final_output["node_outputs"] = completed_outputs()
-            self._repo.save(run)
-            self._remember_run_outcome_for(run)
-            self._repo.save(run)
-            return
-        run.status = "completed"
-        self._ingest_confirmed_plan_artifacts(run)
-        self._usage.refresh_run_cost_metadata(run)
-        self._usage.refresh_repair_metadata(run)
-        self._project_execution(run, node_outputs, verification=verification)
-        run.add_event("run.completed", "Agent run 执行完成", run.final_output)
-        self._knowledge.stage_terminal_feedback(run)
-        self._repo.save(run)
-        self._remember_run_outcome_for(run)
+
+        finish_workflow(
+            self, run, graph_result, (active_steps, steps_by_node, node_outputs),
+            (stopped_for_interaction, waiting_for_enterprise_readback),
+            (clarify, pause_for_enterprise_readback, execution_result_outcome_unknown),
+            (compensate, project_verification, _mark_prior_effects_for_reconciliation, completed_outputs),
+        )
 
     def _mark_budget_exceeded(
         self,

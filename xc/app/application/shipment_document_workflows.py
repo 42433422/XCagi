@@ -20,20 +20,6 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
-def _shipment_document(parsed_data: Any) -> dict[str, Any]:
-    if isinstance(parsed_data, dict):
-        parsed = parsed_data
-    else:
-        try:
-            import json
-
-            parsed = json.loads(parsed_data or "{}")
-        except (TypeError, ValueError):
-            return {}
-    document = parsed.get("document") if isinstance(parsed, dict) else None
-    return document if isinstance(document, dict) else {}
-
-
 class ShipmentDocumentWorkflowMixin:
     _document_generator: ShipmentDocumentGeneratorPort | None
     _record_store: ShipmentRecordStorePort | None

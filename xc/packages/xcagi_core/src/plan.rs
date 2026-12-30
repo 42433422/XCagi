@@ -834,7 +834,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         product_preview_error, product_import_verdict, dependency_order, plan_bindings,
         revision_calls, revision_effects_safe, plan_dispatch_step, plan_approvals,
         can_replay_interrupted_read, continuation_allowed, preflight::python::plan_preflight,
-        same_planned_call, catalog_action_matches,
+        preflight::python::execution_plan, preflight::python::resume_plan_error,
+        preflight::python::plan_reconcile, same_planned_call, catalog_action_matches,
     )?;
     approval::register(m)?;
     attempt::python::register(m)?;

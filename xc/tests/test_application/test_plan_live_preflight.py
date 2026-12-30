@@ -227,3 +227,32 @@ def test_resume_rechecks_call_after_live_validation(trusted_actor, monkeypatch):
     assert rejected[0]["execution_started"] is False
     assert run.tool_calls == []
     dispatcher.execute_with_deadline.assert_not_called()
+
+
+def test_rejected_restart_preserves_original_effect_and_prior_reconciliation(trusted_actor, monkeypatch):
+    from app.application.agent_orchestrator import orchestrator
+
+    actor = trusted_actor(role="admin", tier="admin")
+    monkeypatch.setenv("XCAGI_COMPUTER_USE_ENABLED", "1")
+    context = {**actor.context, "employee_tool_allowlist": ["customers"]}
+    runner, run, dispatcher, repository = _start(
+        actor, _inspect_plan("rejected-restart"), context=context, auto_execute=False,
+    )
+    step = run.steps[-1]
+    step.status = "completed"
+    step.output = {"success": True, "receipt": "original"}
+    run.metadata["recovery"] = {
+        "state": "manual_reconciliation_required", "step_ids": ["older", "older"],
+    }
+    # An absent registration on restart makes even a previously safe step uncertain.
+    monkeypatch.setattr(orchestrator, "get_tool_action_spec", lambda *_: None)
+    runner._execute_ready_steps(run, runtime_context=context)
+    saved = repository.get(run.run_id)
+    assert saved.status == "blocked" and saved.metadata["non_retryable"] is True
+    assert saved.steps[-1].output == {"success": True, "receipt": "original"}
+    ids = sorted(["older", step.step_id])
+    assert saved.metadata["recovery"]["step_ids"] == ids
+    audit = next(e for e in saved.events if e.event_type == "workflow.plan_audit_rejected")
+    assert audit.data["completed_non_idempotent_step_ids"] == ids
+    assert audit.data["execution_started"] is False
+    dispatcher.execute_with_deadline.assert_not_called()

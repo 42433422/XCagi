@@ -803,13 +803,6 @@ class AiGroupChatService:
             persist=persist,
         )
 
-    def _initial_relay_progress_from_report(
-        self, *, user_id: int, group_id: str, report_row: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        return self._work_dispatch.initial_relay_progress_from_report(
-            user_id=user_id, group_id=group_id, report_row=report_row
-        )
-
 
 __all__ = [
     "AiGroupChatService",

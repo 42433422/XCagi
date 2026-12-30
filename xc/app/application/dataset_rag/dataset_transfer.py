@@ -7,11 +7,10 @@ from copy import deepcopy
 from typing import Any
 
 from app.application.dataset_rag.access_policy import (
-    DATASET_READ_PERMISSION,
     DATASET_WRITE_PERMISSION,
     _coerce_access_context,
     _ensure_dataset_permission,
-    _resolve_tenant_for_access,
+    _read_tenant,
 )
 from app.application.dataset_rag.models import (
     DatasetAccessContext,
@@ -46,13 +45,7 @@ class DatasetTransfer:
 
         dataset_key = _clean_key(dataset_id, default="default")
         context = _coerce_access_context(access_context)
-        tenant_key, denied = _resolve_tenant_for_access(
-            context,
-            tenant_id,
-            required_permission=DATASET_READ_PERMISSION,
-            default_without_context="",
-            dataset_id=dataset_key,
-        )
+        tenant_key, denied = _read_tenant(context, tenant_id, dataset_id=dataset_key)
         if denied is not None:
             return denied
         visible = document_read_filter(dataset_key, context)
