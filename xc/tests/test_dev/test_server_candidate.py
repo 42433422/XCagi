@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -42,6 +43,51 @@ def test_server_reuses_same_run_frontend_and_only_publishes_raw_archive_privatel
     assert package["with"]["path"] == "${{ runner.temp }}/xcagi-server-package/"
     assert package["if"] == "github.event.repository.private == true"
     assert all(step["with"]["if-no-files-found"] == "error" for step in (receipt, package))
+
+
+def test_production_builder_uses_pinned_target_rust_without_shipping_compiler():
+    """Release uses Dockerfile production; its wheels require a current Rust."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    stages = {}
+    matches = list(re.finditer(r"^FROM (\S+) AS (\S+)\s*$", dockerfile, re.MULTILINE))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(dockerfile)
+        stages[match[2]] = (match[1], dockerfile[match.end() : end])
+    rust_base, _ = stages["rust-toolchain"]
+    assert rust_base == (
+        "rust:1.96.0-slim-trixie@sha256:"
+        "c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28"
+    )
+    build_base, toolchain = stages["rust-python-builder"]
+    production_base, production = stages["production"]
+    assert (
+        build_base
+        == production_base
+        == (
+            "python:3.11-slim-trixie@sha256:"
+            "460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d"
+        )
+    )
+    for directory in ("/usr/local/cargo", "/usr/local/rustup"):
+        assert f"COPY --from=rust-toolchain {directory} {directory}" in toolchain
+    assert "CARGO_HOME=/usr/local/cargo" in toolchain
+    assert "RUSTUP_HOME=/usr/local/rustup" in toolchain
+    assert "RUSTUP_TOOLCHAIN=1.96.0" in toolchain
+    assert "PATH=/usr/local/cargo/bin:$PATH" in toolchain
+    assert "rustc --version | grep -E '^rustc 1\\.96\\.0 '" in toolchain
+    assert "cargo --version | grep -E '^cargo 1\\.96\\.0 '" in toolchain
+    assert not re.search(r"\b(?:cargo|rustc)\s+(?:cargo|rustc)\b", dockerfile)
+    assert stages["builder"][0] == stages["development"][0] == "rust-python-builder"
+    builder = stages["builder"][1]
+    assert "COPY packages /build/packages" in builder
+    assert (
+        "pip wheel --no-cache-dir --wheel-dir /build/wheels -r requirements.txt -r memory-requirements.txt"
+        in builder
+    )
+    assert "COPY --from=builder /build/wheels /wheels" in production
+    assert "COPY --from=rust-toolchain" not in production and "/usr/local/cargo" not in production
+    assert "USER appuser" in production and "HEALTHCHECK" in production
+    assert 'CMD ["gunicorn", "--config", "gunicorn_config.py", "run:app"]' in production
 
 
 @pytest.fixture
