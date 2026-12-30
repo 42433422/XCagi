@@ -27,7 +27,12 @@ GITHUB_API = "https://api.github.com"
 
 # workflow `name:` → 适用过期过滤的触发事件。不在此表中的 workflow / event 一律不过滤。
 # "CI/CD Pipeline" 的 push / schedule / workflow_dispatch 会构建并部署发布物，只过滤 PR 代码 CI。
+RELEASE_BUILD_WORKFLOW = "Build All Packages"
+RELEASE_BUILD_PATH = ".github/workflows/build-all-packages.yml"
+
 CODE_CI_STALE_FILTER: dict[str, frozenset[str]] = {
+    # The candidate build is source-bound; publishing is never a code-CI retry.
+    RELEASE_BUILD_WORKFLOW: frozenset({"workflow_dispatch"}),
     "XCagi engineering checks": frozenset({"pull_request", "push"}),
     "Agent Cross-module Contracts": frozenset({"pull_request", "push"}),
     "Browser MCP live acceptance": frozenset({"pull_request"}),
@@ -45,6 +50,7 @@ CODE_CI_STALE_FILTER: dict[str, frozenset[str]] = {
     "ci-mobile-flutter": frozenset({"pull_request", "push"}),
 }
 CODE_CI_PATHS = {
+    RELEASE_BUILD_PATH: RELEASE_BUILD_WORKFLOW,
     ".github/workflows/fhd-windows-backend-runtime.yml": "Windows installer candidate",
     ".github/workflows/fhd-changelog-gate.yml": "Changelog gate",
     ".github/workflows/browser-mcp-live.yml": "Browser MCP live acceptance",
@@ -490,6 +496,23 @@ def evaluate(
             )
         ):
             return Decision(BLOCK, "source_mismatch_between_event_and_api", **base)
+        if path == RELEASE_BUILD_PATH:
+            # A release candidate is repairable only for the same repository's
+            # explicitly dispatched main build. A publish run, fork, or cancel
+            # is never substituted for that original source identity.
+            head = run.get("head_repository") or {}
+            own = run.get("repository") or {}
+            if (
+                event != "workflow_dispatch"
+                or base["head_branch"] != "main"
+                or str(head.get("full_name") or "").casefold() != repo.casefold()
+                or str(own.get("full_name") or "").casefold() != repo.casefold()
+                or not _repository_id(head)
+                or _repository_id(head) != _repository_id(own)
+            ):
+                return Decision(BLOCK, "release_build_source_not_authorized", **base)
+            if run["status"] == "completed" and run["conclusion"] not in {"success", "failure"}:
+                return Decision(SKIP, "release_build_not_failed", **base)
         if path not in CODE_CI_PATHS:
             if workflow in CODE_CI_STALE_FILTER or any(
                 re.fullmatch(re.escape(name) + r" [0-9a-f]{40}", workflow)

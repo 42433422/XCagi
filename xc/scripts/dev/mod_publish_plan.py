@@ -422,6 +422,99 @@ def reconcile_public_inventory(
     return {"complete": complete, "categories": categories, "inventory": rows}
 
 
+def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, Any]:
+    """Conservative advisory lane for an already-installed host's Mod-only update.
+
+    Git objects, not a model's list of changed files, determine the scope. A
+    matching base SHA must still be verified against the real installed host by
+    the release owner. No readiness flag grants signing/publication authority.
+    """
+    for value in (source_sha, base_sha):
+        if not re.fullmatch(r"[0-9a-f]{40}", value):
+            raise ValueError("hotfix planning requires exact source and base SHA")
+    if source_sha == base_sha or run(root, "git", "rev-parse", "HEAD") != source_sha:
+        raise ValueError("hotfix checkout must be a distinct exact source SHA")
+    run(root, "git", "merge-base", "--is-ancestor", source_sha, "refs/remotes/origin/main")
+    run(root, "git", "merge-base", "--is-ancestor", base_sha, source_sha)
+    paths = [
+        p
+        for p in run(
+            root, "git", "diff", "--name-only", "-z", "--no-renames", base_sha, source_sha
+        ).split("\0")
+        if p
+    ]
+    sources: set[str] = set()
+    reasons: list[str] = []
+    # Unknown or executable/backend/native/schema changes require the ordinary
+    # full release or independent compatibility review; never silently hotfix.
+    suffixes = {
+        ".vue",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".css",
+        ".scss",
+        ".json",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+    }
+    for path in paths:
+        source = source_root(path)
+        if not source:
+            reasons.append(f"outside_existing_mod:{path}")
+            continue
+        sources.add(source)
+        rel = PurePosixPath(path).relative_to(source)
+        if rel.as_posix() == "manifest.json":
+            continue
+        if (
+            not rel.parts
+            or rel.parts[0] not in {"frontend", "resources"}
+            or rel.suffix.lower() not in suffixes
+            or any(
+                part.lower() in {"migration", "migrations", "alembic", "native", "bin", "scripts"}
+                for part in rel.parts
+            )
+        ):
+            reasons.append(f"compatibility_not_proven:{path}")
+    for source in sorted(sources):
+        manifest_path = f"{source}/manifest.json"
+        try:
+            old = json.loads(run(root, "git", "show", f"{base_sha}:{manifest_path}"))
+            new = json.loads(run(root, "git", "show", f"{source_sha}:{manifest_path}"))
+        except (subprocess.CalledProcessError, ValueError):
+            reasons.append(f"existing_mod_identity_missing:{source}")
+            continue
+        if not isinstance(old, dict) or not isinstance(new, dict) or old.get("id") != new.get("id"):
+            reasons.append(f"existing_mod_identity_changed:{source}")
+            continue
+        try:
+            increased = version(new.pop("version", None)) > version(old.pop("version", None))
+        except ValueError:
+            increased = False
+        # Only the existing module's version may change; an authorization,
+        # dependency, declared handler, or compatibility change is not a hotfix.
+        if not increased or new != old:
+            reasons.append(f"manifest_requires_compatibility_review:{source}")
+    if not sources:
+        reasons.append("no_existing_mod_source")
+    return {
+        "status": "candidate_only" if not reasons else "requires_full_release_or_review",
+        "base_sha": base_sha,
+        "source_sha": source_sha,
+        "sources": sorted(sources),
+        "blocking_reasons": reasons,
+        "release_authorized": False,
+        "requires_signed_package": True,
+        "requires_compatibility_and_rollback": True,
+        "requires_installed_host_identity": True,
+        "requires_user_update_confirmation": True,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True)
@@ -430,6 +523,10 @@ def main() -> int:
     parser.add_argument("--base-sha", default="", help="Exact prior main SHA for push planning")
     parser.add_argument("--public-only", action="store_true")
     parser.add_argument("--plan-only", action="store_true", help="Discovery only; not release authorization")
+    parser.add_argument(
+        "--host-hotfix-plan", action="store_true",
+        help="Advisory existing Mod-only host-version-preserving update plan; never publish",
+    )
     parser.add_argument("--inventory-only", action="store_true", help="Reconcile all public canonical sources with the existing public catalog; never publish")
     parser.add_argument("--catalog-base", default="", help="HTTPS origin for read-only inventory reconciliation")
     parser.add_argument("--wait-seconds", type=int, default=0)
@@ -438,6 +535,19 @@ def main() -> int:
     root = Path(run(Path.cwd(), "git", "rev-parse", "--show-toplevel"))
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
         raise ValueError("invalid repository")
+    hotfix = None
+    if args.host_hotfix_plan:
+        if not args.plan_only or not args.base_sha or args.inventory_only or args.mod_id:
+            raise ValueError("host-hotfix-plan requires exact base-sha, plan-only, and all changed paths")
+        hotfix = host_hotfix_scope(root, args.source_sha, args.base_sha)
+        if hotfix["status"] != "candidate_only":
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(
+                json.dumps({"plan_only": True, "host_hotfix": hotfix, "include": []}, indent=2)
+                + "\n"
+            )
+            print(json.dumps({"include": [], "host_hotfix": hotfix}))
+            return 1
     if args.inventory_only:
         if (
             not args.plan_only or not args.public_only or not args.catalog_base
@@ -476,7 +586,10 @@ def main() -> int:
     if args.plan_only:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
-            json.dumps({"source_sha": args.source_sha, "plan_only": True, "include": rows}, indent=2) + "\n"
+            json.dumps(
+                {"source_sha": args.source_sha, "plan_only": True, "include": rows,
+                 **({"host_hotfix": hotfix} if hotfix else {})}, indent=2,
+            ) + "\n"
         )
         print(json.dumps({"include": rows}, separators=(",", ":")))
         return 0

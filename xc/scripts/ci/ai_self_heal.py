@@ -889,12 +889,22 @@ def create_remediation_issue(
         f"- Head Repository: `{head_repo or repo}`\n"
         f"- Correlation/Fingerprint: `{fingerprint}`\n"
         + "".join(f"- {mark}\n" for mark in markers or [])
+        + (
+            "- Release-Owner: `deploy-release-officer`\n"
+            if workflow == freshness.RELEASE_BUILD_WORKFLOW
+            else ""
+        )
         + "\n"
         "### 提取结果\n\n"
         f"{error_lines}\n\n"
         "### 运行日志摘录\n\n"
         f"```text\n{log_excerpt[-12000:]}\n```\n\n"
         "请定位根因、实现最小安全修复、执行相关测试并创建 PR。"
+        + (
+            "\n仅修复原构建失败；不得重跑发布流水线、执行发布或替换现有签名制品。发布部署主管应跟踪新的真实构建与既有发布/签收回执。"
+            if workflow == freshness.RELEASE_BUILD_WORKFLOW
+            else ""
+        )
     )
     payload = {
         "title": f"[auto-incident] Repair {workflow or 'failed workflow'} run {run_id}",
@@ -1071,6 +1081,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="扫描授权的 main PR，并将当前 HEAD 上受支持的失败 CI 接入既有 Para 自愈链路",
     )
+    parser.add_argument(
+        "--scan-release-build",
+        action="store_true",
+        help="核对当前main原正式候选构建失败，只沿原事故修复链登记，不重跑或发布",
+    )
     args = parser.parse_args(argv)
 
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -1079,6 +1094,8 @@ def main(argv: list[str] | None = None) -> int:
         return reconcile_incidents(token, repo, dry_run=args.dry_run)
     if args.scan_open_prs:
         return scan_open_prs(token, repo, dry_run=args.dry_run)
+    if args.scan_release_build:
+        return scan_release_build(token, repo, dry_run=args.dry_run)
 
     # autonomy/ 分支不递归
     if is_autonomy_branch(args.branch):
@@ -1349,6 +1366,75 @@ def scan_open_prs(token: str, repo: str, *, dry_run: bool = False) -> int:
         if code:
             result = code
     return result
+
+
+def scan_release_build(token: str, repo: str, *, dry_run: bool = False) -> int:
+    """Hourly bounded backstop for an original main candidate that failed.
+
+    A newer running/succeeded attempt wins over an older failed run. The
+    normal incident entrypoint rechecks identity and deduplicates; no build,
+    publish, approval, or deployment is dispatched from this observer.
+    """
+    if not token or not repo or httpx is None:
+        print("::error::[release-monitor] GitHub access unavailable")
+        return 2
+    get = _github_getter(token, repo)
+    try:
+        head = freshness._get(get, f"/repos/{repo}/branches/main")["commit"]["sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise ValueError("invalid current main SHA")
+        rows = list(
+            freshness.pages(
+                get,
+                f"/repos/{repo}/actions/workflows/build-all-packages.yml/runs",
+                {"branch": "main", "event": "workflow_dispatch", "head_sha": head},
+                key="workflow_runs",
+            )
+        )
+        candidates = [
+            run
+            for run in rows
+            if (
+                run.get("path") == freshness.RELEASE_BUILD_PATH
+                and run.get("head_branch") == "main"
+                and run.get("head_sha") == head
+                and run.get("event") == "workflow_dispatch"
+                and str((run.get("head_repository") or {}).get("full_name") or "").casefold()
+                == repo.casefold()
+            )
+        ]
+        if not candidates:
+            print("[release-monitor] no current exact-main build observed; not a release success")
+            return 0
+        run = max(candidates, key=_run_order)
+    except (
+        freshness.LookupFailed,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        *RECOVERABLE_ERRORS,
+    ) as exc:
+        print(f"::error::[release-monitor] read failed: {type(exc).__name__}")
+        return 2
+    if run.get("status") != "completed" or run.get("conclusion") != "failure":
+        print(
+            "[release-monitor] latest candidate is not a completed failure; not a release success"
+        )
+        return 0
+    return main(
+        [
+            "--run-id",
+            str(run["id"]),
+            "--workflow",
+            freshness.RELEASE_BUILD_WORKFLOW,
+            "--branch",
+            "main",
+            "--head-repo",
+            repo,
+            *(["--dry-run"] if dry_run else []),
+        ]
+    )
 
 
 def _run_order(run: dict) -> tuple[str, int, int]:
