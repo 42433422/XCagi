@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import hashlib
@@ -8,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.absorption_state import closed_loop_proof
 from retort_engine.bounded_agent_loop import (
     detect_stuck_pattern,
@@ -455,14 +457,6 @@ def _implementation_hashes(root: Path, layer: str) -> dict[str, str]:
         if path.is_file():
             hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _comparative_benchmark(root: Path) -> dict[str, Any]:

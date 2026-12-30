@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -7,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.operational_errors import BOUNDARY_ERRORS
 from retort_engine.pr_dry_run import review_pr_url
 
@@ -250,11 +252,3 @@ def _dedupe(values: list[str] | tuple[str, ...]) -> list[str]:
             deduped.append(text)
             seen.add(text)
     return deduped
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

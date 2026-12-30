@@ -1,10 +1,12 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as read_json
+from retort_engine._evidence import read_text as read_text
 from retort_engine.absorption_state import closed_loop_proof, load_absorption_state
 from retort_engine.capability_audit import (
     capability_absorption_audit,
@@ -1235,18 +1237,3 @@ def _latest_run_evidence(project: Path) -> list[str]:
                 f"latest_absorption_crash_isolation_verified_count={summary.get('crash_isolation_verified_count', '')}",
             ]
     return []
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

@@ -18,9 +18,16 @@ from xcagi_core import (
     recovery_decision,
     recovery_evaluation,
     recovery_evidence,
+    recovery_family,
+    recovery_history,
     recovery_lineage,
     recovery_method,
+    recovery_promotion,
     recovery_rank,
+    recovery_scope,
+    recovery_signal,
+    recovery_status,
+    recovery_withdrawn,
 )
 
 from app.application.agent_orchestrator.redecomposition import (
@@ -59,33 +66,6 @@ _WITHDRAWAL = (*_ADOPTION, "basis_digest")
 _PROMOTION = (*_WITHDRAWAL, "evaluation_digest")
 _FAILED = {"failed", "timed_out", "rejected", "cancelled"}
 _SETTLED = _FAILED | {"completed", "blocked", "unknown"}
-
-
-def _scope(run: AgentRun) -> tuple[str, str, str]:
-    context = run.metadata.get("runtime_context") or {}
-    binding = context.get("_mod_authorization") or {}
-    return (
-        run.user_id,
-        str(context.get("tenant_id") or ""),
-        str(binding.get("mod_id") or context.get("mod_id") or context.get("active_mod_id") or ""),
-    )
-
-
-def _family(run: AgentRun) -> str:
-    task = run.metadata.get("task_context") or {}
-    context = run.metadata.get("runtime_context") or {}
-    # Legacy child snapshots sometimes freeze their own run_id as root. Their
-    # original parent still identifies the task family; child ids are not holdouts.
-    root = str(task.get("root_run_id") or context.get("root_run_id") or "")
-    if root and root != run.run_id:
-        return root
-    return str(context.get("parent_run_id") or task.get("parent_run_id") or root or run.run_id)
-
-
-def _history(run: AgentRun) -> list[dict[str, Any]]:
-    state = run.metadata.get("plan_revision")
-    history = state.get("history") if isinstance(state, dict) else None
-    return history if isinstance(history, list) and all(isinstance(r, dict) for r in history) else []
 
 
 def _shape(value: Any, identities: dict[str, str], key: str = "", *, literal=False) -> Any:
@@ -132,7 +112,7 @@ def _baseline(run: AgentRun) -> dict[str, Any] | None:
         replacement_effects_safe,
     )
 
-    history = _history(run)
+    history = recovery_history(run)
     identities = (
         set((history[0].get("proposal") or {}).get("replacements") or {})
         if history
@@ -229,7 +209,7 @@ def _bound(run, step, call, contract):
 
 
 def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict[str, Any] | None:
-    history = _history(run)
+    history = recovery_history(run)
     if not history or (baseline := _baseline(run)) is None:
         return None
     method = _method_at(run, history[-1])
@@ -287,8 +267,8 @@ def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict
     return {
         **baseline,
         "run_id": run.run_id,
-        "root_family": _family(run),
-        "scope": _scope(run),
+        "root_family": recovery_family(run),
+        "scope": recovery_scope(run),
         "strategy": method,
         "strategy_digest": canonical_hash(method),
         "success": success,
@@ -300,38 +280,15 @@ def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict
     }
 
 
-def _evaluation(run: AgentRun) -> dict[str, Any]:
-    learning = run.metadata.get("recovery_learning")
-    value = learning.get("evaluation") if isinstance(learning, dict) else None
-    return value if isinstance(value, dict) else {}
-
-
-def _promotion(run: AgentRun, candidate_id: str = "") -> dict[str, Any]:
-    for event in reversed(run.events):
-        if event.event_type == "recovery.strategy_promoted" and (
-            not candidate_id or event.data.get("candidate_id") == candidate_id
-        ):
-            return {**event.data, "promoted_at": event.created_at}
-    return {}
-
-
-def _withdrawal_recorded(run: AgentRun, candidate_id: str) -> bool:
-    return any(
-        event.event_type == "recovery.strategy_withdrawn"
-        and event.data.get("candidate_id") == candidate_id
-        for event in run.events
-    )
-
-
 def _rows(repository: AgentRunRepository, current: AgentRun) -> list[AgentRun]:
-    scope = _scope(current)
+    scope = recovery_scope(current)
     rows = {
         row.run_id: row
         for row in repository.list_recent(
             user_id=scope[0], tenant_id=scope[1], limit=500,
-            matches=lambda row: _scope(row) == scope,
+            matches=lambda row: recovery_scope(row) == scope,
         )
-        if _scope(row) == scope
+        if recovery_scope(row) == scope
     }
     rows[current.run_id] = current
     # A late adopted receipt still names its original source outside the window.
@@ -341,7 +298,7 @@ def _rows(repository: AgentRunRepository, current: AgentRun) -> list[AgentRun]:
             continue
         if source_id not in rows:
             source = repository.get(source_id)
-            if source is not None and _scope(source) == scope:
+            if source is not None and recovery_scope(source) == scope:
                 rows[source_id] = source
     return list(rows.values())
 
@@ -355,27 +312,20 @@ def _observations(repository, current):
     }
 
 
-def _has_signal(run: AgentRun) -> bool:
-    return bool(
-        _history(run) or _evaluation(run) or _promotion(run)
-        or any(event.event_type == "recovery.strategy_adopted" for event in run.events)
-    )
-
-
 def _may_have_observations(repository, current):
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.db.models.agent import SQLITE_RECOVERY, AgentRunRecord
 
-    if _has_signal(current):
+    if recovery_signal(current):
         return True
     # Only prove absence. Never filter evidence before the 500-run scoped limit.
     user = current.user_id
     if isinstance(repository, InMemoryAgentRunRepository):
-        scope = _scope(current)
+        scope = recovery_scope(current)
         return bool(repository.list_recent(
             user_id=user, tenant_id=scope[1], limit=1,
-            matches=lambda row: _scope(row) == scope and _has_signal(row),
+            matches=lambda row: recovery_scope(row) == scope and recovery_signal(row),
         ))
     if isinstance(repository, SQLAlchemyAgentRunRepository):
         with repository.transaction(read_only=True) as db:
@@ -436,7 +386,7 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
 
 def _adverse(adopted: list[tuple[AgentRun, int]], strategy_digest, samples, repository) -> str:
     for run, version in adopted:
-        history = next((row for row in _history(run) if row.get("version") == version), None)
+        history = next((row for row in recovery_history(run) if row.get("version") == version), None)
         # A changed plan or missing proof cannot erase the original adoption.
         if (
             history is None
@@ -472,7 +422,7 @@ def _qualified(run, state, rows, samples, repository) -> dict[str, Any]:
     sample = samples.get(run.run_id)
     if not _successful(sample) or state.get("status") != "active" or state.get("withdrawn") is True:
         return {}
-    promotion = _promotion(run, sample["candidate"]["candidate_id"])
+    promotion = recovery_promotion(run, sample["candidate"]["candidate_id"])
     if not promotion or not recovery_lineage(state, promotion, sample):
         return {}
     invalid, adopted = recovery_evidence(rows, sample, promotion)
@@ -493,7 +443,7 @@ def _advice_rank(advice: dict[str, Any]) -> tuple[float, str, str]:
 def _best_advice(repository, rows, samples, basis, *, exclude=None) -> dict[str, Any]:
     available = (
         advice for row in rows
-        if row.run_id != exclude and (state := _evaluation(row)).get("basis_digest") == basis
+        if row.run_id != exclude and (state := recovery_status(row)).get("basis_digest") == basis
         and (advice := _qualified(row, state, rows, samples, repository))
     )
     best = max(available, key=_advice_rank, default={})
@@ -519,11 +469,11 @@ def _reconcile_source(
         else:
             rows = [source if row.run_id == source_id else row for row in rows]
         sample = _sample(source, repository)
-        previous = _evaluation(source)
+        previous = recovery_status(source)
         if previous.get("withdrawn") is True or previous.get("status") == "withdrawn":
             return
-        promotion = _promotion(source, str(previous.get("candidate_id") or ""))
-        if promotion and _withdrawal_recorded(source, str(promotion["candidate_id"])):
+        promotion = recovery_promotion(source, str(previous.get("candidate_id") or ""))
+        if promotion and recovery_withdrawn(source, str(promotion["candidate_id"])):
             return
         missing_qualification = not previous and bool(promotion)
         if missing_qualification:
@@ -581,7 +531,7 @@ def observe_recovery_learning(
 ) -> dict[str, Any]:
     """Automatically evaluate durable observations; never consume caller rewards."""
     current = repository.get(committed_run.run_id)
-    if current is None or _scope(current) != _scope(committed_run):
+    if current is None or recovery_scope(current) != recovery_scope(committed_run):
         return {}
     rows, samples = _observations(repository, current)
     sources = sorted(
@@ -589,15 +539,15 @@ def observe_recovery_learning(
             row
             for row in rows
             if _successful(samples.get(row.run_id))
-            or _evaluation(row).get("status") in {"active", "withdrawn"}
-            or _promotion(row)
+            or recovery_status(row).get("status") in {"active", "withdrawn"}
+            or recovery_promotion(row)
         ),
         key=lambda row: (samples.get(row.run_id, {}).get("finished_at", ""), row.run_id),
     )
     for source in sources:
         _reconcile_source(repository, source.run_id, rows, samples)
     saved = repository.get(current.run_id)
-    return copy.deepcopy(_evaluation(saved)) if saved is not None else {}
+    return copy.deepcopy(recovery_status(saved)) if saved is not None else {}
 
 
 def reconcile_recovery_learning(*, repository, stopped=None, cursor=None, limit=10) -> int:
@@ -635,7 +585,7 @@ def reconcile_recovery_learning(*, repository, stopped=None, cursor=None, limit=
             break
         try:
             run = repository.get(run_id)
-            if run is not None and _has_signal(run):
+            if run is not None and recovery_signal(run):
                 observe_recovery_learning(repository, run)
                 attempted += 1
         except RECOVERABLE_ERRORS:
@@ -650,16 +600,16 @@ def effective_recovery_strategy(
 ) -> dict[str, Any]:
     """Read qualified advice and durably withdraw invalid existing qualifications."""
     current = repository.get(failed_child.run_id)
-    if current is None or _scope(current) != _scope(failed_child):
+    if current is None or recovery_scope(current) != recovery_scope(failed_child):
         return {}
     rows, samples = _observations(repository, current)
     reconciled = False
     for source in rows:
-        state = _evaluation(source)
-        promotion = _promotion(source, str(state.get("candidate_id") or ""))
+        state = recovery_status(source)
+        promotion = recovery_promotion(source, str(state.get("candidate_id") or ""))
         if (
             promotion
-            and not _withdrawal_recorded(source, str(promotion["candidate_id"]))
+            and not recovery_withdrawn(source, str(promotion["candidate_id"]))
             and not _qualified(source, state, rows, samples, repository)
         ):
             # Lookup never promotes a shadow candidate. It only fences an
@@ -686,7 +636,7 @@ def bind_recovery_strategy(
 ) -> None:
     """Append host adoption evidence inside the original atomic revision commit."""
     advice = effective_recovery_strategy(repository, previous)
-    history = _history(candidate)
+    history = recovery_history(candidate)
     if not advice or not history:
         return
     latest = history[-1]

@@ -1,5 +1,7 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -115,3 +117,25 @@ def _git(root: Path, *args: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip())
     return result.stdout
+
+
+def _gh_executable() -> str:
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in (
+        "/opt/homebrew/bin/gh",
+        "/usr/local/bin/gh",
+        "/usr/bin/gh",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    return "gh"
+
+
+def _is_github_name(value: str) -> bool:
+    return (
+        bool(value)
+        and len(value) <= 100
+        and all(char.isalnum() or char in "-_." for char in value)
+    )

@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import base64
@@ -12,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
+from retort_engine.git_status import _gh_executable
 from retort_engine.pr_review import review_diff
 
 COMPETITOR_PROFILES: tuple[dict[str, str], ...] = (
@@ -498,28 +501,6 @@ def _gh_api(endpoint: str) -> dict[str, Any]:
         "json": payload if isinstance(payload, dict) else {},
         "stderr_tail": completed.stderr[-300:],
     }
-
-
-def _gh_executable() -> str:
-    found = shutil.which("gh")
-    if found:
-        return found
-    for candidate in (
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        "/usr/bin/gh",
-    ):
-        if Path(candidate).is_file():
-            return candidate
-    return "gh"
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _sha256(path: Path) -> str:

@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import hashlib
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.external_advantage_matrix import build_external_advantage_matrix
 
 
@@ -130,14 +132,6 @@ def _redacted_case(row: dict[str, Any]) -> dict[str, Any]:
             > 0,
         },
     }
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _sha256(path: Path) -> str:

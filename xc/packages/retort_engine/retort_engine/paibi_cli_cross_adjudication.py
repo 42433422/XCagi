@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import _contains_score_key
+from retort_engine._evidence import read_json as _read_json
 from retort_engine.paibi_llm import PAIBI_SUPPORTED_TOOLS
 
 
@@ -295,25 +298,6 @@ def _run_tool_adjudicator(
         "output_sha256": _sha256(output_path) if output_path.is_file() else "",
         "summary": summary,
     }
-
-
-def _contains_score_key(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(
-            "score" in str(key).lower() or _contains_score_key(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_contains_score_key(item) for item in value)
-    return False
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _sha256(path: Path) -> str:

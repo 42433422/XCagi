@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 """Encrypted persistence for private Retort execution artifacts."""
 
 from __future__ import annotations
@@ -90,3 +91,11 @@ def read_private_json(path: str | Path, *, allow_legacy: bool = True) -> dict[st
     if not isinstance(payload, dict):
         raise SecureArtifactError("decrypted private artifact root must be an object")
     return payload
+
+
+def read_private_json_or_empty(path: Path) -> dict[str, Any]:
+    try:
+        payload = read_private_json(path)
+    except (OSError, RuntimeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}

@@ -1,10 +1,7 @@
 # XCAGI vendored langgraph-checkpoint-sqlite (LG-W0-04)
 
-原样吸收 LangGraph `libs/checkpoint-sqlite` 包，锁定 release commit `b2926a0ff9589c28c7e01fe7cdbb337b86d5a4b4`。
+以 [LangGraph 3.1.1 的 SQLite 包](https://github.com/langchain-ai/langgraph/tree/b2926a0ff9589c28c7e01fe7cdbb337b86d5a4b4/libs/checkpoint-sqlite) 为基线，保留 MIT 许可证。本地 3.1.2 回补官方命名空间校验，保留缓存和异常兼容处理。同步存储继承基类的批量 GET 和过滤条件生成逻辑。
+依赖 `langgraph-checkpoint` 经 `[tool.uv.sources]` 指向 `../../xcagi_langgraph_checkpoint`。
 
-- 版本 `3.1.1`（与上游 pyproject 一致）。
-- 源码结构保持上游原样（`langgraph/` 命名空间子包 `checkpoint/sqlite` `store/sqlite` `cache/sqlite` + MIT `LICENSE`），未改动任何业务源码。
-- 依赖 `langgraph-checkpoint` 经 `[tool.uv.sources]` 重定向到 XCAGI vendored 兄弟包 `../../xcagi_langgraph_checkpoint`；`aiosqlite` / `sqlite-vec` 保持上游 registry。
-- 来源/许可证锁定见 `PROVENANCE.json` 与 `verify_vendor.py`；文件哈希见 `MANIFEST.sha256`。
-
-验收：独立环境 `from langgraph.checkpoint.sqlite import SqliteSaver` 可导入。
+`python verify_vendor.py --offline` 校验来源记录、许可证、补丁及两份清单，逆向还原上游再正向重放。去掉 `--offline` 还会从上游获取固定提交核对完整清单。
+为保留上游 SQL 行尾空格，沿用 PostgreSQL 的 Base64 存储方式。用 `python -m base64 -d patches/xcagi-runtime-and-namespace-validation.patch.b64` 审阅 Git diff。编码前后的 SHA-256 见 `PROVENANCE.json`。

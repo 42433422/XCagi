@@ -302,18 +302,9 @@ def ordered_reply(contract, rows, output="", answers=(), *, marker=None):
         if names:
             if any((row.get("tool_id"), row.get("action")) == ("products", "query") for row in rows):
                 return product_reply(names, rows, output, answers, initial_count=count)
-            if any(_customer_read(row) for row in rows):
+            if any(map(xcagi_core.customer_read, rows)):
                 return contact_reply(names, rows, output, answers, initial_count=count)
     return None
-
-
-def _customer_read(row):
-    action = row.get("tool_id"), row.get("action")
-    params = row.get("params")
-    return action == ("customers", "query") or (
-        action == ("business_db", "read")
-        and isinstance(params, dict) and params.get("entity") == "customers"
-    )
 
 
 def catalog_summary(goal, arguments, call):
@@ -345,57 +336,17 @@ def catalog_summary(goal, arguments, call):
 
 def contact_reply(order, rows, output: str = "", answers=(), *, initial_count="") -> str:
     """Project only requested pairs, or verify a plain text or Markdown answer against them."""
-    contacts: dict[str, tuple[Any, str] | None] = {}
-    for row in rows:
-        call, params = _single_read(row), row.get("params")
-        if call is None or not isinstance(params, dict) or any(
-            call.get(k) != row.get(k) for k in ("tool_id", "action", "params")
-        ):
-            return ""
-        result = call.get("output")
-        if not isinstance(result, dict) or result.get("success") is not True:
-            return ""
-        data, absent = result.get("data"), result.get("missing_names", [])
-        if not _customer_read(row):
-            continue
-        if initial_count and (
-            row["receipt"]["verification"].get("status") != "verified" or call.get("status") != "completed"
-        ):
-            return ""
-        by_id = row["tool_id"] != "customers"
-        if by_id and result.get("unique_active_names") is not True:
-            return ""
-        field = "unit_name" if by_id else "customer_name"
-        keys = params.get("ids" if by_id else "customer_names")
-        if not by_id and keys is None and result.get("total") == 1:
-            keys = [params.get("keyword") or params.get("unit_name")]
-        if not isinstance(data, list) or not contact_coverage(keys, data, absent, by_id):
-            return ""
-        for item in data:
-            name = item.get(field)
-            phone = item.get("contact_phone") or "未登记电话"
-            pair = (item.get("id"), phone)
-            if not isinstance(name, str) or not isinstance(phone, str) or not phone.isprintable():
-                return ""
-            if contacts.setdefault(name, pair) != pair:
-                return ""
-        for name in absent:
-            if contacts.setdefault(name, None) is not None:
-                return ""
-    requested = set(order)
-    if not order or not requested <= contacts.keys():
+    verified = xcagi_core.contact_pairs(order, rows, _single_read, bool(initial_count))
+    if verified is None:
         return ""
-    if initial_count and (len(requested) != len(order) or requested != contacts.keys()):
-        return ""
+    pairs, count = verified
     if answers or initial_count:
         # A changed request cannot implicitly authorize another phone list.
         latest = str(answers[-1].get("answer") or "").strip() if answers else initial_count
-        count = sum(contacts[name] is not None for name in order)
         if (matches := xcagi_core.receipt_count(latest, output, count, False)) is not None:
             return output if matches else ""
         if xcagi_core.receipt_roster(latest, "contacts")[1] != order:
             return ""
-    pairs = [(name, match[1] if (match := contacts[name]) else "未匹配") for name in order]
     expected = "\n".join(f"{name} {phone}" for name, phone in pairs)
     if not output or output.strip() == expected:
         return expected

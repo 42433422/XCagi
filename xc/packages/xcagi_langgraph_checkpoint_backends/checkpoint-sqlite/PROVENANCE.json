@@ -13,9 +13,20 @@
   "verify_script": "verify_vendor.py",
   "fetch_time_utc": "2026-08-17T13:00:00Z",
   "verification": {
-    "method": "锁定上游基线 + 官方 GHSA-6hmw-9432-67qq 补丁逐行核对 + 当前 MANIFEST.sha256 与 LICENSE 校验",
+    "method": "锁定上游 commit 和完整清单，核验 MIT、当前清单与补丁原始字节，离线双向重放并在线复核上游。",
     "note": "保留原 upstream_commit_sha 所示吸收基线及本仓安全/兼容改动；回补官方 namespace 校验修复，版本与 pyproject 同步，不声称整包等同上游 release。"
   },
   "security_patch_commit": "bfcfea554ed5c7f7be562cebf8825e911b493ab1",
-  "security_release_tag": "checkpointsqlite==3.1.2"
+  "security_release_tag": "checkpointsqlite==3.1.2",
+  "upstream_sha256_manifest": "UPSTREAM_MANIFEST.sha256",
+  "upstream_manifest_sha256": "91e5bda0afe1f6a949c05b7af5baa5e4764f0d50d5ed7b7ccb78384e3905ff3a",
+  "manifest_sha256": "6f745f3e8c2c93f3ce822cda784e06f58884d31518fd8951c055f3fd349c247c",
+  "local_patches": [
+    {
+      "path": "patches/xcagi-runtime-and-namespace-validation.patch.b64",
+      "sha256": "54d8d20b411c2d7481152d15b577090ffcce7ad499f1fefe6bbb403cca3a3e91",
+      "decoded_sha256": "7d9f29f7663e976ca19a6d0580151ce29488a22c72917aef2a85dce83afa7976",
+      "description": "保留 XCAGI 缓存、异常兼容与上游直接批处理命名空间校验。同步 SqliteStore 继承基类已有的 GET 与过滤条件实现。Base64 保存原始 SQL 行尾空格。"
+    }
+  ]
 }

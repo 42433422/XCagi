@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -14,12 +15,15 @@ from retort_engine.capability_audit import (
     is_project_behavior_source_file,
     latest_absorption_merge_commit,
 )
+from retort_engine.employee_scheduler_stress import _split_tasks
 from retort_engine.real_absorption_run_proof import (
     build_per_run_code_graph_proof,
     code_graph_proof_gate,
     record_real_absorption_run,
 )
-from retort_engine.secure_artifacts import read_private_json, write_private_json
+from retort_engine.secure_artifacts import read_private_json as read_private_json
+from retort_engine.secure_artifacts import read_private_json_or_empty as _read_json
+from retort_engine.secure_artifacts import write_private_json
 
 
 def record_post_absorption_hardening_run(
@@ -363,17 +367,6 @@ def _run_employee_workers(
         "result_path": str(aggregate_output_path),
     }
     return aggregate_output_path, gate
-
-
-def _split_tasks(
-    tasks: list[dict[str, Any]], worker_count: int
-) -> list[list[dict[str, Any]]]:
-    batches: list[list[dict[str, Any]]] = [
-        [] for _ in range(max(1, min(worker_count, len(tasks) or 1)))
-    ]
-    for index, task in enumerate(tasks):
-        batches[index % len(batches)].append(task)
-    return [batch for batch in batches if batch]
 
 
 def _run_worker_processes(
@@ -731,11 +724,3 @@ def _project_rel(root: Path, path: str) -> str:
         return str(Path(path).resolve().relative_to(root))
     except ValueError:
         return str(path)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = read_private_json(path)
-    except (OSError, RuntimeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

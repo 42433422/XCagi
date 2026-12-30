@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -6,11 +7,14 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_json as _read_json  # noqa: F401 - legacy import
+from retort_engine._evidence import read_text as _read
 from retort_engine.absorption_state import (
     advance_absorption_state as _state_advance_absorption_state,
 )
@@ -91,6 +95,7 @@ from retort_engine.external_sources import (
 )
 from retort_engine.external_sources import parse_github_url as _sources_parse_github_url
 from retort_engine.external_sources import run_git_clone as _sources_run_git_clone
+from retort_engine.git_status import _git
 from retort_engine.git_status import blocking_git_status as _blocking_git_status
 from retort_engine.llm_absorption_evidence import (
     llm_absorption_evidence as _evidence_llm_absorption_evidence,
@@ -570,27 +575,10 @@ class RetortService:
         return record_closed_loop_proof(str(payload.get("project") or "."), payload)
 
     def review_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
-        previous_diff = str(
-            payload.get("previous_diff") or payload.get("previous_diff_text") or ""
-        )
-        return review_diff(
-            str(payload.get("diff") or ""),
-            max_comments=int(payload.get("max_comments") or 20),
-            previous_diff_text=previous_diff,
-            issue_context=str(payload.get("issue_context") or ""),
-            pr_body=str(payload.get("pr_body") or ""),
-        )
+        return _review_diff_request(payload, review_diff)
 
     def review_pr(self, payload: dict[str, Any]) -> dict[str, Any]:
-        previous_diff = str(
-            payload.get("previous_diff") or payload.get("previous_diff_text") or ""
-        )
-        return review_pr_url(
-            str(payload.get("url") or payload.get("pr_url") or ""),
-            max_comments=int(payload.get("max_comments") or 20),
-            previous_diff_text=previous_diff,
-            max_bytes=int(payload.get("max_bytes") or 500000),
-        )
+        return _review_pr_request(payload, review_pr_url)
 
     def publish_pr_dry_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         return build_publish_dry_run(
@@ -604,10 +592,7 @@ class RetortService:
         )
 
     def publish_pr_live_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return run_live_pr_comment_probe(
-            str(payload.get("pr_url") or payload.get("url") or ""),
-            body=str(payload.get("body") or ""),
-        )
+        return _publish_pr_live_probe_request(payload, run_live_pr_comment_probe)
 
     def cross_project_replay(self, payload: dict[str, Any]) -> dict[str, Any]:
         return build_cross_project_replay(
@@ -1299,20 +1284,6 @@ def _run(cmd: list[str], cwd: Path) -> bool:
         return False
 
 
-def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
-    return result.stdout
-
-
 def _git_root(path: Path) -> Path | None:
     try:
         result = subprocess.run(
@@ -1349,16 +1320,39 @@ def _has_retort_ci(root: Path) -> bool:
     return workflow.is_file()
 
 
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
+def _review_diff_request(
+    payload: dict[str, Any], review_diff: Callable[..., dict[str, Any]]
+) -> dict[str, Any]:
+    previous_diff = str(
+        payload.get("previous_diff") or payload.get("previous_diff_text") or ""
+    )
+    return review_diff(
+        str(payload.get("diff") or ""),
+        max_comments=int(payload.get("max_comments") or 20),
+        previous_diff_text=previous_diff,
+        issue_context=str(payload.get("issue_context") or ""),
+        pr_body=str(payload.get("pr_body") or ""),
+    )
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+def _review_pr_request(
+    payload: dict[str, Any], review_pr_url: Callable[..., dict[str, Any]]
+) -> dict[str, Any]:
+    previous_diff = str(
+        payload.get("previous_diff") or payload.get("previous_diff_text") or ""
+    )
+    return review_pr_url(
+        str(payload.get("url") or payload.get("pr_url") or ""),
+        max_comments=int(payload.get("max_comments") or 20),
+        previous_diff_text=previous_diff,
+        max_bytes=int(payload.get("max_bytes") or 500000),
+    )
+
+
+def _publish_pr_live_probe_request(
+    payload: dict[str, Any], run_live_pr_comment_probe: Callable[..., dict[str, Any]]
+) -> dict[str, Any]:
+    return run_live_pr_comment_probe(
+        str(payload.get("pr_url") or payload.get("url") or ""),
+        body=str(payload.get("body") or ""),
+    )

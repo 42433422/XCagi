@@ -1,10 +1,14 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import _is_behavior_source, _is_behavior_test, _project_relative
 from retort_engine.real_absorption_run_proof import per_run_code_graph_proof_missing
-from retort_engine.secure_artifacts import read_private_json, write_private_json
+from retort_engine.secure_artifacts import read_private_json as read_private_json
+from retort_engine.secure_artifacts import read_private_json_or_empty as _read_json
+from retort_engine.secure_artifacts import write_private_json
 
 
 def build_multi_project_absorption_replay(
@@ -280,38 +284,3 @@ def _source_family(source: str) -> str:
     if "reviewscope" in normalized or "openrabbit" in normalized:
         return "review_reasoning"
     return "other_external_project"
-
-
-def _is_behavior_source(root: Path, item: str) -> bool:
-    rel = _project_relative(root, item)
-    path = Path(rel)
-    return (
-        path.suffix == ".py"
-        and "tests" not in path.parts
-        and path.name
-        not in {"absorbed_external_patterns.py", "absorbed_capabilities.py"}
-    )
-
-
-def _is_behavior_test(root: Path, item: str) -> bool:
-    rel = _project_relative(root, item)
-    path = Path(rel)
-    return path.suffix == ".py" and (
-        "tests" in path.parts or path.name.startswith("test_")
-    )
-
-
-def _project_relative(root: Path, item: str) -> str:
-    path = Path(item)
-    try:
-        return str(path.expanduser().resolve().relative_to(root))
-    except (OSError, ValueError):
-        return str(path)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = read_private_json(path)
-    except (OSError, RuntimeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

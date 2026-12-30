@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -6,10 +7,19 @@ import subprocess
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import project_files as project_files
+from retort_engine._evidence import read_json as read_json
 from retort_engine.git_status import GENERATED_ABSORPTION_NAMES
 from retort_engine.operational_errors import BOUNDARY_ERRORS
+from retort_engine.quality_metrics import BEHAVIOR_SUFFIXES as BEHAVIOR_SUFFIXES
+from retort_engine.quality_metrics import code_line_count as code_line_count
+from retort_engine.quality_metrics import is_behavior_test_file as is_behavior_test_file
+from retort_engine.quality_metrics import (
+    is_project_behavior_source_file as is_project_behavior_source_file,
+)
+from retort_engine.quality_metrics import project_relative as project_relative
+from retort_engine.quality_metrics import read_text as read_text
 
-BEHAVIOR_SUFFIXES = {".py", ".js", ".ts", ".tsx", ".jsx", ".go"}
 MIN_TEST_TO_SOURCE_RATIO = 0.8
 
 
@@ -1202,31 +1212,8 @@ def architecture_memory_external_projects(root: Path) -> list[str]:
     return sorted(sources)
 
 
-def project_relative(root: Path, path: Path) -> str:
-    try:
-        return str(path.expanduser().resolve().relative_to(root.expanduser().resolve()))
-    except (OSError, ValueError):
-        return str(path)
-
-
 def is_generated_absorption_file(rel: str) -> bool:
     return Path(rel).name in GENERATED_ABSORPTION_NAMES or rel.startswith(".retort/")
-
-
-def is_behavior_test_file(rel: str) -> bool:
-    path = Path(rel)
-    return path.suffix.lower() in BEHAVIOR_SUFFIXES and (
-        "tests" in path.parts or path.name.startswith("test_")
-    )
-
-
-def is_project_behavior_source_file(rel: str) -> bool:
-    path = Path(rel)
-    return (
-        path.suffix.lower() in BEHAVIOR_SUFFIXES
-        and not is_generated_absorption_file(rel)
-        and not is_behavior_test_file(rel)
-    )
 
 
 def code_health(root: Path) -> dict[str, Any]:
@@ -1264,15 +1251,6 @@ def code_health(root: Path) -> dict[str, Any]:
         "test_line_count": test_lines,
         "test_to_source_ratio": ratio,
     }
-
-
-def code_line_count(path: Path) -> int:
-    lines = 0
-    for line in read_text(path).splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
-            lines += 1
-    return lines
 
 
 def self_assessment_risk_checks(root: Path) -> dict[str, Any]:
@@ -1362,30 +1340,3 @@ def audit_risk_level(blockers: list[str]) -> str:
     if blockers:
         return "medium"
     return "low"
-
-
-def project_files(root: Path, skip_parts: set[str]) -> list[Path]:
-    files: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(part in skip_parts for part in rel_parts):
-            continue
-        files.append(path)
-    return files
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

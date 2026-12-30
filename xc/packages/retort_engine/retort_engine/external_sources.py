@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import re
@@ -5,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from retort_engine._evidence import read_text as read_text
 from retort_engine.project_assessment import project_files
 
 PROFILE_SUFFIXES = {
@@ -132,10 +134,3 @@ def external_project_profile(path: Path | None) -> dict[str, bool]:
             )
         ),
     }
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""

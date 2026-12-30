@@ -1,9 +1,12 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
 import subprocess
 from pathlib import Path
 from typing import Any, cast
+
+from retort_engine._evidence import read_json as _read_json
 
 
 def build_product_mainline_absorption_proof(
@@ -107,11 +110,3 @@ def _git(args: list[str], cwd: Path) -> dict[str, Any]:
         "stdout": completed.stdout,
         "stderr": completed.stderr,
     }
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

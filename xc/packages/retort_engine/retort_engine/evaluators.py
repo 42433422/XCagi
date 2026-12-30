@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from retort_engine._evidence import read_text as _read_text
 from retort_engine.models import ProjectAssessment
 from retort_engine.ui_features import blackhole_ui_detected
 
@@ -393,13 +394,6 @@ def _bool_state(state: dict[str, Any], key: str) -> bool:
     if isinstance(value, str):
         return value.lower() in {"1", "true", "yes", "on", "passed", "pass", "ok"}
     return bool(value)
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
 
 
 def _contains(project_path: Path, needle: str) -> bool:

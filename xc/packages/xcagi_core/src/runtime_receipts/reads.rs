@@ -132,6 +132,131 @@ fn contact_coverage<'py>(
     })? && pending.is_empty())
 }
 
+#[cfg(feature = "python")]
+#[pyfunction]
+fn customer_read(row: &Value<'_>) -> PyResult<bool> {
+    use crate::context::View;
+    if row.text("tool_id", "customers")? {
+        return row.text("action", "query");
+    }
+    Ok(row.text("tool_id", "business_db")?
+        && row.text("action", "read")?
+        && row.field("params")?.text("entity", "customers")?)
+}
+
+// A read can contribute only facts from the original authorized call.
+// Keep customer IDs until conflicting name/phone pairs have been rejected.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn contact_pairs<'py>(
+    order: &Value<'py>,
+    rows: &Value<'py>,
+    read: &Value<'py>,
+    strict: bool,
+) -> PyResult<Option<(Bound<'py, PyList>, usize)>> {
+    use crate::context::View;
+    let py = order.py();
+    let contacts = PyDict::new(py);
+    let bind = |name: Value<'py>, pair: Value<'py>| {
+        if let Some(previous) = contacts.get_item(&name)? {
+            return previous.eq(pair);
+        }
+        contacts.set_item(name, pair)?;
+        Ok(true)
+    };
+    for row in rows.try_iter()? {
+        let row = row?;
+        let call = read.call1((&row,))?;
+        let params = row.field("params")?;
+        if call.is_none() || !params.is_object() {
+            return Ok(None);
+        }
+        for key in ["tool_id", "action", "params"] {
+            if call.field(key)?.ne(row.field(key)?)? {
+                return Ok(None);
+            }
+        }
+        let result = call.field("output")?;
+        if !result.yes("success")? {
+            return Ok(None);
+        }
+        if !customer_read(&row)? {
+            continue;
+        }
+        if strict {
+            let proof = row.get_item("receipt")?.get_item("verification")?;
+            if !proof.text("status", "verified")? || !call.text("status", "completed")? {
+                return Ok(None);
+            }
+        }
+        let by_id = !row.text("tool_id", "customers")?;
+        if by_id && !result.yes("unique_active_names")? {
+            return Ok(None);
+        }
+        let mut keys = params.field(if by_id { "ids" } else { "customer_names" })?;
+        if !by_id && keys.is_none() && result.field("total")?.eq(1)? {
+            let mut key = params.field("keyword")?;
+            if !key.is_truthy()? {
+                key = params.field("unit_name")?;
+            }
+            keys = PyList::new(py, [key])?.into_any();
+        }
+        let data = result.field("data")?;
+        let absent = result
+            .get("missing_names")?
+            .unwrap_or_else(|| PyList::empty(py).into_any());
+        if !contact_coverage(&keys, &data, &absent, by_id)? {
+            return Ok(None);
+        }
+        let field = if by_id { "unit_name" } else { "customer_name" };
+        for item in data.cast::<PyList>()?.iter() {
+            let name = item.field(field)?;
+            let mut phone = item.field("contact_phone")?;
+            if !phone.is_truthy()? {
+                phone = intern!(py, "未登记电话").clone().into_any();
+            }
+            if !name.is_string()
+                || !phone.is_string()
+                || !phone
+                    .call_method0(intern!(py, "isprintable"))?
+                    .is_truthy()?
+            {
+                return Ok(None);
+            }
+            let pair = (item.field("id")?, phone).into_pyobject(py)?;
+            if !bind(name, pair.into_any())? {
+                return Ok(None);
+            }
+        }
+        for name in absent.cast::<PyList>()?.iter() {
+            if !bind(name, py.None().into_bound(py))? {
+                return Ok(None);
+            }
+        }
+    }
+    // Like Codex pending_outputs, consume the original key at most once
+    // for an exact count. Detail requests may select a subset or repeat names.
+    let pairs = PyList::empty(py);
+    let mut matched = 0;
+    for name in order.try_iter()? {
+        let name = name?;
+        let Some(pair) = contacts.get_item(&name)? else {
+            return Ok(None);
+        };
+        if strict {
+            contacts.del_item(&name)?;
+        }
+        let phone = if pair.is_none() {
+            intern!(py, "未匹配").clone().into_any()
+        } else {
+            matched += 1;
+            pair.get_item(1)?
+        };
+        pairs.append((name, phone))?;
+    }
+    Ok((!pairs.is_empty() && (!strict || contacts.is_empty())).then_some((pairs, matched)))
+}
+
 fn failure(state: &str) -> bool {
     matches!(
         state,
@@ -585,4 +710,5 @@ fn product_records<'py>(params: &Value<'py>, call: &Value<'py>) -> PyResult<Dict
 #[cfg(feature = "python")]
 native_functions!(pub(super) register;
     contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch, read_failure_summary, product_records,
+    customer_read, contact_pairs,
 );

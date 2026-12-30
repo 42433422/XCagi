@@ -1,23 +1,17 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
+from retort_engine._evidence import project_files as _project_files
+from retort_engine._evidence import read_text as read_text
+from retort_engine.git_status import GENERATED_ABSORPTION_NAMES
 from retort_engine.quality_policy import (
     TEST_TO_SOURCE_HEALTHY_RATIO,
     test_source_ratio_status,
 )
 
-GENERATED_ABSORPTION_NAMES = {
-    "retort_absorption_log.md",
-    "retort_external_review_report.json",
-    "absorbed_external_patterns.py",
-    "retort_absorbed_patterns.py",
-    "absorbed_capabilities.py",
-    "test_absorbed_capabilities.py",
-    "absorbed_behavior_bridge.py",
-    "test_absorbed_behavior_bridge.py",
-}
 BEHAVIOR_SUFFIXES = {".py", ".js", ".ts", ".tsx", ".jsx", ".go"}
 
 
@@ -125,17 +119,7 @@ def latest_absorption_change_health(
 
 
 def project_files(root: Path, skip_parts: set[str]) -> list[Path]:
-    files: list[Path] = []
-    if not root.exists():
-        return files
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(part in skip_parts for part in rel_parts):
-            continue
-        files.append(path)
-    return files
+    return _project_files(root, skip_parts) if root.exists() else []
 
 
 def project_relative(root: Path, path: Path) -> str:
@@ -178,10 +162,3 @@ def code_line_count(path: Path) -> int:
         if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
             lines += 1
     return lines
-
-
-def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""

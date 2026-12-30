@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
@@ -5,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, cast
 
+from retort_engine._evidence import read_text as _read
 from retort_engine.llm_schema import RETORT_SCORE_DIMENSIONS
 
 SOURCE_SUFFIXES = {
@@ -519,13 +521,6 @@ def scoring_audit(metadata: dict[str, Any]) -> dict[str, Any]:
         "closed_loop_missing": proof.get("missing"),
         "capability_absorption_audit": compact_audit,
     }
-
-
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
 
 
 def _compact(text: str) -> str:

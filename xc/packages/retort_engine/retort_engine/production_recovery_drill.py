@@ -1,8 +1,11 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any, cast
+
+from retort_engine._evidence import read_json as _read_json
 
 
 def build_production_recovery_drill(
@@ -182,11 +185,3 @@ def _quality_recovered(payload: dict[str, Any]) -> bool:
         payload.get("summary") if isinstance(payload.get("summary"), dict) else {},
     )
     return bool(summary.get("all_gates_passed"))
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import re
@@ -6,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from retort_engine._evidence import project_files as project_files
 from retort_engine.core_refactor_execution import verify_core_refactor_execution
 from retort_engine.ui_features import blackhole_ui_detected, blackhole_ui_structure
 
@@ -124,18 +126,6 @@ def assess_project(
         "local_scores_removed": True,
     }
     return Assessment(str(root), (), evidence, metadata)
-
-
-def project_files(root: Path, skip_parts: set[str]) -> list[Path]:
-    files: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(part in skip_parts for part in rel_parts):
-            continue
-        files.append(path)
-    return files
 
 
 def _feature_flags(text: str, root: Path) -> dict[str, bool]:

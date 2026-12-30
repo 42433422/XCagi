@@ -1,8 +1,11 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any
+
+from retort_engine._evidence import read_json as _read_json
 
 
 def build_absorption_release_decision(
@@ -818,11 +821,3 @@ def _decision(
         "evidence": evidence,
         "action": "allow" if ready else "block",
     }
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return payload if isinstance(payload, dict) else {}

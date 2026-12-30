@@ -1,3 +1,4 @@
+# Modified by XCagi after the Retort 0.4.0 import.
 from __future__ import annotations
 
 import os
@@ -26,6 +27,11 @@ from retort_engine.context_packager import build_context_pack
 from retort_engine.contract_runtime_rehearsal import build_contract_runtime_rehearsal
 from retort_engine.contract_stability_stress import build_contract_stability_stress
 from retort_engine.core import RetortService as LLMRetortService
+from retort_engine.core import (
+    _publish_pr_live_probe_request,
+    _review_diff_request,
+    _review_pr_request,
+)
 from retort_engine.cross_domain_absorption_replay import (
     build_cross_domain_absorption_replay,
 )
@@ -294,16 +300,7 @@ class RetortService:
         ).to_dict()
 
     def review_diff(self, payload: dict[str, Any]) -> dict[str, Any]:
-        previous_diff = str(
-            payload.get("previous_diff") or payload.get("previous_diff_text") or ""
-        )
-        return review_diff(
-            str(payload.get("diff") or ""),
-            max_comments=int(payload.get("max_comments") or 20),
-            previous_diff_text=previous_diff,
-            issue_context=str(payload.get("issue_context") or ""),
-            pr_body=str(payload.get("pr_body") or ""),
-        )
+        return _review_diff_request(payload, review_diff)
 
     def review_pipeline_diff_replay(self, payload: dict[str, Any]) -> dict[str, Any]:
         previous_diff = str(
@@ -319,15 +316,7 @@ class RetortService:
         )
 
     def review_pr(self, payload: dict[str, Any]) -> dict[str, Any]:
-        previous_diff = str(
-            payload.get("previous_diff") or payload.get("previous_diff_text") or ""
-        )
-        return review_pr_url(
-            str(payload.get("url") or payload.get("pr_url") or ""),
-            max_comments=int(payload.get("max_comments") or 20),
-            previous_diff_text=previous_diff,
-            max_bytes=int(payload.get("max_bytes") or 500000),
-        )
+        return _review_pr_request(payload, review_pr_url)
 
     def publish_pr_dry_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         return build_publish_dry_run(
@@ -341,10 +330,7 @@ class RetortService:
         )
 
     def publish_pr_live_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return run_live_pr_comment_probe(
-            str(payload.get("pr_url") or payload.get("url") or ""),
-            body=str(payload.get("body") or ""),
-        )
+        return _publish_pr_live_probe_request(payload, run_live_pr_comment_probe)
 
     def publish_pr_readonly_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         return run_readonly_pr_degradation_probe(

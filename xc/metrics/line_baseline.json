@@ -1,5 +1,5 @@
 {
-  "lines": 3172987,
+  "lines": 3172731,
   "updated": "2026-12-30",
-  "note": "Rust 统一员工排程登记、恢复方法和评估、商品核验与网关失败处置；合并重复的恢复和网关测试夹具。"
+  "note": "Consolidate XCAGI recovery learning, contact evidence, Retort readers and SQLite store queries"
 }
