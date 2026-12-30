@@ -3,6 +3,7 @@ import { copyFileSync, cpSync, mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildStaticMarkdown } from './build-markdown.mjs'
+import { build } from 'vite'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const dist = path.join(root, 'dist')
@@ -13,5 +14,9 @@ cpSync(path.join(root, 'public'), dist, { recursive: true })
 copyFileSync(path.join(root, 'index.html'), path.join(dist, 'index.html'))
 
 await buildStaticMarkdown(path.join(dist, 'assets', 'zh-market'))
+
+// Keep catalog HTML/assets byte-for-byte; restore original purchase/auth/order
+// pages as a separately compiled entry with its own namespaced chunks.
+await build({ configFile: path.join(root, 'vite.commerce.config.ts') })
 
 console.log(`[market-static] built ${dist}`)
