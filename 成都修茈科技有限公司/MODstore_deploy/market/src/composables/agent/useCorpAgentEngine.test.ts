@@ -95,6 +95,80 @@ describe('useCorpAgentEngine', () => {
     expect(vi.mocked(api.agentCorpChat).mock.calls[1][0].messages).toEqual([{ role: 'user', content: '新问题' }])
   })
 
+  it.each([408, 504])('retains a safe timeout preview as unfinished display only (%s)', async status => {
+    vi.stubGlobal('location', { pathname: '/solutions.html', origin: 'https://example.com' } as Location)
+    vi.mocked(api.agentCorpChat).mockImplementationOnce(async (_payload, _progress, delta) => {
+      delta!('建议先核对订单与库存。')
+      throw new ApiError('本轮咨询未完成', status)
+    })
+    const engine = useCorpAgentEngine()
+    await engine.handleInput('请介绍如何处理订单')
+    const failed = useAgentStore().messages.at(-1)!
+    expect(failed).toMatchObject({ isError: true, isLoading: false })
+    expect(failed.content).toContain('尚未核实')
+    expect(failed.content).toContain('建议先核对订单与库存。')
+    expect(failed.manifestRequirements).toBeUndefined()
+    vi.mocked(api.agentCorpChat).mockResolvedValueOnce({ success: true, content: '另外一个问题的完整答复。' })
+    await engine.handleInput('新问题')
+    expect(vi.mocked(api.agentCorpChat).mock.calls[1][0].messages).toEqual([{ role: 'user', content: '新问题' }])
+  })
+
+  it.each(['报价 ¥3000，保证成交。', '<think>不可展示</think>', '已完成客户付款。'])('does not retain an unsafe preview on timeout: %s', async preview => {
+    vi.stubGlobal('location', { pathname: '/solutions.html', origin: 'https://example.com' } as Location)
+    vi.mocked(api.agentCorpChat).mockImplementationOnce(async (_payload, _progress, delta) => {
+      delta!(preview)
+      throw new ApiError('本轮咨询未完成', 504)
+    })
+    await useCorpAgentEngine().handleInput('请介绍产品')
+    expect(useAgentStore().messages.at(-1)?.content).not.toContain(preview)
+  })
+
+  it('never resurrects a preview discarded by the server reset', async () => {
+    vi.stubGlobal('location', { pathname: '/solutions.html', origin: 'https://example.com' } as Location)
+    vi.mocked(api.agentCorpChat).mockImplementationOnce(async (_payload, _progress, delta) => {
+      delta!('第一次的旧答复。')
+      delta!('')
+      throw new ApiError('本轮咨询未完成', 504)
+    })
+    await useCorpAgentEngine().handleInput('请介绍产品')
+    expect(useAgentStore().messages.at(-1)?.content).not.toContain('第一次的旧答复。')
+  })
+
+  it('renders an explicit incomplete result without exposing it as a successful plan or history', async () => {
+    vi.stubGlobal('location', { pathname: '/solutions.html', origin: 'https://example.com' } as Location)
+    vi.mocked(api.agentCorpChat).mockResolvedValueOnce({
+      success: true, content: '您的需求已收到。暂未完成详细分析。',
+      answer_source: 'consultation_timeout_fallback', analysis_status: 'incomplete',
+      manifest_draft: { steps: [] }, manifest_requirements: '未核实来源',
+    })
+    const engine = useCorpAgentEngine()
+    await engine.handleInput('请举例')
+    const failed = useAgentStore().messages.at(-1)!
+    expect(failed.content).toContain('您的需求已收到。暂未完成详细分析。')
+    expect(failed.isError).toBe(true)
+    expect(failed.manifestRequirements).toBeUndefined()
+    vi.mocked(api.agentCorpChat).mockResolvedValueOnce({ success: true, content: '完整答复。' })
+    await engine.handleInput('新的问题')
+    expect(vi.mocked(api.agentCorpChat).mock.calls[1][0].messages).toEqual([{ role: 'user', content: '新的问题' }])
+  })
+
+  it('allows one explicit retry of the original bubble, never overlapping requests', async () => {
+    vi.mocked(api.agentCorpChat).mockRejectedValueOnce(new ApiError('超时', 504))
+    const engine = useCorpAgentEngine()
+    await engine.handleInput('原始问题')
+    const store = useAgentStore()
+    const failed = store.messages.at(-1)!
+    store.updateMessage(failed.id, { content: '…', isLoading: true, isError: false })
+    let finish!: (value: unknown) => void
+    vi.mocked(api.agentCorpChat).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const work = engine.handleInput('原始问题', { skipUserInsert: true })
+    await engine.handleInput('原始问题', { skipUserInsert: true })
+    expect(api.agentCorpChat).toHaveBeenCalledTimes(2)
+    finish({ success: true, content: '真实完整答复。' })
+    await work
+    expect(store.messages.map(m => m.content)).toEqual(['原始问题', '真实完整答复。'])
+  })
+
   it('uses only the existing public reception path for guest customer support on solutions', async () => {
     vi.stubGlobal('location', { pathname: '/solutions.html', origin: 'https://example.com' } as Location)
     vi.mocked(api.agentCorpChat).mockResolvedValue({ success: true, content: '公开客服答复' })

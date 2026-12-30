@@ -28,7 +28,9 @@ PINNED_STORE_TREES = {
     # #3667 local migration: independent read-only review of exact two-file
     # public consultation change; external-only knowledge, no new tools/auth,
     # 88 targeted tests passed after formatter-only source normalization.
-    "modstore_server": "430de01d21a3627394f53710ea26e4784e1c670f",
+    # 公共员工试用额度及咨询期限独立只读审核：原认证、租户和支付边界不变。
+    # Exact tree review; 20 targeted backend and 124 related frontend tests.
+    "modstore_server": "06610aae0dfa020fc19ac45b70649fd2d8907201",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

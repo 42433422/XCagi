@@ -66,8 +66,11 @@ async def _public_model_budget() -> AsyncIterator[None]:
         yield
 
 
-def _require_public_model_retry_budget() -> None:
-    if _public_model_seconds() < _PUBLIC_CHAT_RETRY_MIN_SECONDS:
+def _require_public_model_retry_budget(first_attempt_seconds: float = 0.0) -> None:
+    # A restart must fit the remaining shared deadline. A slow first attempt is
+    # stronger evidence than the original minimum, and we do not reset the
+    # visible preview or start another full request on an impossible budget.
+    if _public_model_seconds() < max(_PUBLIC_CHAT_RETRY_MIN_SECONDS, first_attempt_seconds):
         raise TimeoutError("insufficient public model retry budget")
 
 

@@ -119,6 +119,34 @@ class Quota(Base):
     )
 
 
+class EmployeeTrialBucket(Base):
+    """Server-owned non-financial public trial allowance, independent of paid credits."""
+
+    __tablename__ = "employee_trial_buckets"
+    bucket_id = Column(String(64), primary_key=True)
+
+
+class EmployeeTrialAttempt(Base):
+    """Durable reservation and terminal receipt; never stores messages or attachments."""
+
+    __tablename__ = "employee_trial_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "bucket_id", "operation_id", name="uq_employee_trial_operation"
+        ),
+    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    bucket_id = Column(
+        String(64),
+        ForeignKey("employee_trial_buckets.bucket_id"),
+        nullable=False,
+        index=True,
+    )
+    operation_id = Column(String(36), nullable=False)
+    state = Column(String(16), nullable=False)
+    created_at = Column(DateTime, nullable=False, index=True)
+
+
 class Entitlement(Base):
     __tablename__ = "entitlements"
 

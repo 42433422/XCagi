@@ -10,18 +10,28 @@ import time
 from collections import defaultdict
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from modstore_server.api.rate_limiter import _client_ip
 from modstore_server.catalog_store import market_item_available
 from modstore_server.db.catalog import CatalogItem
 from modstore_server.employee_runtime import load_employee_pack
-from modstore_server.host_foundation_pack import is_host_foundation_pack, is_infrastructure_pkg
+from modstore_server.host_foundation_pack import (
+    is_host_foundation_pack,
+    is_infrastructure_pkg,
+)
 from modstore_server.infrastructure.db import get_db
 from modstore_server.knowledge_ingest import parse_upload
-from modstore_server.market_shared import _public_contact_client_key
+from modstore_server.market_shared import market_item_public
+from modstore_server.employee_trial_quota import (
+    finish_trial,
+    quota_status,
+    reserve_trial,
+    trial_identity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +73,7 @@ class TrialFilePayload(BaseModel):
 class TrialChatBody(BaseModel):
     messages: list[TrialMessage] = Field(default_factory=list)
     file: TrialFilePayload | None = None
+    operation_id: str | None = None
 
 
 def _trial_rate_allow(key: str) -> None:
@@ -133,6 +144,14 @@ def _trial_system_prompt(manifest: dict[str, Any], name: str, description: str) 
     return "\n\n".join(parts)
 
 
+@router.get("/employee-trial/quota")
+def employee_trial_quota(
+    request: Request, response: Response, db: Session = Depends(get_db)
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"quota": quota_status(db.get_bind(), trial_identity(request))}
+
+
 @router.post("/employees/{pkg_id}/trial-chat")
 async def employee_trial_chat(
     pkg_id: str,
@@ -144,7 +163,8 @@ async def employee_trial_chat(
     pid = str(pkg_id or "").strip()
     if not pid:
         raise HTTPException(400, "员工标识无效")
-    _trial_rate_allow(_public_contact_client_key(request))
+    _trial_rate_allow(_client_ip(request))
+    identity = trial_identity(request)
 
     row = (
         db.query(CatalogItem)
@@ -153,6 +173,7 @@ async def employee_trial_chat(
     )
     if (
         row is None
+        or not market_item_public(row)
         or not market_item_available(row, reuse_browse_digest=True)
         or is_host_foundation_pack(pid)
         or is_infrastructure_pkg(pid)
@@ -174,7 +195,11 @@ async def employee_trial_chat(
     file_block = ""
     if body.file is not None and (body.file.name or body.file.content_base64):
         filename, file_text, truncated = await _extract_upload(body.file)
-        file_info = {"name": filename, "char_count": len(file_text), "truncated": truncated}
+        file_info = {
+            "name": filename,
+            "char_count": len(file_text),
+            "truncated": truncated,
+        }
         file_block = (
             f"\n\n【用户上传文件：{filename}（已提取 {len(file_text)} 字"
             f"{'，已截断' if truncated else ''}）】\n{file_text}"
@@ -187,7 +212,12 @@ async def employee_trial_chat(
         if message.role in ("user", "assistant") and message.content.strip()
     ][-_MAX_HISTORY_MESSAGES:]
     for message in history:
-        msgs.append({"role": message.role, "content": message.content.strip()[:_MAX_MESSAGE_CHARS]})
+        msgs.append(
+            {
+                "role": message.role,
+                "content": message.content.strip()[:_MAX_MESSAGE_CHARS],
+            }
+        )
 
     last_user = msgs[-1] if len(msgs) > 1 and msgs[-1]["role"] == "user" else None
     if last_user is None:
@@ -196,16 +226,17 @@ async def employee_trial_chat(
         msgs.append(
             {
                 "role": "user",
-                "content": "请阅读并处理我上传的文件，说明主要内容并给出处理结果。" + file_block,
+                "content": "请阅读并处理我上传的文件，说明主要内容并给出处理结果。"
+                + file_block,
             }
         )
     elif file_block:
-        last_user["content"] = (last_user["content"] or "请阅读并处理我上传的文件。") + file_block
+        last_user["content"] = (
+            last_user["content"] or "请阅读并处理我上传的文件。"
+        ) + file_block
 
     try:
         from modstore_server.agent_butler_api import _resolve_corp_credentials
-        from modstore_server.agent_butler_orchestrate import _public_model_budget
-        from modstore_server.llm_chat_proxy import chat_dispatch
 
         provider, model, api_key, base_url = _resolve_corp_credentials(db)
     except HTTPException:
@@ -213,10 +244,42 @@ async def employee_trial_chat(
     except Exception:
         raise HTTPException(503, "在线体验暂不可用，请稍后重试。") from None
 
+    # The original request session has only performed reads. End that transaction
+    # before the independent short reservation/settlement transactions (SQLite).
+    bind = db.get_bind()
+    db.rollback()
+    operation = reserve_trial(bind, identity, body.operation_id)
+    settled = False
+    try:
+        response = await _trial_model_response(
+            provider, model, api_key, base_url, msgs, pid
+        )
+        finish_trial(bind, identity, operation, success=True)
+        settled = True
+        return {
+            "success": True,
+            "content": response,
+            "employee": {"id": pid, "name": name},
+            "file": file_info,
+            "quota": quota_status(bind, identity),
+        }
+    finally:
+        if not settled:
+            finish_trial(bind, identity, operation, success=False)
+
+
+async def _trial_model_response(
+    provider, model, api_key, base_url, msgs, pid: str
+) -> str:
+    from modstore_server.agent_butler_orchestrate import _public_model_budget
+    from modstore_server.llm_chat_proxy import chat_dispatch
+
     result: dict[str, Any] = {}
     try:
         async with asyncio.timeout(_TRIAL_TIMEOUT_SEC), _public_model_budget():
-            for attempt, token_budget in enumerate((_TRIAL_PRIMARY_TOKENS, _TRIAL_RETRY_TOKENS)):
+            for attempt, token_budget in enumerate(
+                (_TRIAL_PRIMARY_TOKENS, _TRIAL_RETRY_TOKENS)
+            ):
                 raw = await chat_dispatch(
                     provider,
                     api_key=api_key,
@@ -238,7 +301,11 @@ async def employee_trial_chat(
         raise HTTPException(503, "在线体验暂不可用，请稍后重试。") from None
 
     text = str(result.get("content") or "").strip()[:_MAX_REPLY_CHARS]
-    if not result.get("ok") or not text:
+    if (
+        not result.get("ok")
+        or not text
+        or str(result.get("finish_reason") or "").lower() in {"length", "max_tokens"}
+    ):
         logger.warning(
             "trial-chat incomplete reply pkg=%s ok=%s finish=%s error=%s",
             pid,
@@ -247,9 +314,4 @@ async def employee_trial_chat(
             str(result.get("error") or "")[:200],
         )
         raise HTTPException(503, "本轮未收到完整答复，请重试。")
-    return {
-        "success": True,
-        "content": text,
-        "employee": {"id": pid, "name": name},
-        "file": file_info,
-    }
+    return text
