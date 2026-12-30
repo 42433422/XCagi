@@ -14,6 +14,7 @@ from app.application.tools.workflow_tools.contracts import (
     ToolCall,
     ToolHandler,
 )
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -52,15 +53,14 @@ class WorkflowToolDispatcher:
         if builtin is not None:
             return builtin(call)
         return json.dumps(
-            {
-                "success": False,
-                "error": "unknown_tool",
-                "error_code": "unknown_tool",
-                "execution_status": "not_started",
-                "execution_state": "not_started",
-                "retryable": False,
-                "tool": call.name,
-            },
+            service_failure(
+                error="unknown_tool",
+                error_code="unknown_tool",
+                execution_status="not_started",
+                execution_state="not_started",
+                retryable=False,
+                tool=call.name,
+            ),
             ensure_ascii=False,
         )
 
@@ -72,16 +72,15 @@ class WorkflowToolDispatcher:
             # Exceptions can follow an external effect; never dispatch again.
             self.logger.exception("%s tool receipt unavailable; dispatch stopped", label)
             return json.dumps(
-                {
-                    "success": False,
-                    "error": "tool_receipt_unavailable",
-                    "error_code": "tool_execution_interrupted",
-                    "outcome": "unknown",
-                    "retryable": False,
-                    "reconciliation_required": True,
-                    "tool": call.name,
-                    "message": "工具结果待核对，未继续调用其他实现",
-                },
+                service_failure(
+                    error="tool_receipt_unavailable",
+                    error_code="tool_execution_interrupted",
+                    outcome="unknown",
+                    retryable=False,
+                    reconciliation_required=True,
+                    tool=call.name,
+                    message="工具结果待核对，未继续调用其他实现",
+                ),
                 ensure_ascii=False,
             )
 
@@ -172,11 +171,10 @@ def execute_registered_workflow_tool(
                 runtime_context.pop(hint, None)
             customer_scope = agent_mod_execution_scope(runtime_context.get("_mod_authorization"))
         except (AgentModAuthorizationError, HTTPException):
-            return {
-                "success": False,
-                "error_code": "customer_action_not_authorized",
-                "message": "当前登录身份无权在此客户数据范围执行操作",
-            }
+            return service_failure(
+                error_code="customer_action_not_authorized",
+                message="当前登录身份无权在此客户数据范围执行操作",
+            )
     profile = resolve_tool_execution_profile(runtime_context)
     user_message = _resolve_user_message(runtime_context, params)
     if tool_id == "browser":
@@ -228,11 +226,10 @@ def execute_registered_workflow_tool(
         logging.getLogger(__name__).exception(
             "employee tool direct receipt unavailable tool=%s", tool_id
         )
-        return {
-            "success": False,
-            "message": "员工执行回执不可用，请核对原任务",
-            "execution_state": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-        }
-    return {"success": False, "message": f"未注册的工具动作: {tool_id}.{action}"}
+        return service_failure(
+            message="员工执行回执不可用，请核对原任务",
+            execution_state="unknown",
+            retryable=False,
+            reconciliation_required=True,
+        )
+    return service_failure(message=f"未注册的工具动作: {tool_id}.{action}")

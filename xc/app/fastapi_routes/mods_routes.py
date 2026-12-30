@@ -19,6 +19,7 @@ from anyio.lowlevel import RunVar
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from app.domain.shared_services import service_failure, service_success
 from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.security.secure_filename import secure_filename
@@ -216,19 +217,14 @@ def _register_mods_endpoints(router) -> None:
             inm = (request.headers.get("if-none-match") or "").strip().strip('"')
             if inm and inm == etag:
                 return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-            body = {"success": True, "data": mods}
+            body = service_success(data=mods)
             return JSONResponse(
                 content=body,
                 headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=30"},
             )
         except RECOVERABLE_ERRORS:
             logger.exception("list_mods failed")
-            return {
-                "success": False,
-                "message": _MODS_UNAVAILABLE,
-                "error": _MODS_UNAVAILABLE,
-                "data": [],
-            }
+            return service_failure(message=_MODS_UNAVAILABLE, error=_MODS_UNAVAILABLE, data=[])
 
     @router.get("/routes")
     def list_routes(request: Request):
@@ -264,12 +260,7 @@ def _register_mods_endpoints(router) -> None:
             return route_success(data=routes)
         except RECOVERABLE_ERRORS:
             logger.exception("list_routes failed")
-            return {
-                "success": False,
-                "message": _MODS_UNAVAILABLE,
-                "error": _MODS_UNAVAILABLE,
-                "data": [],
-            }
+            return service_failure(message=_MODS_UNAVAILABLE, error=_MODS_UNAVAILABLE, data=[])
 
     @router.get("/comms/endpoints")
     async def list_comms_endpoints():
@@ -280,7 +271,7 @@ def _register_mods_endpoints(router) -> None:
             return route_success(data=get_mod_comms().list_endpoints())
         except RECOVERABLE_ERRORS:
             logger.exception("list_comms_endpoints failed")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
 
     @router.get("/employee-packs/{pack_id}/config-preview")
     async def employee_pack_config_preview(pack_id: str):
@@ -290,10 +281,10 @@ def _register_mods_endpoints(router) -> None:
             from app.infrastructure.mods.mod_manager import _default_mods_root
         except RECOVERABLE_ERRORS:
             logger.exception("employee pack root unavailable")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
         safe_pack_id = secure_filename((pack_id or "").strip())
         if not safe_pack_id or safe_pack_id != (pack_id or "").strip():
-            return {"success": False, "error": "员工包编号无效"}
+            return service_failure(error="员工包编号无效")
         candidates = [
             os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
         ]
@@ -307,13 +298,13 @@ def _register_mods_endpoints(router) -> None:
             logger.debug("admin employee root unavailable", exc_info=True)
         root = next((path for path in candidates if os.path.isfile(path)), "")
         if not root:
-            return {"success": False, "error": "员工包未安装或 manifest 不存在"}
+            return service_failure(error="员工包未安装或 manifest 不存在")
         try:
             with open(root, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
             logger.exception("employee pack manifest unreadable")
-            return {"success": False, "error": _MODS_UNAVAILABLE}
+            return service_failure(error=_MODS_UNAVAILABLE)
         v2 = data.get("employee_config_v2")
         hp = data.get("xcagi_host_profile")
         cog = (v2 or {}).get("cognition") if isinstance(v2, dict) else {}

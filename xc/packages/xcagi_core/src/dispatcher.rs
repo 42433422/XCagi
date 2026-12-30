@@ -352,6 +352,40 @@ fn feedback_cycle<'py>(
     Ok((true, Some(status)))
 }
 
+// Adapt Codex sqlite/busy_retry::retry_when at the fenced write only.
+// A missing receipt ends the retry even after an ambiguous commit.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn settle_worker<'py>(
+    queue: &Value<'py>,
+    claim: (&str, &str, u64),
+    outcome: Report<'_>,
+    recoverable: &Value<'py>,
+    warning: &Value<'py>,
+) -> PyResult<Option<Value<'py>>> {
+    let py = queue.py();
+    let (run, owner, count) = claim;
+    let (state, code) = outcome;
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("execution_count", count)?;
+    kwargs.set_item("error_code", code)?;
+    for attempt in 1..=2 {
+        match queue.call_method("finish", (run, owner, state), Some(&kwargs)) {
+            Ok(receipt) => return Ok(Some(receipt)),
+            Err(e) if e.is_instance(py, recoverable) => {
+                warning.call1((
+                    "queue settlement unavailable for %s (attempt %d, %s)",
+                    run,
+                    attempt,
+                    e.get_type(py).name()?,
+                ))?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_functions!(m; recovery_plan)?;
@@ -360,7 +394,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     native_functions!(m;
         worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
         dispatch_intervals, worker_outcome, feedback_cycle, run_recovery_scan,
-        coordinator::host::run_coordinator, coordinator::host::dispatch_workers,
+        coordinator::host::run_coordinator, coordinator::host::dispatch_workers, settle_worker,
     )
 }
 

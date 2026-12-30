@@ -16,6 +16,7 @@ from app.application.shipment_excel_elt_security import (
     resolve_elt_output_path,
     resolve_elt_path,
 )
+from app.domain.shared_services import service_failure, service_success
 from app.fastapi_routes._route_helpers import route_failure, route_success
 from app.fastapi_routes.domains.excel.extract_context import (
     TEMP_EXCEL_DIR as TEMP_EXCEL_DIR,
@@ -54,7 +55,7 @@ def _extract_from_excel(file_path, sheet_name=None, header_row=1, *, strict_head
 
         safe_file_path = resolve_elt_path(file_path)
         if not safe_file_path.is_file():
-            return {"success": False, "message": "文件不存在"}, 404
+            return service_failure(message="文件不存在"), 404
 
         wb = load_workbook(safe_file_path, data_only=True)
 
@@ -73,10 +74,9 @@ def _extract_from_excel(file_path, sheet_name=None, header_row=1, *, strict_head
                 previous_column = header_columns.get(value)
                 if strict_headers and value and previous_column:
                     wb.close()
-                    return {
-                        "success": False,
-                        "message": f"第 {header_row} 行的 {previous_column}、{column} 列表头重复，请删除或重命名重复列后重新导入。",
-                    }, 422
+                    return service_failure(
+                        message=f"第 {header_row} 行的 {previous_column}、{column} 列表头重复，请删除或重命名重复列后重新导入。"
+                    ), 422
                 header_columns[value] = column
                 headers.append({"column": column, "column_index": c, "value": value})
 
@@ -89,21 +89,20 @@ def _extract_from_excel(file_path, sheet_name=None, header_row=1, *, strict_head
             if any(v is not None and v != "" for v in row_data.values()):
                 rows.append(row_data)
 
-        return {
-            "success": True,
-            "file": safe_file_path.name,
-            "sheet": ws.title,
-            "header_row": header_row,
-            "headers": headers,
-            "rows": rows,
-            "total_rows": len(rows),
-        }, 200
+        return service_success(
+            file=safe_file_path.name,
+            sheet=ws.title,
+            header_row=header_row,
+            headers=headers,
+            rows=rows,
+            total_rows=len(rows),
+        ), 200
 
     except ShipmentEltPathError:
-        return {"success": False, "message": "文件不存在"}, 404
+        return service_failure(message="文件不存在"), 404
     except RECOVERABLE_ERRORS:
         logger.exception("提取 Excel 数据失败")
-        return {"success": False, "message": _EXCEL_UNAVAILABLE}, 500
+        return service_failure(message=_EXCEL_UNAVAILABLE), 500
 
 
 def _generate_excel(data, filename=None, sheet_name="Sheet1") -> tuple[dict, int]:
@@ -117,7 +116,7 @@ def _generate_excel(data, filename=None, sheet_name="Sheet1") -> tuple[dict, int
 
         safe_name = secure_filename(str(filename))
         if not safe_name:
-            return {"success": False, "message": "文件名无效"}, 400
+            return service_failure(message="文件名无效"), 400
         file_path = resolve_elt_output_path(Path(TEMP_EXCEL_DIR) / safe_name)
 
         wb = Workbook()
@@ -126,7 +125,7 @@ def _generate_excel(data, filename=None, sheet_name="Sheet1") -> tuple[dict, int
         ws.title = sheet_name
 
         if not data or not isinstance(data, list):
-            return {"success": False, "message": "数据格式错误，需要数组类型"}, 400
+            return service_failure(message="数据格式错误，需要数组类型"), 400
 
         headers = list(data[0].keys()) if data else []
 
@@ -141,19 +140,15 @@ def _generate_excel(data, filename=None, sheet_name="Sheet1") -> tuple[dict, int
 
         wb.save(file_path)
 
-        return {
-            "success": True,
-            "file_path": str(file_path),
-            "filename": safe_name,
-            "sheet": sheet_name,
-            "rows": len(data),
-        }, 200
+        return service_success(
+            file_path=str(file_path), filename=safe_name, sheet=sheet_name, rows=len(data)
+        ), 200
 
     except ShipmentEltPathError:
-        return {"success": False, "message": "输出路径无效"}, 400
+        return service_failure(message="输出路径无效"), 400
     except RECOVERABLE_ERRORS:
         logger.exception("生成 Excel 文件失败")
-        return {"success": False, "message": _EXCEL_UNAVAILABLE}, 500
+        return service_failure(message=_EXCEL_UNAVAILABLE), 500
 
 
 def _extract_attendance_detail_roster(
@@ -165,7 +160,7 @@ def _extract_attendance_detail_roster(
 
         safe_file_path = resolve_elt_path(file_path)
         if not safe_file_path.is_file():
-            return {"success": False, "message": "文件不存在"}, 404
+            return service_failure(message="文件不存在"), 404
 
         header_rows = 3
         block_rows = 6
@@ -205,23 +200,22 @@ def _extract_attendance_detail_roster(
                 {"column": "B", "column_index": 2, "value": "性质"},
                 {"column": "C", "column_index": 3, "value": "姓名"},
             ]
-            return {
-                "success": True,
-                "file": safe_file_path.name,
-                "sheet": ws.title,
-                "header_row": header_rows,
-                "headers": headers,
-                "rows": rows_out,
-                "total_rows": len(rows_out),
-                "parse_mode": "attendance_detail",
-            }, 200
+            return service_success(
+                file=safe_file_path.name,
+                sheet=ws.title,
+                header_row=header_rows,
+                headers=headers,
+                rows=rows_out,
+                total_rows=len(rows_out),
+                parse_mode="attendance_detail",
+            ), 200
         finally:
             wb.close()
     except ShipmentEltPathError:
-        return {"success": False, "message": "文件不存在"}, 404
+        return service_failure(message="文件不存在"), 404
     except RECOVERABLE_ERRORS:
         logger.exception("考勤明细人员提取失败")
-        return {"success": False, "message": _EXCEL_UNAVAILABLE}, 500
+        return service_failure(message=_EXCEL_UNAVAILABLE), 500
 
 
 @router.post("/extract")

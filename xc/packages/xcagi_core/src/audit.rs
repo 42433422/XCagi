@@ -708,8 +708,104 @@ mod python {
         Ok(locked || manual || interrupted)
     }
 
+    // Like Codex state/runtime/threads::apply_rollout_items, merge into the
+    // committed history before projecting its state. A stale caller cannot
+    // replace a closed outcome or reopen a blocked side effect.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (run, previous, tenant, terminal, latest, preview, restore, deepcopy, project, *, retry, revision, para, reconciled, pending, verified, checkpoint))]
+    fn commit_run_history<'py>(
+        run: &Value<'py>,
+        previous: &Value<'py>,
+        tenant: &Value<'py>,
+        terminal: &Value<'py>,
+        latest: &Row<'py>,
+        preview: &Value<'py>,
+        restore: &Value<'py>,
+        deepcopy: &Value<'py>,
+        project: &Value<'py>,
+        retry: bool,
+        revision: bool,
+        para: bool,
+        reconciled: bool,
+        pending: bool,
+        verified: bool,
+        checkpoint: bool,
+    ) -> PyResult<Option<&'static str>> {
+        use crate::task::{adapted_task_transition, task_state};
+        let locked = merge_run_receipts(
+            run,
+            previous,
+            tenant,
+            terminal,
+            para || reconciled,
+            pending,
+            (retry, revision),
+        )?;
+        crate::record::merge_actions(previous, run, latest, revision, para, preview, restore)?;
+        let events = crate::history::merge_run_events(
+            attr!(previous, "events").cast()?,
+            attr!(run, "events").cast()?,
+            deepcopy,
+        )?;
+        run.setattr("events", events)?;
+        let old = attr!(previous, "status");
+        let current = attr!(run, "status");
+        let source = old.extract::<&str>()?;
+        let status = current.extract::<&str>()?;
+        let closed = terminal.contains(&old)? || source == "unknown";
+        let reopening = matches!(source, "paused" | "blocked")
+            && matches!(status, "queued" | "planning" | "running" | "retrying");
+        if !(retry || reconciled || revision)
+            && ((closed && source != status) || (reopening && locked))
+        {
+            run.setattr("status", &old)?;
+            run.setattr("error", attr!(previous, "error"))?;
+            let output = attr!(run, "final_output").cast::<PyDict>()?.copy()?;
+            output.update(
+                clone_contract(&attr!(previous, "final_output"))?
+                    .cast::<PyDict>()?
+                    .as_mapping(),
+            )?;
+            run.setattr("final_output", output)?;
+        }
+        if attr!(run, "status").eq("cancelled")? {
+            let meta = attr!(run, "metadata").cast_into::<PyDict>()?;
+            if dict_field!(&meta, "non_retryable").is_truthy()?
+                || dict_field!(recovery(&meta)?, "state").eq(MANUAL)?
+            {
+                run.setattr("error", "任务已停止继续执行；已有调用结果仍需人工核对")?;
+            }
+        }
+        for call in attr!(run, "tool_calls").try_iter()? {
+            let call = call?;
+            if dict_field!(
+                attr!(call, "metadata").cast_into::<PyDict>()?,
+                "verification_contract"
+            )
+            .is_truthy()?
+            {
+                project.call1((run,))?;
+                break;
+            }
+        }
+        let final_status = attr!(run, "status");
+        let target = final_status.extract::<&str>()?;
+        if checkpoint {
+            if task_state("agent", source) != Some("running") || target != "queued" {
+                return Ok(Some("checkpoint"));
+            }
+        } else if !(verified
+            || pending && source == "blocked" && task_state("agent", target) == Some("succeeded"))
+            && adapted_task_transition("agent", source, target, retry || revision) != Some(true)
+        {
+            return Ok(Some("transition"));
+        }
+        Ok(None)
+    }
+
     native_functions!(pub(crate) register;
-        result_scope, child_receipt_updates, project_children, audit_evidence, interrupted_run, merge_run_receipts, run_evidence_delta,
+        result_scope, child_receipt_updates, project_children, audit_evidence, interrupted_run, merge_run_receipts, run_evidence_delta, commit_run_history,
     );
 }
 

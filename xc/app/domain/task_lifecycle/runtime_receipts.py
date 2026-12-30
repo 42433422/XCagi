@@ -20,10 +20,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.domain.task_lifecycle.results import (
     StepOutputs,
-    execution_result_error,
     execution_result_proven_not_executed,
     navigation_read,
-    verification_supports_business_completion,
     verified_document_navigation,
 )
 
@@ -42,37 +40,21 @@ def receipt_state(row: dict[str, Any]) -> str:
     return receipt_agreement(row, receipt, False, StepOutputs) or "unknown"
 
 
-def _completed_receipt(row: dict[str, Any]) -> dict[str, Any]:
-    receipt = row.get("receipt")
-    if not isinstance(receipt, dict) or row.get("state") != "completed":
-        return {}
-    try:
-        fingerprint = canonical_digest({k: row.get(k) for k in ("tool_id", "action", "params")})
-    except (TypeError, ValueError):
-        return {}
-    if row.get("fingerprint") == fingerprint and receipt_agreement(row, receipt, True, StepOutputs) == "completed":
-        return {} if execution_result_error(receipt) else receipt
-    return {}
+def _navigation_prerequisite(row, peers):
+    return navigation_read(row, peers, receipt_verified)
+
+
+_RECEIPT_CHECKS = (StepOutputs, canonical_digest, verified_document_navigation, _navigation_prerequisite)
 
 
 def receipt_verified(row: dict[str, Any], *, peers=()) -> bool:
     """Only host-backed, settled receipts can be presented as verified operations."""
-    receipt = _completed_receipt(row)
-    if not receipt:
-        return False
-    verified = receipt.get("verified") is True
-    return (verified and verified_document_navigation(row)) or (
-        verification_supports_business_completion(receipt.get("verification"))
-        and (verified or (bool(peers) and navigation_read(row, peers, receipt_verified)))
-    )
+    return xcagi_core.receipt_completion(row, peers, False, *_RECEIPT_CHECKS)
 
 
 def receipt_read_complete(row: dict[str, Any], *, peers=()) -> bool:
     """Read-only receipts: independent verification or an accepted host contract check."""
-    if row.get("tool_id") == "desktop_automation" or row.get("read_only") is not True:
-        return receipt_verified(row, peers=peers)
-    receipt = _completed_receipt(row)
-    return bool(receipt) and verification_supports_business_completion(receipt.get("verification"))
+    return xcagi_core.receipt_completion(row, peers, True, *_RECEIPT_CHECKS)
 
 
 CONTACT_COLUMNS = '{"receipt_columns":["customer_name","contact_phone"]}'

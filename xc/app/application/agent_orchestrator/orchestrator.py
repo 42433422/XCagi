@@ -65,6 +65,7 @@ from app.application.workflow.workflow_types import (
     validate_plan_graph,
 )
 from app.di.registry import get_service_registry
+from app.domain.shared_services import service_failure, service_success
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.budget import (
     apply_ai_budget_metadata,
@@ -1121,7 +1122,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             message = validation.message or ("工具参数未通过执行前复核" if concrete else "工具动作当前不可用")
             run.status = step.status = "failed"
             run.error = step.error = message
-            step.output = {"success": False, "error_code": code, "message": message}
+            step.output = service_failure(error_code=code, message=message)
             call = {"tool_id": step.tool_id, "action": step.action}
             if concrete:
                 run.add_event(
@@ -1141,14 +1142,14 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         def dispatch(tool_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
             nonlocal stopped_for_interaction, waiting_for_enterprise_readback
             if waiting_for_enterprise_readback:
-                return {"success": True, "requires_confirmation": True, "retryable": False}
+                return service_success(requires_confirmation=True, retryable=False)
             state = params.get("_runtime_context")
             state = state if isinstance(state, dict) else {}
             node_id = str(state.get("_langgraph_node_id") or "")
             step = plan_dispatch_step(steps_by_node, node_id, tool_id, action)
 
             def invalid_binding(message: str) -> dict[str, Any]:
-                return {"success": False, "error_code": "plan_node_binding_invalid", "message": message}
+                return service_failure(error_code="plan_node_binding_invalid", message=message)
 
             if step is None:
                 return invalid_binding("计划节点绑定校验失败")
@@ -1195,7 +1196,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             outputs = outputs if isinstance(outputs, dict) else node_outputs
             if self._apply_requested_control(run):
                 stopped_for_interaction = True
-                return {"success": True, "requires_confirmation": True}
+                return service_success(requires_confirmation=True)
             original_params = copy.deepcopy(step.params)
             if refuse_unresolved_step(run, step, outputs):
                 stopped_for_interaction = True
@@ -1222,7 +1223,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 self._repo.save(run)
             if clarification_paused:
                 stopped_for_interaction = True
-                return {"success": True, "requires_confirmation": True}
+                return service_success(requires_confirmation=True)
             # Preflight permits only well-formed references to direct dependencies.
             # Once those dependencies have completed, validate the concrete payload
             # again before approval or any side effect can proceed.
@@ -1261,7 +1262,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     },
                 )
                 stopped_for_interaction = True
-                return {"success": True, "requires_approval": True, "step_id": step.step_id}
+                return service_success(requires_approval=True, step_id=step.step_id)
             if auto_decision is not None and (automatic_wait or not self._repair.can_auto_execute(step)):
                 # 自动审批模式下由共享自治策略授权，仍写事件供事后核对。
                 run.add_event(
@@ -1315,12 +1316,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         call.step_id == step.step_id and call.output.get("success") is True
                         for call in run.tool_calls
                     ):
-                        step.output = {
-                            "success": False,
-                            "error_code": "approval_scope_changed",
-                            "retryable": False,
-                            "message": run.error,
-                        }
+                        step.output = service_failure(
+                            error_code="approval_scope_changed", retryable=False, message=run.error
+                        )
                     (run.metadata.get("dispatch") or {}).pop("approved_step_id", None)
                     if automatic_scope_changed:
                         run.add_event(
@@ -1331,7 +1329,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     run.add_event("approval.scope_changed", run.error, {"step_id": step.step_id})
                     self._repo.save(run)
                     stopped_for_interaction = True
-                    return {"success": True, "requires_approval": True, "step_id": step.step_id}
+                    return service_success(requires_approval=True, step_id=step.step_id)
                 budget = budget_exceeded_payload(
                     run,
                     additional_cost_units=self._step_cost_units(step),
@@ -1339,7 +1337,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 if budget is not None:
                     self._mark_budget_exceeded(run, step, budget, node_outputs=outputs)
-                    return {"success": False, "error_code": "budget_exceeded", "message": run.error}
+                    return service_failure(error_code="budget_exceeded", message=run.error)
                 self._execute_step(run, step, runtime_context=runtime_context, node_outputs=outputs)
                 if run.status == "blocked":
                     # A frozen-contract denial is a host fence. Preserve the
@@ -1352,22 +1350,17 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
                 if step_verification_blocked(run, step):
                     stopped_for_interaction = True
-                    return {
-                        "success": False,
-                        "error_code": "result_verification_required",
-                        "message": run.error,
-                    }
+                    return service_failure(
+                        error_code="result_verification_required", message=run.error
+                    )
                 if verified_enterprise_admission(run, step):
                     admission = verified_step_output(run, step)
                     node_outputs[step.node_id] = admission
                     pause_for_enterprise_readback()
                     waiting_for_enterprise_readback = True
-                    return {
-                        "success": True,
-                        "requires_confirmation": True,
-                        "retryable": False,
-                        "business_outcome": admission,
-                    }
+                    return service_success(
+                        requires_confirmation=True, retryable=False, business_outcome=admission
+                    )
                 decision = (
                     step.output.get("question")
                     if isinstance(step.output, dict)
@@ -1389,7 +1382,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     if proposed is not None:
                         step.params = proposed
                         if not sync_step_plan(step, "已核实预演续跑参数，请用户确认当前提案"):
-                            return {"success": False, "error_code": "plan_node_binding_invalid"}
+                            return service_failure(error_code="plan_node_binding_invalid")
                     run.final_output = {
                         "clarification": {
                             "step_id": step.step_id,
@@ -1404,11 +1397,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     )
                     self._repo.save(run)
                     stopped_for_interaction = True
-                    return {
-                        "success": True,
-                        "requires_confirmation": True,
-                        "question": str(decision),
-                    }
+                    return service_success(requires_confirmation=True, question=str(decision))
                 if run.metadata.get("non_retryable"):
                     terminal = _verified_catalog_terminal(run, step)
                     if terminal is None:
@@ -1427,10 +1416,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         }
                     # Readback is a current projection, not a rewrite of the
                     # immutable execution fact shared with the tool-call audit.
-                    return {"success": True, "business_outcome": dict(terminal)}
+                    return service_success(business_outcome=dict(terminal))
                 if self._apply_requested_control(run):
                     stopped_for_interaction = True
-                    return {"success": True, "requires_confirmation": True}
+                    return service_success(requires_confirmation=True)
                 if step.status == "completed":
                     node_outputs[step.node_id] = verified_step_output(run, step)
                     return verified_step_output(run, step)
@@ -1439,7 +1428,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 if self._apply_requested_control(run):
                     stopped_for_interaction = True
-                    return {"success": True, "requires_confirmation": True}
+                    return service_success(requires_confirmation=True)
                 if retry_prepared:
                     if not sync_step_plan(step, "受控修复后的参数已写回完整计划"):
                         return invalid_binding(run.error)
@@ -1448,11 +1437,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         step.status = "failed"
                         step.error = f"修复参数预检失败：{repaired.message}"
                         run.status, run.error = "failed", step.error
-                        return {
-                            "success": False,
-                            "error_code": repaired.error_code,
-                            "message": run.error,
-                        }
+                        return service_failure(error_code=repaired.error_code, message=run.error)
                     continue
                 run.status, run.error = "failed", step.error or f"step {step.node_id} failed"
                 return {**dict(step.output or {}), "success": False, "message": run.error}

@@ -51,6 +51,7 @@ from app.application.tool_execution_deadline import (
     invocation_deadline,
     invocation_requires_reconciliation,
 )
+from app.domain.shared_services import service_failure
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.domain.task_lifecycle.results import (
     StepOutputs,
@@ -65,13 +66,8 @@ from app.utils.operational_errors import (
 )
 from app.utils.path_io.json_records import canonical_digest
 
-_NOT_STARTED = {"success": False, "retryable": False, "execution_status": "not_started"}
-_UNKNOWN = {
-    "success": False,
-    "outcome": "unknown",
-    "retryable": False,
-    "reconciliation_required": True,
-}
+_NOT_STARTED = service_failure(retryable=False, execution_status="not_started")
+_UNKNOWN = service_failure(outcome="unknown", retryable=False, reconciliation_required=True)
 _UNKNOWN_MESSAGES = {
     "tool_worker_exited": "工具进程已退出且未返回最终回执，请核对原任务的业务结果，勿重复提交。",
     "tool_timeout_unknown": "工具超时，业务结果未知；必须核对原调用，不可自动重试",
@@ -311,7 +307,7 @@ def _validate_local_mutation_input(
 
         ids = params.get("ids") or params.get("customer_ids") or []
         if not valid_customer_delete_ids(ids):
-            return {"success": False, "message": "ids 须为非空正整数数组", "deleted_count": 0}
+            return service_failure(message="ids 须为非空正整数数组", deleted_count=0)
     return None
 
 

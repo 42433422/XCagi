@@ -463,3 +463,28 @@ def test_trusted_mutation_policy_and_preview_reach_the_real_executor(
     else:
         assert finished.steps[0].output["error_code"] == "mutation_blocked"
         assert exists is True
+
+
+def test_live_credential_precedes_approval_tenant_and_employee_checks(monkeypatch):
+    from app.application.agent_orchestrator import tool_permission
+
+    receipt = {"tool_id": "customers", "action": "create"}
+    ctx = {"_credential_authorization": {}, "_tool_approval_scope": receipt, "employee_tool_allowlist": []}
+    permit = Mock(side_effect=[OSError(), True, True, True, False])
+    claims = Mock(return_value={"tool_version": "current"})
+    monkeypatch.setattr("app.application.aiopen.service.api_key_permits_execution", permit)
+    monkeypatch.setattr("app.application.agent_orchestrator.approval_grant.execution_scope_claims", claims)
+    monkeypatch.setattr(tool_permission, "_TENANT_TOOLS", {"customers": {"11"}})
+
+    def reason():
+        return tool_permission.actor_tool_denial("customers", "create", ctx)["reason"]
+
+    assert reason() == "credential_scope_denied"
+    claims.assert_not_called()
+    assert reason() == "approval_scope_changed"
+    receipt.update(claims.return_value)
+    assert reason() == "tenant_tool_forbidden"
+    ctx["tenant_id"] = "11"
+    assert reason() == "employee_tool_not_granted"
+    assert reason() == "credential_scope_denied"
+    assert claims.call_count == 3

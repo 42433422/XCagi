@@ -328,6 +328,47 @@ mod host {
                 .map(|(id, h)| (id.to_owned(), h.clone_ref(py)))
                 .collect())
         }
+        // As in Codex heartbeat_global_phase2_job, use the published owner,
+        // never mutable task metadata. Drop the lock and borrow across SQL.
+        fn renew(
+            slf: &Bound<'_, Self>,
+            lock: &Bound<'_, PyAny>,
+            clock: &Bound<'_, PyAny>,
+            heartbeat: &Bound<'_, PyAny>,
+            interval: f64,
+        ) -> PyResult<()> {
+            use coordinator::host::locked;
+            let py = slf.py();
+            let now = || clock.call0()?.extract::<f64>();
+            let started = now()?;
+            let claims = locked(lock, || {
+                let mut slots = slf.try_borrow_mut()?;
+                let due = slots.due(py, started)?;
+                Ok(due
+                    .into_iter()
+                    .map(|(run, worker)| {
+                        let (owner, count, _) = &slots.0.current[&run];
+                        ((run, owner.clone(), *count), worker)
+                    })
+                    .collect::<Vec<_>>())
+            })?;
+            for (claim, worker) in claims {
+                let started = now()?;
+                let success = heartbeat.call1(&claim)?.is_truthy()?;
+                let retry = if success { None } else { Some(now()?) };
+                locked(lock, || {
+                    slf.try_borrow()?.heartbeat(
+                        py,
+                        &claim.0,
+                        worker.bind(py),
+                        started,
+                        interval,
+                        retry,
+                    )
+                })?;
+            }
+            Ok(())
+        }
         fn heartbeat(
             &self,
             py: Python<'_>,

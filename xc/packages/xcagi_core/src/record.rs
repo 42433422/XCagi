@@ -264,7 +264,7 @@ fn stale_cursor_and_terminal_receipts_cannot_reopen() {
 
 #[cfg(feature = "python")]
 pub(crate) use python::{
-    register, request_merge_allowed as python_request_merge_allowed, RecordLayout,
+    merge_actions, register, request_merge_allowed as python_request_merge_allowed, RecordLayout,
 };
 
 #[cfg(feature = "python")]
@@ -633,7 +633,7 @@ mod python {
     /// Preserve the caller's live action objects. A delayed writer can contribute
     /// a new attempt, but cannot turn an unresolved failure into a completed action.
     #[pyfunction]
-    fn merge_actions<'py>(
+    pub(crate) fn merge_actions<'py>(
         previous: &Obj<'py>,
         run: &Obj<'py>,
         latest: &Bound<'py, PyDict>,

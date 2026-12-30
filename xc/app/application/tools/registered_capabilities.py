@@ -13,6 +13,7 @@ from xcagi_core import clone_contract
 
 from app.application.workflow.approval_service import ApprovalPersistenceError
 from app.application.workflow.workflow_types import normalize_workflow_risk
+from app.domain.shared_services import service_failure, service_success
 from app.utils.json_safe import json_safe
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -195,7 +196,7 @@ def resolve_registered_capability_call(args: dict[str, Any] | None) -> dict[str,
 
     payload = dict(args or {})
     tool_id = str(payload.get("tool_id") or payload.get("capability_id") or "").strip()
-    rejected = {"success": False, "execution_status": "not_started", "retryable": False}
+    rejected = service_failure(execution_status="not_started", retryable=False)
     params = payload.get("params")
     if not isinstance(params, dict):
         return {
@@ -281,16 +282,15 @@ def resolve_registered_capability_call(args: dict[str, Any] | None) -> dict[str,
                 "tool_id": tool_id,
                 "action": action,
             }
-    return {
-        "success": True,
-        "tool_id": tool_id,
-        "action": action,
-        "params": params,
-        "risk": str(spec.get("risk") or "low").lower(),
-        "idempotent": spec.get("idempotent") is True,
-        "required_params": required,
-        "description": str(tool.get("description") or ""),
-    }
+    return service_success(
+        tool_id=tool_id,
+        action=action,
+        params=params,
+        risk=str(spec.get("risk") or "low").lower(),
+        idempotent=spec.get("idempotent") is True,
+        required_params=required,
+        description=str(tool.get("description") or ""),
+    )
 
 
 def capability_approval_node_ids(
@@ -311,18 +311,17 @@ def capability_approval_node_ids(
 
 def _approval_scope_required(tool_id: str, action: str, request_id: str) -> str:
     return json.dumps(
-        {
-            "success": False,
-            "error_code": "approval_scope_required",
-            "execution_state": "blocked",
-            "execution_status": "not_started",
-            "execution_accepted": False,
-            "retryable": False,
-            "request_id": request_id,
-            "tool_id": tool_id,
-            "action": action,
-            "message": "当前账号没有可持久化审批的企业范围，未创建或执行业务任务。",
-        },
+        service_failure(
+            error_code="approval_scope_required",
+            execution_state="blocked",
+            execution_status="not_started",
+            execution_accepted=False,
+            retryable=False,
+            request_id=request_id,
+            tool_id=tool_id,
+            action=action,
+            message="当前账号没有可持久化审批的企业范围，未创建或执行业务任务。",
+        ),
         ensure_ascii=False,
     )
 
@@ -365,19 +364,11 @@ def execute_registered_capability(
     tenant = str(context.get("tenant_id") or "")
     if tenant and (not tenant.isdecimal() or int(tenant) <= 0):
         return json.dumps(
-            {
-                "success": False,
-                "error_code": "tool_identity_required",
-                "execution_status": "not_started",
-            }
+            service_failure(error_code="tool_identity_required", execution_status="not_started")
         )
     if not tenant and current_tenant_id() is not None:
         return json.dumps(
-            {
-                "success": False,
-                "error_code": "tool_permission_denied",
-                "execution_status": "not_started",
-            }
+            service_failure(error_code="tool_permission_denied", execution_status="not_started")
         )
     with owned_tenant_scope(int(tenant)) if tenant else tenant_scope(None):
         if prepare_params is not None:
@@ -389,7 +380,7 @@ def execute_registered_capability(
             key = str(context.get("idempotency_key") or "").strip()
             user = str(context.get("user_id") or "").strip()
             if not (tenant and user and key and args):
-                return json.dumps({"success": False, "error_code": "task_identity_required"})
+                return json.dumps(service_failure(error_code="task_identity_required"))
             try:
                 params, options["existing_run"] = prepare_task_request_params(
                     task_id="task_erp_" + _capability_digest(context, user, key)[:40],
@@ -400,12 +391,9 @@ def execute_registered_capability(
                 )
             except UnifiedTaskConflictError:
                 return json.dumps(
-                    {
-                        "success": False,
-                        "error_code": "task_idempotency_conflict",
-                        "request_id": key,
-                        "retryable": False,
-                    }
+                    service_failure(
+                        error_code="task_idempotency_conflict", request_id=key, retryable=False
+                    )
                 )
             args = {**args, "params": params}
         return _execute_registered_capability(args, **options)
@@ -440,15 +428,14 @@ def _execute_registered_capability(
     ).strip()
     if not actor_id:
         return json.dumps(
-            {
-                "success": False,
-                "error": "ERP capability 缺少已认证的调用人上下文，未执行",
-                "error_code": "tool_identity_required",
-                "execution_status": "not_started",
-                "retryable": False,
-                "tool_id": tool_id,
-                "action": action,
-            },
+            service_failure(
+                error="ERP capability 缺少已认证的调用人上下文，未执行",
+                error_code="tool_identity_required",
+                execution_status="not_started",
+                retryable=False,
+                tool_id=tool_id,
+                action=action,
+            ),
             ensure_ascii=False,
         )
     key = str(context.get("idempotency_key") or context.get("turn_id") or "").strip()
@@ -465,14 +452,13 @@ def _execute_registered_capability(
     if not key:
         if not spec or not (spec.read_only or spec.risk == "low" and spec.idempotent):
             return json.dumps(
-                {
-                    "success": False,
-                    "execution_state": "rejected",
-                    "execution_status": "not_started",
-                    "retryable": False,
-                    "error_code": "task_identity_required",
-                    "message": "写操作需要稳定的 turn_id 或 idempotency_key，尚未执行。",
-                },
+                service_failure(
+                    execution_state="rejected",
+                    execution_status="not_started",
+                    retryable=False,
+                    error_code="task_identity_required",
+                    message="写操作需要稳定的 turn_id 或 idempotency_key，尚未执行。",
+                ),
                 ensure_ascii=False,
             )
         key = uuid.uuid4().hex
@@ -496,7 +482,7 @@ def _execute_registered_capability(
             legacy_approval_request_id = hashlib.sha256(identity.encode()).hexdigest()
         except RECOVERABLE_ERRORS:
             return json.dumps(
-                {"success": False, "error": "删除操作身份或请求标识无效"},
+                service_failure(error="删除操作身份或请求标识无效"),
                 ensure_ascii=False,
             )
     digest = _capability_digest(context, actor_id, key)
@@ -569,16 +555,15 @@ def _execute_registered_capability(
             )
             if legacy_found and legacy_run is None:
                 return json.dumps(
-                    {
-                        "success": False,
-                        "execution_state": "unknown",
-                        "requires_reconciliation": True,
-                        "retryable": False,
-                        "request_id": key,
-                        "error_code": "legacy_approval_identity_unverified",
-                        "approval_request_id": legacy_approval_request_id,
-                        "message": "旧审批的执行身份尚未完整确认，请核对原审批；未创建或执行新任务。",
-                    },
+                    service_failure(
+                        execution_state="unknown",
+                        requires_reconciliation=True,
+                        retryable=False,
+                        request_id=key,
+                        error_code="legacy_approval_identity_unverified",
+                        approval_request_id=legacy_approval_request_id,
+                        message="旧审批的执行身份尚未完整确认，请核对原审批；未创建或执行新任务。",
+                    ),
                     ensure_ascii=False,
                 )
         if existing_run is not None:
@@ -627,17 +612,16 @@ def _execute_registered_capability(
         )
     except RECOVERABLE_ERRORS:
         return json.dumps(
-            {
-                "success": False,
-                "error": "ERP capability 执行被中断，请核对原调用结果",
-                "error_code": "capability_execution_interrupted",
-                "outcome": "unknown",
-                "retryable": False,
-                "reconciliation_required": True,
-                "request_id": key,
-                "tool_id": tool_id,
-                "action": action,
-            },
+            service_failure(
+                error="ERP capability 执行被中断，请核对原调用结果",
+                error_code="capability_execution_interrupted",
+                outcome="unknown",
+                retryable=False,
+                reconciliation_required=True,
+                request_id=key,
+                tool_id=tool_id,
+                action=action,
+            ),
             ensure_ascii=False,
         )
 

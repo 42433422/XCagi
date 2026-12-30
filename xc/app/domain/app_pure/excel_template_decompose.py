@@ -8,6 +8,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Callable
 
+from app.domain.shared_services import service_failure, service_success
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -119,9 +120,8 @@ def decompose_from_grid(
         for header in header_cells
         if any(keyword in header["name"] for keyword in ["金额", "单价", "价格", "数量"])
     ]
-    return {
-        "success": True,
-        "template": {
+    return service_success(
+        template={
             "name": os.path.basename(file_path),
             "path": file_path,
             "sheet": sheet_title,
@@ -129,14 +129,14 @@ def decompose_from_grid(
             "max_row": max(nrows, 1),
             "max_column": max(ncols, 1),
         },
-        "decomposition": {
+        decomposition={
             "header_row": header_row_idx,
             "editable_entries": header_cells,
             "amount_related_entries": amount_related,
             "sample_rows": samples,
             "merged_cells_count": merged_cells_count,
         },
-    }, 200
+    ), 200
 
 
 def decompose_template_xls_pandas(
@@ -145,22 +145,21 @@ def decompose_template_xls_pandas(
     try:
         import pandas as pd
     except ImportError:
-        return {"success": False, "message": "读取 .xls 需要安装 pandas"}, 500
+        return service_failure(message="读取 .xls 需要安装 pandas"), 500
     try:
         workbook = pd.ExcelFile(file_path, engine="xlrd")
     except RECOVERABLE_ERRORS as exc:
         logger.exception("pandas/xlrd 打开 .xls 失败")
         if is_unreadable_workbook_error(str(exc)):
-            return {
-                "success": False,
-                "message": "无法读取该 .xls 文件（可能损坏）。请另存为 .xlsx 后重试。",
-                "error_code": "UNREADABLE_WORKBOOK",
-            }, 200
-        return {"success": False, "message": "请确认已安装 xlrd：pip install xlrd"}, 500
+            return service_failure(
+                message="无法读取该 .xls 文件（可能损坏）。请另存为 .xlsx 后重试。",
+                error_code="UNREADABLE_WORKBOOK",
+            ), 200
+        return service_failure(message="请确认已安装 xlrd：pip install xlrd"), 500
 
     names = list(workbook.sheet_names)
     if not names:
-        return {"success": False, "message": "工作簿中没有工作表"}, 200
+        return service_failure(message="工作簿中没有工作表"), 200
     selected = pick_sheet_name(names, sheet_name)
     frame = pd.read_excel(file_path, sheet_name=selected, header=None, dtype=object, engine="xlrd")
     nrows, ncols = int(frame.shape[0]), int(frame.shape[1])
@@ -223,25 +222,23 @@ def decompose_template(
 ) -> tuple[dict, int]:
     try:
         if not os.path.exists(file_path):
-            return {"success": False, "message": f"模板文件不存在: {file_path}"}, 404
+            return service_failure(message=f"模板文件不存在: {file_path}"), 404
         if os.path.splitext(file_path)[1].lower() == ".xls":
             return decompose_template_xls_pandas(file_path, sheet_name, sample_rows)
         try:
             return decompose_template_openpyxl(file_path, sheet_name, sample_rows)
         except RECOVERABLE_ERRORS as exc:
             if is_unreadable_workbook_error(str(exc)):
-                return {
-                    "success": False,
-                    "message": "模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
-                    "error_code": "UNREADABLE_WORKBOOK",
-                }, 200
+                return service_failure(
+                    message="模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
+                    error_code="UNREADABLE_WORKBOOK",
+                ), 200
             raise
     except RECOVERABLE_ERRORS as exc:
         logger.exception("分解 Excel 模板失败")
         if is_unreadable_workbook_error(str(exc)):
-            return {
-                "success": False,
-                "message": "模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
-                "error_code": "UNREADABLE_WORKBOOK",
-            }, 200
-        return {"success": False, "message": "模板分解服务暂时不可用，请稍后重试"}, 500
+            return service_failure(
+                message="模板文件损坏或格式异常，无法读取。请重新导出或另存为 .xlsx 后重试。",
+                error_code="UNREADABLE_WORKBOOK",
+            ), 200
+        return service_failure(message="模板分解服务暂时不可用，请稍后重试"), 500

@@ -23,20 +23,19 @@ from xcagi_core import (
     TOOL_CONTROL_FIELDS,
     ToolLedger,
     actor_access_denial,
-    employee_tool_denial,
-    execution_scope_matches,
     expired_lease_claim,
     replay_scope_denial,
     replay_scope_fields,
     retained_tool_result,
-    review_duty_denial,
     tool_approval_review,
     tool_context_fields,
     tool_effect_summary,
     tool_http_error,
+    tool_request_review,
     tool_session_granted,
     tool_turn_context,
 )
+from xcagi_core import employee_tool_denial as employee_tool_denial
 from xcagi_core import idempotency_scope_keys as _idempotency_scope_keys
 from xcagi_core import redact as redact
 from xcagi_core import (
@@ -163,7 +162,6 @@ def actor_tool_denial(
         reason: str,
         message: str,
         code: str = "tool_permission_denied",
-        *,
         contract: ToolActionSpecV2 | None = None,
         normalize: bool = False,
     ) -> dict[str, Any]:
@@ -174,91 +172,50 @@ def actor_tool_denial(
             action=str(operation or "") if normalize else operation,
         )
 
-    # Managed AIOPEN input is never a shared operator capability.
     from app.application.tools.mcp.input_grants import TOOL_ID as MANAGED_INPUT_TOOL
 
-    if tool_id == MANAGED_INPUT_TOOL:
-        from app.application.tools.mcp.input_grants import live_input_allowed
+    def probe(name: str) -> Any:
+        # The kernel requests each live fact only after earlier gates pass.
+        if name == "input":
+            from app.application.tools.mcp.input_grants import live_input_allowed
 
-        if not live_input_allowed(ctx, tool_id, action):
-            return deny("mcp_input_scope_denied", "MCP 输入未获得当前账号及员工的授权")
+            return live_input_allowed(ctx, tool_id, action)
+        if name == "event":
+            from app.application.employee_runtime.triggers import queued_employee_event_allowed
 
-    if refusal := review_duty_denial(ctx, tool_id, action, params):
-        return deny(*refusal)
-    if (tool_id, action) == ("employee", "execute") and (
-        "_employee_event_binding" in ctx
-        or (
-            str(ctx.get("task_id", "")).startswith("employee_event_")
-            and isinstance((params or {}).get("input"), dict)
-            and (params or {})["input"].get("trigger_event")
-        )
-    ):
-        from app.application.employee_runtime.triggers import queued_employee_event_allowed
+            return queued_employee_event_allowed(ctx, params)
+        if name == "engineering":
+            from app.application.super_employee.engineering_action import engineering_denial
 
-        if not queued_employee_event_allowed(ctx, params):
-            return deny("employee_event_authority_changed", "原事件订阅或企业自治授权已失效")
-    if tool_id == "super_employee":
-        if action == "develop":
-            from app.application.super_employee.engineering_action import (
-                engineering_denial as check,
-            )
-        else:
-            from app.application.super_employee.canonical import execution_denial as check
+            return engineering_denial(ctx, params)
+        if name == "employee":
+            from app.application.super_employee.canonical import execution_denial
 
-        denied = check(ctx, params)
-        if denied is not None:
-            return denied
-    if "_credential_authorization" in ctx:
-        from app.application.aiopen.service import api_key_permits_execution
+            return execution_denial(ctx, params)
+        if name == "credential":
+            from app.application.aiopen.service import api_key_permits_execution
 
-        try:
-            permitted = api_key_permits_execution(ctx, tool_id, action)
-        except OSError:
-            permitted = False
-        if not permitted:
-            return deny("credential_scope_denied", "调用凭据已撤销、过期或未授权此能力")
-    receipt = ctx.get("_tool_approval_scope")
-    if isinstance(receipt, dict) and (receipt.get("tool_id"), receipt.get("action")) == (tool_id, action):
-        from app.application.agent_orchestrator.approval_grant import execution_scope_claims
+            try:
+                return api_key_permits_execution(ctx, tool_id, action)
+            except OSError:
+                return False
+        if name == "approval":
+            from app.application.agent_orchestrator.approval_grant import execution_scope_claims
 
-        if not execution_scope_matches(receipt, execution_scope_claims(ctx, tool_id, action)):
-            return deny(
-                "approval_scope_changed",
-                "审批后的身份范围或工具契约已变化，请重新审批",
-                "approval_scope_changed",
-            )
-    if not _visible_to_tenant(str(tool_id), ctx.get("tenant_id") or ""):
-        return deny("tenant_tool_forbidden", "工具不在当前企业可用范围内", normalize=True)
-    spec = resolved_spec
+            return execution_scope_claims(ctx, tool_id, action)
+        if name == "tenant":
+            return _visible_to_tenant(str(tool_id), ctx.get("tenant_id") or "")
+        if name == "platform":
+            from app.application.tools.platform_read import platform_read_allowed
+
+            return platform_read_allowed(ctx, resolved_actor=resolved_actor, action=action)
+        raise ValueError(name)
+
+    denied, spec = tool_request_review(
+        ctx, (tool_id, action, params), MANAGED_INPUT_TOOL, resolved_spec, get_tool_action_spec, probe, deny
+    )
     if spec is None:
-        spec = get_tool_action_spec(tool_id, action)
-    elif (spec.tool_id, spec.action) != (str(tool_id), str(action)):
-        spec = None
-    bound = isinstance(ctx.get("_actor_authorization"), dict)
-    if tool_id == "internet_search" and not bound:
-        return deny(
-            "search_identity_required", "联网检索需要当前登录身份", "tool_identity_required"
-        )
-    if tool_id in {"market", "delivery"}:
-        from app.application.tools.platform_read import platform_read_allowed
-
-        if not platform_read_allowed(ctx, resolved_actor=resolved_actor, action=action):
-            return deny("platform_read_scope_denied", "仅当前已登录的平台管理员可读取平台经营数据")
-    if not bound and "employee_tool_allowlist" not in ctx:
-        return None
-    if spec is None:
-        return deny(
-            "tool_contract_unavailable", "工具契约不可用，已拒绝执行",
-            "tool_contract_unavailable", normalize=True,
-        )
-    if refusal := employee_tool_denial(
-        ctx.get("employee_tool_allowlist"), spec.tool_id, spec.action
-    ):
-        return deny(*refusal, contract=spec)
-    # Catalog receipts keep their own unknown/historical authorization. A live
-    # permission check here would turn a revoked write into a fresh denial.
-    if str(tool_id) == "catalog_products_v1" or not bound:
-        return None
+        return denied
     from app.domain.shared_services.auth_service import get_auth_service
     from app.infrastructure.auth import agent_mod_scope
 
@@ -305,7 +262,8 @@ def actor_tool_denial(
             (check_business, session_granted, has_permission),
         )
         if refusal:
-            return deny(*refusal, contract=spec)
+            reason, message = refusal
+            return deny(reason, message, contract=spec)
     except agent_mod_scope.AgentModAuthorizationError:
         return deny(
             "actor_binding_rejected",

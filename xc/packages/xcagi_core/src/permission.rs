@@ -470,7 +470,8 @@ fn review_duty_denial(
         params.eq(expected)
     };
     let file = context.get_item(intern!(py, "_file_review_duty"))?;
-    let review = tool.eq("dataset_rag")? && action.eq("review_local_file")?;
+    let review =
+        tool.eq(intern!(py, "dataset_rag"))? && action.eq(intern!(py, "review_local_file"))?;
     if (file.is_some() || review) && (!review || !authorized(file)?) {
         return Ok(Some((
             "file_duty_review_only",
@@ -478,8 +479,8 @@ fn review_duty_denial(
         )));
     }
     if let Some(inventory) = context.get_item(intern!(py, "_inventory_review_duty"))? {
-        if !tool.eq("inventory")?
-            || !action.eq("replenishment_suggest")?
+        if !tool.eq(intern!(py, "inventory"))?
+            || !action.eq(intern!(py, "replenishment_suggest"))?
             || !authorized(Some(inventory))?
         {
             return Ok(Some((
@@ -534,6 +535,154 @@ fn employee_tool_denial(
         }
     }
     Ok((!granted).then_some(("employee_tool_not_granted", "AI 员工未被授权调用该工具")))
+}
+
+#[cfg(feature = "python")]
+type Review<'py> = (Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>);
+
+/// As in Codex tools/orchestrator.rs, authorize the current request before
+/// execution. A returned spec is the only path to a live actor role check.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn tool_request_review<'py>(
+    ctx: &Fields<'py>,
+    request: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
+    managed: &Bound<'py, PyAny>,
+    resolved: &Bound<'py, PyAny>,
+    lookup: &Bound<'py, PyAny>,
+    probe: &Bound<'py, PyAny>,
+    deny: &Bound<'py, PyAny>,
+) -> PyResult<Review<'py>> {
+    let py = ctx.py();
+    let (tool, action, params) = request;
+    let check = |key: &Bound<'_, PyString>| probe.call1((key,))?.is_truthy();
+    let reject = |reason: &str, text: &str| {
+        let code = match reason {
+            "approval_scope_changed" | "tool_contract_unavailable" => reason,
+            "search_identity_required" => "tool_identity_required",
+            _ => "tool_permission_denied",
+        };
+        let normalize = matches!(
+            reason,
+            "tenant_tool_forbidden" | "tool_contract_unavailable"
+        );
+        Ok((
+            Some(deny.call1((reason, text, code, ctx.py().None(), normalize))?),
+            None,
+        ))
+    };
+    if tool.eq(managed)? && !check(intern!(py, "input"))? {
+        return reject(
+            "mcp_input_scope_denied",
+            "MCP 输入未获得当前账号及员工的授权",
+        );
+    }
+    if let Some((reason, text)) = review_duty_denial(ctx, &tool, &action, &params)? {
+        return reject(reason, text);
+    }
+    if tool.eq(intern!(py, "employee"))? && action.eq(intern!(py, "execute"))? {
+        let queued = || -> PyResult<bool> {
+            if !dict_field!(ctx, "task_id")
+                .str()?
+                .to_string_lossy()
+                .starts_with("employee_event_")
+                || !params.is_truthy()?
+            {
+                return Ok(false);
+            }
+            let input = params.call_method1("get", ("input",))?;
+            Ok(
+                matches!(input.cast::<PyDict>(), Ok(data) if dict_field!(data, "trigger_event").is_truthy()?),
+            )
+        };
+        if (ctx.contains(intern!(py, "_employee_event_binding"))? || queued()?)
+            && !check(intern!(py, "event"))?
+        {
+            return reject(
+                "employee_event_authority_changed",
+                "原事件订阅或企业自治授权已失效",
+            );
+        }
+    }
+    if tool.eq(intern!(py, "super_employee"))? {
+        let key = if action.eq(intern!(py, "develop"))? {
+            "engineering"
+        } else {
+            "employee"
+        };
+        let denial = probe.call1((key,))?;
+        if !denial.is_none() {
+            return Ok((Some(denial), None));
+        }
+    }
+    if ctx.contains(intern!(py, "_credential_authorization"))? && !check(intern!(py, "credential"))?
+    {
+        return reject(
+            "credential_scope_denied",
+            "调用凭据已撤销、过期或未授权此能力",
+        );
+    }
+    if let Ok(receipt) = dict_field!(ctx, "_tool_approval_scope").cast::<PyDict>() {
+        if dict_field!(receipt, "tool_id").eq(&tool)?
+            && dict_field!(receipt, "action").eq(&action)?
+            && !execution_scope_matches(receipt, probe.call1(("approval",))?.cast()?)?
+        {
+            return reject(
+                "approval_scope_changed",
+                "审批后的身份范围或工具契约已变化，请重新审批",
+            );
+        }
+    }
+    if !check(intern!(py, "tenant"))? {
+        return reject("tenant_tool_forbidden", "工具不在当前企业可用范围内");
+    }
+    let spec = if resolved.is_none() {
+        lookup.call1((&tool, &action))?
+    } else if resolved.getattr(intern!(py, "tool_id"))?.eq(tool.str()?)?
+        && resolved.getattr(intern!(py, "action"))?.eq(action.str()?)?
+    {
+        resolved.clone()
+    } else {
+        ctx.py().None().into_bound(ctx.py())
+    };
+    let bound = dict_field!(ctx, "_actor_authorization").is_instance_of::<PyDict>();
+    if tool.eq(intern!(py, "internet_search"))? && !bound {
+        return reject("search_identity_required", "联网检索需要当前登录身份");
+    }
+    if (tool.eq(intern!(py, "market"))? || tool.eq(intern!(py, "delivery"))?)
+        && !check(intern!(py, "platform"))?
+    {
+        return reject(
+            "platform_read_scope_denied",
+            "仅当前已登录的平台管理员可读取平台经营数据",
+        );
+    }
+    if !bound && !ctx.contains(intern!(py, "employee_tool_allowlist"))? {
+        return Ok((None, None));
+    }
+    if spec.is_none() {
+        return reject("tool_contract_unavailable", "工具契约不可用，已拒绝执行");
+    }
+    if let Some((reason, text)) = employee_tool_denial(
+        &dict_field!(ctx, "employee_tool_allowlist"),
+        spec.getattr(intern!(py, "tool_id"))?.extract()?,
+        spec.getattr(intern!(py, "action"))?.extract()?,
+    )? {
+        return Ok((
+            Some(deny.call1((reason, text, "tool_permission_denied", spec))?),
+            None,
+        ));
+    }
+    // Catalog receipts decide their own historical scope, including revoked writes.
+    Ok((
+        None,
+        (bound
+            && !tool
+                .str()?
+                .as_any()
+                .eq(intern!(py, "catalog_products_v1"))?)
+        .then_some(spec),
+    ))
 }
 
 /// Codex tools/approvals.rs keeps human checkpoints out of automatic review.
@@ -983,7 +1132,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         tool_action_policy, tool_cost_units, aiopen_tool_risk, tool_approval_review,
         replay_scope_denial, retained_tool_result, approval_subject_denial, memory_owner_matches,
         actor_access_denial, tool_session_granted, tool_effect_summary, execution_scope_matches,
-        approval_gate, review_duty_denial, employee_tool_denial,
+        approval_gate, review_duty_denial, employee_tool_denial, tool_request_review,
     )
 }
 

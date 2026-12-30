@@ -283,7 +283,7 @@ fn missing_legacy_fields_and_damaged_revisions_are_distinct() {
 }
 
 #[cfg(feature = "python")]
-pub(crate) use python::register;
+pub(crate) use python::{merge_run_events, register};
 
 #[cfg(feature = "python")]
 mod python {
@@ -634,7 +634,7 @@ mod python {
     /// Discard provisional ordinals on newly seen rows only. A failed write
     /// may already have numbered a different suffix in the caller's snapshot.
     #[pyfunction]
-    fn merge_run_events<'py>(
+    pub(crate) fn merge_run_events<'py>(
         previous: &Bound<'py, PyList>,
         incoming: &Bound<'py, PyList>,
         deepcopy: &Item<'py>,

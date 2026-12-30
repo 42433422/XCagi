@@ -7,6 +7,7 @@ Product 领域事件处理器
 import logging
 from typing import Any
 
+from app.domain.shared_services import service_success
 from app.neuro_bus.bus import get_neuro_bus
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
 from app.neuro_bus.events.product_events import (
@@ -51,11 +52,9 @@ class ProductDomainHandlers:
             event.payload.get("product_id"),
         )
 
-        result: dict[str, Any] = {
-            "success": True,
-            "product_id": event.payload.get("product_id"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            product_id=event.payload.get("product_id"), actions=[]
+        )
 
         try:
             # 1. 记录审计日志
@@ -94,11 +93,9 @@ class ProductDomainHandlers:
         """
         logger.info("[ProductDomain] 处理产品更新: %s", event.payload.get("product_id"))
 
-        result: dict[str, Any] = {
-            "success": True,
-            "product_id": event.payload.get("product_id"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            product_id=event.payload.get("product_id"), actions=[]
+        )
 
         try:
             # 1. 记录变更历史
@@ -152,11 +149,9 @@ class ProductDomainHandlers:
         """
         logger.info("[ProductDomain] 处理产品删除: %s", event.payload.get("product_id"))
 
-        result: dict[str, Any] = {
-            "success": True,
-            "product_id": event.payload.get("product_id"),
-            "actions": [],
-        }
+        result: dict[str, Any] = service_success(
+            product_id=event.payload.get("product_id"), actions=[]
+        )
 
         try:
             # 1. 记录删除审计
@@ -197,12 +192,11 @@ class ProductDomainHandlers:
             event.payload.get("count", 0),
         )
 
-        result = {
-            "success": True,
-            "unit_name": event.payload.get("unit_name"),
-            "imported_count": event.payload.get("count", 0),
-            "actions": [],
-        }
+        result = service_success(
+            unit_name=event.payload.get("unit_name"),
+            imported_count=event.payload.get("count", 0),
+            actions=[],
+        )
 
         try:
             # 1. 记录导入统计
@@ -244,12 +238,11 @@ class ProductDomainHandlers:
             event.payload.get("new_price"),
         )
 
-        result = {
-            "success": True,
-            "product_id": event.payload.get("product_id"),
-            "price_delta": event.payload.get("new_price", 0) - event.payload.get("old_price", 0),
-            "actions": [],
-        }
+        result = service_success(
+            product_id=event.payload.get("product_id"),
+            price_delta=event.payload.get("new_price", 0) - event.payload.get("old_price", 0),
+            actions=[],
+        )
 
         try:
             # 1. 记录价格历史
@@ -280,7 +273,7 @@ class ProductDomainHandlers:
         elif "unit_name" in payload:
             logger.info("[ProductDomain] 清除单位缓存: %s", payload.get("unit_name"))
 
-        result = {"success": True, "invalidated": payload, "actions": ["cache_cleared"]}
+        result = service_success(invalidated=payload, actions=["cache_cleared"])
 
         try:
             # 这里调用实际的缓存清除逻辑

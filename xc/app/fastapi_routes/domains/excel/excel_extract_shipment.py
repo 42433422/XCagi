@@ -19,60 +19,18 @@ from app.fastapi_routes.domains.excel.extract_context import (
     logger,
     router,
 )
+from app.fastapi_routes.shipment_elt.responses import (
+    PUBLIC_ETL_ERRORS as _PUBLIC_ETL_ERRORS,
+)
+from app.fastapi_routes.shipment_elt.responses import (
+    safe_failed_result as _safe_failed_elt_result,
+)
 from app.infrastructure.auth.dependencies import require_identified_user
 from app.infrastructure.auth.shipment_elt_access_gate import (
     require_legacy_shipment_elt_access,
     require_tenant_elt_preview,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-_PUBLIC_ETL_ERRORS = {
-    "unsafe_path": "非法文件路径",
-    "missing_path": "缺少文件路径",
-    "missing_file": "文件不存在",
-    "not_ocr_source": "不支持的 OCR 文件类型",
-    "ocr_empty": "OCR 未识别到有效内容",
-    "ocr_grid_empty": "OCR 内容无法识别为表格",
-    "ocr_failed": "OCR 处理失败，请稍后重试",
-    "ledger_confirm_required": "检测到出货流水，请确认客户归属后再入库",
-    "direct_execute_denied": "无预览直写未开启",
-    "batch_disabled": "批量入库功能未开启",
-    "batch_too_large": "批量文件过多，请缩小范围",
-    "no_delivery_notes": "没有可导入的单据",
-    "unsupported_profile_target": "识别到不支持直接入库的模板",
-    "product_import_failed": "客户或产品导入失败，已中止发货单写入",
-}
-
-
-def _safe_failed_elt_result(result: dict[str, Any], fallback: str) -> dict[str, Any]:
-    """Keep operational failure metadata without exposing internal exception text."""
-    # Failed dry-runs still carry private paths in message/errors; only success
-    # previews may pass through unchanged.
-    if result.get("success"):
-        return result
-    requested_code = str(result.get("error_code") or "").strip()
-    error_code = requested_code if requested_code in _PUBLIC_ETL_ERRORS else "operation_failed"
-    payload: dict[str, Any] = {
-        "success": False,
-        "message": _PUBLIC_ETL_ERRORS.get(error_code, fallback),
-        "error_code": error_code,
-    }
-    for key in (
-        "dry_run",
-        "note_count",
-        "ledger_note_count",
-        "shipment_created",
-        "shipment_failed",
-        "shipment_skipped",
-        "would_create",
-        "would_skip",
-        "safe_to_retry",
-        "closed_loop",
-    ):
-        value = result.get(key)
-        if isinstance(value, (bool, int)):
-            payload[key] = value
-    return payload
 
 
 def _temporary_upload_path(prefix: str, original_name: str, allowed_suffixes: set[str]) -> str:

@@ -492,6 +492,22 @@ def test_sql_plain_save_locks_before_reading_concurrently_returned_evidence(sqli
     }
 
 
+@pytest.mark.parametrize("status", ["blocked", "paused", "unknown", "completed", "failed"])
+def test_late_writer_cannot_reopen_or_alias_a_locked_result(status):
+    original = _scope_run("owner", "locked", "mod")
+    incoming = copy.deepcopy(original)
+    original.status, original.error = status, "committed"
+    original.metadata["non_retryable"] = True
+    original.final_output["result"] = {"rows": [1]}
+    incoming.status = "running"
+    incoming.final_output = {"result": {"rows": []}, "local": True}
+    assert preserve_run_evidence(incoming, original)
+    assert (incoming.status, incoming.error) == (status, "committed")
+    assert incoming.final_output == {"result": {"rows": [1]}, "local": True}
+    incoming.final_output["result"]["rows"].clear()
+    assert original.final_output["result"]["rows"] == [1]
+
+
 def test_parent_receipts_keep_sql_order_and_detach_only_retained_evidence():
     parent = _scope_run("owner", "parent", "mod")
     identity = {"parent_run_id": parent.run_id, "tenant_id": "tenant-1"}

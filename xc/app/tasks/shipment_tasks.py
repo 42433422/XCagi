@@ -8,6 +8,7 @@ import logging
 import os
 from typing import Any, cast
 
+from app.domain.shared_services import service_failure, service_success
 from app.extensions import celery_app
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -56,12 +57,7 @@ def generate_shipment_order(
             raise self.retry(exc=e, countdown=60)
         except self.MaxRetriesExceededError:
             logger.error("生成发货单达到最大重试次数")
-            return {
-                "success": False,
-                "message": f"生成失败：{str(e)}",
-                "doc_name": None,
-                "file_path": None,
-            }
+            return service_failure(message=f"生成失败：{str(e)}", doc_name=None, file_path=None)
 
 
 @celery_app.task(bind=True, max_retries=3)
@@ -123,14 +119,13 @@ def generate_batch_shipment_orders(self, orders: list[dict[str, Any]]) -> dict[s
             raise self.retry(exc=e, countdown=120)
         except self.MaxRetriesExceededError:
             logger.error("批量生成发货单达到最大重试次数")
-            return {
-                "success": False,
-                "message": f"批量生成失败：{str(e)}",
-                "total": len(orders),
-                "succeeded": 0,
-                "failed": len(orders),
-                "results": [],
-            }
+            return service_failure(
+                message=f"批量生成失败：{str(e)}",
+                total=len(orders),
+                succeeded=0,
+                failed=len(orders),
+                results=[],
+            )
 
 
 @celery_app.task(bind=True, max_retries=3)
@@ -157,14 +152,13 @@ def print_shipment_document(
         import os
 
         if not os.path.exists(file_path):
-            return {"success": False, "message": f"文件不存在：{file_path}"}
+            return service_failure(message=f"文件不存在：{file_path}")
 
-        result = {
-            "success": True,
-            "message": "发货单已标记为已打印，请在客户端完成物理打印",
-            "file_path": file_path,
-            "printed_at": None,
-        }
+        result = service_success(
+            message="发货单已标记为已打印，请在客户端完成物理打印",
+            file_path=file_path,
+            printed_at=None,
+        )
 
         logger.info("打印完成：%s", result)
         return result
@@ -175,7 +169,7 @@ def print_shipment_document(
             raise self.retry(exc=e, countdown=30)
         except self.MaxRetriesExceededError:
             logger.error("打印发货单达到最大重试次数")
-            return {"success": False, "message": f"打印失败：{str(e)}"}
+            return service_failure(message=f"打印失败：{str(e)}")
 
 
 @celery_app.task
@@ -270,13 +264,9 @@ def export_shipment_records_task(
             raise self.retry(exc=e, countdown=60)
         except self.MaxRetriesExceededError:
             logger.error("导出出货记录达到最大重试次数")
-            return {
-                "success": False,
-                "message": f"导出失败：{str(e)}",
-                "file_path": None,
-                "filename": None,
-                "count": 0,
-            }
+            return service_failure(
+                message=f"导出失败：{str(e)}", file_path=None, filename=None, count=0
+            )
 
 
 @celery_app.task(bind=True, max_retries=3, queue="normal")
@@ -344,14 +334,13 @@ def import_products_batch_task(
             raise self.retry(exc=e, countdown=60)
         except self.MaxRetriesExceededError:
             logger.error("批量导入产品达到最大重试次数")
-            return {
-                "success": False,
-                "message": f"导入失败：{str(e)}",
-                "imported": 0,
-                "skipped_duplicates": 0,
-                "failed": len(products_data),
-                "failed_items": [],
-            }
+            return service_failure(
+                message=f"导入失败：{str(e)}",
+                imported=0,
+                skipped_duplicates=0,
+                failed=len(products_data),
+                failed_items=[],
+            )
 
 
 @celery_app.task(bind=True, max_retries=3, queue="normal")
@@ -411,13 +400,9 @@ def generate_labels_batch_task(self, labels: list[dict[str, Any]]) -> dict[str, 
             raise self.retry(exc=e, countdown=60)
         except self.MaxRetriesExceededError:
             logger.error("批量生成标签达到最大重试次数")
-            return {
-                "success": False,
-                "message": f"生成失败：{str(e)}",
-                "generated": 0,
-                "total": len(labels),
-                "results": [],
-            }
+            return service_failure(
+                message=f"生成失败：{str(e)}", generated=0, total=len(labels), results=[]
+            )
 
 
 @celery_app.task(bind=True, max_retries=3, queue="urgent")
@@ -453,20 +438,15 @@ def generate_parallel_shipment_orders(self, orders: list[dict[str, Any]]) -> dic
 
         logger.info("并行任务已提交，task_ids: %s", [t.id for t in task_ids])
 
-        return {
-            "success": True,
-            "total": len(orders),
-            "task_ids": [t.id for t in task_ids],
-            "group_id": result.id,
-            "message": "并行任务已提交",
-        }
+        return service_success(
+            total=len(orders),
+            task_ids=[t.id for t in task_ids],
+            group_id=result.id,
+            message="并行任务已提交",
+        )
 
     except RECOVERABLE_ERRORS as e:
         logger.exception("并行生成发货单失败：%s", e)
-        return {
-            "success": False,
-            "message": f"任务提交失败：{str(e)}",
-            "total": len(orders),
-            "succeeded": 0,
-            "failed": len(orders),
-        }
+        return service_failure(
+            message=f"任务提交失败：{str(e)}", total=len(orders), succeeded=0, failed=len(orders)
+        )

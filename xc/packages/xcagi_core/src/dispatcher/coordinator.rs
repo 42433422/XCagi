@@ -90,7 +90,10 @@ pub(super) mod host {
 
     // Never retain a PyO3 borrow across thread startup, SQL, event waits or
     // user code. A worker may release its own slot before start() returns.
-    fn locked<T>(lock: &Value<'_>, work: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    pub(in crate::dispatcher) fn locked<T>(
+        lock: &Value<'_>,
+        work: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
         let py = lock.py();
         lock.call_method0(intern!(py, "acquire"))?;
         let result = work();

@@ -1015,6 +1015,8 @@ def test_worker_heartbeat_fault_isolated_to_original_claim(
         first = queue.get(failed.run_id)
         second = queue.get(healthy.run_id)
         assert first.execution_count == second.execution_count == 1
+        # A mutable host handle cannot redirect a published heartbeat.
+        dispatcher._active[healthy.run_id].execution.execution_count += 1
         elapsed = 2.0
         dispatcher._prune_and_heartbeat()
         assert attempts == [failed.run_id, healthy.run_id]
@@ -1153,6 +1155,8 @@ def test_worker_settlement_retries_only_same_sql_claim(plan_admission, monkeypat
     def faulty_finish(*args, **kwargs):
         writes.append((args, kwargs))
         if len(writes) == 1 or fault == "persistent":
+            # A retry always uses the original claim captured before execution.
+            claim.execution_count += 1
             if fault == "lost_ack":
                 finish(*args, **kwargs)
             elif fault == "cancel":

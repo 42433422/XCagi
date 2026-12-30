@@ -20,11 +20,9 @@ from sqlalchemy.orm import Session
 from xcagi_core import (
     check_complexity_commit,
     clone_contract,
+    commit_run_history,
     complexity_changes,
     hierarchy_change,
-    merge_actions,
-    merge_run_events,
-    merge_run_receipts,
     planning_replacement,
     preserve_llm_receipts,
     queue_enqueue,
@@ -397,12 +395,9 @@ def preserve_run_evidence(
 
     settled_para = allow_planning_replacement and can_settle(run, previous)
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    locked = merge_run_receipts(
-        run, previous, tenant_id_of_run(run), AGENT_TERMINAL_STATES,
-        settled_para or settled_xiaox, settled_pending, (allow_safe_retry, allow_plan_revision),
-    )
     from app.application.agent_orchestrator.result_verification import (
         preview_continuation_params,
+        project_verification,
     )
 
     # Keep the last call, including a later non-preview attempt on the same step.
@@ -417,39 +412,16 @@ def preserve_run_evidence(
             if observation is not None:
                 replacement.metadata["verification"] = observation
 
-    merge_actions(run=run, previous=previous, latest=latest, revising=allow_plan_revision,
-                  settled=settled_para, preview=preview_continuation_params, restore=restore)
-    run.events = merge_run_events(previous.events, run.events, None if private_snapshot else copy.deepcopy)
-    final = previous.status in AGENT_TERMINAL_STATES or previous.status == "unknown"
-    reopening = previous.status in {"paused", "blocked"} and run.status in {"queued", "planning", "running", "retrying"}
-    if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
-        (final and run.status != previous.status)
-        or (reopening and locked)
-    ):
-        run.status, run.error = previous.status, previous.error
-        run.final_output = {**run.final_output, **clone_contract(previous.final_output)}
-    if run.status == "cancelled" and (
-        run.metadata.get("non_retryable")
-        or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-    ):
-        run.error = "任务已停止继续执行；已有调用结果仍需人工核对"
-    if any(call.metadata.get("verification_contract") for call in run.tool_calls):
-        from app.application.agent_orchestrator.result_verification import project_verification
-
-        # The visible verdict follows the receipts actually retained above,
-        # including rejected attempts to rewrite an unknown execution.
-        project_verification(run)
-    if allow_checkpoint_recovery:
-        if canonicalize("agent", previous.status) != "running" or run.status != "queued":
-            raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
-    elif not (
-        allow_verified_xiaox_recovery
-        or (
-            settled_pending
-            and previous.status == "blocked"
-            and canonicalize("agent", run.status) == "succeeded"
-        )
-    ):
+    error = commit_run_history(
+        run, previous, tenant_id_of_run(run), AGENT_TERMINAL_STATES, latest,
+        preview_continuation_params, restore, None if private_snapshot else copy.deepcopy,
+        project_verification, retry=allow_safe_retry, revision=allow_plan_revision,
+        para=settled_para, reconciled=settled_xiaox, pending=settled_pending,
+        verified=allow_verified_xiaox_recovery, checkpoint=allow_checkpoint_recovery,
+    )
+    if error == "checkpoint":
+        raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
+    if error == "transition":
         assert_legacy_transition(
             "agent", previous.status, run.status, retryable=allow_safe_retry or allow_plan_revision
         )

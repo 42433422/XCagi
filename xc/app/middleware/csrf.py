@@ -6,6 +6,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _MUTATING_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
@@ -54,15 +55,11 @@ def _csrf_or_auth_rejection(request: Request, csrf_message: str) -> JSONResponse
         and authorization.lower().startswith("bearer ")
     ):
         return JSONResponse(
-            {
-                "success": False,
-                "code": "UNAUTHORIZED",
-                "message": "登录状态已失效，请重新登录",
-            },
+            service_failure(code="UNAUTHORIZED", message="登录状态已失效，请重新登录"),
             status_code=401,
         )
     return JSONResponse(
-        {"success": False, "message": csrf_message},
+        service_failure(message=csrf_message),
         status_code=403,
     )
 

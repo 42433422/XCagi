@@ -1080,6 +1080,63 @@ mod python {
         Ok(state)
     }
 
+    // Codex binds completed items to their original turn. Require XCAGI's
+    // call fingerprint and original child proof before considering its output.
+    #[pyfunction]
+    fn receipt_completion<'py>(
+        row: &Row<'py>,
+        peers: &Obj<'py>,
+        read: bool,
+        steps: &Bound<'py, pyo3::types::PyType>,
+        digest: &Obj<'py>,
+        navigation: &Obj<'py>,
+        prerequisite: &Obj<'py>,
+    ) -> PyResult<bool> {
+        use crate::{
+            envelopes::python_rows,
+            outcomes::scan_error,
+            runtime_receipts::receipt_agreement,
+            verification::{business_completion, child, flag},
+        };
+        use pyo3::exceptions::{PyTypeError, PyValueError};
+        let Some(receipt) = child(row, "receipt")? else {
+            return Ok(false);
+        };
+        if dict_field!(row, "state").ne("completed")? {
+            return Ok(false);
+        }
+        let py = row.py();
+        let action = PyDict::new(py);
+        for key in ["tool_id", "action", "params"] {
+            action.set_item(key, row.as_any().field(key)?)?;
+        }
+        let invalid =
+            |e: &PyErr| e.is_instance_of::<PyTypeError>(py) || e.is_instance_of::<PyValueError>(py);
+        let fingerprint = match digest.call1((action,)) {
+            Err(e) if invalid(&e) => return Ok(false),
+            other => other?,
+        };
+        if !dict_field!(row, "fingerprint").eq(fingerprint)?
+            || receipt_agreement(row, &receipt, true, Some(steps.as_any()))?
+                .is_none_or(|v| v.string() != Some("completed"))
+            || !scan_error(python_rows(&receipt, steps, false))?.is_empty()
+        {
+            return Ok(false);
+        }
+        let report = dict_field!(&receipt, "verification");
+        if read
+            && dict_field!(row, "tool_id").ne("desktop_automation")?
+            && flag(row, "read_only", true)?
+        {
+            return business_completion(&report);
+        }
+        let verified = flag(&receipt, "verified", true)?;
+        Ok(verified && navigation.call1((row,))?.is_truthy()?
+            || business_completion(&report)?
+                && (verified
+                    || peers.is_truthy()? && prerequisite.call1((row, peers))?.is_truthy()?))
+    }
+
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         super::control::register(m)?;
         requests::host::register(m)?;
@@ -1104,7 +1161,7 @@ mod python {
         )?;
         native_functions!(m;
             admit_lifecycle_attempt, lifecycle_refusal, lifecycle_summary, lifecycle_fact,
-            validate_lifecycle_fact, receipt_transition, project_native_receipt,
+            validate_lifecycle_fact, receipt_transition, project_native_receipt, receipt_completion,
         )
     }
 }

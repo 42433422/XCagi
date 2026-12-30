@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse
 
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 router = APIRouter(tags=["tools-execute"])
@@ -202,30 +203,26 @@ def run_tools_execute_agent(
     try:
         tool_id, action, params = _resolve_tool_request(body)
     except ValueError:
-        return {
-            "success": False,
-            "error_code": "invalid_tool_arguments",
-            "message": "工具请求格式无效，请检查工具名称与参数。",
-        }, 400
+        return service_failure(
+            error_code="invalid_tool_arguments", message="工具请求格式无效，请检查工具名称与参数。"
+        ), 400
     params = without_runtime_identity(params)
     params.pop("_runtime_context", None)
     spec = get_tool_action_spec(tool_id, action)
     if spec is None:
-        return {
-            "success": False,
-            "error_code": "tool_contract_unavailable",
-            "message": "工具或动作未登记，未执行",
-            "retryable": False,
-            "execution_status": "not_started",
-        }, 400
+        return service_failure(
+            error_code="tool_contract_unavailable",
+            message="工具或动作未登记，未执行",
+            retryable=False,
+            execution_status="not_started",
+        ), 400
     if spec.availability == "aiopen":
-        return {
-            "success": False,
-            "error_code": "tool_entry_unsupported",
-            "message": "该工具需要原 AIOPEN 授权及会话入口，本次未执行",
-            "retryable": False,
-            "execution_status": "not_started",
-        }, 400
+        return service_failure(
+            error_code="tool_entry_unsupported",
+            message="该工具需要原 AIOPEN 授权及会话入口，本次未执行",
+            retryable=False,
+            execution_status="not_started",
+        ), 400
     keys = [
         str(value).strip()
         for value in (
@@ -236,12 +233,11 @@ def run_tools_execute_agent(
         if value is not None and str(value).strip()
     ]
     if any(len(key) > 160 for key in keys) or len(set(keys)) > 1:
-        return {
-            "success": False,
-            "error_code": "invalid_idempotency_key",
-            "message": "请求标识必须一致且不能超过 160 字符",
-            "execution_status": "not_started",
-        }, 400
+        return service_failure(
+            error_code="invalid_idempotency_key",
+            message="请求标识必须一致且不能超过 160 字符",
+            execution_status="not_started",
+        ), 400
     context = {
         **trusted,
         "source": "tools_execute_route",
@@ -262,13 +258,12 @@ def run_tools_execute_agent(
         if not isinstance(receipt, dict):
             raise ValueError("invalid capability receipt")
     except RECOVERABLE_ERRORS:
-        receipt = {
-            "success": False,
-            "error_code": "capability_receipt_unavailable",
-            "execution_state": "unknown",
-            "retryable": False,
-            "reconciliation_required": True,
-        }
+        receipt = service_failure(
+            error_code="capability_receipt_unavailable",
+            execution_state="unknown",
+            retryable=False,
+            reconciliation_required=True,
+        )
     return _capability_http_receipt(receipt)
 
 

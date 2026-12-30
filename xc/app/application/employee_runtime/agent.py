@@ -35,6 +35,7 @@ from app.application.employee_runtime.result_verifier import pending_employee_re
 from app.application.employee_runtime.risk_gate import gate_action_or_block
 from app.domain.employee.invocation import employee_invocation
 from app.domain.employee.memory_scope import MemoryScope
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -261,11 +262,7 @@ class EmployeeAgent:
                 employee_id, task, payload, trusted_context, pack_entry
             )
         except (ValueError, TypeError, OSError) as exc:
-            return {
-                "success": False,
-                "error_code": "management_dispatch_required",
-                "error": str(exc),
-            }
+            return service_failure(error_code="management_dispatch_required", error=str(exc))
 
         from app.application.admin_control.solution_reception import (
             cooperation_action,
@@ -327,11 +324,10 @@ class EmployeeAgent:
             ):
                 return denial
             if scoped_workbook and not is_trusted_workbook_pack(employee_id, pack):
-                return {
-                    "success": False,
-                    "error_code": "workbook_worker_untrusted",
-                    "error": "受控工作簿操作需要可信的直接执行员工",
-                }
+                return service_failure(
+                    error_code="workbook_worker_untrusted",
+                    error="受控工作簿操作需要可信的直接执行员工",
+                )
             manifest = pack.get("manifest") or {}
             from app.mod_sdk.product_plane import employee_execution_block_reason
 
@@ -355,11 +351,7 @@ class EmployeeAgent:
                         employee_id, pack, skill_id, trusted_context
                     )
                 except (OSError, ValueError, TypeError, KeyError) as exc:
-                    return {
-                        "success": False,
-                        "error_code": "management_skill_denied",
-                        "error": str(exc),
-                    }
+                    return service_failure(error_code="management_skill_denied", error=str(exc))
                 trusted_context["_management_skill_id"] = skill_id
                 # The caller may supply business fields, never select an extra
                 # specialized handler from the owning employee's wider catalog.
@@ -367,7 +359,7 @@ class EmployeeAgent:
                     from app.mod_sdk.employee_specialized_tools import get_employee_tools
 
                     if payload.get("tool") not in ["list_tools", *get_employee_tools(skill_id)]:
-                        return {"success": False, "error_code": "management_skill_tool_denied"}
+                        return service_failure(error_code="management_skill_tool_denied")
             from app.application.employee_runtime.management_skills import management_role_context
 
             role_context = management_role_context(
@@ -416,7 +408,7 @@ class EmployeeAgent:
                     or not entry.isidentifier()
                     or not (pack_root / "backend" / "employees" / f"{entry}.py").is_file()
                 ):
-                    return {"success": False, "error_code": "employee_pack_entry_unavailable"}
+                    return service_failure(error_code="employee_pack_entry_unavailable")
                 direct = actions_cfg.get("direct_python") or {}
                 selected = (
                     payload.get("handler")
@@ -475,11 +467,10 @@ class EmployeeAgent:
                     or trusted_context.get("_employee_assignment_plan") is True
                     or continuity_requested(task, payload)
                 ):
-                    return {
-                        "success": False,
-                        "error_code": "employee_assignment_scope_denied",
-                        "message": "拆分提案不能与只读上下文、专用制表、续跑或已有拆分混用",
-                    }
+                    return service_failure(
+                        error_code="employee_assignment_scope_denied",
+                        message="拆分提案不能与只读上下文、专用制表、续跑或已有拆分混用",
+                    )
                 from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
 
                 return EmployeeOrchestrator().run_with_dependencies(

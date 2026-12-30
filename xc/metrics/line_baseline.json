@@ -1,5 +1,5 @@
 {
-  "lines": 3171476,
+  "lines": 3171422,
   "updated": "2026-12-31",
-  "note": "Unify handoff grants for dispatch and verification, route fresh XCAGI turns to Rust and remove repeated responses"
+  "note": "Unify task commits, lease and receipt decisions in Rust, drop duplicate projections, verify current employee contracts"
 }

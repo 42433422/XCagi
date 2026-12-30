@@ -27,6 +27,7 @@ from app.application.user_memory.relation_retrieval import (
     validate_relation_value,
 )
 from app.domain.employee.memory_scope import is_employee_memory_owner
+from app.domain.shared_services import service_failure, service_success
 from app.domain.user_memory.policy import is_scoped_memory_owner
 from app.domain.user_memory.records import UserMemory
 
@@ -54,12 +55,11 @@ def _activate_capture(record: JsonObject, scope: str, policy: str, now: str) -> 
 
 
 def _conflict_response(conflicts: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "success": False,
-        "error_code": "memory_relation_review_required",
-        "message": "单值关系有效期重叠，请审核原记忆或明确不重叠的有效期",
-        "conflicts": conflicts,
-    }
+    return service_failure(
+        error_code="memory_relation_review_required",
+        message="单值关系有效期重叠，请审核原记忆或明确不重叠的有效期",
+        conflicts=conflicts,
+    )
 
 
 @dataclass(frozen=True)
@@ -98,9 +98,9 @@ class CandidateMemory:
         normalized_type = self.ports.normalize_type(memory_type)
         normalized_key = str(key or "").strip()
         if not user_id:
-            return {"success": False, "message": "缺少 user_id"}
+            return service_failure(message="缺少 user_id")
         if not normalized_key:
-            return {"success": False, "message": "缺少 memory key"}
+            return service_failure(message="缺少 memory key")
         invalid = validate_relation_value(value)
         if invalid is not None:
             return invalid
@@ -139,7 +139,7 @@ class CandidateMemory:
         )
         if conflict:
             index, reason = conflict
-            result: JsonObject = {"success": True, "created": False}
+            result: JsonObject = service_success(created=False)
             if reason == "existing":
                 result["candidate"] = dict(memory.memory_v2_records[index])
             return result
@@ -169,12 +169,11 @@ class CandidateMemory:
         ):
             if retired_ids:
                 self.access.save_memory(user_id, memory)
-            return {
-                "success": False,
-                "message": "记忆容量已满，请先审核或撤销候选",
-                "error_code": "memory_capacity_reached",
-                "_retired_observation_ids": retired_ids,
-            }
+            return service_failure(
+                message="记忆容量已满，请先审核或撤销候选",
+                error_code="memory_capacity_reached",
+                _retired_observation_ids=retired_ids,
+            )
         candidate = {
             **governance,
             "memory_id": f"mem_{self.ports.new_id()}",
@@ -211,12 +210,9 @@ class CandidateMemory:
             sync_preference_projection(memory, {}, candidate, now)
         memory.memory_v2_records.insert(0, candidate)
         self.access.save_memory(user_id, memory)
-        result = {
-            "success": True,
-            "created": True,
-            "candidate": dict(candidate),
-            "_retired_observation_ids": retired_ids,
-        }
+        result = service_success(
+            created=True, candidate=dict(candidate), _retired_observation_ids=retired_ids
+        )
         if activate:
             result["memory"] = candidate
         return result
@@ -224,10 +220,10 @@ class CandidateMemory:
     def _locate(self, user_id: str, memory_id: str) -> tuple[UserMemory, int, JsonObject] | JsonObject:
         memory = self.access.get_memory(user_id)
         if memory is None:
-            return {"success": False, "message": "用户记忆不存在"}
+            return service_failure(message="用户记忆不存在")
         idx, record = self.ports.find_record(memory, memory_id)
         if record is None:
-            return {"success": False, "message": "记忆不存在"}
+            return service_failure(message="记忆不存在")
         return memory, idx, record
 
     @project_after_commit
@@ -241,11 +237,11 @@ class CandidateMemory:
             return located
         memory, idx, record = located
         if record.get("status") == "deleted":
-            return {"success": False, "message": "记忆已删除"}
+            return service_failure(message="记忆已删除")
         if record.get("status") == "rejected":
-            return {"success": False, "message": "记忆已拒绝，不能确认"}
+            return service_failure(message="记忆已拒绝，不能确认")
         if record.get("source_policy") == "blocked":
-            return {"success": False, "message": "记忆来源被策略阻断"}
+            return service_failure(message="记忆来源被策略阻断")
         patch = dict(correction or {})
         # A nullable confidence is an omitted correction, not a numeric value.
         if patch.get("confidence") is None:
@@ -255,7 +251,7 @@ class CandidateMemory:
             and record.get("eligible_for_planner") is True
             and not patch
         ):
-            return {"success": True, "memory": dict(record)}
+            return service_success(memory=dict(record))
         updated = dict(record)
         if patch:
             if "memory_type" in patch:
@@ -288,7 +284,7 @@ class CandidateMemory:
         )
 
         def pending(reason: str) -> dict[str, Any]:
-            return {"success": True, "review_status": "pending", "reason": reason}
+            return service_success(review_status="pending", reason=reason)
 
         scope = str(proof.get("scope") or "")
         if scope not in AUTO_REVIEW_SCOPES:
@@ -367,7 +363,7 @@ class CandidateMemory:
             },
         )
         result = self._commit(user_id, memory, idx, updated, "confirm")
-        return {"success": True, "review_status": "active", "memory": result["memory"]}
+        return service_success(review_status="active", memory=result["memory"])
 
     def reject(self, user_id: str, memory_id: str, *, reason: str = "") -> dict[str, Any]:
         return self.ports.set_status(user_id, memory_id, "rejected", reason=reason)
@@ -386,9 +382,9 @@ class CandidateMemory:
             return located
         memory, idx, record = located
         if record.get("status") == normalized_status:
-            return {"success": True, "memory": dict(record)}
+            return service_success(memory=dict(record))
         if record.get("status") == "deleted":
-            return {"success": False, "message": "记忆已删除"}
+            return service_failure(message="记忆已删除")
         updated = dict(record)
         now = self.access.now()
         updated["status"] = normalized_status
@@ -417,9 +413,9 @@ class CandidateMemory:
             return located
         memory, idx, record = located
         if record.get("status") == "deleted":
-            return {"success": False, "message": "记忆已删除"}
+            return service_failure(message="记忆已删除")
         if record.get("status") not in {"active", "pending"}:
-            return {"success": False, "message": "只能纠正有效记忆或待审核候选"}
+            return service_failure(message="只能纠正有效记忆或待审核候选")
         updated = dict(record)
         if key is not None:
             updated["key"] = str(key or "").strip()
@@ -430,7 +426,7 @@ class CandidateMemory:
     def _edit(self, user_id: str, memory: UserMemory, idx: int, updated: JsonObject,
               *, confirm: bool, reason: str = "") -> JsonObject:
         if not str(updated.get("key") or "").strip():
-            return {"success": False, "message": "缺少 memory key"}
+            return service_failure(message="缺少 memory key")
         invalid = validate_relation_value(updated.get("value"))
         if invalid is not None:
             return invalid
@@ -461,21 +457,21 @@ class CandidateMemory:
         if action in {"deleted", "rejected", "confirm"} or action == "correct" and updated["status"] == "active":
             sync_preference_projection(memory, record, updated, now)
         self.access.save_memory(user_id, memory)
-        return {"success": True, "memory": dict(updated)}
+        return service_success(memory=dict(updated))
 
     @memory_transaction
     def record_recall(self, user_id: str, memory_id: str) -> dict[str, Any]:
         """Reinforce a confirmed memory after it contributed to retrieval."""
         memory = self.access.get_memory(user_id)
         if memory is None:
-            return {"success": False, "message": "用户记忆不存在"}
+            return service_failure(message="用户记忆不存在")
         idx, record = self.ports.find_record(memory, memory_id)
         if record is None or record.get("status") != "active":
-            return {"success": False, "message": "可召回记忆不存在"}
+            return service_failure(message="可召回记忆不存在")
         updated = dict(record)
         now = self.access.now()
         updated["recall_count"] = int(updated.get("recall_count") or 0) + 1
         updated["last_recalled_at"] = now
         memory.memory_v2_records[idx] = updated
         self.access.save_memory(user_id, memory)
-        return {"success": True, "memory": dict(updated)}
+        return service_success(memory=dict(updated))

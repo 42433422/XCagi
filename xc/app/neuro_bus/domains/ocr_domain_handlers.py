@@ -7,6 +7,7 @@ Auto-generated event handlers for ocr domain
 import logging
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.neuro_bus import bus as neuro_bus
 from app.neuro_bus.bus_subscriptions import subscribe_domain_consumer
 from app.neuro_bus.event_publisher_mixin import publish_domain_event
@@ -45,7 +46,7 @@ def _publish_event(
 def archive_financial_receipt(payload: dict[str, Any]) -> dict[str, Any]:
     """归档回单到财务流水（简化入口，供测试和未来兼容）。"""
     logger.warning("[OCRServiceDomain] No posted financial receipt for OCR input")
-    return {"success": False, "transaction_id": None, "reconciliation_required": True}
+    return service_failure(transaction_id=None, reconciliation_required=True)
 
 
 async def handle_ocr_completed(event: NeuroEvent, *, bus=None) -> dict[str, Any]:
@@ -93,20 +94,15 @@ async def handle_ocr_completed(event: NeuroEvent, *, bus=None) -> dict[str, Any]
         )
         transaction_id = receipt.get("transaction_id")
         if receipt.get("success") is not True or not transaction_id:
-            return {
-                "success": False,
-                "event_type": event.event_type,
-                "reconciliation_required": True,
-                "transaction_id": None,
-            }
-        return {
-            "success": True,
-            "event_type": "financial_receipt.archived",
-            "transaction_id": transaction_id,
-        }
+            return service_failure(
+                event_type=event.event_type, reconciliation_required=True, transaction_id=None
+            )
+        return service_success(
+            event_type="financial_receipt.archived", transaction_id=transaction_id
+        )
 
     logger.warning("[OCRServiceDomain] 未支持的 doc_type: %s", doc_type)
-    return {"success": False, "event_type": "ocr.completed", "doc_type": doc_type}
+    return service_failure(event_type="ocr.completed", doc_type=doc_type)
 
 
 class OCRServiceDomainHandlers:
@@ -128,21 +124,21 @@ class OCRServiceDomainHandlers:
         logger.info("[OCRServiceDomain] 处理 task_submitted: %s", event.payload)
         if isinstance(event, OCRTaskSubmittedEvent):
             logger.info("[OCRServiceDomain] Task ID: %s", event.payload.get("task_id"))
-        return {"success": True, "event_type": "ocr.task_submitted"}
+        return service_success(event_type="ocr.task_submitted")
 
     async def handle_task_completed(self, event: NeuroEvent) -> dict[str, Any]:
         """处理 task_completed 事件"""
         logger.info("[OCRServiceDomain] 处理 task_completed: %s", event.payload)
         if isinstance(event, OCRTaskCompletedEvent):
             logger.info("[OCRServiceDomain] Result: %s", event.payload.get("result"))
-        return {"success": True, "event_type": "ocr.task_completed"}
+        return service_success(event_type="ocr.task_completed")
 
     async def handle_batch_started(self, event: NeuroEvent) -> dict[str, Any]:
         """处理 batch_started 事件"""
         logger.info("[OCRServiceDomain] 处理 batch_started: %s", event.payload)
         if isinstance(event, OCRBatchProcessingCompletedEvent):
             logger.info("[OCRServiceDomain] Batch: %s", event.payload.get("batch_id"))
-        return {"success": True, "event_type": "ocr.batch_started"}
+        return service_success(event_type="ocr.batch_started")
 
 
 # 全局处理器实例

@@ -29,6 +29,7 @@ from app.application.shipment_excel_elt_security import (
     resolve_elt_path,
 )
 from app.application.tool_execution_deadline import build_http_helpers
+from app.domain.shared_services import service_failure, service_success
 from app.mod_sdk.employee_specialized_tools import get_employee_tools, handle_specialized
 from app.utils.async_runtime import run_coroutine_sync
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -509,13 +510,12 @@ def execute_employee_task_local(
             context = specialized_development_context(employee_id, input_data or {}, context)
             workspace_root = context["workspace_root"]
         except (OSError, ValueError, TypeError) as exc:
-            return {
-                "success": False,
-                "error_code": "development_execution_denied",
-                "error": str(exc),
-                "retryable": False,
-                "execution": {"outcome": "not_executed", "committed": False},
-            }
+            return service_failure(
+                error_code="development_execution_denied",
+                error=str(exc),
+                retryable=False,
+                execution={"outcome": "not_executed", "committed": False},
+            )
     candidates = candidate_pack_ids(employee_id)
     if denial := host_employee_denial(candidates, input_data or {}, context):
         return denial
@@ -549,12 +549,9 @@ def execute_employee_task_local(
             # asked which inputs the writer requires, so return that contract.
             from app.domain.workbook_write_contract import WORKBOOK_WRITE_INPUT
 
-            return {
-                "success": True,
-                "employee_id": employee_id,
-                "context": "workbook_write",
-                "input_schema": WORKBOOK_WRITE_INPUT,
-            }
+            return service_success(
+                employee_id=employee_id, context="workbook_write", input_schema=WORKBOOK_WRITE_INPUT
+            )
         reader = None
     # Help and status return the bundled worker's metadata before opening any file.
     if (
@@ -608,7 +605,7 @@ def execute_employee_task_local(
                 return publish_reader_output(reader, result, context, payload["workspace_root"])
             return result
     except (PermissionError, AgentModAuthorizationError) as exc:
-        return {"success": False, "error_code": "employee_file_access_denied", "error": str(exc)}
+        return service_failure(error_code="employee_file_access_denied", error=str(exc))
 
 
 __all__ = ["execute_employee_task_local"]

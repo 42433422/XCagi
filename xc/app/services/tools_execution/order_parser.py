@@ -4,6 +4,7 @@ import logging
 import re
 from typing import Any
 
+from app.domain.shared_services import service_failure, service_success
 from app.services.tools_execution.order_parser_helpers import (
     build_missing_prompt,
     cleanup_unit_name,
@@ -82,7 +83,7 @@ def _parse_order_text(order_text: str) -> dict:
         slot_text = _spec_capacity.sub(r"规格\1", slot_text)
 
         if not text:
-            return {"success": False, "message": "订单文本格式不正确，缺少内容"}
+            return service_failure(message="订单文本格式不正确，缺少内容")
 
         slot_model = None
         slot_spec = None
@@ -260,12 +261,11 @@ def _parse_order_text(order_text: str) -> dict:
                 quantity_tins=slot_qty_tins,
             )
             if missing_prompt:
-                return {"success": False, "message": missing_prompt}
+                return service_failure(message=missing_prompt)
 
-            return {
-                "success": True,
-                "unit_name": slot_unit,
-                "products": [
+            return service_success(
+                unit_name=slot_unit,
+                products=[
                     {
                         "name": "",
                         "model_number": str(slot_model),
@@ -273,7 +273,7 @@ def _parse_order_text(order_text: str) -> dict:
                         "tin_spec": float(slot_spec or 0.0),
                     }
                 ],
-            }
+            )
 
         multi_pattern = r"(\d{1,12}|[一二两三四五六七八九十零〇]{1,16})\s{0,16}桶\s{0,16}([0-9A-Za-z-]{1,32})\s{0,16}规格\s{0,16}(\d{1,12}(?:\.\d{1,6})?)"
         multi_matches = list(re.finditer(multi_pattern, slot_text))
@@ -316,7 +316,7 @@ def _parse_order_text(order_text: str) -> dict:
                 unit_candidate = explicit_unit or unit_candidate  # 显式客户名优先
 
                 if unit_candidate:
-                    return {"success": True, "unit_name": unit_candidate, "products": products}
+                    return service_success(unit_name=unit_candidate, products=products)
 
         patterns = [
             r"^([^\d]{1,120}?)(\d{1,12}|[一二三四五六七八九十零〇两]{1,16})\s{0,16}桶\s{0,16}(.{1,80}?)\s{0,16}规格\s{0,16}(\d{1,12}(?:\.\d{1,6})?)",
@@ -349,16 +349,15 @@ def _parse_order_text(order_text: str) -> dict:
 
                         product_name = groups[3].strip() if len(groups) > 3 else "产品"
 
-                        result: dict[str, Any] = {
-                            "success": True,
-                            "unit_name": unit_name,
-                            "products": [
+                        result: dict[str, Any] = service_success(
+                            unit_name=unit_name,
+                            products=[
                                 {
                                     "name": product_name,
                                     "unit": unit_or_measure,
                                 }
                             ],
-                        }
+                        )
 
                         if "公斤" in unit_or_measure or "kg" in unit_or_measure:
                             result["products"][0]["quantity_kg"] = quantity
@@ -372,20 +371,19 @@ def _parse_order_text(order_text: str) -> dict:
                         try:
                             quantity = normalize_quantity_token(groups[1])
                             if quantity is None:
-                                return {"success": False, "message": "解析数字失败（数量无法识别）"}
+                                return service_failure(message="解析数字失败（数量无法识别）")
 
                             model_number = normalize_model_number_token(groups[2])
                             if not model_number:
-                                return {"success": False, "message": "解析数字失败（型号无法识别）"}
+                                return service_failure(message="解析数字失败（型号无法识别）")
 
                             parsed_spec = float(groups[3]) if len(groups) > 3 else None
                         except RECOVERABLE_ERRORS:
-                            return {"success": False, "message": "解析数字失败"}
+                            return service_failure(message="解析数字失败")
 
-                        return {
-                            "success": True,
-                            "unit_name": unit_name,
-                            "products": [
+                        return service_success(
+                            unit_name=unit_name,
+                            products=[
                                 {
                                     "name": "",
                                     "model_number": model_number,
@@ -393,7 +391,7 @@ def _parse_order_text(order_text: str) -> dict:
                                     "tin_spec": parsed_spec,
                                 }
                             ],
-                        }
+                        )
 
         has_container_qty = any(k in text for k in ["桶", "箱", "件", "公斤", "kg"])
         if not has_container_qty:
@@ -413,10 +411,9 @@ def _parse_order_text(order_text: str) -> dict:
 
                 if unit_name and model_number and tin_spec is not None:
                     spec_display = int(tin_spec) if tin_spec.is_integer() else tin_spec
-                    return {
-                        "success": False,
-                        "message": f"还缺少桶数（数量）。已识别：{unit_name} / {model_number} / 规格 {spec_display}。请告诉我需要多少桶？",
-                    }
+                    return service_failure(
+                        message=f"还缺少桶数（数量）。已识别：{unit_name} / {model_number} / 规格 {spec_display}。请告诉我需要多少桶？"
+                    )
 
         try:
             import os
@@ -459,11 +456,10 @@ def _parse_order_text(order_text: str) -> dict:
         if loose:
             return loose
 
-        return {
-            "success": False,
-            "message": f"无法解析订单文本：{order_text}，请使用格式：发货单 + 单位名 + 数量 + 桶 + 型号 + 规格",
-        }
+        return service_failure(
+            message=f"无法解析订单文本：{order_text}，请使用格式：发货单 + 单位名 + 数量 + 桶 + 型号 + 规格"
+        )
 
     except RECOVERABLE_ERRORS:
         logger.exception("解析订单文本失败")
-        return {"success": False, "message": "解析失败"}
+        return service_failure(message="解析失败")

@@ -534,22 +534,16 @@ class AgentTaskDispatcher:
             return self._active.occupied()
 
     def _prune_and_heartbeat(self) -> None:
-        now = time.monotonic()
-        with self._active_lock:
-            due = self._active.due(now)
-        for run_id, item in due:
-            started = time.monotonic()
-            try:
-                renewed = self._execution_repo.heartbeat(
-                    run_id, item.owner_id, execution_count=item.execution.execution_count,
-                    lease_seconds=self._lease_seconds,
-                )
-            except _HEARTBEAT_ERRORS:
-                logger.warning("worker heartbeat unavailable for %s", run_id, exc_info=True)
-                renewed = False
-            retry = None if renewed else time.monotonic()
-            with self._active_lock:
-                self._active.heartbeat(run_id, item, started, self._heartbeat_seconds, retry)
+        self._active.renew(self._active_lock, time.monotonic, self._renew_worker, self._heartbeat_seconds)
+
+    def _renew_worker(self, run_id: str, owner: str, generation: int) -> bool:
+        try:
+            return self._execution_repo.heartbeat(
+                run_id, owner, execution_count=generation, lease_seconds=self._lease_seconds
+            )
+        except _HEARTBEAT_ERRORS:
+            logger.warning("worker heartbeat unavailable for %s", run_id, exc_info=True)
+            return False
 
     def _run_for_execution(self, row: AgentTaskExecution) -> AgentRun | None:
         run = self._run_repo.get(row.run_id)
@@ -652,30 +646,14 @@ class AgentTaskDispatcher:
         finally:
             _open_effect.reset(effect_token)
             try:
-                if not abandon and (finished := self._finish_claim(execution, owner_id, *outcome)) is not None:
+                if not abandon and (finished := core.settle_worker(
+                    self._execution_repo, claim, outcome, _HEARTBEAT_ERRORS, logger.warning
+                )) is not None:
                     self._observe_settled(finished)
             finally:
                 with self._active_lock:
                     self._active.release(claim)
                 self._wake.set()
-
-    def _finish_claim(
-        self, execution: AgentTaskExecution, owner_id: str, state: str, error_code: str
-    ) -> AgentTaskExecution | None:
-        # Retry only the fenced queue transition. A lost commit acknowledgement,
-        # cancellation or replaced lease makes finish return None on the retry.
-        for attempt in range(2):
-            try:
-                return self._execution_repo.finish(
-                    execution.run_id, owner_id, state, execution_count=execution.execution_count, error_code=error_code
-                )
-            except _HEARTBEAT_ERRORS as exc:
-                logger.warning(
-                    "queue settlement unavailable for %s (attempt %d, %s)",
-                    execution.run_id, attempt + 1, type(exc).__name__,
-                )
-        # Leave the original lease for recovery against the durable run receipt.
-        return None
 
     def _observe_settled(self, finished: AgentTaskExecution) -> None:
         """Observe committed receipts in readback slots. Periodic scans cover saturation."""

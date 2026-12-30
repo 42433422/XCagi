@@ -150,6 +150,10 @@ def test_contract_checked_read_counts_as_complete_except_desktop_observation(che
             "fingerprint": canonical_digest(operation),
         }
 
-    assert receipt_read_complete(row("enterprise_cognition", "catalog"))
+    catalog = row("enterprise_cognition", "catalog")
+    assert receipt_read_complete(catalog)
+    for changed in ({"limit": 2}, {"limit": float("nan")}, {"limit": object()}):
+        assert not receipt_read_complete({**catalog, "params": changed})
+    assert not receipt_read_complete({**catalog, "child_run_id": "another"})
     assert not receipt_read_complete(row("desktop_automation", "computer_status"))
     assert not receipt_read_complete(row("customers", "create", read_only=False))

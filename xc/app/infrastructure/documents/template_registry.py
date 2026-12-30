@@ -56,33 +56,6 @@ def resolve_template_path_with_meta(*, role: str, slug: str | None) -> tuple[Pat
     return p, rel
 
 
-def _relpath_parts_ok(storage_relpath: str) -> bool:
-    rel = (storage_relpath or "").replace("\\", "/").strip().lstrip("/")
-    parts = [p for p in rel.split("/") if p]
-    if len(parts) < 2:
-        return False
-    if parts[0] == "424":
-        return len(parts) >= 3 and parts[1] == "document_templates"
-    if parts[0] == "mods":
-        return "document_templates" in parts
-    return False
-
-
-def _resolve_storage_to_path(storage_relpath: str) -> Path | None:
-    if not _relpath_parts_ok(storage_relpath):
-        return None
-    rel = (storage_relpath or "").replace("\\", "/").strip().lstrip("/")
-    if rel.startswith("mods/"):
-        from app.shell.xcagi_mods_discover import xcagi_root
-
-        root = xcagi_root()
-        if root is None:
-            return None
-        p = (root / rel).resolve()
-        return p
-    return (fhd_repo_root() / rel).resolve()
-
-
 __all__ = [
     "fhd_repo_root",
     "list_templates",

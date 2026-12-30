@@ -18,6 +18,7 @@ from xcagi_core import compensation_admission, compensation_identity, latest_by_
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.workflow.workflow_types import PlanGraph
+from app.domain.shared_services import service_failure
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 from app.utils.path_io.json_records import canonical_digest
@@ -139,12 +140,11 @@ def run_compensations(
             elif route == "unknown":
                 result = _unverified_compensation()
             elif route != "dispatch":
-                result = {
-                    "success": False,
-                    "outcome": "not_started",
-                    "error_code": "compensation_original_unsettled",
-                    "retryable": False,
-                }
+                result = service_failure(
+                    outcome="not_started",
+                    error_code="compensation_original_unsettled",
+                    retryable=False,
+                )
             else:
                 compensate = _spec_for(step.tool_id, step.action)
                 if compensate is None or not compensate.get("action"):
@@ -216,14 +216,13 @@ def run_compensations(
 
 
 def _unverified_compensation() -> dict[str, Any]:
-    return {
-        "success": False,
-        "outcome": "unknown",
-        "error_code": "compensation_verification_required",
-        "retryable": False,
-        "independently_verified": False,
-        "reconciliation_required": True,
-    }
+    return service_failure(
+        outcome="unknown",
+        error_code="compensation_verification_required",
+        retryable=False,
+        independently_verified=False,
+        reconciliation_required=True,
+    )
 
 
 def _bound_compensation(
@@ -430,13 +429,12 @@ def execute_authorized_compensation(
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
     if run.status != "failed":
-        return {
-            "success": False,
-            "error_code": "compensation_parent_not_failed",
-            "retryable": False,
-            "independently_verified": False,
-            "execution": {"outcome": "not_executed", "committed": False},
-        }
+        return service_failure(
+            error_code="compensation_parent_not_failed",
+            retryable=False,
+            independently_verified=False,
+            execution={"outcome": "not_executed", "committed": False},
+        )
     parent = orchestrator._repo.get(run.run_id)
     if parent is None:
         raise WorkerLeaseLost("original task missing before compensation")
@@ -453,14 +451,13 @@ def execute_authorized_compensation(
 
     previous, saved_id = _saved_compensation(run, source_step_id)
     if saved_id and previous is None:
-        return {
-            "success": False,
-            "outcome": "unknown",
-            "reconciliation_required": True,
-            "independently_verified": False,
-            "error_code": "compensation_receipt_missing",
-            "compensation_step_id": saved_id,
-        }
+        return service_failure(
+            outcome="unknown",
+            reconciliation_required=True,
+            independently_verified=False,
+            error_code="compensation_receipt_missing",
+            compensation_step_id=saved_id,
+        )
     concrete = dict(params)
     concrete.pop("_runtime_context", None)
     original = previous or next(
@@ -488,12 +485,11 @@ def execute_authorized_compensation(
         return {**_unverified_compensation(), "error_code": "compensation_original_receipt_missing"}
     validation = validate_tool_call(tool_id, action, concrete)
     if not validation.ok or validation.spec is None:
-        return {
-            "success": False,
-            "error_code": "compensation_contract_invalid",
-            "outcome": "not_started",
-            "independently_verified": False,
-        }
+        return service_failure(
+            error_code="compensation_contract_invalid",
+            outcome="not_started",
+            independently_verified=False,
+        )
     spec = validation.spec
     context = dict(runtime_context)
     denial = actor_tool_denial(tool_id, spec.action, context, concrete)
@@ -507,7 +503,7 @@ def execute_authorized_compensation(
         )
         scoped_spec = scoped.get((tool_id, spec.action))
         if scoped_spec is None:
-            return {"success": False, "error_code": "compensation_contract_invalid"}
+            return service_failure(error_code="compensation_contract_invalid")
         spec = scoped_spec
     context["tool_schema_digest"] = spec.schema_digest
     sources = [source_step_id] if source_step_id else []
@@ -543,23 +539,22 @@ def execute_authorized_compensation(
     from app.application.agent_orchestrator.run_repair import RunRepair
 
     if not RunRepair.can_auto_execute(step, context):
-        return {
-            "success": False,
-            "error_code": "compensation_approval_required",
-            "message": "补偿动作需要单独授权；原业务结果保留，等待人工核对。",
-            "outcome": "not_started",
-            "pending_approval": True,
-            "reconciliation_required": False,
-            "execution_state": "waiting_approval",
-            "execution": {"outcome": "not_executed", "committed": False},
-        }
+        return service_failure(
+            error_code="compensation_approval_required",
+            message="补偿动作需要单独授权；原业务结果保留，等待人工核对。",
+            outcome="not_started",
+            pending_approval=True,
+            reconciliation_required=False,
+            execution_state="waiting_approval",
+            execution={"outcome": "not_executed", "committed": False},
+        )
     budget = budget_exceeded_payload(
         run,
         additional_cost_units=orchestrator._step_cost_units(step),
         scope=f"{tool_id}.{action}",
     )
     if budget is not None:
-        return {"success": False, "error_code": "budget_exceeded", "outcome": "not_started"}
+        return service_failure(error_code="budget_exceeded", outcome="not_started")
     from app.application.agent_orchestrator.result_verification import _scope
 
     run.add_event(

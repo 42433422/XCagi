@@ -29,6 +29,7 @@ from app.application.session_account_meta import (
     validate_account_kind_for_market,
 )
 from app.domain.auth import AccountKind
+from app.domain.shared_services import service_failure
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -55,16 +56,15 @@ def market_auth_error_response(market_result: dict[str, Any]) -> JSONResponse:
     message = str(market_result.get("message") or "修茈市场账号验证失败").strip()
     error_code = "MARKET_AUTH_UNAVAILABLE" if status_code >= 500 else "MARKET_AUTH_FAILED"
     return JSONResponse(
-        {
-            "success": False,
-            "message": message,
-            "error": {"code": error_code, "message": message},
-            "market_account": {
+        service_failure(
+            message=message,
+            error={"code": error_code, "message": message},
+            market_account={
                 "success": False,
                 "market_base_url": market_result.get("market_base_url"),
                 "message": message,
             },
-        },
+        ),
         status_code=_login_client_http_status(status_code),
     )
 
@@ -145,28 +145,26 @@ async def ensure_local_user_after_market(
     except RECOVERABLE_ERRORS:
         logger.exception("enterprise login user lookup failed")
         return None, JSONResponse(
-            {
-                "success": False,
-                "error": {
+            service_failure(
+                error={
                     "code": "DATABASE_ERROR",
                     "message": "本地用户库暂不可用",
-                },
-            },
+                }
+            ),
             status_code=503,
         )
 
     if exists and password:
         return None, JSONResponse(
-            {
-                "success": False,
-                "error": {
+            service_failure(
+                error={
                     "code": "LOCAL_AUTH_MISMATCH",
                     "message": (
                         "本地账号密码与修茈市场账号不一致。"
                         "请使用与市场相同的密码，或联系管理员重置本地用户密码。"
                     ),
-                },
-            },
+                }
+            ),
             status_code=_login_client_http_status(401),
         )
 
@@ -175,7 +173,7 @@ async def ensure_local_user_after_market(
 
         if enabled():
             return None, JSONResponse(
-                {"success": False, "message": "Guarded login requires an existing account"},
+                service_failure(message="Guarded login requires an existing account"),
                 status_code=409,
             )
         email = market_user_email_from_raw(market_result.get("raw"))
@@ -185,13 +183,12 @@ async def ensure_local_user_after_market(
         pwd = password or secrets.token_urlsafe(24)
         if not jit_create_fn(username, pwd, email):
             return None, JSONResponse(
-                {
-                    "success": False,
-                    "error": {
+                service_failure(
+                    error={
                         "code": "LOCAL_USER_CREATE_FAILED",
                         "message": "无法为本机创建与企业账号绑定的本地用户",
-                    },
-                },
+                    }
+                ),
                 status_code=500,
             )
 
@@ -300,11 +297,9 @@ async def run_offline_login(
     if not _is_desktop_runtime():
         message = "离线登录仅在桌面端可用"
         return None, JSONResponse(
-            {
-                "success": False,
-                "message": message,
-                "error": {"code": "OFFLINE_LOGIN_UNAVAILABLE", "message": message},
-            },
+            service_failure(
+                message=message, error={"code": "OFFLINE_LOGIN_UNAVAILABLE", "message": message}
+            ),
             status_code=403,
         )
     result = auth_app_service.login(username, password, enforce_mfa=False, offline=True)
@@ -318,11 +313,9 @@ async def run_offline_login(
     if not result.get("success"):
         message = "账号或密码不正确，或该账号尚未在本机登录过"
         return None, JSONResponse(
-            {
-                "success": False,
-                "message": message,
-                "error": {"code": "OFFLINE_AUTH_FAILED", "message": message},
-            },
+            service_failure(
+                message=message, error={"code": "OFFLINE_AUTH_FAILED", "message": message}
+            ),
             status_code=_login_client_http_status(401),
         )
     session_id = result.get("session_id")
@@ -407,14 +400,13 @@ async def run_market_first_login(
                     local_admin["account_kind"] = "admin"
                     local_admin["market_is_admin"] = True
                     local_admin["market_is_enterprise"] = True
-                    local_admin["market_account"] = {
-                        "success": False,
-                        "market_base_url": (market_result or {}).get("market_base_url"),
-                        "message": str(
+                    local_admin["market_account"] = service_failure(
+                        market_base_url=(market_result or {}).get("market_base_url"),
+                        message=str(
                             (market_result or {}).get("message")
                             or "市场不可达，已使用本地管理员会话"
                         ),
-                    }
+                    )
                     return local_admin, None
             return None, market_auth_error_response(market_result or {})
         if desktop_admin:
@@ -442,29 +434,25 @@ async def run_market_first_login(
                 kind_err,
             )
             return None, JSONResponse(
-                {
-                    "success": False,
-                    "message": kind_err,
-                    "error": {
+                service_failure(
+                    message=kind_err,
+                    error={
                         "code": "ACCOUNT_KIND_MISMATCH",
                         "message": kind_err,
                     },
-                    "market_account": {
+                    market_account={
                         "success": True,
                         "market_base_url": (market_result or {}).get("market_base_url"),
                         "is_enterprise": bool((market_result or {}).get("is_enterprise")),
                         "is_market_admin": bool((market_result or {}).get("is_market_admin")),
                     },
-                },
+                ),
                 status_code=_login_client_http_status(403),
             )
         login_username = resolve_market_username(market_result or {}) or username
         if not login_username:
             return None, JSONResponse(
-                {
-                    "success": False,
-                    "error": {"code": "INVALID_INPUT", "message": "市场未返回可用用户名"},
-                },
+                service_failure(error={"code": "INVALID_INPUT", "message": "市场未返回可用用户名"}),
                 status_code=502,
             )
         result, err = await ensure_local_user_after_market(
@@ -480,7 +468,7 @@ async def run_market_first_login(
     else:
         if not password:
             return None, JSONResponse(
-                {"success": False, "error": {"code": "INVALID_INPUT", "message": "密码不能为空"}},
+                service_failure(error={"code": "INVALID_INPUT", "message": "密码不能为空"}),
                 status_code=_login_client_http_status(400),
             )
         # 通用 SKU 本地直登：强制 MFA（用户开启时），透传 TOTP
@@ -530,11 +518,9 @@ async def finalize_auth_after_oidc(
             is_market_admin=bool(market_result.get("is_market_admin")),
         )
         if kind_err:
-            market_result = {
-                "success": False,
-                "message": kind_err,
-                "market_base_url": market_result.get("market_base_url"),
-            }
+            market_result = service_failure(
+                message=kind_err, market_base_url=market_result.get("market_base_url")
+            )
     return await finalize_enterprise_login(
         result=auth_result,
         session_id=str(session_id) if session_id else None,

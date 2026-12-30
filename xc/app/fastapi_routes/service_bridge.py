@@ -20,6 +20,7 @@ from app.application.customer_service.service_request_response import (
     visible_ticket,
 )
 from app.db.session import get_db
+from app.domain.shared_services import service_failure
 from app.fastapi_routes._route_helpers import route_success
 from app.infrastructure.auth.dependencies import (
     get_logged_in_user,
@@ -402,7 +403,7 @@ async def send_outbox(
                 req.extra_data = json.dumps({"synced": False, "error": "connection_failed"})
                 db.flush()
                 result = req.to_dict()
-        return {"success": False, "data": result, "error": "无法连接到主服务器"}
+        return service_failure(data=result, error="无法连接到主服务器")
     except RECOVERABLE_ERRORS as exc:
         logger.exception("outbox forward failed")
         raise HTTPException(status_code=502, detail="转发到主服务器失败，请稍后重试") from exc
@@ -474,9 +475,4 @@ async def ping_main_server():
             return route_success(connected=True, main_server=main_server_url)
     except RECOVERABLE_ERRORS:
         logger.exception("main server connectivity check failed")
-        return {
-            "success": False,
-            "connected": False,
-            "main_server": main_server_url,
-            "error": "unavailable",
-        }
+        return service_failure(connected=False, main_server=main_server_url, error="unavailable")
