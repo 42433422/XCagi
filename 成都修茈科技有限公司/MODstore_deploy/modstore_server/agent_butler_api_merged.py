@@ -705,15 +705,22 @@ def _build_corp_messages(
         identity_from_guest,
         knowledge_block_for_query,
         last_user_text,
+        public_partner_start,
         resolve_user_identity,
         xiaoc_system_prompt,
     )
 
+    partner_start = public_partner_start(body.messages)
+    messages = body.messages if partner_start is None else body.messages[partner_start:]
     system_content = xiaoc_system_prompt(
-        mode="corp_advisor" if body.page_id == "solutions" else "corp"
+        mode=(
+            "corp_partner"
+            if partner_start is not None
+            else ("corp_advisor" if body.page_id == "solutions" else "corp")
+        )
     )
-    user_q = last_user_text(body.messages)
-    recent = [last_user_text([message]) for message in body.messages if message.role == "user"][-2:]
+    user_q = last_user_text(messages)
+    recent = [last_user_text([message]) for message in messages if message.role == "user"][-2:]
     system_content += public_commercial_prompt(
         body.page_id, user_q, recent, public_software_price_summary
     )
@@ -735,7 +742,7 @@ def _build_corp_messages(
         system_content += f"\n\n{kb}"
     # Page context is supplied by an anonymous client, not a trusted instruction.
     # The server-owned advisor mode above is sufficient; do not elevate page text.
-    if body.page_id == "solutions":
+    if body.page_id == "solutions" and partner_start is None:
         from modstore_server.solution_advisor_catalog import (
             CatalogLookupUnavailable,
             advisor_catalog_items,
@@ -766,7 +773,7 @@ def _build_corp_messages(
     msgs: _facade().List[_facade().Dict[str, _facade().Any]] = [
         {"role": "system", "content": system_content}
     ]
-    for m in body.messages:
+    for m in messages:
         if m.role not in ("user", "assistant"):
             continue
         if m.role == "assistant" and (
@@ -1107,7 +1114,13 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
         text = direct_software_answer(
             question, previous_answer=previous_answer
         ) or direct_public_automation_answer(latest.content)
-        if not text and body.page_id != "solutions" and question == "售后与技术支持":
+        if not text and question in {"联系生态合作经理", "合作咨询"}:
+            text = (
+                "这里是生态合作经理的公开合作咨询入口。您想洽谈渠道代理、客户引荐、"
+                "联合方案，还是交付服务合作？正式合作须由双方核对范围与条款，"
+                "当前咨询尚未正式派工或建立合作关系。"
+            )
+        elif not text and body.page_id != "solutions" and question == "售后与技术支持":
             text = "您遇到的是安装、账号还是使用问题？可以先说一下卡在哪一步。要查询已有订单或工单，请登录[市场客服](/market/customer-service)。"
         elif not text and body.page_id != "solutions" and question == "了解ai员工":
             text = "AI 员工按岗位协助处理任务，例如整理考勤或单据。您想把团队里的哪项工作交给它？[查看产品介绍](/services.html)"
@@ -1125,9 +1138,11 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
                     "也可以[找小X在线咨询](/solutions.html#online-consultation)。"
                 )
             return {"success": True, "content": text, "message": text}
-    from modstore_server.xiaoc_cs_ssot import last_user_text
+    from modstore_server.xiaoc_cs_ssot import last_user_text, public_partner_start
 
-    user_turns = [last_user_text([message]) for message in body.messages if message.role == "user"]
+    partner_start = public_partner_start(body.messages)
+    messages = body.messages if partner_start is None else body.messages[partner_start:]
+    user_turns = [last_user_text([message]) for message in messages if message.role == "user"]
     recent = user_turns[-2:]
     commerce_question = (
         recent[-1] if latest and latest.role == "user" and asks_software_terms(recent) else ""
@@ -1136,7 +1151,7 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
         commerce_question
         or (recent and re.search(r"试跑|试用|体验|演示|售后|保障|退款", recent[-1]))
     )
-    if body.page_id == "solutions":
+    if body.page_id == "solutions" and partner_start is None:
         from modstore_server.solution_manifest import (
             requests_enterprise_plan,
             requests_workflow,
@@ -1299,6 +1314,7 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
         raise _facade().HTTPException(503, "本轮未收到完整答复，请重试。") from exc
     if (
         body.page_id == "solutions"
+        and partner_start is None
         and latest
         and latest.role == "user"
         and _public_solution_intent(text)

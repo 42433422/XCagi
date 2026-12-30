@@ -8,7 +8,7 @@ from app.mod_sdk.employee_pack_runtime import build_employee_pack
 
 EMPLOYEE_ID = "ecosystem-partner-onboard-officer"
 STEM = "ecosystem_partner_onboard_officer"
-LABEL = "生态伙伴接入员"
+LABEL = "生态合作经理"
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 

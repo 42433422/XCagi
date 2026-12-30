@@ -43,6 +43,8 @@ def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     """Audit a supplied partner profile; never provisions tenants or SSO."""
 
     data = dict(payload or {})
+    if data.get("action") == "prepare_cooperation_proposal":
+        return _cooperation_proposal(data)
     solution_action = data.get("action") in ("review_solution_intake", "assess_solution_scope")
     questionnaire = data.get("confirmed_questionnaire", {}) if solution_action else {}
     if not isinstance(questionnaire, dict) or not all(isinstance(v, str) for v in questionnaire.values()):
@@ -131,4 +133,86 @@ def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         "read_only": True,
         "side_effects": [],
         "meta": {"employee_id": EMPLOYEE_ID, "contract_version": "1.0"},
+    }
+
+
+# All figures are caller-supplied scenario assumptions, never a binding quote or a
+# permission to contact a partner. This worker does not retrieve private budgets.
+def _cooperation_proposal(data: dict[str, Any]) -> dict[str, Any]:
+    from decimal import Decimal, ROUND_HALF_UP
+
+    if _sensitive_paths(data):
+        return _failure("输入包含禁止收集的密钥字段", "sensitive_input_blocked")
+    profile = data.get("partner_profile")
+    if not isinstance(profile, dict):
+        return _failure("需要合作资料", "missing_cooperation")
+    models = {
+        "referral": "转介：伙伴引荐，修茈负责报价、交付及售后；分成与归因待约定。",
+        "reseller": "代理：明确客户归属、销售范围、售后分工与回款责任。",
+        "joint_solution": "联合方案：双方界定模块、交付、验收及知识产权。",
+        "service": "服务合作：明确服务内容、质量标准、交付责任和结算节点。",
+    }
+    name, goal, model = (profile.get(k) for k in ("partner_name", "goal", "model"))
+    if not all(isinstance(x, str) and 0 < len(x.strip()) <= 500 for x in (name, goal)) or not isinstance(model, str) or model not in models:
+        return _failure("缺少拟合作方、目标或有效合作模式", "invalid_cooperation")
+    terms = profile.get("terms", {})
+    fields = (
+        "gross_revenue", "delivery_cost", "partner_share_percent",
+        "minimum_company_net", "partner_budget", "customer_total",
+    )
+    if not isinstance(terms, dict) or set(terms).difference(fields):
+        return _failure("合作条款字段无效", "invalid_terms")
+    values = {}
+    for field in fields:
+        raw = terms.get(field)
+        if raw is None:
+            values[field] = None
+            continue
+        if type(raw) not in (str, int) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,2})?", str(raw)):
+            return _failure("金额或比例须为非负十进制字符串/整数，最多两位小数", "invalid_terms")
+        values[field] = Decimal(str(raw))
+    share = values["partner_share_percent"]
+    if share is not None and share > 100:
+        return _failure("分成比例不能超过100%", "invalid_terms")
+    objections = {
+        "price": "先确认费用范围、公开报价依据和预算；不承诺未授权折扣。",
+        "scope": "将不确定范围单独列为待确认项，明确交付标准和双方职责。",
+        "timing": "先由交付团队核实工期和依赖，不承诺未经确认的截止日期。",
+        "data": "仅收集经授权的最少数据；租户权限及保密条款待核实。",
+        "settlement": "由财务核实归因、税费、回款口径及结算周期，未签约不支付。",
+    }
+    raised = profile.get("objections", [])
+    if not isinstance(raised, list) or any(not isinstance(x, str) or x not in objections for x in raised):
+        return _failure("异议类别无效", "invalid_objections")
+    missing = [k for k, v in values.items() if v is None]
+    revenue, delivery = values["gross_revenue"], values["delivery_cost"]
+    payout = (revenue * share / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if revenue is not None and share is not None else None
+    net = revenue - payout - delivery if revenue is not None and payout is not None and delivery is not None else None
+    floor, budget, total = (values[k] for k in ("minimum_company_net", "partner_budget", "customer_total"))
+    issues = []
+    if net is not None and floor is not None and net < floor:
+        issues.append("below_company_floor")
+    if budget is not None and total is not None and total > budget:
+        issues.append("above_partner_budget")
+    if net is not None and net < 0:
+        issues.append("negative_company_net")
+
+    def money(value):
+        return None if value is None else format(value, ".2f")
+    return {
+        "ok": True, "status": "draft_needs_review",
+        "summary": "已形成内部合作方案草稿，未联系合作方、未确认身份或作出承诺。",
+        "partner_name": name.strip(), "goal": goal.strip(), "model": model,
+        "model_scope": models[model], "issues": issues, "missing_fields": missing,
+        "calculation": {"currency": "CNY", "gross_revenue": money(revenue),
+                        "partner_payout": money(payout), "company_net": money(net),
+                        "basis": "假设收入×分成比例，四舍五入至分；净额=收入-分成-交付成本，未含其他税费"},
+        "ready_for_internal_review": not missing and not issues,
+        "ready_for_onboarding": False,
+        "objection_responses": [objections[x] for x in dict.fromkeys(raised)],
+        "external_draft": "感谢您提出合作意向。我们可以先核对合作范围、双方职责、验收方式和结算条件；具体报价和协议需要双方正式确认。",
+        "handoff": ["授权业务负责人确认合作范围、报价及接触渠道", "交付团队核实能力及验收", "财务核实税费、归因及结算", "客服处理购买、订单及售后"],
+        "evidence": [f"input.partner_profile.terms.{k}" for k in fields if values[k] is not None],
+        "read_only": True, "side_effects": [],
+        "meta": {"employee_id": EMPLOYEE_ID, "contract_version": "1.2", "sent": False},
     }

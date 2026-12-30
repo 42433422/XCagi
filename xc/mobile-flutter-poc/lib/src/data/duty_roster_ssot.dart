@@ -81,8 +81,8 @@ const adminDutyRosterEmployees = <DutyRosterEmployee>[
   ),
   DutyRosterEmployee(
     id: 'ecosystem-partner-onboard-officer',
-    label: '生态伙伴接入员',
-    summary: 'O-B B1 生态伙伴 onboarding · 租户隔离 · 联合 SSO 与伙伴档案建档。',
+    label: '生态合作经理',
+    summary: '商务合作、渠道与联合方案研判、合作条款草拟、客户需求交接及伙伴接入审核（仅授权范围）。',
   ),
 ];
 

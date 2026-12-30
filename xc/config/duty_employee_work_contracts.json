@@ -739,7 +739,7 @@
     },
     {
       "employee_id": "ecosystem-partner-onboard-officer",
-      "mission": "核对伙伴接入资料、权限和首个联合目标",
+      "mission": "评估渠道与联合合作方案、商业条款、交付边界，核对伙伴接入资料、权限和首个联合目标",
       "mode": "event",
       "risk_level": "medium",
       "trigger": {
@@ -749,7 +749,8 @@
       },
       "acceptance": [
         "资料与权限齐全",
-        "目标和负责人明确"
+        "目标和负责人明确",
+        "合作条款与费用边界有依据，外部承诺由授权人员确认"
       ],
       "skills": {
         "ecosystem-joint-catalog-officer": {

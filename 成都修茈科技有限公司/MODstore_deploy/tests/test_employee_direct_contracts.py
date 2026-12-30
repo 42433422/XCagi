@@ -44,6 +44,7 @@ ADDITIONAL_DIRECT_WORKERS = {
     "user-customer-service-officer": "user_customer_service_officer",
 }
 DIRECT_WORKER_VERSIONS = {employee_id: "1.1.0" for employee_id in ADDITIONAL_DIRECT_WORKERS}
+DIRECT_WORKER_VERSIONS["ecosystem-partner-onboard-officer"] = "1.2.0"
 DIRECT_WORKER_VERSIONS["log-monitor-incident"] = "1.3.0"
 DIRECT_WORKER_VERSIONS["llm-ops-engineer"] = "1.6.0"
 DIRECT_WORKER_VERSIONS["test-qa-runner"] = "2.0.3"
@@ -487,3 +488,34 @@ def test_manifests_declare_complete_deterministic_direct_contracts() -> None:
             actions,
             direct["burn_in_fixture"],
         )
+
+
+def test_cooperation_proposal_uses_original_reviewed_deterministic_entry():
+    employee = "ecosystem-partner-onboard-officer"
+    actions = _manifest(employee)["employee_config_v2"]["actions"]
+    worker = _load_worker(employee, "ecosystem_partner_onboard_officer")
+    payload = {
+        "action": "prepare_cooperation_proposal",
+        "partner_profile": {
+            "partner_name": "Synthetic",
+            "goal": "Channel cooperation",
+            "model": "referral",
+            "terms": {
+                "gross_revenue": "100.01",
+                "delivery_cost": "20",
+                "partner_share_percent": "10",
+                "minimum_company_net": "60",
+                "partner_budget": "120",
+                "customer_total": "100.01",
+            },
+        },
+    }
+    assert _deterministic_direct_input_ready(actions, payload)
+    result = worker.run(payload, {})
+    assert result["ok"] is True and result["status"] == "draft_needs_review"
+    assert result["calculation"]["partner_payout"] == "10.00"
+    assert result["calculation"]["company_net"] == "70.01"
+    assert result["read_only"] is True and result["side_effects"] == []
+    assert not _deterministic_direct_input_ready(
+        actions, {"action": "prepare_cooperation_proposal"}
+    )

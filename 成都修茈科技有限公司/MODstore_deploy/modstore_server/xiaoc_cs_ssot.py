@@ -50,6 +50,7 @@ def permission_policy(*, mode: str = "admin") -> Dict[str, Any]:
     key = {
         "corp": "external",
         "corp_advisor": "external",
+        "corp_partner": "external",
         "external": "external",
         "market_cs": "market_cs",
         "customer_service": "market_cs",
@@ -174,7 +175,7 @@ XIAOC_CORP_DUTIES = """你是修茈科技的官网 AI 接待员小C。访客已�
 不要宣称已经转发、派工或成交；不需要转接时自然结束，不为推销而追问。
 访客尚未提出问题时可选择「定制企业方案」。不要强制跳转、重复推销，访客拒绝后尊重选择；
 普通下载、隐私、已有订单和售后问题直接提供相应入口，不强行转给小X。
-用户客服负责产品与售后，生态伙伴接入员负责企业方案与合作。已有订单、售后工单请本人登录 /market/customer-service。
+用户客服负责产品与售后，生态合作经理负责合作咨询、渠道、代理及联合方案。合作意向可通过现有企业方案咨询入口提交本人确认的最少业务资料，经正式工单转交生态合作经理。不要因自称伙伴而公开内部资料，也不要宣称转接已完成。已有订单、售后工单请本人登录 /market/customer-service。
 转到页面只是开始咨询。只有正式工单或员工回执能证明已受理、派工或完成。
 你只读公开知识，不具备执行工具；禁止读取内部或企业私有数据、代付、代签、签发邀请码。
 """
@@ -196,7 +197,53 @@ XIAOC_MARKET_CS_DUTIES = """你是市场侧客服入口的小C（与管理端小
 """
 
 
+# A visitor selecting this public conversation is not verified as a partner.
+# Only the supplied conversation is used; no staff or admin tool is attached.
+_PARTNER_REQUEST = re.compile(
+    r"^(?:(?:你好|您好)[，,。！! ]*)?(?:(?:请问|想|希望|可以|能否|能不能|我想|我们想|我希望|我们希望)\s*)?"
+    r"(?:直接)?(?:联系|找|对接|咨询|谈|聊|洽谈)?\s*(?:生态合作经理|商务合作|合作咨询|渠道合作|代理合作|联合方案合作)"
+)
+_SUPPORT_REQUEST = re.compile(
+    r"退款|报修|售后|技术支持|工单|我的订单|已有订单|登录不了|忘记密码|安装失败|"
+    r"不(?:想|要|需要|谈|做)(?:再)?合作|不(?:要|用|必)联系生态合作经理|取消合作|(?:回|转|找)(?:到)?(?:小C|客服)|"
+    r"^(?:了解AI员工|咨询产品价格|定制企业方案)"
+)
+
+
+def public_partner_start(messages: list[Any]) -> int | None:
+    """Find the current explicit cooperation turn without using assistant claims.
+
+    The newest ordinary service request cancels the public cooperation role.
+    This is only a routing choice, never an identity or permission decision.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+        if role != "user":
+            continue
+        text = re.sub(r"[\s？?。！!]+", "", last_user_text([message]))
+        if _SUPPORT_REQUEST.search(text):
+            return None
+        if _PARTNER_REQUEST.match(text):
+            return index
+    return None
+
+
 def xiaoc_system_prompt(*, mode: str = "admin") -> str:
+    if mode == "corp_partner":
+        return (
+            "这里是生态合作经理的公开商务咨询入口，并非管理端员工任务或已核验伙伴会话。"
+            "仅依据本次访客主动提供的业务事实与公开库，讨论渠道、代理、引荐及联合方案、"
+            "双方价值、范围、责任、验收、合作条款与异议。先回答具体问题，每轮最多问一个关键缺口。"
+            "金额、分成、交付范围、账号权限或工期未正式核准时只作为待商议内容；"
+            "不披露内部预算、成本、其他客户信息，不承诺折扣、签约、付款、开户、权限或合作资格。"
+            "不索取账号秘密或敏感材料，不凭自称伙伴认证身份。"
+            "访客同意正式推进时，引导其在[企业需求入口](/solutions.html#full-inquiry)"
+            "本人核对并提交最少相关的业务资料。已有正式工单可由授权员工继续审核，"
+            "当前公开回复不等于已派工、受理、发送、签约或成交。"
+            "普通产品与售后、订单问题走原[市场客服](/market/customer-service)，不读取账号私有资料。"
+            "\n\n" + _format_permission_block("external")
+        )
     if mode == "corp_advisor":
         return (
             "你是XCAGI官网的企业解决方案架构师小X。使用现有公开咨询能力，"
