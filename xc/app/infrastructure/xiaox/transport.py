@@ -499,26 +499,22 @@ class XiaoxTransport:
         window = ()
         while True:
             self._check_turn(deadline)
-            if self.config.request_fits_context is None:
-                kind, data = sampler.poll(*window)
-            else:
-                kind, data = sampler.poll(*window, fits_context=self.config.request_fits_context)
+            kind, data = sampler.poll_host(*window, fits_context=self.config.request_fits_context)
             if kind == "sample":
                 async with aclosing(model_lines(self.config, data)) as lines:
                     async for line in lines:
                         self._check_turn(deadline)
-                        for notice in sampler.push(line):
-                            if event := self._project(project, json.loads(notice)):
+                        for notice in sampler.push_host(line):
+                            if event := self._project(project, notice):
                                 yield event
                 window = ()
                 if sampler.eof() and self.config.read_window:
                     window = await asyncio.to_thread(self.config.read_window, self.config.mcp_token)
             elif kind == "notify":
-                if event := self._project(project, json.loads(data)):
+                if event := self._project(project, data):
                     yield event
             elif kind in {"mcp", "mcp_batch"}:
-                commands = json.loads(data)
-                await call_tools(self.config, [commands] if kind == "mcp" else commands, sampler)
+                await call_tools(self.config, [data] if kind == "mcp" else data, sampler)
             elif kind == "workspace" and self._workspace is not None:
                 remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
                 if remaining < 1:

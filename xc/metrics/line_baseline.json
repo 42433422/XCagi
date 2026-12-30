@@ -1,5 +1,5 @@
 {
-  "lines": 3172645,
-  "updated": "2026-12-30",
-  "note": "Share locked run comparison, recovery indexing and the original inventory transaction"
+  "lines": 3172623,
+  "updated": "2026-12-31",
+  "note": "Reuse the original native request encoding, structured sampling events and employee role grant checks"
 }

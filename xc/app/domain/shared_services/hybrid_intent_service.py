@@ -16,73 +16,17 @@ from typing import Any
 from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
+from .bert_intent_labels import INTENT_LABELS
 from .intent_service import recognize_intents as rule_recognize_intents
 from .rasa_nlu_service import RasaNLUService, get_rasa_nlu_service
 
 logger = logging.getLogger(__name__)
 
+# The model's unknown sentinel must not suppress fallback recognition.
+BERT_INTENT_MAPPING = {label: label for label in INTENT_LABELS if label != "unk"}
 INTENT_MAPPING = {
-    "shipment_generate": "shipment_generate",
-    "customers": "customers",
-    "products": "products",
-    "shipments": "shipments",
-    "wechat_send": "wechat_send",
-    "print_label": "print_label",
-    "upload_file": "upload_file",
-    "materials": "materials",
-    "shipment_template": "shipment_template",
-    "template_extract": "template_extract",
-    "excel_decompose": "excel_decompose",
-    "business_docking": "business_docking",
-    "template_preview": "template_preview",
-    "shipment_records": "shipment_records",
-    "wechat": "wechat",
-    "printer_list": "printer_list",
-    "settings": "settings",
-    "tools_table": "tools_table",
-    "other_tools": "other_tools",
-    "ai_ecosystem": "ai_ecosystem",
-    "show_images": "show_images",
-    "show_videos": "show_videos",
-    "greet": "greet",
-    "goodbye": "goodbye",
-    "help": "help",
-    "negation_test": "negation",
-    "customer_export": "customer_export",
-    "customer_edit": "customer_edit",
-    "customer_supplement": "customer_supplement",
-}
-
-BERT_INTENT_MAPPING = {
-    "shipment_generate": "shipment_generate",
-    "customers": "customers",
-    "products": "products",
-    "shipments": "shipments",
-    "wechat_send": "wechat_send",
-    "print_label": "print_label",
-    "upload_file": "upload_file",
-    "materials": "materials",
-    "shipment_template": "shipment_template",
-    "template_extract": "template_extract",
-    "excel_decompose": "excel_decompose",
-    "business_docking": "business_docking",
-    "template_preview": "template_preview",
-    "shipment_records": "shipment_records",
-    "wechat": "wechat",
-    "printer_list": "printer_list",
-    "settings": "settings",
-    "tools_table": "tools_table",
-    "other_tools": "other_tools",
-    "ai_ecosystem": "ai_ecosystem",
-    "show_images": "show_images",
-    "show_videos": "show_videos",
-    "greet": "greet",
-    "goodbye": "goodbye",
-    "help": "help",
-    "negation": "negation",
-    "customer_export": "customer_export",
-    "customer_edit": "customer_edit",
-    "customer_supplement": "customer_supplement",
+    ("negation_test" if label == "negation" else label): label
+    for label in BERT_INTENT_MAPPING
 }
 
 

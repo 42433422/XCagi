@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import logging
 from pathlib import Path
 from typing import Any
@@ -132,7 +131,9 @@ def _persistent_handoff(
         if denial is not None:
             return denial
         assert run is not None
-        if not _handoff_scope_within_grants(scope, context, run, task, target):
+        if not core.employee_handoff_grants(
+            scope, run.metadata.get("runtime_context") or {}, context, task.get("grants"), target,
+        ):
             return _rejected("handoff_unauthorized", "交接超出原员工或目标员工已核定的业务权限")
         for field in ("run_id", "parent_run_id"):
             if body.get(field) and str(body[field]) != run.run_id:
@@ -147,7 +148,7 @@ def _persistent_handoff(
             "permissions": sorted(set(scope)),
             "tool_id": tool_id,
             "action": action,
-            "params": copy.deepcopy(params),
+            "params": core.clone_contract(params),
             "goal": str(body.get("goal") or task.get("goal") or "员工交接"),
         }
         claim_args = {"idempotency_key": key, "request": request}
@@ -471,35 +472,7 @@ def _availability_error(card: dict[str, Any]) -> str:
 
 
 def _handoff_fields(context, fields):
-    return {key: copy.deepcopy(context[key]) for key in fields if context.get(key) is not None}
-
-
-def _handoff_scope_within_grants(
-    scope: list[str],
-    context: dict[str, Any],
-    parent: AgentRun,
-    task: dict[str, Any],
-    target: str,
-) -> bool:
-    """The historical task grant must not widen a live or frozen employee scope."""
-    def covers(raw: Any, *, legacy: bool = False) -> bool:
-        if not isinstance(raw, (list, tuple, set, frozenset)) or any(
-            not isinstance(item, str) for item in raw
-        ):
-            return False
-        return core.employee_handoff_actions(scope, list(raw), legacy) is not None
-
-    frozen = parent.metadata.get("runtime_context") or {}
-    for source in (frozen, context):
-        if "employee_tool_allowlist" in source and not covers(source["employee_tool_allowlist"]):
-            return False
-    # Existing target-specific task grants are ceilings, not replaceable by the
-    # source employee's delegation. Older admissions without one retain their
-    # existing handoff contract; this is not a new role registry.
-    grants = task.get("grants")
-    return not isinstance(grants, dict) or target not in grants or covers(
-        grants[target], legacy=True
-    )
+    return {key: core.clone_contract(context[key]) for key in fields if context.get(key) is not None}
 
 
 def _delegated_call(
@@ -561,7 +534,7 @@ def _plan(tool_id: str, action: str, params: dict[str, Any], task_id: str, goal:
                 node_id="handoff-work",
                 tool_id=tool_id,
                 action=action,
-                params=copy.deepcopy(params),
+                params=core.clone_contract(params),
                 risk="low",
                 idempotent=True,
             )

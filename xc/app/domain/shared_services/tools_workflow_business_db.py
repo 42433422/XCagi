@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from app.domain.context.current_request import owned_tenant_id, tenant_id_for_write
 from app.domain.shared_services.tools_workflow_common import (
     _DEFAULT_PREPARE_BUSINESS_DB_WRITE_TARGET,
@@ -121,7 +123,7 @@ def _registered_router_business_db(
             return {**result, "data": json_safe([indexed[i] for i in ids if i in indexed])}
         read_params = dict(params)
         read_params.setdefault("keyword", params.get("keyword") or params.get("query") or "")
-        router = getattr(_facade(), f"_registered_router_{entity}")
+        router: Callable[..., dict] = getattr(_facade(), f"_registered_router_{entity}")
         if entity == "customers":
             read_params.pop("entity", None)
             read_params.pop("query", None)
@@ -164,149 +166,51 @@ def _registered_router_business_db(
         return dict(prepared)
     payload = dict(prepared.get("payload") or {})
 
-    def verified(result: dict) -> dict:
-        from app.application.business_db_write_verification import verify_business_db_write
-
-        return verify_business_db_write(
-            entity=entity,
-            operation=operation,
-            payload=payload,
-            result=result,
+    if entity not in ("customers", "products", "materials", "shipment_records"):
+        return {"success": False, "message": f"不支持的 entity: {entity}"}
+    if operation == "update":
+        fields = _business_db_update_fields(payload)
+        if not fields:
+            return {"success": False, "message": f"{entity}.{operation} 缺少 changes/fields。"}
+        arguments = {"id": payload["id"], **fields}
+    elif operation == "delete":
+        arguments = {"id": payload["id"]}
+        if entity == "customers":
+            arguments["force"] = False
+    elif operation == "create" or (
+        entity == "customers" and operation in ("ensure_exists", "upsert")
+    ):
+        arguments = payload
+    else:
+        supported = (
+            "create/ensure_exists/upsert/update/delete"
+            if entity == "customers"
+            else "create/update/delete"
         )
+        hint = "；查询请用 read" if entity == "products" else ""
+        return {"success": False, "message": f"{entity} 支持 {supported}{hint}。"}
 
-    if entity == "customers":
-        if operation in ("create", "ensure_exists", "upsert"):
-            return verified(
-                _facade()._registered_router_customers(
-                    operation, payload, runtime_context, profile, user_message
-                )
-            )
-        if operation == "update":
-            fields = _business_db_update_fields(payload)
-            if not fields:
-                return {"success": False, "message": "customers.update 缺少 changes/fields。"}
-            return verified(
-                _facade()._registered_router_customers(
-                    "update",
-                    {"id": payload["id"], **fields},
-                    runtime_context,
-                    profile,
-                    user_message,
-                )
-            )
-        if operation == "delete":
-            return verified(
-                _facade()._registered_router_customers(
-                    "delete",
-                    {"id": payload["id"], "force": False},
-                    runtime_context,
-                    profile,
-                    user_message,
-                )
-            )
-        return {
-            "success": False,
-            "message": "customers 支持 create/ensure_exists/upsert/update/delete。",
-        }
-    if entity == "products":
-        if operation == "create":
-            return verified(
-                _facade()._registered_router_products(
-                    "create", payload, runtime_context, profile, user_message
-                )
-            )
-        if operation == "update":
-            fields = _business_db_update_fields(payload)
-            if not fields:
-                return {"success": False, "message": "products.update 缺少 changes/fields。"}
-            return verified(
-                _facade()._registered_router_products(
-                    "update",
-                    {"id": payload["id"], **fields},
-                    runtime_context,
-                    profile,
-                    user_message,
-                )
-            )
-        if operation == "delete":
-            return verified(
-                _facade()._registered_router_products(
-                    "delete", {"id": payload["id"]}, runtime_context, profile, user_message
-                )
-            )
-        return {"success": False, "message": "products 支持 create/update/delete；查询请用 read。"}
-    if entity == "materials":
-        if operation == "create":
-            return verified(
-                _facade()._registered_router_materials(
-                    "create", payload, runtime_context, profile, user_message
-                )
-            )
-        if operation == "update":
-            fields = _business_db_update_fields(payload)
-            if not fields:
-                return {"success": False, "message": "materials.update 缺少 changes/fields。"}
-            return verified(
-                _facade()._registered_router_materials(
-                    "update",
-                    {"id": payload["id"], **fields},
-                    runtime_context,
-                    profile,
-                    user_message,
-                )
-            )
-        if operation == "delete":
-            result = _facade()._registered_router_materials(
-                "delete", {"id": payload["id"]}, runtime_context, profile, user_message
-            )
-            if result.get("success"):
-                from app.db.models.material import Material
-                from app.db.session import get_db
+    router = getattr(_facade(), f"_registered_router_{entity}")
+    result = router(operation, arguments, runtime_context, profile, user_message)
+    if entity == "materials" and operation == "delete" and result.get("success"):
+        from app.db.models.material import Material
+        from app.db.session import get_db
 
-                with get_db() as db:
-                    deleted = (
-                        db.query(Material)
-                        .filter(
-                            Material.id == int(payload["id"]),
-                            Material.tenant_id == tenant_id_for_write(),
-                        )
-                        .delete(synchronize_session=False)
-                    )
-                if deleted != 1:
-                    return {
-                        "success": False,
-                        "message": "原材料软删除后物理清理未命中唯一租户记录。",
-                    }
-            return verified(result)
-        return {"success": False, "message": "materials 支持 create/update/delete。"}
-    if entity == "shipment_records":
-        if operation == "create":
-            return verified(
-                _facade()._registered_router_shipment_records(
-                    "create", payload, runtime_context, profile, user_message
+        with get_db() as db:
+            deleted = (
+                db.query(Material)
+                .filter(
+                    Material.id == int(payload["id"]),
+                    Material.tenant_id == tenant_id_for_write(),
                 )
+                .delete(synchronize_session=False)
             )
-        if operation == "update":
-            fields = _business_db_update_fields(payload)
-            if not fields:
-                return {
-                    "success": False,
-                    "message": "shipment_records.update 缺少 changes/fields。",
-                }
-            return verified(
-                _facade()._registered_router_shipment_records(
-                    "update",
-                    {"id": payload["id"], **fields},
-                    runtime_context,
-                    profile,
-                    user_message,
-                )
-            )
-        if operation == "delete":
-            return verified(
-                _facade()._registered_router_shipment_records(
-                    "delete", {"id": payload["id"]}, runtime_context, profile, user_message
-                )
-            )
-        return {"success": False, "message": "shipment_records 支持 create/update/delete。"}
-    return {"success": False, "message": f"不支持的 entity: {entity}"}
+        if deleted != 1:
+            return {"success": False, "message": "原材料软删除后物理清理未命中唯一租户记录。"}
+
+    # Verify the original prepared target, not the router's flattened arguments.
+    from app.application.business_db_write_verification import verify_business_db_write
+
+    return verify_business_db_write(
+        entity=entity, operation=operation, payload=payload, result=result
+    )

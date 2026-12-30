@@ -136,21 +136,74 @@ pub fn employee_handoff_actions(
     grant: Vec<String>,
     legacy: bool,
 ) -> Option<Vec<(String, String)>> {
-    let allowed = grant
-        .iter()
-        .map(String::as_str)
-        .collect::<indexmap::IndexSet<_>>();
-    let wildcard = legacy && allowed.contains("*");
+    let allowed = grant.iter().map(String::as_str).collect();
     scope
         .iter()
         .map(|token| {
-            let (tool, action) = token.split_once('.')?;
-            if tool.is_empty() || action.is_empty() || action.contains('.') {
-                return None;
-            }
-            (wildcard || grants_action(&allowed, token, tool)).then(|| (tool.into(), action.into()))
+            handoff_action(token, &allowed, legacy)
+                .map(|(tool, action)| (tool.into(), action.into()))
         })
         .collect()
+}
+
+fn handoff_action<'a>(
+    token: &'a str,
+    allowed: &indexmap::IndexSet<&str>,
+    legacy: bool,
+) -> Option<(&'a str, &'a str)> {
+    let (tool, action) = token.split_once('.')?;
+    (!tool.is_empty()
+        && !action.is_empty()
+        && !action.contains('.')
+        && ((legacy && allowed.contains("*")) || grants_action(allowed, token, tool)))
+    .then_some((tool, action))
+}
+
+// As in Codex agent/control/spawn.rs, live authority cannot exceed the
+// original parent profile. A target-specific task grant is an extra ceiling.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_handoff_grants(
+    scope: Vec<String>,
+    frozen: &Bound<'_, PyDict>,
+    live: &Bound<'_, PyDict>,
+    grants: &Bound<'_, PyAny>,
+    target: &str,
+) -> PyResult<bool> {
+    use pyo3::types::PyFrozenSet;
+    let covers = |row: &Bound<'_, PyDict>, key: &str, legacy| -> PyResult<bool> {
+        let Some(raw) = row.get_item(key)? else {
+            return Ok(true);
+        };
+        if !(raw.is_instance_of::<PyList>()
+            || raw.is_instance_of::<PyTuple>()
+            || raw.is_instance_of::<PySet>()
+            || raw.is_instance_of::<PyFrozenSet>())
+        {
+            return Ok(false);
+        }
+        let mut grant = Vec::new();
+        for item in raw.try_iter()? {
+            let item = item?;
+            if !item.is_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            grant.push(item.extract::<String>()?);
+        }
+        let allowed = grant.iter().map(String::as_str).collect();
+        Ok(scope
+            .iter()
+            .all(|token| handoff_action(token, &allowed, legacy).is_some()))
+    };
+    for source in [frozen, live] {
+        if !covers(source, "employee_tool_allowlist", false)? {
+            return Ok(false);
+        }
+    }
+    match grants.cast::<PyDict>() {
+        Ok(task) => covers(task, target, true),
+        Err(_) => Ok(true),
+    }
 }
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -1153,7 +1206,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EMPLOYEE_MEMORY_PREFIX", MEMORY_PREFIX)?;
     native_functions!(m;
         employee_memory_owner, employee_run_source, employee_memory_matches,
-        employee_observation_scope, employee_observation, employee_handoff_actions,
+        employee_observation_scope, employee_observation, employee_handoff_actions, employee_handoff_grants,
         employee_handoff_pending, employee_tool_intersection, employee_default_tools,
         employee_explicit_tools, employee_read_only,
         employee_conversation, employee_flag, memory_options, perception_file,

@@ -332,8 +332,18 @@ impl Sampling {
     pub fn advance_with_budget(
         &mut self,
         limit: usize,
-        mut eligible: impl FnMut(&str, &str, &str, &str) -> bool,
+        eligible: impl FnMut(&str, &str, &str, &str) -> bool,
         mut fits_context: impl FnMut(&Value) -> Result<bool>,
+    ) -> Result<(&'static str, Value)> {
+        self.advance_checked(limit, eligible, None, |body, _| fits_context(body))
+    }
+
+    fn advance_checked(
+        &mut self,
+        limit: usize,
+        mut eligible: impl FnMut(&str, &str, &str, &str) -> bool,
+        mut encoded: Option<&mut Vec<u8>>,
+        mut fits_context: impl FnMut(&Value, &[u8]) -> Result<bool>,
     ) -> Result<(&'static str, Value)> {
         loop {
             if matches!(self.phase, Phase::Dispatch | Phase::Started(_)) {
@@ -345,14 +355,18 @@ impl Sampling {
                 Phase::Sample => {
                     self.remaining = self.remaining.checked_sub(1).ok_or("model_call_limit")?;
                     let body = loop {
-                        match self.history.request(
+                        match self.history.request_into(
                             &self.instructions,
                             &self.tools,
                             self.schema.as_ref(),
                             self.max_bytes,
+                            encoded.as_deref_mut(),
                         ) {
                             Ok(body) => {
-                                if fits_context(&body)? {
+                                if fits_context(
+                                    &body,
+                                    encoded.as_deref().map_or(&[][..], Vec::as_slice),
+                                )? {
                                     break body;
                                 }
                                 self.history.compact()?;
@@ -452,9 +466,75 @@ impl Sampling {
 #[cfg(feature = "python")]
 mod host {
     use super::*;
-    use pyo3::{exceptions::PyValueError, prelude::*};
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyString};
     fn parse(value: &str) -> PyResult<Value> {
         serde_json::from_str(value).map_err(|_| PyValueError::new_err(ORDER))
+    }
+    impl Sampling {
+        fn poll_payload<'py>(
+            &mut self,
+            py: Python<'py>,
+            structured: bool,
+            limit: usize,
+            eligible: Option<&Bound<'_, PyAny>>,
+            fits_context: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
+            let mut request = None;
+            let mut failure = None;
+            let mut capacity_failure = None;
+            let mut encoded = Vec::new();
+            let next = self.advance_checked(
+                limit,
+                |name, tool, action, digest| {
+                    let Some(callback) = eligible else {
+                        return false;
+                    };
+                    match callback
+                        .call1((name, tool, action, digest))
+                        .and_then(|v| v.extract::<bool>())
+                    {
+                        Ok(allowed) => allowed,
+                        Err(err) => {
+                            failure = Some(err);
+                            false
+                        }
+                    }
+                },
+                Some(&mut encoded),
+                |_, bytes| {
+                    // Decode once. The exact immutable text checked for capacity
+                    // becomes the request, and rejected projections never escape.
+                    let fits = PyString::from_bytes(py, bytes).and_then(|body| {
+                        let accepted = match fits_context {
+                            Some(callback) => callback.call1((&body,))?.extract::<bool>()?,
+                            None => true,
+                        };
+                        request = accepted.then_some(body);
+                        Ok(accepted)
+                    });
+                    match fits {
+                        Ok(fits) => Ok(fits),
+                        Err(err) => {
+                            capacity_failure = Some(err);
+                            Err(ORDER.into())
+                        }
+                    }
+                },
+            );
+            if let Some(err) = failure.or(capacity_failure) {
+                self.phase = Phase::Failed;
+                return Err(err);
+            }
+            let (kind, value) = next.map_err(PyValueError::new_err)?;
+            let data = match kind {
+                "sample" => request
+                    .ok_or_else(|| PyValueError::new_err(ORDER))?
+                    .into_any(),
+                _ if structured && kind != "checkpoint" => pythonize::pythonize(py, &value)?,
+                _ => value.to_string().into_pyobject(py)?.into_any(),
+            };
+            Ok((kind, data))
+        }
     }
     #[pymethods]
     impl Sampling {
@@ -525,53 +605,30 @@ mod host {
             .map_err(PyValueError::new_err)
         }
         #[pyo3(signature = (limit=1, eligible=None, fits_context=None))]
-        fn poll(
+        fn poll<'py>(
             &mut self,
+            py: Python<'py>,
             limit: usize,
             eligible: Option<&Bound<'_, PyAny>>,
             fits_context: Option<&Bound<'_, PyAny>>,
-        ) -> PyResult<(&'static str, String)> {
-            let mut failure = None;
-            let mut capacity_failure = None;
-            let next = self.advance_with_budget(
-                limit,
-                |name, tool, action, digest| {
-                    let Some(callback) = eligible else {
-                        return false;
-                    };
-                    match callback
-                        .call1((name, tool, action, digest))
-                        .and_then(|v| v.extract::<bool>())
-                    {
-                        Ok(allowed) => allowed,
-                        Err(err) => {
-                            failure = Some(err);
-                            false
-                        }
-                    }
-                },
-                |body| {
-                    let Some(callback) = fits_context else {
-                        return Ok(true);
-                    };
-                    match callback
-                        .call1((body.to_string(),))
-                        .and_then(|v| v.extract::<bool>())
-                    {
-                        Ok(fits) => Ok(fits),
-                        Err(err) => {
-                            capacity_failure = Some(err);
-                            Err(ORDER.into())
-                        }
-                    }
-                },
-            );
-            if let Some(err) = failure.or(capacity_failure) {
-                self.phase = Phase::Failed;
-                return Err(err);
-            }
-            let (kind, value) = next.map_err(PyValueError::new_err)?;
-            Ok((kind, value.to_string()))
+        ) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
+            self.poll_payload(py, false, limit, eligible, fits_context)
+        }
+        // Only requests and durable checkpoints need an encoded carrier. Keep
+        // notifications and MCP arguments structured until the host consumes them.
+        #[pyo3(signature = (limit=1, eligible=None, fits_context=None))]
+        fn poll_host<'py>(
+            &mut self,
+            py: Python<'py>,
+            limit: usize,
+            eligible: Option<&Bound<'_, PyAny>>,
+            fits_context: Option<&Bound<'_, PyAny>>,
+        ) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
+            self.poll_payload(py, true, limit, eligible, fits_context)
+        }
+        fn push_host<'py>(&mut self, py: Python<'py>, line: &str) -> PyResult<Bound<'py, PyAny>> {
+            let notices = self.line(line).map_err(PyValueError::new_err)?;
+            Ok(pythonize::pythonize(py, &notices)?)
         }
         fn push(&mut self, line: &str) -> PyResult<Vec<String>> {
             Ok(self
