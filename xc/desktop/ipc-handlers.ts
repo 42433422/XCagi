@@ -90,7 +90,7 @@ export function registerEnterpriseReception(): void {
     await recovering
   }
   reception(win, win.webContents, live, recover)
-  wechatReception(win.webContents, live, recover, win.webContents.session, win.webContents)
+  wechatReception(win.webContents, live, recover, 'enterprise', win.webContents.session, win.webContents)
 }
 
 /**
