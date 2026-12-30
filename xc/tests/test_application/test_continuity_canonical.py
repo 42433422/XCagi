@@ -23,6 +23,35 @@ from app.application.employee_runtime.task_continuity import (
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+def _business_tools(monkeypatch, employee, action):
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    schema = copy.deepcopy(get_tool_action_spec("business_db", action).input_schema)
+    tool = {"name": f"business_db_{action}", "parameters": schema}
+    declared = [{"type": "function", "function": tool}]
+    monkeypatch.setattr(employee, "_build_agent_tools", lambda *args: declared)
+    return declared
+
+
+def _admit_only(case, monkeypatch, **options):
+    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+
+    submit = AgentOrchestrator.start_run_from_plan
+
+    def admit(self, **kwargs):
+        return submit(self, **{**kwargs, **options, "auto_execute": False})
+
+    monkeypatch.setattr(AgentOrchestrator, "start_run_from_plan", admit)
+    return case.invoke(steps=_steps())["agent_run_id"]
+
+
+def _history(case, task, **sections):
+    path = ledger_path(case.workspace)
+    path.parent.mkdir()
+    path.write_text(json.dumps({"tasks": {"task_original": task}, **sections}))
+    return path, path.read_bytes()
+
+
 @pytest.fixture
 def continuity_case(tmp_path, monkeypatch, trusted_actor, local_tools):
     from app.application.agent_orchestrator.run_repository import (
@@ -47,16 +76,7 @@ def continuity_case(tmp_path, monkeypatch, trusted_actor, local_tools):
     monkeypatch.setattr(agent, "load_employee_pack_from_disk", lambda _: pack)
     monkeypatch.setattr(agent, "parse_employee_config_v2", lambda _: config)
     monkeypatch.setattr(agent, "gate_action_or_block", lambda *args: {"ok": True})
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-
-    declared = {
-        "type": "function",
-        "function": {
-            "name": "business_db_read",
-            "parameters": copy.deepcopy(get_tool_action_spec("business_db", "read").input_schema),
-        },
-    }
-    monkeypatch.setattr(agent.EmployeeAgent, "_build_agent_tools", lambda *args: [declared])
+    _business_tools(monkeypatch, agent.EmployeeAgent, "read")
     employee = agent.EmployeeAgent("clerk")
     tools = employee._build_agent_tools(pack["manifest"], config, actor.context)
     actions, gate = _xiaox_employee_tool_scope(
@@ -228,7 +248,7 @@ def test_local_script_can_never_bypass_registered_tools(continuity_case, name):
 )
 def test_plan_preflight_rejects_entire_submission_before_effect(continuity_case, changed):
     case = continuity_case
-    steps = _steps() + copy.deepcopy(_steps())
+    steps = _steps() + _steps()
     steps[-1]["step_id"] = "forbidden"
     if changed == "unknown_tool":
         steps[-1]["tool_id"] = "workspace_script"
@@ -283,40 +303,16 @@ def test_read_resume_cannot_rebind_original_run(continuity_case, changed):
     assert len(case.calls) == 1
 
 
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "resume",
-        "run_tools",
-        "retry_step",
-        "handoff",
-        "retry_handoff",
-        "split",
-        "child_return",
-        "chain",
-        "restart",
-        "compress",
-        "append_requirements",
-    ],
-)
+@pytest.mark.parametrize("operation", [
+    "resume", "run_tools", "retry_step", "handoff", "retry_handoff", "split",
+    "child_return", "chain", "restart", "compress", "append_requirements",
+])
 def test_historical_unknown_effects_are_never_replayed(continuity_case, operation):
     case = continuity_case
-    ledger = ledger_path(case.workspace)
-    ledger.parent.mkdir()
-    ledger.write_text(
-        json.dumps(
-            {
-                "tasks": {
-                    "task_original": {
-                        "status": "recovering",
-                        "steps": [{"tool": "local_effect", "status": "running"}],
-                    }
-                },
-                "tool_calls": {"old-call": {"status": "unknown"}},
-            }
-        )
+    ledger, original = _history(
+        case, {"status": "recovering", "steps": [{"tool": "local_effect", "status": "running"}]},
+        tool_calls={"old-call": {"status": "unknown"}},
     )
-    original = ledger.read_bytes()
     result = case.invoke(operation, task_id="task_original")
     assert result["error_code"] == "legacy_continuity_reconciliation_required"
     assert result["requires_reconciliation"] is True and result["business_success"] is False
@@ -325,27 +321,15 @@ def test_historical_unknown_effects_are_never_replayed(continuity_case, operatio
 
 def test_history_read_and_audit_preserve_original_evidence(continuity_case):
     case = continuity_case
-    path = ledger_path(case.workspace)
-    path.parent.mkdir()
-    path.write_text(
-        json.dumps(
-            {
-                "tasks": {
-                    "task_original": {
-                        "task_id": "task_original",
-                        "user_id": str(case.actor.user_id),
-                        "tenant_id": str(case.actor.tenant_id),
-                        "owner_employee": "clerk",
-                        "status": "completed",
-                        "child_task_ids": ["missing"],
-                        "result_payload": {"old": "receipt"},
-                    }
-                },
-                "side_effects": {"original-effect": {"invocations": 2}},
-            }
-        )
+    path, original = _history(
+        case,
+        {
+            "task_id": "task_original", "user_id": str(case.actor.user_id),
+            "tenant_id": str(case.actor.tenant_id), "owner_employee": "clerk",
+            "status": "completed", "child_task_ids": ["missing"], "result_payload": {"old": "receipt"},
+        },
+        side_effects={"original-effect": {"invocations": 2}},
     )
-    original = path.read_bytes()
     result = case.invoke("read", task_id="task_original", tenant_id="forged", user_id="forged")
     assert result["success"] is True and result["read_only"] is True
     assert result["business_success"] is False and result["independent_verified"] is False
@@ -415,16 +399,8 @@ def test_canonical_pause_resume_keeps_completed_step_and_original_run(continuity
     assert case.invoke("read", task_id=first["task_id"])["status"] == "completed"
     stored = case.repository.get(resumed["task_id"])
     for key in (
-        "run_id",
-        "step_id",
-        "node_id",
-        "idempotency_key",
-        "turn_id",
-        "parent_run_id",
-        "task_id",
-        "user_id",
-        "tenant_id",
-        "_actor_authorization",
+        "run_id", "step_id", "node_id", "idempotency_key", "turn_id",
+        "parent_run_id", "task_id", "user_id", "tenant_id", "_actor_authorization",
     ):
         assert stored.metadata["runtime_context"].get(key) == original_admission.get(key)
     assert len(case.calls) == 2 and len(stored.tool_calls) == 2
@@ -437,17 +413,8 @@ def test_canonical_pause_resume_keeps_completed_step_and_original_run(continuity
 def test_resume_refuses_original_queue_claim_and_rolls_back(
     continuity_case, monkeypatch, claim_state
 ):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     case = continuity_case
-    submit = AgentOrchestrator.start_run_from_plan
-
-    def accept_only(self, **kwargs):
-        return submit(self, **{**kwargs, "auto_execute": False, "execution_queue": case.queue})
-
-    monkeypatch.setattr(AgentOrchestrator, "start_run_from_plan", accept_only)
-    submitted = case.invoke(steps=_steps())
-    run_id = submitted["agent_run_id"]
+    run_id = _admit_only(case, monkeypatch, execution_queue=case.queue)
     claim = case.queue.claim("original-worker", run_id=run_id, lease_seconds=60)
     assert claim is not None and case.invoke("pause", task_id=run_id)["status"] == "paused"
     if claim_state != "claimed":
@@ -477,17 +444,8 @@ def test_resume_refuses_original_queue_claim_and_rolls_back(
 def test_continuity_resume_preserves_wait_without_replaying_tools(
     continuity_case, monkeypatch, waiting
 ):
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-
     case = continuity_case
-    start = AgentOrchestrator.start_run_from_plan
-
-    def admit_only(self, **kwargs):
-        return start(self, **{**kwargs, "auto_execute": False})
-
-    monkeypatch.setattr(AgentOrchestrator, "start_run_from_plan", admit_only)
-    admitted = case.invoke(steps=_steps())
-    run = case.repository.get(admitted["agent_run_id"])
+    run = case.repository.get(_admit_only(case, monkeypatch))
     run.status = waiting
     run.steps[0].status = "waiting_user"
     case.repository.save(run)
@@ -543,18 +501,7 @@ def test_caller_approval_flags_cannot_release_canonical_write(continuity_case, m
 
     case = continuity_case
     case.config["tools"] = ["business_db.write"]
-    declared = [
-        {
-            "type": "function",
-            "function": {
-                "name": "business_db_write",
-                "parameters": copy.deepcopy(
-                    get_tool_action_spec("business_db", "write").input_schema
-                ),
-            },
-        }
-    ]
-    monkeypatch.setattr(agent.EmployeeAgent, "_build_agent_tools", lambda *args: declared)
+    declared = _business_tools(monkeypatch, agent.EmployeeAgent, "write")
     actions, gate = _xiaox_employee_tool_scope(
         declared,
         case.employee._build_agent_gate({}, case.config, str(case.workspace), case.context),
@@ -564,26 +511,13 @@ def test_caller_approval_flags_cannot_release_canonical_write(continuity_case, m
         "employee_tool_allowlist": actions,
         "_employee_gate_contract": agent._employee_gate_contract({}, case.config, declared),
     }
+    write = {
+        "tool_id": "business_db", "action": "write",
+        "params": {"entity": "customers", "operation": "create", "payload": {"customer_name": "unapproved"}},
+    }
     result = maybe_continue_employee_task(
-        "clerk",
-        "create a customer",
-        {
-            "steps": [
-                {
-                    "tool_id": "business_db",
-                    "action": "write",
-                    "params": {
-                        "entity": "customers",
-                        "operation": "create",
-                        "payload": {"customer_name": "unapproved"},
-                    },
-                }
-            ],
-            "human_approved": True,
-            "approved_by": "admin",
-            "risk": "low",
-            "auto_approve": True,
-        },
+        "clerk", "create a customer",
+        {"steps": [write], "human_approved": True, "approved_by": "admin", "risk": "low", "auto_approve": True},
         user_id=case.actor.user_id,
         workspace_root=case.workspace,
         runtime_context=context,

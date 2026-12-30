@@ -34,21 +34,9 @@ def _run():
     )
 
 
-@pytest.mark.parametrize(
-    "status",
-    [
-        "pending",
-        "running",
-        "unknown",
-        "cancelled",
-        "waiting_user",
-        "blocked",
-        "future-status",
-        None,
-        "",
-        False,
-    ],
-)
+@pytest.mark.parametrize("status", [
+    "pending", "running", "unknown", "cancelled", "waiting_user", "blocked", "future-status", None, "", False,
+])
 def test_persisted_nonterminal_states_never_become_success(status):
     expected = "unknown" if status in ("future-status", None, "", False) else status
     for decode in (llm_call_from_dict, tool_call_from_dict):
@@ -62,23 +50,11 @@ def _requested_models(requests):
 
 
 def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
+    shared = {"request_group": "logical-model", "model": "m"}
+    diagnostic = {"failure_kind": "upstream_timeout", "upstream_error": "private-api-key"}
     run = _requested_models({
-        "request-1": {
-            "state": "reserved",
-            "attempt": 1,
-            "request_group": "logical-model",
-            "model": "m",
-        },
-        "request-2": {
-            "state": "unknown",
-            "attempt": 2,
-            "request_group": "logical-model",
-            "model": "m",
-            "diagnostic": {
-                "failure_kind": "upstream_timeout",
-                "upstream_error": "private-api-key",
-            },
-        },
+        "request-1": {"state": "reserved", "attempt": 1, **shared},
+        "request-2": {"state": "unknown", "attempt": 2, **shared, "diagnostic": diagnostic},
     })
     original = copy.deepcopy(run.to_dict())
     receipts = project_call_receipts(run)
@@ -87,12 +63,8 @@ def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
     assert receipts[1]["execution"]["error_code"] == "upstream_timeout"
     for index, row in enumerate(receipts, 1):
         assert row["protocol"] == "xcagi.call-receipt.v1"
-        assert (row["task_id"], row["run_id"], row["tenant_id"], row["mod_id"]) == (
-            "task-original",
-            "run-original",
-            "7",
-            "mod-a",
-        )
+        identity = (row["task_id"], row["run_id"], row["tenant_id"], row["mod_id"])
+        assert identity == ("task-original", "run-original", "7", "mod-a")
         assert row["logical_call_id"] == "logical-model"
         assert row["attempt"] == index
         assert row["usage"]["total_tokens"] is None
@@ -104,47 +76,40 @@ def test_unsettled_model_requests_are_visible_without_completed_llm_calls():
     assert project_call_receipts(run) == receipts
 
 
+def _zero_usage():
+    return dict.fromkeys(("prompt_tokens", "completion_tokens", "total_tokens"), 0)
+
+
 @pytest.mark.parametrize(
     "trace,expected",
     [
         ({"prompt_tokens": 10}, (10, None, None)),
         ({"prompt_tokens": "invalid", "completion_tokens": 3}, (None, 3, None)),
         ({"prompt_tokens": False, "completion_tokens": 1.5}, (None, None, None)),
-        ({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, (0, 0, 0)),
+        (_zero_usage(), (0, 0, 0)),
     ],
 )
 def test_missing_invalid_and_zero_usage_remain_distinguishable(trace, expected):
     run = _run()
     run.llm_calls = [_llm_call_from_trace({"call_id": "model-original", "model": "m", **trace})]
     receipt = project_call_receipts(run)[0]
-    assert (
-        tuple(
-            receipt["usage"][key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        )
-        == expected
-    )
+    assert tuple(receipt["usage"][key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")) == expected
     assert receipt["timing"]["duration_ms"] is None
 
 
 def test_model_reservation_and_usage_record_share_one_original_receipt():
+    def attempt(call_id):
+        return LLMCall(call_id=call_id, model="m", metadata={"request_id": "physical-request"})
+
     run = _requested_models({
-        "physical-request": {
-            "state": "completed",
-            "model": "m",
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            "cost_units": 0,
-        }
+        "physical-request": {"state": "completed", "model": "m", "usage": _zero_usage(), "cost_units": 0}
     })
-    run.llm_calls = [
-        LLMCall(call_id="local-call", model="m", metadata={"request_id": "physical-request"})
-    ]
+    run.llm_calls = [attempt("local-call")]
     rows = project_call_receipts(run)
     assert len(rows) == 1
     assert (rows[0]["call_id"], rows[0]["request_id"]) == ("local-call", "physical-request")
     assert rows[0]["usage"]["total_tokens"] == rows[0]["usage"]["cost_units"] == 0
-    run.llm_calls.append(
-        LLMCall(call_id="second-call", model="m", metadata={"request_id": "physical-request"})
-    )
+    run.llm_calls.append(attempt("second-call"))
     rows = project_call_receipts(run)
     assert len(rows) == 3  # retain both original observations when identity is ambiguous
     assert rows[0]["execution"]["status"] == "unknown"
@@ -163,11 +128,7 @@ def test_model_reservation_and_usage_record_share_one_original_receipt():
     ],
 )
 def test_tool_transport_completion_cannot_override_original_outcome(output, state, wait):
-    run = _run()
-    run.tool_calls = [
-        ToolCall("step-1", "node-1", "test", "write", status="completed", output=output)
-    ]
-    row = project_call_receipts(run)[0]
+    row = _tool_receipt("write", step_id="step-1", node_id="node-1", status="completed", output=output)
     assert row["execution"]["status"] == state
     assert row["execution"]["wait_reason"] == wait
     assert row["replay_allowed"] is False
@@ -189,38 +150,25 @@ def test_conflicting_call_and_request_identity_cannot_bind_or_crash(keys):
 def test_failed_verification_does_not_erase_completed_execution_or_publish_secret():
     run = _run()
     step = AgentStep("node-1", "test", "write", step_id="step-1", status="failed")
+    report = {"status": "failed", "accepted": False, "report_sha256": "report-proof"}
     call = ToolCall(
-        step.step_id,
-        step.node_id,
-        step.tool_id,
-        step.action,
+        step.step_id, step.node_id, step.tool_id, step.action,
         output={"success": True, "secret": "raw-sensitive-body"},
-        metadata={
-            "execution_status": "succeeded",
-            "verification_contract": {"read_only": False},
-            "verification": {
-                "status": "failed",
-                "accepted": False,
-                "report_sha256": "report-proof",
-            },
-        },
+        metadata={"execution_status": "succeeded", "verification_contract": {"read_only": False},
+                  "verification": report.copy()},
     )
     run.steps, run.tool_calls = [step], [call]
     before = copy.deepcopy(run.to_dict())
     row = project_call_receipts(run)[0]
     assert row["execution"]["status"] == "completed"
-    assert row["verification"] == {
-        "status": "failed",
-        "accepted": False,
-        "report_sha256": "report-proof",
-    }
+    assert row["verification"] == report
     assert "raw-sensitive-body" not in json.dumps(row)
     assert run.to_dict() == before
 
 
-def _tool_receipt(action, **fields):
+def _tool_receipt(action, *, step_id="step", node_id="node", **fields):
     run = _run()
-    run.tool_calls = [ToolCall("step", "node", "test", action, **fields)]
+    run.tool_calls = [ToolCall(step_id, node_id, "test", action, **fields)]
     return project_call_receipts(run)[0]
 
 
@@ -260,15 +208,10 @@ def test_explicit_cancelled_call_is_not_reported_as_failed():
 
 
 def test_requested_model_is_not_evidence_of_an_observed_upstream_model():
-    run = _requested_models({
-        "request-1": {
-            "state": "failed",
-            "model": "configured-model",
-            "diagnostic": {"outcome": "not_started"},
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-        }
-    })
-    run.llm_calls = [LLMCall(call_id="request-1", model="configured-model", status="failed")]
+    request = {"state": "failed", "model": "configured-model", "diagnostic": {"outcome": "not_started"},
+               "usage": _zero_usage()}
+    run = _requested_models({"request-1": request})
+    run.llm_calls = [LLMCall(call_id="request-1", model=request["model"], status=request["state"])]
     row = project_call_receipts(run)[0]
     assert row["target"]["requested_model"] == "configured-model"
     assert row["target"]["observed_model"] == ""
@@ -277,17 +220,11 @@ def test_requested_model_is_not_evidence_of_an_observed_upstream_model():
 
 @pytest.mark.parametrize("source", ["xiaox_child_receipt", "codex_child_receipt"])
 def test_child_display_copy_keeps_original_provenance(source):
-    row = _tool_receipt(
-        "write",
-        status="completed",
-        output={"success": True},
-        metadata={
-            "source": source,
-            "child_run_id": "child-run",
-            "child_call_id": "child-call",
-            "child_verification": {"output_sha256": "original-output-hash"},
-        },
-    )
+    metadata = {
+        "source": source, "child_run_id": "child-run", "child_call_id": "child-call",
+        "child_verification": {"output_sha256": "original-output-hash"},
+    }
+    row = _tool_receipt("write", status="completed", output={"success": True}, metadata=metadata)
     assert row["evidence"]["display_only"] is True
     assert row["evidence"]["child_run_id"] == "child-run"
     assert row["evidence"]["child_call_id"] == "child-call"
@@ -299,13 +236,8 @@ def test_public_run_projection_keeps_storage_snapshot_unchanged():
     from app.fastapi_routes.domains.agent.route_support import public_run_dict
 
     run = _run()
-    run.llm_calls = [
-        LLMCall(
-            call_id="original-model",
-            status="unknown",
-            metadata={"api_key": "credential-do-not-project"},
-        )
-    ]
+    metadata = {"api_key": "credential-do-not-project"}
+    run.llm_calls = [LLMCall(call_id="original-model", status="unknown", metadata=metadata)]
     before = copy.deepcopy(run.to_dict())
     public = public_run_dict(run)
     assert public["call_receipts"][0]["execution"]["status"] == "unknown"
@@ -343,51 +275,25 @@ def test_native_public_model_observation_keeps_execution_identity_and_cannot_cha
     from app.application.agent_orchestrator.trace_model_usage import _extract_llm_calls
     from app.application.agent_runtime.chat import runtime_chat_payload
 
+    def request(provider, observed, at, purpose="execution", **details):
+        return {
+            "purpose": purpose, "state": "completed", "provider_id": provider, "observed_model": observed,
+            "model_identity_verified": True, "started_at": at, **details,
+        }
+
     run = _requested_models({
-        "original": {
-            "purpose": "execution",
-            "state": "completed",
-            "provider_id": "actual-provider",
-            "model": "requested",
-            "observed_model": "actual-model",
-            "model_identity_verified": True,
-            "started_at": 20.0,
-            "termination_reason": "completed",
-            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-            "api_key": "never-public",
-        },
-        "review": {
-            "purpose": "verification",
-            "state": "completed",
-            "provider_id": "reviewer",
-            "observed_model": "review-model",
-            "model_identity_verified": True,
-            "started_at": 30.0,
-        },
-        "older": {
-            "purpose": "execution",
-            "state": "completed",
-            "provider_id": "previous-provider",
-            "observed_model": "previous-model",
-            "model_identity_verified": True,
-            "started_at": 10.0,
-        },
+        "original": request("actual-provider", "actual-model", 20.0, model="requested",
+                            termination_reason="completed", api_key="never-public",
+                            usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
+        "review": request("reviewer", "review-model", 30.0, purpose="verification"),
+        "older": request("previous-provider", "previous-model", 10.0),
     })
     before = copy.deepcopy(run.to_dict())
     observation = runtime_model_observation(run)
-    payload = runtime_chat_payload(
-        {
-            "run_id": run.run_id,
-            "ok": True,
-            "execution_state": "completed",
-            "output": "verified result",
-            **observation,
-        }
-    )
-    assert (payload["data"]["provider"], payload["data"]["model"]) == (
-        "actual-provider",
-        "actual-model",
-    )
+    payload = runtime_chat_payload({
+        "run_id": run.run_id, "ok": True, "execution_state": "completed", "output": "verified result", **observation,
+    })
+    assert (payload["data"]["provider"], payload["data"]["model"]) == ("actual-provider", "actual-model")
     assert payload["data"]["llm_trace"]["request_id"] == "original"
     assert payload["data"]["llm_trace"]["total_tokens"] == 5
     assert _extract_llm_calls(payload) == []
@@ -478,19 +384,11 @@ def _persisted_compaction(*events):
     from app.application.agent_orchestrator.run_events import run_event_from_dict
 
     run = _run()
+    common = {"protocol": "xiaox.lifecycle.v1", "thread_id": "thread", "turn_id": "turn"}
     for kind, item_id, status, extra in events:
         run.events.append(run_event_from_dict({
-            "run_id": run.run_id,
-            "event_type": f"runtime.xiaox.{kind}",
-            "data": {
-                "protocol": "xiaox.lifecycle.v1",
-                "thread_id": "thread",
-                "turn_id": "turn",
-                "item_id": item_id,
-                "item_type": "contextCompaction",
-                "status": status,
-                **extra,
-            },
+            "run_id": run.run_id, "event_type": f"runtime.xiaox.{kind}",
+            "data": {**common, "item_id": item_id, "item_type": "contextCompaction", "status": status, **extra},
         }))
     return run
 
@@ -520,34 +418,26 @@ def test_malformed_persisted_interruption_preserves_original_observation(key, ba
 
 @pytest.mark.parametrize("source", ["xiaox_child_receipt", "codex_child_receipt"])
 def test_child_display_copy_does_not_block_completed_terminal(source):
-    run = _run()
-    run.status = "completed"
-    run.tool_calls = [
-        ToolCall("s0", "n0", "employee", "execute", status="completed", metadata={}),
-        ToolCall(
-            "s1",
-            "n1",
-            "employee",
-            "execute",
-            status="running",
-            metadata={"source": source, "child_run_id": "child-1", "child_call_id": "cc-1"},
-        ),
-    ]
+    run = _completed_with_running_call({"source": source, "child_run_id": "child-1", "child_call_id": "cc-1"})
+    run.tool_calls.insert(0, ToolCall("s0", "n0", "employee", "execute", status="completed", metadata={}))
     assert_no_active_success(run)
     receipts = project_call_receipts(run)
     display = next(r for r in receipts if r["evidence"].get("display_only") is True)
     assert display["verification"]["accepted"] is False
 
 
+def _completed_with_running_call(metadata):
+    run = _run()
+    run.status = "completed"
+    run.tool_calls = [ToolCall("s1", "n1", "employee", "execute", status="running", metadata=metadata)]
+    return run
+
+
 def test_running_local_tool_call_still_blocks_completed_terminal():
     from app.domain.task_lifecycle.adapters import LegacyTransitionError
 
     for metadata in ({}, {"source": "tool_executor"}):
-        run = _run()
-        run.status = "completed"
-        run.tool_calls = [
-            ToolCall("s1", "n1", "employee", "execute", status="running", metadata=metadata)
-        ]
+        run = _completed_with_running_call(metadata)
         with pytest.raises(LegacyTransitionError, match="成功终态不能包含仍在执行的步骤或工具调用"):
             assert_no_active_success(run)
 

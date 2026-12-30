@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -24,22 +25,16 @@ bound_task_children = core.bound_task_children
 bound_task_parent = core.bound_task_parent
 Gate = Callable[[str, str, dict[str, Any]], dict[str, Any]]
 
+_encode = partial(json.dumps, ensure_ascii=False, default=str)
+_failure = core.employee_continuity_failure
+
 
 def _clone(value: Any) -> Any:
-    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    return json.loads(_encode(value))
 
 
 def _empty_state() -> dict[str, Any]:
-    return {
-        "tasks": {},
-        "handoffs": {},
-        "tool_calls": {},
-        "events": [],
-        "recoveries": [],
-        "restarts": [],
-        "side_effects": {},
-        "conversations": {},
-    }
+    return core.employee_ledger_state({})
 
 
 def task_admission_origin(context: dict[str, Any], workspace: str | Path) -> dict[str, str]:
@@ -85,57 +80,18 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
-def _blank_evidence() -> dict[str, Any]:
-    return {
-        "E01_task_id": "",
-        "E02_parent_task_id": "",
-        "E02_child_task_id": "",
-        "E03_handoff_id": "",
-        "E04_source_employee": "",
-        "E04_target_employee": "",
-        "E05_context_snapshot": {},
-        "E06_context_version": 0,
-        "E07_conversation_id": "",
-        "E08_tool_call_id": "",
-        "E09_execution_status": "",
-        "E10_retry_count": 0,
-        "E11_idempotency_key": "",
-        "E12_result_payload": {},
-        "E13_error_code": "",
-        "E13_error_message": "",
-        "E14_recovery_record": {},
-        "E15_event_timestamp": "",
-        "E16_restart_recovery_record": {},
-    }
-
-
 def ledger_path(workspace_root: str | Path) -> Path:
     return Path(workspace_root) / ".xcmax" / "employee_task_ledger.json"
 
 
-def _failure(code: str, message: str, *, task_id: str = "") -> dict[str, Any]:
-    return {
-        "success": False,
-        "business_success": False,
-        "source": SOURCE,
-        "task_id": task_id,
-        "error_code": code,
-        "error_message": message,
-        "message": message,
-        "retryable": False,
-        "evidence": _blank_evidence(),
-    }
-
-
 def _retired(task_id: str = "") -> dict[str, Any]:
-    return {
-        **_failure(
-            "legacy_continuity_reconciliation_required",
-            "旧 JSON 任务执行协议已退休；原账本仅可读取验真。请先核对原副作用，不能自动重放。",
-            task_id=task_id,
-        ),
-        "requires_reconciliation": True,
-    }
+    failure = _failure(
+        "legacy_continuity_reconciliation_required",
+        "旧 JSON 任务执行协议已退休；原账本仅可读取验真。请先核对原副作用，不能自动重放。",
+        task_id=task_id,
+    )
+    failure["requires_reconciliation"] = True
+    return failure
 
 
 def retired_continuity_command(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -168,67 +124,17 @@ class TaskContinuityRuntime:
                 with workspace_file(directory, self.path.name, os.O_RDONLY, "r") as handle:
                     loaded = json.load(handle)
         except FileNotFoundError:
-            self.state = _empty_state()
-            return
-        state = _empty_state()
-        if not isinstance(loaded, dict) or any(
-            key in loaded and not isinstance(loaded[key], type(value))
-            for key, value in state.items()
-        ):
-            raise ValueError("legacy continuity evidence is malformed")
-        state.update(loaded)
-        self.state = state
+            loaded = {}
+        self.state = core.employee_ledger_state(loaded)
 
     def pollution_findings(self) -> list[dict[str, str]]:
-        tasks = list(self.state["tasks"].values())
-        findings = []
-        for task in tasks:
-            blob = json.dumps(
-                {
-                    key: task.get(key)
-                    for key in (
-                        "business_data",
-                        "conditions",
-                        "requirements",
-                        "steps",
-                        "context_snapshot",
-                    )
-                },
-                ensure_ascii=False,
-                default=str,
-            )
-            for other in tasks:
-                marker = str((other.get("business_data") or {}).get("isolation_marker") or "")
-                if other.get("task_id") == task.get("task_id") or not marker or marker not in blob:
-                    continue
-                if any(
-                    other.get(key) != task.get(key)
-                    for key in ("tenant_id", "user_id", "root_task_id")
-                ):
-                    findings.append(
-                        {
-                            "task_id": task["task_id"],
-                            "foreign_task_id": other["task_id"],
-                            "marker": marker,
-                        }
-                    )
-        return findings
+        return core.employee_ledger_pollution(self.state["tasks"], _encode)
 
     def duplicate_side_effects(self) -> list[str]:
-        return [
-            key
-            for key, value in self.state["side_effects"].items()
-            if int(value.get("invocations") or 0) > 1
-        ]
+        return core.employee_ledger_duplicates(self.state["side_effects"])
 
     def orphans(self) -> list[str]:
-        tasks = self.state["tasks"]
-        missing = []
-        for task in tasks.values():
-            if task.get("parent_task_id") and task["parent_task_id"] not in tasks:
-                missing.append(task["task_id"])
-            missing.extend(child for child in task.get("child_task_ids", []) if child not in tasks)
-        return missing
+        return core.employee_ledger_orphans(self.state["tasks"])
 
     def dispatch(
         self,
@@ -303,9 +209,10 @@ class TaskContinuityRuntime:
                     safe_continuation_error,
                 )
 
-                if error := continuation_conversation_error(run, context):
-                    return _failure("continuity_reconciliation_required", error, task_id=task_id)
-                if check_effects and (error := safe_continuation_error(run)):
+                error = continuation_conversation_error(run, context)
+                if not error and check_effects:
+                    error = safe_continuation_error(run)
+                if error:
                     return _failure("continuity_reconciliation_required", error, task_id=task_id)
                 from app.application.agent_orchestrator.task_execution_repository import (
                     get_task_execution_repository,
@@ -478,39 +385,10 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
     if run is None:
         return _failure("continuity_run_unavailable", "原任务已不可用")
     verified = summarize_verification(run)
-    business = (run.final_output or {}).get("business_result") or {}
-    accepted, completed, independent = core.employee_continuity_receipt(
-        run.status, effect_safe_completion_steps(run), verified, business
+    return core.employee_continuity_projection(
+        run, employee_id, effect_safe_completion_steps(run), verified,
+        child_result_state(run), run_state_dimensions(run), _clone,
     )
-    state = child_result_state(run)
-    return {
-        "source": SOURCE,
-        "employee_id": employee_id,
-        "task_id": run.run_id,
-        "agent_run_id": run.run_id,
-        "plan_id": run.plan_id,
-        "status": run.status,
-        "state_dimensions": run_state_dimensions(run),
-        "execution_state": state,
-        "pending_approval": state == "waiting_approval",
-        "success": accepted,
-        "business_success": completed,
-        "result_payload": _clone(run.final_output),
-        "validation_scope": "canonical_agent_run",
-        "independent_verified": independent,
-        "verification": verified,
-        "error_code": run.error,
-        "steps": [
-            {
-                "step_id": step.step_id,
-                "node_id": step.node_id,
-                "tool_id": step.tool_id,
-                "action": step.action,
-                "status": step.status,
-            }
-            for step in run.steps
-        ],
-    }
 
 
 def load_employee_task_ledger(workspace_root: str | Path) -> dict[str, Any]:
@@ -523,11 +401,9 @@ def audit_employee_task_ledger(workspace_root: str | Path) -> dict[str, Any]:
     """Read the durable ledger from disk. Does not trust an in-memory object."""
     runtime = TaskContinuityRuntime(ledger_path(workspace_root), workspace=workspace_root)
     runtime._read()
-    pollution = runtime.pollution_findings()
-    duplicates = runtime.duplicate_side_effects()
     return {
-        "pollution": len(pollution),
-        "duplicate_side_effects": len(duplicates),
+        "pollution": len(runtime.pollution_findings()),
+        "duplicate_side_effects": len(runtime.duplicate_side_effects()),
         "orphan_count": len(runtime.orphans()),
     }
 

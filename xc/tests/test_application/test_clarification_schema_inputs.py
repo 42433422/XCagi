@@ -76,6 +76,14 @@ def test_dependent_required_fields_are_asked_with_their_schema_path():
     ) == ["payload.city"]
 
 
+def _customer_registry():
+    update = {
+        "required_params": ["id", "contact_phone"],
+        "input_schema": {"properties": {"contact_phone": {"title": "联系电话"}}},
+    }
+    return {"customers": {"actions": {"update": update}}}
+
+
 def test_selected_target_still_requires_remaining_fields():
     node = WorkflowNode(
         "update",
@@ -84,16 +92,7 @@ def test_selected_target_still_requires_remaining_fields():
         {"id": 1, "_candidates": [{"id": 1}, {"id": 2}]},
         risk="high",
     )
-    registry = {
-        "customers": {
-            "actions": {
-                "update": {
-                    "required_params": ["id", "contact_phone"],
-                    "input_schema": {"properties": {"contact_phone": {"title": "联系电话"}}},
-                }
-            }
-        }
-    }
+    registry = _customer_registry()
     item = needs_clarification(PlanGraph("update", "更新客户", nodes=[node]), registry)[0]
     assert item["missing_fields"] == ["contact_phone"]
     assert "联系电话" in item["question"]
@@ -108,16 +107,7 @@ def test_existing_question_is_not_rebound_to_another_kind():
             "clarification": {"reason": "missing_required"},
         },
     )
-    registry = {
-        "customers": {
-            "actions": {
-                "update": {
-                    "required_params": ["id", "contact_phone"],
-                    "input_schema": {"properties": {"contact_phone": {"title": "联系电话"}}},
-                }
-            }
-        }
-    }
+    registry = _customer_registry()
     plan = apply_clarification(
         PlanGraph("refresh-question", "修改客户", nodes=[question, target]), registry
     )

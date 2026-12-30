@@ -7,7 +7,15 @@ import sys
 from copy import deepcopy
 from typing import Any
 
-from xcagi_core import plan_reference_error, reference_sites, reference_tokens, reference_value
+from xcagi_core import apply_reference_values as apply_reference_values
+from xcagi_core import (
+    employee_reference_params,
+    plan_reference_error,
+    reference_sites,
+    reference_tokens,
+    reference_value,
+    resolve_argument_tree,
+)
 
 _FULL = re.compile(r"^\s*\{\{([^{}]+)\}\}\s*$")
 _EMBEDDED = re.compile(r"\{\{([^{}]+)\}\}")
@@ -38,48 +46,11 @@ def validate_plan_references(
     )
 
 
-def apply_reference_values(payload, replacements):
-    """Apply admitted sites to a private copy, including restored employee inputs."""
-    for path, value in replacements:
-        if not path:
-            return value
-        target = payload
-        for key in path[:-1]:
-            target = target[key]
-        target[path[-1]] = value
-    return payload
-
-
 def host_reference_params(
     tool_id: str, action: str, params: dict[str, Any]
 ) -> tuple[dict[str, Any], list[tuple[tuple[Any, ...], dict[str, Any]]]]:
     """Defer only valid employee-local dependencies until each child's own approval gates."""
-    if (tool_id, action) != ("employee", "execute"):
-        return params, []
-    input_params = params.get("input")
-    nested = input_params if isinstance(input_params, dict) else {}
-    if nested.get("continuity_action", params.get("continuity_action")) != "chain":
-        return params, []
-    location = ("input", "steps") if "steps" in nested else ("steps",)
-    steps = nested.get("steps", params.get("steps"))
-    if not isinstance(steps, list) or len(steps) != 4:
-        return params, []
-    host = deepcopy(params)
-    host_steps = host["input"]["steps"] if len(location) == 2 else host["steps"]
-    if not isinstance(host_steps, list):
-        return params, []
-    allowed: set[str] = set()
-    deferred = []
-    for index, step in enumerate(steps):
-        if not isinstance(step, dict) or not isinstance(step.get("params"), dict):
-            return params, []
-        identity = str(step.get("step_id") or f"s{index + 1}")
-        if identity in allowed or validate_plan_references(step["params"], allowed):
-            return params, []
-        allowed.add(identity)
-        deferred.append(((*location, index, "params"), deepcopy(step["params"])))
-        host_steps[index]["params"] = {}
-    return host, deferred
+    return employee_reference_params(tool_id, action, params, validate_plan_references)
 
 
 def _tokens(path: str) -> list[str | None]:
@@ -120,28 +91,20 @@ def resolve_references(
     ambiguities: list[AmbiguousReference] | None = None,
 ) -> Any:
     """Return ``value`` with references substituted; unresolved ones go to ``problems``."""
-    schema = schema or {}
-    if isinstance(value, dict):
-        properties = schema.get("properties") or {}
-        return {
-            k: resolve_references(v, outputs, problems, properties.get(k), ambiguities)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [resolve_references(v, outputs, problems, schema.get("items"), ambiguities) for v in value]
-    if not isinstance(value, str) or "{{" not in value:
-        return value
-    full = _FULL.match(value)
-    try:
-        if full:
-            return _lookup(outputs, full.group(1), str(schema.get("type") or ""))
-        return _EMBEDDED.sub(lambda m: str(_lookup(outputs, m.group(1))), value)
-    except UnresolvedReference as exc:
-        if isinstance(exc, AmbiguousReference) and ambiguities is not None:
-            exc.expected_type = str(schema.get("type") or "")
-            ambiguities.append(exc)
-        problems.append(str(exc))
-        return value
+    def render(text, rule):
+        full = _FULL.match(text)
+        try:
+            if full:
+                return _lookup(outputs, full.group(1), str((rule or {}).get("type") or ""))
+            return _EMBEDDED.sub(lambda m: str(_lookup(outputs, m.group(1))), text)
+        except UnresolvedReference as exc:
+            if isinstance(exc, AmbiguousReference) and ambiguities is not None:
+                exc.expected_type = str((rule or {}).get("type") or "")
+                ambiguities.append(exc)
+            problems.append(str(exc))
+            return text
+
+    return resolve_argument_tree(value, schema, render)
 
 
 def unresolved_placeholders(value: Any) -> list[str]:

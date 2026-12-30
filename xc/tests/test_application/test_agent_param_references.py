@@ -462,6 +462,14 @@ def test_reference_paths_keep_shared_subtrees_and_reject_cycles():
     assert validate_plan_references(payload, {"query"}, paths=paths) is None
     assert paths == {("items", 0, "id"), ("items", 1, "id"), ("_runtime_context", "id")}
     assert unresolved_placeholders(payload) == ["{{query.id}}"] * 2
+    problems = []
+    result = resolve_references(payload, {"query": {"id": 7}}, problems)
+    assert not problems and result["items"] == [{"id": 7}, {"id": 7}]
+    result["items"][0]["id"] = 8
+    assert result["items"][1]["id"] == result["_runtime_context"]["id"] == 7
+    assert shared["id"] == "{{query.id}}"
     shared["loop"] = payload
+    with pytest.raises(RecursionError):
+        resolve_references(payload, {}, problems)
     with pytest.raises(RecursionError):
         validate_plan_references(payload, {"query"})

@@ -82,6 +82,11 @@ def test_existing_legacy_plan_keeps_its_original_contract(plan):
     assert "plan_delivery" not in report
 
 
+def _review_plan(plan, kind):
+    reply = review(goal(plan.run.message, kind="reply", evidence_ids=["response"]))
+    plan.replies = [response({**reply, "plan_content": kind})]
+
+
 @pytest.mark.parametrize("kind", ["steps", "narrative"])
 def test_valid_plan_uses_current_navigation_and_has_no_execution_receipt(plan, kind):
     if kind == "steps":
@@ -94,17 +99,7 @@ def test_valid_plan_uses_current_navigation_and_has_no_execution_receipt(plan, k
     assert delivery.proof, delivery.error
     assert delivery.proof["kind"] == kind
     assert delivery.proof["response_digest"] == canonical_digest(delivery.output)
-    plan.replies = [
-        response(review(goal(plan.run.message, kind="reply", evidence_ids=["response"])))
-    ]
-    plan.replies = [
-        response(
-            {
-                **review(goal(plan.run.message, kind="reply", evidence_ids=["response"])),
-                "plan_content": kind,
-            }
-        )
-    ]
+    _review_plan(plan, kind)
     report = plan.verify_plan(delivery)
     assert report["accepted"]
     assert plan.classify(report)[0] == "completed"
@@ -144,33 +139,26 @@ def test_fabricated_navigation_and_unavailable_branch_do_not_start_work(plan):
     assert delivery.unavailable and not plan.requests
 
 
-@pytest.mark.parametrize("fault", ["", "unknown", "params", "approval"])
-def test_tool_step_uses_real_action_contract_without_running_it(
-    plan, trusted_actor, monkeypatch, fault
-):
+def _lookup_step(plan, trusted_actor, monkeypatch, fault=""):
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.view"])
     plan.run.user_id = str(actor.user_id)
     plan.run.metadata["runtime_context"] = actor.context
     plan.run.metadata["runtime_goal_contract"] = build_goal_contract(plan.run)
-    raw = json.dumps(
-        {
-            "plan": {
-                "kind": "steps",
-                "steps": [
-                    {
-                        "kind": "tool",
-                        "node_id": "lookup",
-                        "tool_id": "customers",
-                        "action": "unlisted" if fault == "unknown" else "query",
-                        "params": {"unexpected_key": 1} if fault == "params" else {},
-                        "depends_on": [],
-                        "approval_required": fault == "approval",
-                    }
-                ],
-            }
-        }
-    )
+    return {
+        "kind": "tool", "node_id": "lookup", "tool_id": "customers",
+        "action": "unlisted" if fault == "unknown" else "query",
+        "params": {"unexpected_key": 1} if fault == "params" else {},
+        "depends_on": [], "approval_required": fault == "approval",
+    }
+
+
+@pytest.mark.parametrize("fault", ["", "unknown", "params", "approval"])
+def test_tool_step_uses_real_action_contract_without_running_it(
+    plan, trusted_actor, monkeypatch, fault
+):
+    step = _lookup_step(plan, trusted_actor, monkeypatch, fault)
+    raw = json.dumps({"plan": {"kind": "steps", "steps": [step]}})
     delivery = render_action_plan(XiaoxBinding(plan.run), raw)
     if fault:
         assert delivery.error and not delivery.proof and not delivery.output
@@ -184,20 +172,7 @@ def test_tool_step_uses_real_action_contract_without_running_it(
 def test_ordered_tool_plan_requires_dependencies_before_consumers(
     plan, trusted_actor, monkeypatch, forward
 ):
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(permissions=["customer.view"])
-    plan.run.user_id = str(actor.user_id)
-    plan.run.metadata["runtime_context"] = actor.context
-    plan.run.metadata["runtime_goal_contract"] = build_goal_contract(plan.run)
-    first = {
-        "kind": "tool",
-        "node_id": "lookup",
-        "tool_id": "customers",
-        "action": "query",
-        "params": {},
-        "depends_on": [],
-        "approval_required": False,
-    }
+    first = _lookup_step(plan, trusted_actor, monkeypatch)
     second = {**first, "node_id": "verify", "depends_on": ["lookup"]}
     steps = [second, first] if forward else [first, second]
     raw = json.dumps({"plan": {"kind": "steps", "steps": steps}})
@@ -227,14 +202,7 @@ def test_prose_cannot_pose_as_a_verified_tool(plan, step, reported_kind, accepte
     raw = json.dumps({"plan": {"kind": "narrative", "steps": [step]}}, ensure_ascii=False)
     delivery = render_action_plan(plan.binding, raw)
     plan.output = delivery.output
-    plan.replies = [
-        response(
-            {
-                **review(goal(plan.run.message, kind="reply", evidence_ids=["response"])),
-                "plan_content": reported_kind,
-            }
-        )
-    ]
+    _review_plan(plan, reported_kind)
     report = plan.verify_plan(delivery)
     assert report["accepted"] is accepted
     assert plan.classify(report)[0] == ("completed" if accepted else "blocked")

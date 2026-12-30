@@ -179,7 +179,8 @@ impl View for Obj<'_> {
             business_result chat_payload execution outputs node_outputs handlers tool_records
             legacy_tool_records _tool_records handler read_only ok side_effects run_id agent_run_id
             runtime business_completed error_code error validation_scope assignment_protocol
-            business_success retryable verified receipt error_type exception_type failure_kind
+            business_success retryable verified receipt error_type exception_type failure_kind failure_stage
+            counts listed standard summary purchased_accounts completed pending_install enterprise_customers
             properties required user_id tenant_id items allOf anyOf oneOf
             success purpose verification_job_id verification_input_digest verification_version
             verification_response verification_response_digest verification_batch_id job_id
@@ -243,7 +244,8 @@ impl View for Obj<'_> {
         }
         cached!(self, eq, text;
             clarify ask answer_confirmed specialized reserved
-            errors description goal_coverage
+            errors description goal_coverage overview dispatch worker_execution_failed
+            market_admin_catalog standard_delivery_accounts
             waiting_user rejected expired unknown pending running
             cancelled failed needs_work not_required verified delivered
             native_snapshot

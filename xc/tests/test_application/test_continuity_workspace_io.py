@@ -44,6 +44,21 @@ def test_legacy_ledger_read_preserves_business_state(tmp_path):
     assert not list(path.parent.glob("*.lock"))
 
 
+def test_audit_retains_distinct_marker_owners_and_dangling_links(tmp_path):
+    reader = runtime(tmp_path)
+    owner = {"tenant_id": "a", "business_data": {"isolation_marker": "订单-9"}}
+    reader.state["tasks"] = {
+        "a": dict(owner, task_id="a"),
+        "b": dict(owner, task_id="b"),
+        "c": {"task_id": "c", "tenant_id": "b", "steps": [{"payload": "订单-9"}],
+              "parent_task_id": "absent", "child_task_ids": ["a", "missing", "missing"]},
+    }
+    assert reader.pollution_findings() == [
+        {"task_id": "c", "foreign_task_id": key, "marker": "订单-9"} for key in ("a", "b")
+    ]
+    assert reader.orphans() == ["c", "missing", "missing"]
+
+
 @pytest.mark.parametrize("leaf", ["employee_task_ledger.json", "employee_task_ledger.lock"])
 def test_legacy_reader_rejects_ledger_links_and_never_opens_lock(tmp_path, leaf):
     directory = tmp_path / ".xcmax"

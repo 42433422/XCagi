@@ -13,6 +13,8 @@ from xcagi_core import (
     project_model_receipts,
     request_context_capacity,
     tool_receipt_state,
+    trace_model_observation,
+    trace_model_receipt,
     trace_rows,
     trace_status,
 )
@@ -330,93 +332,10 @@ def _model_receipt(
     identity: dict, request_id: str, request: dict | None, call: LLMCall | None
 ) -> dict:
     metadata = request if request is not None else _dict(call.metadata if call else None)
-    raw_trace = _dict(metadata.get("raw_trace"))
     state = request.get("state") if request is not None else call.status if call else None
     status = normalize_call_status("running" if state == "reserved" else state)
-    # A zero-valued dataclass alone is not metering evidence.
-    ledger = _dict(metadata.get("usage_ledger"))
-    if request is not None:
-        usage = _dict(request.get("usage"))
-    elif call and not raw_trace and (
-        metadata.get("usage_key") or metadata.get("usage_ledger")
-        or any(getattr(call, key) for key in _TOKEN_FIELDS)
-    ):
-        usage = {key: getattr(call, key) for key in _TOKEN_FIELDS}
-    else:
-        usage = _dict(raw_trace.get("usage")) or raw_trace
-    tokens = {
-        "prompt_tokens": _count(
-            usage.get("prompt_tokens", usage.get("promptTokens", usage.get("input_tokens")))
-        ),
-        "completion_tokens": _count(
-            usage.get("completion_tokens", usage.get("completionTokens", usage.get("output_tokens")))
-        ),
-        "total_tokens": _count(usage.get("total_tokens", usage.get("totalTokens"))),
-    }
-    cost = metadata.get("cost_units")
-    if request is None and call:
-        metered = ledger or call.cost_units or any(v is not None for v in tokens.values())
-        fallback = call.cost_units if metered else None
-        cost = raw_trace.get("cost_units", raw_trace.get("costUnits", fallback))
-    call_id = call.call_id if call else request_id
-    diagnostic = _dict(metadata.get("diagnostic"))
-    latency = call.latency_ms if call and call.latency_ms else None
-    latency = raw_trace.get("latency_ms", raw_trace.get("latencyMs", latency))
-    latency = _dict(metadata.get("observation")).get("duration_ms", latency)
-    return {
-        **_base(identity, "model", call_id, request_id, metadata),
-        "step_id": str(metadata.get("step_id") or raw_trace.get("step_id") or ""),
-        "logical_call_id": str(
-            metadata.get("request_group") or raw_trace.get("request_group") or call_id
-        ),
-        "target": {
-            "provider_id": str(metadata.get("provider_id") or (call.provider_id if call else "")),
-            "requested_model": str(
-                metadata.get("requested_model")
-                or metadata.get("model")
-                or (call.model if call else "")
-            ),
-            "observed_model": str(
-                metadata.get("observed_model") or raw_trace.get("observed_model") or ""
-            ),
-            "model_identity_verified": metadata.get("model_identity_verified") is True,
-        },
-        "execution": {
-            "status": status,
-            "wait_reason": "",
-            "purpose": str(metadata.get("purpose") or "execution"),
-            "error_code": _error_code(
-                metadata.get("error_code"),
-                diagnostic.get("error_code"),
-                diagnostic.get("failure_kind"),
-                raw_trace.get("error_code"),
-            ),
-        },
-        "verification": {"status": "not_applicable", "accepted": False, "report_sha256": ""},
-        "reconciliation_required": status == "unknown",
-        "usage": {
-            **tokens,
-            "cost_units": _count(cost),
-            "billing_status": str(call.billing_status if call else ""),
-            "billing_source": str(call.billing_source if call else ""),
-            "usage_key": str(metadata.get("usage_key") or ledger.get("usage_key") or ""),
-        },
-        "timing": {
-            "started_at": _time(metadata.get("started_at") or raw_trace.get("started_at")),
-            "recorded_at": _time(call.created_at) if call else None,
-            "finished_at": _time(metadata.get("finished_at")),
-            "duration_ms": _number(metadata.get("duration_ms", latency)),
-        },
-        "evidence": {
-            "source": "agent_runs.metadata.xiaox_runtime.model_requests"
-            if request is not None
-            else "agent_runs.llm_calls",
-            "provider_response_id": str(metadata.get("provider_response_id") or ""),
-            "receipt_sha256": _digest(
-                request if request is not None else call.to_dict() if call else {}
-            ),
-        },
-    }
+    base = _base(identity, "model", call.call_id if call else request_id, request_id, metadata)
+    return trace_model_receipt(base, metadata, call, request is not None, status, (_error_code, _time, _digest))
 
 
 def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
@@ -451,43 +370,13 @@ def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
 def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
     """Read public model facts from original requests; never meter this view again."""
     requests = _dict(_dict(run.metadata.get("xiaox_runtime")).get("model_requests"))
-    # Prefer the latest admission, retaining last-insertion order for ties.
-    request_id, request = max(
-        ((key, row) for key, row in reversed(requests.items())
-         if isinstance(row, dict) and row.get("purpose", "execution") == "execution"),
-        key=lambda pair: _number(pair[1].get("started_at")) or 0,
-        default=("", {}),
-    )
-    verified = request.get("model_identity_verified") is True
-    provider = str(request.get("provider_id") or "")
-    model = str(request.get("observed_model") or "") if verified else ""
-    usage = _dict(request.get("usage"))
-    observation = _dict(request.get("observation"))
-    trace = {
-        "protocol": PROTOCOL,
-        "source": "agent_runs.model_observation",
-        "display_only": True,
-        "run_id": run.run_id,
-        "request_id": request_id,
-        "call_id": request_id,
-        "provider_id": provider,
-        "provider": provider,
-        "model": model,
-        "requested_model": str(request.get("model") or ""),
-        "model_identity_verified": verified,
-        "status": normalize_call_status(request.get("state")),
-        "termination_reason": str(request.get("termination_reason") or "unknown"),
-        "attempt": _count(request.get("attempt")),
-        "latency_ms": _number(observation.get("duration_ms")),
-        **{key: _count(usage.get(key)) for key in _TOKEN_FIELDS},
-        "cost_units": _count(request.get("cost_units")),
-    }
+    trace, request = trace_model_observation(requests, run.run_id, PROTOCOL, normalize_call_status)
     completed, incomplete, interrupted = native_compaction_counts(run.events)
     return {
-        "provider": provider,
-        "model": model,
+        "provider": trace["provider"],
+        "model": trace["model"],
         "llm_trace": trace,
-        "context_capacity": request_context_capacity(request_id, request),
+        "context_capacity": request_context_capacity(trace["request_id"], request),
         "context_compression": {
             "source": "agent_runs.native_lifecycle",
             "completed_count": completed,

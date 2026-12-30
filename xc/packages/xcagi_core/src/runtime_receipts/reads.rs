@@ -312,7 +312,145 @@ pub(crate) fn read_failure_batch(
     )
 }
 
+/// A single verified overview can contribute only named public counts.
+/// Contradictions suppress one label, without reordering the other facts.
+#[cfg(feature = "python")]
+fn overview_prefix<'py>(rows: &Value<'py>, verify: &Value<'py>) -> PyResult<String> {
+    use crate::context::View;
+    let mut facts = indexmap::IndexMap::new();
+    let py = rows.py();
+    for row in rows.try_iter()? {
+        let row = row?;
+        let tool = match row.cast::<PyDict>() {
+            Ok(d) => dict_field!(d, "tool_id"),
+            Err(_) => row.call_method1(intern!(py, "get"), (intern!(py, "tool_id"),))?,
+        };
+        if !matches!(tool.string(), Some("market" | "delivery"))
+            || !row.text("action", "overview")?
+            || !row.yes("read_only")?
+            || !verify.call1((&row,))?.is_truthy()?
+        {
+            continue;
+        }
+        let calls = row.get_item(intern!(py, "receipt"))?.field("tool_calls")?;
+        if !calls.is_list() || calls.len()? != 1 {
+            continue;
+        }
+        let call = calls.get_item(0)?;
+        let output = call.field("output")?;
+        if !call.field("tool_id")?.eq(&tool)?
+            || !call.text("action", "overview")?
+            || !output.yes("success")?
+        {
+            continue;
+        }
+        let data = output.field("data")?;
+        let mut count = |label, n: Value<'py>| -> PyResult<()> {
+            if n.is_exact_instance_of::<PyInt>() && n.ge(0)? {
+                let value = facts.entry(label).or_insert_with(|| Some(n.clone()));
+                if value.as_ref().map(|prior| prior.ne(&n)).transpose()? == Some(true) {
+                    *value = None;
+                }
+            }
+            Ok(())
+        };
+        if tool.equals("market")? {
+            if data.text("source", "market_admin_catalog")? {
+                let counts = data.field("counts")?;
+                count("市场商品", counts.field("total")?)?;
+                count("在架", counts.field("listed")?)?;
+            }
+        } else {
+            let standard = data.field("standard")?;
+            if standard.text("source", "standard_delivery_accounts")? {
+                let summary = standard.field("summary")?;
+                count("买断交付", summary.field("purchased_accounts")?)?;
+                count("完成", summary.field("completed")?)?;
+                count("待安装", summary.field("pending_install")?)?;
+            }
+            count("企业客户", data.field("enterprise_customers")?)?;
+        }
+    }
+    let mut items = Vec::new();
+    for (label, value) in facts {
+        if let Some(n) = value {
+            items.push(format!("{label} {}", n.str()?));
+        }
+    }
+    Ok(if items.is_empty() {
+        String::new()
+    } else {
+        format!("已取得的统计：{}。", items.join("，"))
+    })
+}
+
+// As in Codex agent/control/completion.rs, a bound terminal reason takes
+// priority over free text. A diagnostic is not proof of a settled read.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn read_failure_summary<'py>(
+    rows: &Value<'py>,
+    verify: &Value<'py>,
+    steps: &Value<'py>,
+    default: &Value<'py>,
+) -> PyResult<Value<'py>> {
+    use crate::context::View;
+    let py = rows.py();
+    let prefix = overview_prefix(rows, verify)?;
+    let line = |s: &str| PyString::new(py, &format!("{prefix}{s}")).into_any();
+    for dispatch in [true, false] {
+        for i in (0..rows.len()?).rev() {
+            let row = rows.get_item(i)?;
+            let receipt = row.field("receipt")?;
+            if !receipt.is_truthy()? {
+                continue;
+            }
+            let valid = || matching_read_failure(row.cast()?, receipt.cast()?, steps, false);
+            if dispatch {
+                if row.yes("read_only")?
+                    && row.text("state", "failed")?
+                    && receipt.text("error_code", "worker_execution_failed")?
+                    && receipt.text("failure_stage", "dispatch")?
+                    && receipt.no("success")?
+                    && receipt.field("tool_calls")?.eq(PyList::empty(py))?
+                    && row.marked("child_run_id")?
+                    && row.marked("child_task_id")?
+                    && valid()?
+                {
+                    let reason = match receipt.field("failure_kind")?.string() {
+                        Some("permission") => "查询派发时权限不足，请核对当前账号的查询权限。",
+                        Some("transient") => "查询派发时服务暂时不可用，请稍后再查。",
+                        Some("permanent") => "查询派发失败，请管理员检查服务配置。",
+                        Some("programming") => "查询派发时发生程序错误，请联系管理员。",
+                        _ => continue,
+                    };
+                    return Ok(line(&format!("有一项查询未启动。{reason}")));
+                }
+            } else {
+                let raw = receipt.call_method1(intern!(py, "get"), (intern!(py, "message"),))?;
+                if !raw.is_truthy()? {
+                    continue;
+                }
+                let msg = raw.str()?.call_method0(intern!(py, "strip"))?;
+                if row.yes("read_only")? && msg.is_truthy()? && msg.ne(default)? && valid()? {
+                    let state = row.field("state")?;
+                    state.hash_check()?;
+                    if matches!(state.string(), Some("cancelled" | "rejected")) {
+                        return Ok(line("操作已取消，未执行。"));
+                    }
+                    return PyString::new(py, &prefix).as_any().add(msg);
+                }
+            }
+        }
+    }
+    Ok(if prefix.is_empty() {
+        default.clone()
+    } else {
+        line("其余数据未能读取，请重新查询缺失项。")
+    })
+}
+
 #[cfg(feature = "python")]
 native_functions!(pub(super) register;
-    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch,
+    contact_coverage, attachment_chunks, matching_read_failure, read_failure_batch, read_failure_summary,
 );
