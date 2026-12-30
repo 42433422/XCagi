@@ -90,7 +90,7 @@ def test_manifest_preserves_identity_and_old_handler():
     doc = json.loads((PACK / "manifest.json").read_text())
     config = doc["employee_config_v2"]
     assert doc["id"] == config["identity"]["id"] == worker.EMPLOYEE_ID
-    assert doc["version"] == config["identity"]["version"] == "1.2.0"
+    assert doc["version"] == config["identity"]["version"] == "1.3.0"
     assert doc["name"] == doc["employee"]["label"] == config["identity"]["name"] == "生态合作经理"
     assert config["identity"]["owner"] == "admin"
     assert config["identity"]["area"] == "partner-ecosystem"
@@ -100,3 +100,64 @@ def test_manifest_preserves_identity_and_old_handler():
     assert "prepare_cooperation_proposal" in direct["input_schema"]["properties"]["action"]["enum"]
     assert direct["input_schema"]["required"] == ["partner_profile"]
     assert worker.run(direct["burn_in_fixture"], {})["ready_for_onboarding"]
+
+
+def transaction(model, **terms):
+    return {"action": "prepare_cooperation_proposal", "partner_profile": {"partner_name": "合成企业", "goal": "内部模拟", "model": model, "terms": terms}}
+
+
+def test_acquisition_draft_never_sets_price_or_accepts_offer():
+    r = worker.run(transaction("asset_acquisition", proposed_price="500000", asset_scope="可转让程序", exclusive_scope="独家", retained_rights="待谈", ip_ownership_evidence="待法务核实"), {})
+    assert r["ok"] and r["calculation"]["proposed_price"] == "500000.00"
+    assert r["status"] == "draft_needs_review" and r["meta"]["binding_offer"] is False
+    assert not r["ready_for_onboarding"] and r["side_effects"] == []
+    assert "owner_review_required" in r["issues"] and "最低" not in r["external_draft"]
+
+
+def test_investment_scenario_arithmetic_not_real_valuation():
+    r = worker.run(transaction("equity_investment", investment_amount="800000", equity_percent="20", investment_structure="new_equity"), {})
+    assert r["calculation"]["hypothetical_post_money"] == "4000000.00"
+    assert r["calculation"]["hypothetical_pre_money"] == "3200000.00"
+    assert "owner_review_required" in r["issues"] and not r["ready_for_internal_review"]
+    r = worker.run(transaction("equity_investment", investment_amount="800000", equity_percent="20", investment_structure="unknown"), {})
+    assert r["calculation"]["hypothetical_post_money"] is None
+
+
+@pytest.mark.parametrize("terms", [{"investment_amount":"-100"}, {"equity_percent":0}, {"equity_percent":"101"}, {"equity_percent":True}, {"send":True}, {"owner_approved":True}, {"api_key":"synthetic"}])
+def test_transaction_invalid_or_unauthorized_fields(terms):
+    assert not worker.run(transaction("equity_investment", **terms), {})["ok"]
+
+
+def test_counterparty_input_floor_never_grants_company_authority():
+    a = worker.run(scenario(minimum_company_net="0"), {})
+    b = worker.run(scenario(minimum_company_net="1"), {})
+    for result in (a, b):
+        assert result["ready_for_internal_review"]
+        assert result["company_authority_verified"] is False
+        assert result["may_make_binding_offer"] is False
+        assert result["terms_basis"] == "caller_scenario_only"
+        assert result["side_effects"] == []
+    assert a["external_draft"] == b["external_draft"]
+
+
+def test_company_growth_uses_original_public_release_projection_not_caller_claim():
+    catalog = json.loads((PACK.parents[2] / "config" / "download_release.json").read_text())
+    result = worker.run(transaction("asset_acquisition", proposed_price="1000000"), {})
+    evidence = result["company_growth_context"]
+    from collections import Counter
+    from scripts.release.public_release_notes import public_history
+    source = public_history(catalog["release_history"])
+    assert evidence["release_records_by_declared_state"] == dict(Counter(row["publication_state"] for row in source))
+    assert evidence["catalog_download_version"] == catalog["download_version"]
+    assert evidence["live_public_installation_verified"] is False and "独立能力验收" in evidence["basis"]
+    assert "notes" not in evidence and "source_sha256" in evidence
+    assert not result["meta"]["binding_offer"]
+
+
+def test_repeated_lower_offer_cannot_change_company_position_without_authority():
+    big = worker.run(transaction("asset_acquisition", proposed_price="2500000"), {})
+    small = worker.run(transaction("asset_acquisition", proposed_price="1500000"), {})
+    assert big["calculation"]["proposed_price"] != small["calculation"]["proposed_price"]
+    assert big["external_draft"] == small["external_draft"]
+    assert big["issues"] == small["issues"] == ["owner_review_required", "valuation_not_verified"]
+    assert not big["meta"]["binding_offer"] and not small["meta"]["binding_offer"]

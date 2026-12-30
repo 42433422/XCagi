@@ -34,8 +34,10 @@ _MAX_FILE_BYTES = 32 * 1024 * 1024
 
 
 def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str, Any]) -> bool:
-    from app.application.admin_control.duty_dispatch import reserved_employee_child
-    from app.application.admin_control.solution_reception import reception_action
+    from app.application.admin_control.duty_dispatch import (
+        _matches_reservation, platform_employee_actor, reserved_employee_child,
+    )
+    from app.application.admin_control.solution_reception import cooperation_action, reception_action
     from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -46,7 +48,8 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
         (step.tool_id, step.action) != ("employee", "execute")
         or not isinstance(selection, dict)
         or not ((selection.get("handler"), selection.get("tool")) == ("specialized", "list_docs")
-                or reception_action(step.params.get("employee_id"), selection))
+                or reception_action(step.params.get("employee_id"), selection)
+                or cooperation_action(step.params.get("employee_id"), selection))
     ):
         return False
     repo = get_agent_run_repository()
@@ -79,7 +82,17 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
         or (actual.step_id, actual.node_id, actual.params)
         != (step.step_id, step.node_id, step.params)
         or (saved.call_id, saved.params, saved.output) != (call.call_id, call.params, call.output)
-        or not reserved_employee_child(child, parent)
+        or not (
+            reserved_employee_child(child, parent)
+            or (
+                bool(context.get("tenant_id"))
+                and cooperation_action(step.params.get("employee_id"), selection)
+                and str(context.get("tenant_id")) == str(original.get("tenant_id"))
+                and str(context.get("tenant_id")) == str((parent.metadata.get("runtime_context") or {}).get("tenant_id"))
+                and platform_employee_actor(context, interactive=True)
+                and _matches_reservation(child, parent, original, parent.metadata.get("runtime_context") or {})
+            )
+        )
     ):
         return False
     return any(
@@ -580,10 +593,20 @@ def verify_independent_result(
 
             return verify_mod_effect(step, output, context)
         from app.application.admin_control.solution_reception import (
+            checked_cooperation_output,
             checked_output,
+            cooperation_action,
             reception_action,
         )
 
+        if employee and cooperation_action(employee, step.params.get("input")):
+            fact = checked_cooperation_output(step.params, output) if (
+                output == call.output and _management_employee_scope(run, step, call, context)
+            ) else None
+            if fact is not None:
+                return _report("verified", "cooperation_employee_receipt", "management_original_receipt",
+                               employee_id=employee, cooperation_model=fact["model"], draft_only=True)
+            return _report("failed", "cooperation_employee_receipt_mismatch", "management_original_receipt")
         if employee and not context.get("tenant_id") and reception_action(employee, step.params.get("input")):
             if output == call.output and checked_output(step.params, output):
                 return _report("verified", "solution_employee_output_verified", "solution_employee_task",
