@@ -21,6 +21,7 @@ from xcagi_core import (
     XIAOX_INLINE_LIMIT,
     XIAOX_TOOL_NAMES,
     discovery_order,
+    last_desktop_change,
     model_authority_override,
     parallel_read_eligible,
     publish_contracts,
@@ -824,21 +825,9 @@ class XiaoxToolBridge:
                             arguments["params"] = {"include_controls": True}
                         # Each verified input changes the screen. Re-observing it
                         # must not replay a snapshot from before that input.
-                        from app.application.agent_runtime.task_complexity import stale_desktop_read
-
                         calls = (binding.metadata.get("calls") or {}).values()
-                        changes = [
-                            call for call in calls
-                            if call.get("generation") == binding.generation
-                            and call.get("tool_id") == "desktop_automation"
-                            and (stale_desktop_read(call.get("receipt") or {}) or (
-                                call.get("action") == "computer_execute" and call.get("state") == "completed"
-                                and (call.get("receipt") or {}).get("execution_receipt_verified") is True
-                                and not call["receipt"].get("reconciliation_required")
-                            ))
-                        ]
-                        if changes:
-                            last = max(changes, key=lambda call: call.get("created_at", ""))
+                        last = last_desktop_change(calls, binding.generation)
+                        if last is not None:
                             arguments.setdefault("call_id", "observe_" + canonical_digest([
                                 last["child_run_id"], arguments["params"], arguments.get("goal_node_id"),
                             ])[:48])

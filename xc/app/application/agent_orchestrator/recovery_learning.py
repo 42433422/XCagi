@@ -19,6 +19,7 @@ from xcagi_core import (
     recovery_evidence,
     recovery_lineage,
     recovery_rank,
+    recovery_signatures,
 )
 
 from app.application.agent_orchestrator.redecomposition import (
@@ -92,25 +93,19 @@ def _shape(value: Any, identities: dict[str, str], key: str = "", *, literal=Fal
     if isinstance(value, list):
         return [_shape(child, identities, key, literal=literal) for child in value]
     if isinstance(value, str):
-        # References normalize node identity, never erase the surrounding method.
-        # SELECT/DELETE or different commands must not share learned authority.
-        normalized = _REFERENCE.sub(
-            lambda match: "{{" + identities.get(match[1], "external") + match[2] + "}}",
-            value,
-        )
-        if literal:
-            return normalized
-        if key in _SELECTORS:
-            return {"selector": normalized}
-        if key in _OPAQUE_METHODS:
+        if literal or key in _SELECTORS or key in _OPAQUE_METHODS:
+            # Keep the surrounding method so e.g. SELECT and DELETE never share advice.
+            normalized = _REFERENCE.sub(
+                lambda match: "{{" + identities.get(match[1], "external") + match[2] + "}}",
+                value,
+            )
+            if literal:
+                return normalized
+            if key in _SELECTORS:
+                return {"selector": normalized}
             return {"method_sha256": canonical_hash(normalized)}
-        references = _REFERENCE.findall(value)
-        if references:
-            return {
-                "references": [
-                    [identities.get(name, "external"), suffix] for name, suffix in references
-                ]
-            }
+        if references := _REFERENCE.findall(value):
+            return {"references": [[identities.get(k, "external"), s] for k, s in references]}
     return value if literal else {"type": type(value).__name__}
 
 
@@ -121,41 +116,15 @@ def _method(
     nodes = proposal.get("nodes")
     if not isinstance(nodes, list) or not nodes or any(not isinstance(n, dict) for n in nodes):
         return None
-    pending = {str(node.get("node_id") or ""): node for node in nodes}
-    if "" in pending or len(pending) != len(nodes):
+    indexed = {str(node.get("node_id") or ""): node for node in nodes}
+    if "" in indexed or len(indexed) != len(nodes):
         return None
-    positions = {str(node["node_id"]): index for index, node in enumerate(nodes)}
-    signatures: dict[str, str] = {}
-    descriptions: dict[str, dict[str, Any]] = {}
-    while pending:
-        ready = [
-            (identity, node)
-            for identity, node in pending.items()
-            if all(dep not in pending for dep in node.get("depends_on") or [])
-        ]
-        if not ready:
-            return None
-        staged = []
-        for identity, node in ready:
-            description = {
-                # Distinct equal-shaped nodes still have separate output roles.
-                # Frozen recipe order survives arbitrary node-id renaming.
-                "node_position": positions[identity],
-                "tool_id": node.get("tool_id"),
-                "action": node.get("action"),
-                "params": _shape(node.get("params") or {}, signatures),
-                "depends_on": sorted(
-                    signatures.get(dep, "external") for dep in node.get("depends_on") or []
-                ),
-            }
-            staged.append((identity, description, canonical_hash(description)))
-        for identity, description, signature in staged:
-            signatures[identity] = signature
-            descriptions[identity] = description
-            del pending[identity]
-
-    for node in nodes:
-        description = descriptions[str(node["node_id"])]
+    recipe = recovery_signatures(indexed, _shape, canonical_hash)
+    if recipe is None:
+        return None
+    signatures, descriptions = recipe
+    for identity, node in indexed.items():
+        description = descriptions[identity]
         description["next"] = (
             signatures.get(str(node["next"]), "external") if node.get("next") else ""
         )
@@ -168,18 +137,12 @@ def _method(
         ]
     outputs = proposal.get("output_sources") or {}
     replacements = proposal.get("replacements") or {}
+    # Preserve roles in the original graph, independent of concrete node ids.
     original_slots = [
-        str(node.get("node_id") or "")
-        for node in original_nodes
-        if node.get("node_id") in replacements
+        str(node.get("node_id") or "") for node in original_nodes if node.get("node_id") in replacements
     ]
-    if set(original_slots) != set(replacements) or len(original_slots) != len(replacements):
+    if len(original_slots) != len(replacements) or not set(original_slots) == set(replacements) == set(outputs):
         return None
-    if set(outputs) != set(replacements):
-        return None
-    # Output slots are roles in the frozen original graph, not a bag of
-    # replacement outputs. Preserve each role's mapping without retaining random
-    # node ids or concrete customer/file values across otherwise identical tasks.
     return {
         "nodes": sorted(descriptions.values(), key=canonical_hash),
         "replacements": [
@@ -530,7 +493,7 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
     return False
 
 
-def _adverse(adopted, strategy_digest, samples, repository) -> str:
+def _adverse(adopted: list[tuple[AgentRun, int]], strategy_digest, samples, repository) -> str:
     for run, version in adopted:
         history = next((row for row in _history(run) if row.get("version") == version), None)
         # A changed plan or missing proof cannot erase the original adoption.
@@ -586,7 +549,7 @@ def _advice_rank(advice: dict[str, Any]) -> tuple[float, str, str]:
     return lower, str(advice.get("promoted_at") or ""), advice["candidate_id"]
 
 
-def _best_advice(repository, rows, samples, basis, *, exclude=None):
+def _best_advice(repository, rows, samples, basis, *, exclude=None) -> dict[str, Any]:
     available = (
         advice for row in rows
         if row.run_id != exclude and (state := _evaluation(row)).get("basis_digest") == basis

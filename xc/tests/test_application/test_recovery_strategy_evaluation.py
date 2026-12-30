@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -733,6 +734,26 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
     class ObservationOnly(Exception):
         pass
 
+    stop_before_qc = observation in {"terminal_unverified", "invalid_binding"}
+    retains_advice = observation in {"active", "known_pending"}
+
+    def check_advice(current, *, before_qc):
+        observe_recovery_learning(recovery_facts.reopen(), current)
+        after = effective_recovery_strategy(recovery_facts.reopen(), probe)
+        if before_qc:
+            saved = recovery_facts.repository.get(source.run_id)
+            evaluation = saved.metadata["recovery_learning"]["evaluation"]
+            assert evaluation["status"] == ("active" if retains_advice else "withdrawn")
+            if retains_advice:
+                assert after["policy_version"] == advice["policy_version"]
+        if retains_advice:
+            assert after["candidate_id"] == advice["candidate_id"]
+            assert after["independent_sample_count"] == advice["independent_sample_count"]
+        else:
+            assert after == {}
+        withdrawals = _events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")
+        assert len(withdrawals) == (0 if retains_advice else 1)
+
     def inspect_original_sql_before_qc(*, run, step, call, context):
         if step.step_id != write.step_id:
             return original_verify(run=run, step=step, call=call, context=context)
@@ -753,40 +774,22 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         elif observation == "invalid_binding":
             raw.metadata["verification_output_sha256"] = "damaged-durable-binding"
             inject_sql_snapshot(recovery_facts, current)
-        observe_recovery_learning(recovery_facts.reopen(), current)
-        after = effective_recovery_strategy(recovery_facts.reopen(), probe)
-        evaluation = recovery_facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
-        if observation in {"active", "known_pending"}:
-            assert after["candidate_id"] == advice["candidate_id"]
-            assert after["policy_version"] == advice["policy_version"]
-            assert after["independent_sample_count"] == advice["independent_sample_count"]
-            assert evaluation["status"] == "active"
-            assert _events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
-        else:
-            assert after == {}
-            assert evaluation["status"] == "withdrawn"
-            assert len(_events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+        check_advice(current, before_qc=True)
         observed.append(raw.call_id)
-        if observation in {"terminal_unverified", "invalid_binding"}:
+        if stop_before_qc:
             # The deliberately terminal or corrupted SQL snapshot must remain
             # unverified; do not repair it inside this negative control.
             raise ObservationOnly
         return original_verify(run=run, step=step, call=call, context=context)
 
     monkeypatch.setattr(execution_module, "verify_step_result", inspect_original_sql_before_qc)
-    if observation in {"terminal_unverified", "invalid_binding"}:
-        with pytest.raises(ObservationOnly):
-            runner.execute_step(
-                candidate, write, runtime_context=runtime.context, node_outputs=outputs
-            )
-    else:
+    with pytest.raises(ObservationOnly) if stop_before_qc else nullcontext():
         runner.execute_step(candidate, write, runtime_context=runtime.context, node_outputs=outputs)
     assert len(observed) == 1
     current = recovery_facts.reopen().get(candidate.run_id)
     assert current.tool_calls[0].to_dict() == initial_call
-    with sqlite3.connect(recovery_facts.databases[candidate.run_id]) as db:
-        expected = 0 if observation in {"failed", "known_pending"} else 1
-        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == expected
+    expected = 0 if observation in {"failed", "known_pending"} else 1
+    assert _effect_count(recovery_facts.databases[candidate.run_id]) == expected
     if observation == "known_pending":
         current_write = next(item for item in current.steps if item.step_id == write.step_id)
         current_call = current.tool_calls[-1]
@@ -795,15 +798,7 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         assert current_call.metadata["verification"]["accepted"] is False
         assert _pending_step(current, current_write, current_call)
     for _ in range(2):
-        observe_recovery_learning(recovery_facts.reopen(), current)
-        after = effective_recovery_strategy(recovery_facts.reopen(), probe)
-        if observation in {"active", "known_pending"}:
-            assert after["candidate_id"] == advice["candidate_id"]
-            assert after["independent_sample_count"] == advice["independent_sample_count"]
-            assert _events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
-        else:
-            assert after == {}
-            assert len(_events(recovery_facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+        check_advice(current, before_qc=False)
 
 
 @pytest.mark.parametrize("parameter", ["sql", "command", "method"])

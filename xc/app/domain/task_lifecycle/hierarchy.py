@@ -6,12 +6,11 @@ money nor establish that the original business goal is complete.
 
 from __future__ import annotations
 
-import copy
 import unicodedata
 from typing import Any, NoReturn
 
 from pydantic import ValidationError
-from xcagi_core import GoalTree, dependency_order, hierarchy_bound_receipt
+from xcagi_core import GoalTree, clone_contract, dependency_order, hierarchy_bound_receipt
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.hierarchy_models import (  # noqa: F401 - public proposal types
@@ -118,7 +117,7 @@ def _validate_replacement_receipts(plan, by_goal) -> None:
 
 def _validate_tree(plan: dict[str, Any], tree: GoalTree):
     nodes = plan["nodes"]
-    children, parents, leaves, resolved = tree.children, tree.ancestors, tree.leaves, tree.resolved
+    children, parents, resolved = tree.children, tree.ancestors, tree.resolved
     replacements = plan.get("replacements", {})
     seen: dict[str, str] = {}
     requirement_ids = {row["requirement_id"] for row in plan["requirements"]}
@@ -181,17 +180,8 @@ def _validate_tree(plan: dict[str, Any], tree: GoalTree):
             action = f"{capability['tool_id']}.{capability['action']}"
             if action not in node["allowed_actions"]:
                 _reject("hierarchy_permission_expansion", "原子目标能力不在继承的授权范围内")
-        if len(set(node["depends_on"])) != len(node["depends_on"]):
-            _reject("hierarchy_dependency_invalid", "执行依赖不能重复")
-        for dependency in node["depends_on"]:
-            if dependency not in nodes or dependency in {key, *ancestors}:
-                _reject("hierarchy_dependency_invalid", "执行依赖不存在、引用自身或引用祖先")
-            if key in parents[dependency]:
-                _reject("hierarchy_dependency_invalid", "父目标不能依赖其内部尚未完成的目标")
-            for leaf in leaves[key]:
-                dependencies[leaf].update(
-                    resolved.get(item, item) for item in leaves[dependency]
-                )
+        if issue := tree.expand_dependencies(key, node["depends_on"], dependencies):
+            _reject("hierarchy_dependency_invalid", issue)
     order = dependency_order(dependencies)
     if order is None:
         raise HierarchyError("hierarchy_dependency_cycle", "执行依赖形成循环")
@@ -259,7 +249,7 @@ def revise_hierarchy(
     if previous:
         if previous.get("protocol") != PROTOCOL or previous.get("original_goal_digest") != digest:
             _reject("hierarchy_goal_changed", "原始目标或计划协议不能改变")
-        plan = copy.deepcopy(previous)
+        plan = clone_contract(previous)
         if requirements is not None and requirements != plan["requirements"]:
             _reject("hierarchy_requirement_changed", "已冻结的原始需求不能删除或改写")
     else:
@@ -286,7 +276,7 @@ def revise_hierarchy(
             "version": 0,
             "root_node_id": ROOT_NODE_ID,
             "original_goal_digest": digest,
-            "requirements": copy.deepcopy(requirements),
+            "requirements": clone_contract(requirements),
             "requirements_status": "model_proposed_not_independently_verified",
             "nodes": {
                 ROOT_NODE_ID: {
@@ -299,7 +289,7 @@ def revise_hierarchy(
                     "capability": None,
                     "blocked_on": "",
                     "budget_units": budget_units,
-                    "allowed_actions": copy.deepcopy(allowed_actions),
+                    "allowed_actions": clone_contract(allowed_actions),
                     "context_keys": None,
                     "exclusive_resources": [],
                 }
@@ -331,12 +321,12 @@ def revise_hierarchy(
             source = nodes[repair_sources[key]]
             for field in ("allowed_actions", "context_keys", "budget_units"):
                 if node[field] is None:
-                    node[field] = copy.deepcopy(source[field])
+                    node[field] = clone_contract(source[field])
             for field in ("depends_on", "exclusive_resources"):
                 node[field] = sorted(set(node[field]) | set(source[field]))
         for field in ("allowed_actions", "context_keys"):
             if node[field] is None:
-                node[field] = copy.deepcopy(nodes[parent_id][field])
+                node[field] = clone_contract(nodes[parent_id][field])
         if key in protected and node != nodes[key]:
             _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能重新解释")
         nodes[key] = node
@@ -357,7 +347,7 @@ def revise_hierarchy(
     plan.update(version=version + 1, strategy=revision.strategy, reason=revision.reason)
     plan["decision"] = {
         "estimate_status": "model_estimates_not_measured",
-        **copy.deepcopy({k: proposed[k] for k in (
+        **clone_contract({k: proposed[k] for k in (
             "strategy", "reason", "estimated_direct_cost_units", "estimated_decomposition_cost_units",
             "benefit_reason", "alternatives", "selected_candidate_id",
         )}),
@@ -377,7 +367,7 @@ def revise_hierarchy(
 
 
 def _quality(plan, tree: GoalTree) -> dict[str, Any]:
-    active = set(tree.leaves[ROOT_NODE_ID]) - tree.resolved.keys()
+    active = tree.active_leaves(ROOT_NODE_ID)
     leaves = [plan["nodes"][k] for k in active]
     executable = sum(node["kind"] == "atomic" and not node["blocked_on"] for node in leaves)
     return {
@@ -488,8 +478,8 @@ def hierarchy_snapshot(
     eligible, snapshots = _hierarchy_states(plan, calls, tree, preview=True)
     nodes = plan["nodes"]
     for key, row in snapshots.items():
-        snapshots[key] = {**copy.deepcopy(nodes[key]), **row}
-    active = sorted(set(tree.leaves[ROOT_NODE_ID]) - replacements.keys())
+        snapshots[key] = {**clone_contract(nodes[key]), **row}
+    active = tree.active_leaves(ROOT_NODE_ID)
     ready = [
         key for key in active
         if key in eligible and nodes[key]["kind"] == "atomic" and snapshots[key]["state"] == "pending"
@@ -505,7 +495,7 @@ def hierarchy_snapshot(
                 repair_sources=sources.get(key, []),
                 effective_state=snapshots[resolved]["state"],
             )
-        repair_view["replacements"] = copy.deepcopy(replacements)
+        repair_view["replacements"] = clone_contract(replacements)
     digest = hierarchy_identity(plan, calls)
     return {
         "version": plan["version"],
@@ -513,14 +503,14 @@ def hierarchy_snapshot(
         "digest": digest,
         "root_node_id": ROOT_NODE_ID,
         "nodes": snapshots,
-        "execution_dependencies": copy.deepcopy(plan["execution_dependencies"]),
+        "execution_dependencies": clone_contract(plan["execution_dependencies"]),
         "active_leaf_node_ids": active,
         "ready_node_ids": ready,
         "status": snapshots[ROOT_NODE_ID]["state"],
         "completed": snapshots[ROOT_NODE_ID]["state"] == "verified",
         "all_business_verified": snapshots[ROOT_NODE_ID]["state"] == "verified",
         "original_goal_verification_required": True,
-        **{k: copy.deepcopy(plan[k]) for k in ("quality", "requirements", "requirements_status", "decision")},
+        **{k: clone_contract(plan[k]) for k in ("quality", "requirements", "requirements_status", "decision")},
         "recent_revisions": [
             {
                 "version": rev["version"], "parent_node_id": rev["parent_node_id"],
@@ -560,7 +550,7 @@ def validate_hierarchy_call(
     eligible, _ = _hierarchy_states(plan, calls, tree)
     if node_id not in eligible:
         _reject("hierarchy_dependency_pending", "原子目标的执行依赖尚未获得独立核验回执")
-    resolved: dict[str, Any] = copy.deepcopy(node)
+    resolved: dict[str, Any] = clone_contract(node)
     repair_sources = tree.sources.get(node_id, [])
     resolved["ancestor_node_ids"] = ancestors
     limits = {
@@ -597,9 +587,9 @@ def hierarchy_view(
     selected = nodes.get(node_id)
     return {
         **snapshot,
-        "nodes": {key: copy.deepcopy(nodes[key]) for key in page},
+        "nodes": {key: clone_contract(nodes[key]) for key in page},
         "execution_dependencies": {
-            key: copy.deepcopy(snapshot["execution_dependencies"].get(key, [])) for key in page
+            key: clone_contract(snapshot["execution_dependencies"].get(key, [])) for key in page
         },
         "selected_root": (
             {key: selected[key] for key in ("node_id", "parent_node_id", "kind", "state")}

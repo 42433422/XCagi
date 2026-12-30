@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from xcagi_core import desktop_progress as desktop_progress
+
 
 def normalize_computer_effect(result: dict[str, Any]) -> dict[str, Any]:
     """Return a new receipt; uncertain input effects never permit blind replay."""
@@ -90,27 +92,3 @@ def visual_pixels_match(expected, observed, acceptance):
             for pixel, value in zip(pixels, values)
         )
     )
-
-
-def desktop_progress(receipt: dict) -> str:
-    """Stable evidence of a screen transition, never a business delivery receipt."""
-    rows = receipt.get("tool_calls")
-    if (receipt.get("status") != "completed" or receipt.get("execution_receipt_verified") is not True
-            or receipt.get("contract_checked") is not True or receipt.get("business_effect_verified") is not False
-            or receipt.get("reconciliation_required") or not isinstance(rows, list) or len(rows) != 1):
-        return ""
-    row = rows[0]
-    if (not isinstance(row, dict) or row.get("tool_id") != "desktop_automation"
-            or row.get("status") != "completed" or not isinstance(row.get("output"), dict)):
-        return ""
-    output = row["output"]
-    if output.get("success") is not True:
-        return ""
-    if row.get("action") == "computer_observe" and output.get("snapshot_id"):
-        return str(output.get("sha256") or "")
-    proof = output.get("verification")
-    if (row.get("action") == "computer_execute" and output.get("verified") is True
-            and output.get("executed") is True and isinstance(proof, dict)
-            and proof.get("scope") == "new_native_button" and proof.get("initially_absent") is True):
-        return str(proof.get("query_sha256") or "")
-    return ""

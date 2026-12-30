@@ -338,6 +338,7 @@ def test_native_consent_scopes_the_real_agent_to_one_desktop_login(
     allow = DesktopConsent(action="allow", signature=signature)
     assert desktop_control(allow, actor.request)["active"]
     from types import SimpleNamespace
+
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     run = SimpleNamespace(message="继续", metadata={"xiaox_runtime": {}})
@@ -530,10 +531,41 @@ def test_button_readback_never_crosses_windows_or_retries_input():
     frame = {"success": True, "grounding": {"status": "candidate", "source": "ax", "candidates": [button]},
              "native_controls": {"truncated": False, "window_handle": 12, "process_id": 7}}
     adapter = SimpleNamespace(observe=lambda **kwargs: frame)
-    result = dict(status="needs_verification", executed=True, steps_completed=1, verified=False, success=False)
-    expected = dict(window_handle=11, process_id=7)
+    result = {"status": "needs_verification", "executed": True, "steps_completed": 1, "verified": False, "success": False}
+    expected = {"window_handle": 11, "process_id": 7}
     assert not read_new_button(adapter, result, expected, "打开", 1, lambda: False)["verified"]
     expected["window_handle"] = 12
     assert not read_new_button(adapter, result, expected, "打开", 1, lambda: True)["verified"]
     assert not read_new_button(adapter, result, expected, "打开", 2, lambda: False)["verified"]
     assert read_new_button(adapter, result, expected, "打开", 1, lambda: False)["verified"]
+
+
+def test_desktop_reobservation_is_bound_to_the_original_generation():
+    from xcagi_core import desktop_snapshot_matches, last_desktop_change, reassessment_reason
+
+    observe = {"tool_id": "desktop_automation", "action": "computer_observe"}
+    stale = {
+        "success": False, "reconciliation_required": False,
+        "tool_calls": [{**observe, "output": {"code": "stale_observation", "executed": False}}],
+    }
+    read = {**observe, "generation": 5, "read_only": True, "state": "failed", "receipt": stale}
+    current = {
+        **read, "state": "completed", "params": {"include_controls": True}, "created_at": "2",
+        "receipt": {
+            "execution_receipt_verified": True, "success": True,
+            "tool_calls": [{**observe, "output": {"snapshot_id": "screen"}}],
+        },
+    }
+    calls = [read, current]
+    assert last_desktop_change(calls, 5) is read
+    assert last_desktop_change(calls, 6) is None
+    assert desktop_snapshot_matches(calls, 5, "screen")
+    assert not desktop_snapshot_matches(calls, 6, "screen")
+    assert not desktop_snapshot_matches(calls, 5, "other")
+    assert not desktop_snapshot_matches([{**read, "created_at": "2"}, current], 5, "screen")
+    assert reassessment_reason(stale) == ""
+    stale["tool_calls"][0]["output"]["executed"] = 0
+    assert not desktop_snapshot_matches(calls, 5, "screen")
+    assert reassessment_reason(stale) == "execution_environment_changed"
+    stale["reconciliation_required"] = True
+    assert reassessment_reason(stale) == "original_effect_requires_reconciliation"

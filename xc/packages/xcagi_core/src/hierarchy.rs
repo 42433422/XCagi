@@ -370,6 +370,56 @@ impl GoalTree {
     fn py_new(root: &str, ids: Vec<String>, parents: Links, repairs: Links) -> PyResult<Self> {
         Ok(Self::new(root, ids, parents, repairs)?)
     }
+    /// Codex live_thread_spawn_descendants indexes descendants once. The
+    /// original leaves keep their evidence, but only replacement targets run.
+    pub fn active_leaves(&self, root: &str) -> Result<Vec<String>, Error> {
+        let mut ids = self
+            .leaves
+            .get(root)
+            .ok_or_else(|| Error::Missing(root.into()))?
+            .clone();
+        ids.retain(|id| !self.resolved.contains_key(id));
+        ids.sort_unstable();
+        Ok(ids)
+    }
+    #[cfg(feature = "python")]
+    fn expand_dependencies(
+        &self,
+        key: &str,
+        edges: &Bound<'_, PyAny>,
+        graph: &Row<'_>,
+    ) -> PyResult<Option<&'static str>> {
+        if edges.py().get_type::<PySet>().call1((edges,))?.len()? != edges.len()? {
+            return Ok(Some("执行依赖不能重复"));
+        }
+        let parents = self
+            .ancestors
+            .get(key)
+            .ok_or_else(|| PyKeyError::new_err(key.to_owned()))?;
+        let missing = Some("执行依赖不存在、引用自身或引用祖先");
+        for edge in edges.try_iter()? {
+            let edge = edge?;
+            let Ok(id) = edge.extract::<&str>() else {
+                return Ok(missing);
+            };
+            let Some(path) = self.ancestors.get(id) else {
+                return Ok(missing);
+            };
+            if id == key || parents.iter().any(|p| p == id) {
+                return Ok(missing);
+            }
+            if path.iter().any(|p| p == key) {
+                return Ok(Some("父目标不能依赖其内部尚未完成的目标"));
+            }
+            for leaf in &self.leaves[key] {
+                let deps = graph.as_any().get_item(leaf)?.cast_into::<PySet>()?;
+                for other in &self.leaves[id] {
+                    deps.add(self.resolved.get(other).unwrap_or(other))?;
+                }
+            }
+        }
+        Ok(None)
+    }
     #[cfg(feature = "python")]
     #[pyo3(name = "schedule")]
     fn py_schedule(

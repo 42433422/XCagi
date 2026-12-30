@@ -306,6 +306,79 @@ mod python {
             confidence:review.confidence, evidence:evidence))
     }
 
+    /// Reuse plan order for the frozen recipe. Like Codex agent/control/resume,
+    /// reject cycles and restore ancestors before their descendants. References
+    /// within one layer must not see their siblings' signatures.
+    #[pyfunction]
+    fn recovery_signatures<'p>(
+        nodes: &Dict<'p>,
+        shape: &Value<'p>,
+        digest: &Value<'p>,
+    ) -> PyResult<Option<(Dict<'p>, Dict<'p>)>> {
+        let py = nodes.py();
+        let positions = PyDict::new(py);
+        let rows = nodes.iter().collect::<Vec<_>>();
+        for (i, (id, _)) in rows.iter().enumerate() {
+            positions.set_item(id, i)?;
+        }
+        let mut graph = crate::plan::PlanGraph::new(rows.len());
+        let mut parents = vec![Vec::new(); rows.len()];
+        for (i, (_, node)) in rows.iter().enumerate() {
+            let deps = node.field("depends_on")?;
+            if deps.is_truthy()? {
+                for dep in deps.try_iter()? {
+                    if let Some(index) = positions.get_item(dep?)? {
+                        let j = index.extract()?;
+                        graph.depend(i, j);
+                        parents[i].push(Some(j));
+                    } else {
+                        parents[i].push(None);
+                    }
+                }
+            }
+        }
+        let Ok(order) = graph.order() else {
+            return Ok(None);
+        };
+        let descriptions = PyDict::new(py);
+        let signatures = PyDict::new(py);
+        let staged = PyDict::new(py);
+        let mut depths = vec![0usize; rows.len()];
+        let mut layer = 0;
+        for i in order {
+            let (id, node) = &rows[i];
+            let prior = parents[i].iter().flatten().map(|&j| depths[j] + 1);
+            depths[i] = prior.max().unwrap_or(0);
+            if depths[i] > layer {
+                signatures.update(staged.as_mapping())?;
+                staged.clear();
+                layer = depths[i];
+            }
+            let dependencies = PyList::empty(py);
+            for parent in &parents[i] {
+                match *parent {
+                    Some(j) => dependencies.append(signatures.as_any().get_item(&rows[j].0)?)?,
+                    None => dependencies.append(intern!(py, "external"))?,
+                }
+            }
+            dependencies.sort()?;
+            let mut params = node.field("params")?;
+            if !params.is_truthy()? {
+                params = PyDict::new(py).into_any();
+            }
+            let description = object!(py;
+                node_position: i,
+                tool_id: node.field("tool_id")?, action: node.field("action")?,
+                params: shape.call1((params, &signatures))?,
+                depends_on: dependencies,
+            );
+            staged.set_item(id, digest.call1((&description,))?)?;
+            descriptions.set_item(id, description)?;
+        }
+        signatures.update(staged.as_mapping())?;
+        Ok(Some((signatures, descriptions)))
+    }
+
     #[pyfunction]
     fn recovery_score<'py>(
         rows: &Value<'py>,
@@ -522,7 +595,7 @@ mod python {
         native_functions!(m;
             intent_processor, valid_features, valid_learning_reward, logged_propensity,
             supported_propensities, memory_source_review, recovery_evidence, recovery_decision,
-            recovery_score, recovery_rank, recovery_lineage, recovery_baseline,
+            recovery_score, recovery_rank, recovery_lineage, recovery_baseline, recovery_signatures,
         )
     }
 }
