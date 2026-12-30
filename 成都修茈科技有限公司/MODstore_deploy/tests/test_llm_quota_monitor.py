@@ -713,3 +713,33 @@ async def test_litellm_uncapped_signal_preserves_live_probe_status(
     assert row["state"] == state and row["visibility"] == "usage_only"
     assert row["remaining_percent"] is None and row["resources"] == []
     assert len(gateway["calls"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_kimi_code_uses_only_subscription_windows(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("XCMAX_KIMI_CODE_KEY", "fixture-not-a-real-key")
+
+    async def get(self, url, headers):
+        assert url == "https://api.kimi.com/coding/v1/usages"
+        assert headers["Authorization"] == "Bearer fixture-not-a-real-key"
+        assert not self.follow_redirects
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            json={
+                "usages": {
+                    "limit_5h": {"used_ratio": 0.0759, "reset_time": "2099-01-01T00:00:00Z"},
+                    "limit_month_code": {"used_ratio": True, "reset_time": "2099-01-01T00:00:00Z"},
+                    "limit_7d": {"used_ratio": 0, "reset_time": "2000-01-01T00:00:00Z"},
+                },
+                "booster_wallet": {"private": "hidden"},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    data = await llm_quota_monitor.kimi_code_subscription()
+    assert data["visibility"] == "exact" and len(data["resources"]) == 1
+    assert data["resources"][0]["used_ratio"] == 0.0759
+    assert "hidden" not in str(data) and "fixture" not in str(data)

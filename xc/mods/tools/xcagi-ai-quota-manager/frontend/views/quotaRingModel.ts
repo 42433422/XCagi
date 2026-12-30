@@ -25,6 +25,6 @@ export function quotaRingModel(window: ProviderQuotaWindow) {
   return {
     percent,
     color: percent <= 10 ? 'var(--admin-danger-text,var(--xc-color-danger))' : percent <= 25 ? 'var(--admin-warning-text,var(--xc-color-warning))' : 'var(--admin-primary,var(--xc-color-primary))',
-    label: `剩余 ${new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(Math.floor(percent * 10) / 10)}%`,
+    label: `剩余 ${new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(percent)}%`,
   }
 }

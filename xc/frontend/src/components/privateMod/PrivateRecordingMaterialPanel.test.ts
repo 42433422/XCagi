@@ -35,3 +35,22 @@ it('rejects manual MP4 uploads until preview readiness, and clears consent upon 
  expect(apiFetch).toHaveBeenCalledTimes(1)
  wrapper.unmount()
 })
+
+it('requires separate analysis consent and rereads the original ticket',async()=>{
+  const material={...record,sha256:'a'.repeat(64)}
+  const analyzed={...material,privacy_reviewed:true,brief:{steps:['打开出库单'],acceptance:['核对余量']}}
+  vi.mocked(apiFetch).mockResolvedValueOnce(list([material])).mockResolvedValueOnce(new Response(JSON.stringify(analyzed))).mockResolvedValueOnce(list([analyzed]))
+  const {wrapper}=setup()
+  await wrapper.get('.recordings-toggle').trigger('click')
+  await flushPromises()
+  const button=wrapper.findAll('button').find(el=>el.text()==='授权 AI 分析')!
+  const confirm=vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+  try {
+    await button.trigger('click')
+    expect(apiFetch).toHaveBeenCalledTimes(1)
+    await button.trigger('click')
+    await flushPromises()
+    expect(apiFetch).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('核对余量')
+  } finally {confirm.mockRestore();wrapper.unmount()}
+})
