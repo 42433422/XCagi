@@ -396,21 +396,19 @@ mod python {
         output.set_item(STREAM, snapshot()?)
     }
 
-    #[pyfunction]
-    fn interrupted_run<'py>(
-        previous: &Value<'py>,
+    type Interruption<'py> = (Value<'py>, Row<'py>, Row<'py>);
+    fn interruption_delta<'py>(
+        status: &Value<'py>,
+        meta: &Row<'py>,
         pending: bool,
         reason: &Value<'py>,
-        deepcopy: &Value<'py>,
-    ) -> PyResult<Option<Value<'py>>> {
-        let py = previous.py();
-        let status = attr!(previous, "status");
-        let meta = attr!(previous, "metadata").cast_into::<PyDict>()?;
-        let existing = dict_field!(&meta, "stream_interruption");
+    ) -> PyResult<Option<Interruption<'py>>> {
+        let py = meta.py();
+        let existing = dict_field!(meta, "stream_interruption");
         let stopped = match status.extract::<&str>()? {
             "cancelled" | "paused" => {
-                let control = dict_field!(&meta, "control");
-                if !control.is_truthy()? || control.call_method1("get", ("state",))?.ne(&status)? {
+                let control = dict_field!(meta, "control");
+                if !control.is_truthy()? || control.call_method1("get", ("state",))?.ne(status)? {
                     return Ok(None);
                 }
                 true
@@ -425,16 +423,137 @@ mod python {
                     .call_method1("get", ("worker_pending",))?
                     .is(PyBool::new(py, false)));
         let state = object!(py; reason:reason, worker_pending:pending, business_outcome:"unknown", replay_allowed:false);
-        let old = dict_field!(&meta, "recovery");
+        let old = dict_field!(meta, "recovery");
         let next = match old.cast::<PyDict>() {
             Ok(d) => d.copy()?,
             Err(_) => PyDict::new(py),
         };
-        let complete = dict_field!(&meta, "non_retryable").is(PyBool::new(py, true))
+        let complete = dict_field!(meta, "non_retryable").is(PyBool::new(py, true))
             && dict_field!(&next, "state").eq(MANUAL)?;
         if complete && existing.eq(&state)? {
             return Ok(None);
         }
+        let next_status = if stopped {
+            status.clone()
+        } else {
+            (if pending { "running" } else { "blocked" })
+                .into_pyobject(py)?
+                .into_any()
+        };
+        Ok(Some((next_status, state, next)))
+    }
+
+    // Like Codex local/live_writer, only append to this run's existing
+    // history. Reconstruct the writer's allowed changes without touching the
+    // caller's metadata, final output or derived verification projections.
+    #[pyfunction(signature=(before, after, kind, original=None))]
+    fn run_evidence_delta<'py>(
+        before: &Row<'py>,
+        after: &Row<'py>,
+        kind: &str,
+        original: Option<usize>,
+    ) -> PyResult<bool> {
+        let py = before.py();
+        let left = before.copy()?;
+        let right = after.copy()?;
+        let prior = dict_field!(&left, "events").cast_into::<PyList>()?;
+        let events = dict_field!(&right, "events").cast_into::<PyList>()?;
+        let n = original.unwrap_or_else(|| prior.len());
+        if n > prior.len()
+            || events.len() < prior.len()
+            || (kind != "control" && (original.is_some() || events.len() != n + 1))
+            || !events.get_slice(0, n).eq(prior.get_slice(0, n))?
+        {
+            return Ok(false);
+        }
+        left.del_item("events")?;
+        right.del_item("events")?;
+        let event = match kind {
+            "control" if original.is_some() => {
+                match dict_field!(&left, "status").extract::<&str>()? {
+                    "paused" => "run.paused",
+                    "cancelled" => "run.cancelled",
+                    _ => return Ok(false),
+                }
+            }
+            "audit" => {
+                let meta = dict_field!(&left, "metadata")
+                    .cast_into::<PyDict>()?
+                    .copy()?;
+                let old = match meta.get_item("stream_tool_audit")? {
+                    Some(list) => list.cast_into::<PyList>()?,
+                    None => PyList::empty(py),
+                };
+                let target = dict_field!(&right, "metadata").cast_into::<PyDict>()?;
+                let rows = dict_field!(&target, "stream_tool_audit");
+                let Ok(rows) = rows.cast::<PyList>() else {
+                    return Ok(false);
+                };
+                if rows.len() != old.len() + 1 || !rows.get_slice(0, old.len()).eq(old)? {
+                    return Ok(false);
+                }
+                meta.set_item("stream_tool_audit", rows)?;
+                left.set_item("metadata", meta)?;
+                "tool.receipt_observed"
+            }
+            "interruption" => {
+                let target = dict_field!(&right, "metadata").cast_into::<PyDict>()?;
+                let state = dict_field!(&target, "stream_interruption");
+                let Ok(state) = state.cast::<PyDict>() else {
+                    return Ok(false);
+                };
+                let pending = dict_field!(state, "worker_pending");
+                if !pending.is_instance_of::<PyBool>()
+                    || !dict_field!(state, "replay_allowed").is(PyBool::new(py, false))
+                    || !dict_field!(&target, "non_retryable").is(PyBool::new(py, true))
+                {
+                    return Ok(false);
+                }
+                let meta = dict_field!(&left, "metadata")
+                    .cast_into::<PyDict>()?
+                    .copy()?;
+                let Some((status, next_state, recovery)) = interruption_delta(
+                    &dict_field!(&left, "status"),
+                    &meta,
+                    pending.is_truthy()?,
+                    &dict_field!(state, "reason"),
+                )?
+                else {
+                    return Ok(false);
+                };
+                let out = dict_field!(&left, "final_output")
+                    .cast_into::<PyDict>()?
+                    .copy()?;
+                interrupt(&meta, &out, &next_state, &recovery, false)?;
+                left.set_item("metadata", meta)?;
+                left.set_item("final_output", out)?;
+                left.set_item("status", status)?;
+                "run.observation_interrupted"
+            }
+            _ => return Ok(false),
+        };
+        let id = dict_field!(&left, "run_id");
+        for row in events.iter().skip(n) {
+            let row = row.cast::<PyDict>()?;
+            if dict_field!(row, "event_type").ne(event)? || dict_field!(row, "run_id").ne(&id)? {
+                return Ok(false);
+            }
+        }
+        left.eq(right)
+    }
+    #[pyfunction]
+    fn interrupted_run<'py>(
+        previous: &Value<'py>,
+        pending: bool,
+        reason: &Value<'py>,
+        deepcopy: &Value<'py>,
+    ) -> PyResult<Option<Value<'py>>> {
+        let status = attr!(previous, "status");
+        let meta = attr!(previous, "metadata").cast_into::<PyDict>()?;
+        let Some((status, state, next)) = interruption_delta(&status, &meta, pending, reason)?
+        else {
+            return Ok(None);
+        };
         let run = deepcopy.call1((previous,))?;
         interrupt(
             attr!(run, "metadata").cast()?,
@@ -443,9 +562,7 @@ mod python {
             &next,
             false,
         )?;
-        if !stopped {
-            run.setattr("status", if pending { "running" } else { "blocked" })?;
-        }
+        run.setattr("status", status)?;
         Ok(Some(run))
     }
 
@@ -592,7 +709,7 @@ mod python {
     }
 
     native_functions!(pub(crate) register;
-        result_scope, child_receipt_updates, project_children, audit_evidence, interrupted_run, merge_run_receipts,
+        result_scope, child_receipt_updates, project_children, audit_evidence, interrupted_run, merge_run_receipts, run_evidence_delta,
     );
 }
 

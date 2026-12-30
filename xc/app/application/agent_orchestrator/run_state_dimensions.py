@@ -17,6 +17,7 @@ from xcagi_core import (
     raw_execution,
     restore_phase_evidence,
     run_approval_status,
+    run_evidence_delta,
     run_execution,
     run_input_reason,
     run_projection,
@@ -69,65 +70,22 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 def _run_evidence_snapshot(run: AgentRun) -> dict:
     """Specialized CAS validates source facts, excluding their derived views."""
-    snapshot = run.to_dict()
-    # Only the audit delta removes a nested key. All other comparisons are read-only.
-    snapshot["metadata"] = snapshot["metadata"].copy()
-    for key in (*STATE_DIMENSION_FIELDS, "updated_at"):
-        snapshot.pop(key)
+    from app.application.agent_orchestrator.run_models import _AGENTRUN, AgentRun
+
+    # The durable read set excludes approval, execution, verification and delivery.
+    # Avoid deriving all four only to discard them. Mods own their public projection.
+    if type(run) is AgentRun:
+        snapshot = {**run._identity(), "state_protocol": STATE_DIMENSION_PROTOCOL, **_AGENTRUN.dump(run)}
+    else:
+        snapshot = run.to_dict()
+        for key in STATE_DIMENSION_FIELDS:
+            snapshot.pop(key)
+    snapshot.pop("updated_at")
     return snapshot
 
 
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
-    """The CAS seam may add an observation marker, never rewrite execution facts."""
-    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
-    if previous.status not in {"queued", "planning", "running", "retrying", "blocked", "cancelled", "paused"}:
-        return False
-    if previous.status == "blocked" and not previous.metadata.get("stream_interruption"):
-        return False
-    if run.status not in {"running", "blocked", "cancelled", "paused"}:
-        return False
-    state = run.metadata.get("stream_interruption")
-    if not isinstance(state, dict) or state.get("replay_allowed") is not False:
-        return False
-    if (
-        state.get("business_outcome") != "unknown"
-        or run.final_output.get("stream_interruption") != state
-    ):
-        return False
-    if run.status in {"cancelled", "paused"} and (
-        (previous.metadata.get("control") or {}).get("state") != run.status
-        or previous.status != run.status
-    ):
-        return False
-    if run.status not in {"cancelled", "paused"} and (run.status == "running") != bool(
-        state.get("worker_pending")
-    ):
-        return False
-    recovery = _mapping(previous.metadata.get("recovery"))
-    if run.metadata.get("non_retryable") is not True or run.metadata.get("recovery") != {
-        **recovery,
-        "state": "manual_reconciliation_required",
-        "stream_interruption": state,
-    }:
-        return False
-    for snapshot in (before, after):
-        snapshot["metadata"] = {
-            k: v for k, v in snapshot["metadata"].items()
-            if k not in {"non_retryable", "recovery", "stream_interruption"}
-        }
-        snapshot["final_output"] = {
-            k: v for k, v in snapshot["final_output"].items() if k != "stream_interruption"
-        }
-        snapshot.pop("status")
-    return _only_appended_event(before, after, "run.observation_interrupted")
-
-
-def _only_appended_event(before: dict, after: dict, event_type: str) -> bool:
-    prior, events = before.pop("events"), after.pop("events")
-    return (
-        len(events) == len(prior) + 1 and events[:-1] == prior
-        and events[-1].get("event_type") == event_type and before == after
-    )
+    return run_evidence_delta(_run_evidence_snapshot(previous), _run_evidence_snapshot(run), "interruption")
 
 
 def control_command_matches(run: AgentRun, previous: AgentRun, command: Any) -> bool:
@@ -148,32 +106,26 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         return not control or control.get("state") == "paused"
     if run.status not in {"paused", "cancelled"} or control.get("state") != run.status:
         return False
-    expected = copy.deepcopy(previous)
+    # project_run_control only reads history and appends to its own list.
+    # Keep Mod-specific copying rules for custom runs and event containers.
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    history = previous.events
+    memo = {id(history): history.copy()} if type(previous) is AgentRun and type(history) is list else {}
+    expected = copy.deepcopy(previous, memo)
     RunLifecycleMixin._mark_controlled(
         expected,
         "pause" if run.status == "paused" else "cancel",
         requested_by=control.get("requested_by", ""),
         command_id=control.get("command_id", ""),
     )
-    before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
-    events = after.pop("events")
-    before.pop("events")
-    original = [event.to_dict() for event in previous.events]
-    if events[: len(original)] != original or any(
-        event.get("event_type") not in {"run.paused", "run.cancelled"}
-        for event in events[len(original) :]
-    ):
-        return False
-    return before == after
+    return run_evidence_delta(
+        _run_evidence_snapshot(expected), _run_evidence_snapshot(run), "control", len(previous.events)
+    )
 
 
 def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
-    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
-    old = before["metadata"].pop("stream_tool_audit", [])
-    new = after["metadata"].pop("stream_tool_audit", [])
-    if len(new) != len(old) + 1 or new[:-1] != old:
-        return False
-    return _only_appended_event(before, after, "tool.receipt_observed")
+    return run_evidence_delta(_run_evidence_snapshot(previous), _run_evidence_snapshot(run), "audit")
 
 
 def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:

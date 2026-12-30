@@ -314,6 +314,10 @@ class AgentRun:
 
     def _header(self) -> dict[str, Any]:
         from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+        return {**self._identity(), **run_state_dimensions(self)}
+
+    def _identity(self) -> dict[str, Any]:
         from app.application.agent_orchestrator.task_context import ensure_run_trace
 
         correlation = ensure_run_trace(self, live=False)
@@ -327,7 +331,6 @@ class AgentRun:
             "user_id": self.user_id,
             "message": self.message,
             "status": self.status,
-            **run_state_dimensions(self),
         }
 
 

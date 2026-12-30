@@ -290,5 +290,76 @@ mod python {
         Ok(missing)
     }
 
-    native_functions!(pub(crate) register; observation_authority, tool_observation, commit_observations, observation_view, observation_count, missing_observations);
+    // Codex handle_turn_plan_update projects the public checklist, separately
+    // from tool results. Never expose step text or include SDK explanations.
+    #[pyfunction]
+    fn plan_step_counts<'p>(plan: &Obj<'p>) -> PyResult<(usize, Bound<'p, PyDict>)> {
+        use crate::context::View;
+        use pyo3::types::IntoPyDict;
+        let mut counts = indexmap::IndexMap::<_, usize>::new();
+        for step in plan.list().into_iter().flatten().filter(View::is_object) {
+            let status = value(&step, intern!(plan.py(), "status"))?;
+            status.hash()?; // Match malformed, unhashable statuses at the Python boundary.
+            let key = match status.string() {
+                Some("pending") => "pending",
+                Some("inProgress") => "inProgress",
+                Some("completed") => "completed",
+                _ => "unknown",
+            };
+            *counts.entry(key).or_default() += 1;
+        }
+        Ok((counts.values().sum(), counts.into_py_dict(plan.py())?))
+    }
+
+    // An SDK plan belongs to a running turn. Check that authority before
+    // allowing even a replay; one ledger pass resolves both identity and version.
+    #[pyfunction]
+    fn plan_observation_version<'p>(
+        events: &Bound<'p, PyList>,
+        metadata: &Obj<'p>,
+        data: &Bound<'p, PyDict>,
+        event_id: &Obj<'p>,
+        kind: &Obj<'p>,
+        terminal: bool,
+    ) -> PyResult<(usize, &'static str)> {
+        use crate::context::View;
+        let py = data.py();
+        let id = data.as_any().get_item("turn_id")?;
+        let thread = data.as_any().get_item("thread_id")?;
+        let attempt = data.as_any().get_item("round")?;
+        let generation = metadata.field("generation")?;
+        let turns = metadata.field("lifecycle")?.field("turns")?;
+        let turn = match turns.cast::<PyDict>() {
+            Ok(rows) => rows.get_item(&id)?.unwrap_or_else(|| metadata.null()),
+            Err(_) => metadata.null(),
+        };
+        if terminal
+            || metadata.yes("revoked")?
+            || metadata.field("thread_id")?.ne(thread)?
+            || metadata.field("turn_id")?.ne(id)?
+            || !turn.text("state", "running")?
+            || turn.field("generation")?.ne(generation)?
+            || turn.field("host_attempt")?.ne(attempt)?
+        {
+            return Ok((0, "计划观察未绑定当前已授权原生轮次"));
+        }
+        data.set_item("generation", turn.get_item("generation")?)?;
+        data.set_item("host_attempt", turn.get_item("host_attempt")?)?;
+        let mut version = 1;
+        for event in events.iter() {
+            if event.getattr(intern!(py, "event_id"))?.eq(event_id)? {
+                let previous = event.getattr(intern!(py, "data"))?;
+                if value(&previous, intern!(py, "payload_digest"))?
+                    .ne(dict_field!(data, "payload_digest"))?
+                {
+                    return Ok((0, "相同计划身份出现不同原始观察"));
+                }
+                return Ok((0, ""));
+            }
+            version += usize::from(event.getattr(intern!(py, "event_type"))?.eq(kind)?);
+        }
+        Ok((version, ""))
+    }
+
+    native_functions!(pub(crate) register; observation_authority, tool_observation, commit_observations, observation_view, observation_count, missing_observations, plan_step_counts, plan_observation_version);
 }

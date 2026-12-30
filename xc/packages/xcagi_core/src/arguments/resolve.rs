@@ -72,12 +72,20 @@ pub fn reference<R: Record>(
 #[cfg(feature = "python")]
 pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
     use super::python::walk_arguments;
+    use crate::schema::clone_contract;
+    use pyo3::exceptions::PyValueError;
     use pyo3::{
         intern,
         prelude::*,
         types::{PyDict, PyList, PyString},
     };
     type Obj<'p> = Bound<'p, PyAny>;
+    fn get<'p>(v: &Obj<'p>, key: &str) -> PyResult<Option<Obj<'p>>> {
+        match v.cast::<PyDict>() {
+            Ok(map) => map.get_item(key),
+            Err(_) => Ok(None),
+        }
+    }
     #[pyfunction]
     fn reference_value<'p>(
         outputs: &Obj<'p>,
@@ -85,10 +93,6 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         expected: &str,
         selected: &Obj<'p>,
     ) -> PyResult<(Obj<'p>, String)> {
-        let get = |v: &Obj<'p>, key: &str| match v.cast::<PyDict>() {
-            Ok(map) => map.get_item(key),
-            Err(_) => Ok(None),
-        };
         reference(outputs, tokens, expected, Some(selected), get)
     }
     // Like Codex approval templates, a full reference retains its type. Build a
@@ -99,6 +103,14 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         schema: &Obj<'py>,
         render: &Obj<'py>,
     ) -> PyResult<Obj<'py>> {
+        resolve_tree(value, schema, |item, rule| render.call1((item, rule)))
+    }
+
+    fn resolve_tree<'py>(
+        value: &Obj<'py>,
+        schema: &Obj<'py>,
+        render: impl Fn(&Obj<'py>, &Obj<'py>) -> PyResult<Obj<'py>>,
+    ) -> PyResult<Obj<'py>> {
         let py = value.py();
         let null = py.None().into_bound(py);
         let mut result = null.clone();
@@ -107,13 +119,13 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
             parents.truncate(path.len());
             let rule = match (parents.last(), path.last()) {
                 (Some((parent, rule)), Some(key)) if rule.is_truthy()? => {
-                    let get = intern!(py, "get");
+                    let attr = intern!(py, "get");
                     if parent.is_instance_of::<PyList>() {
-                        rule.call_method1(get, (intern!(py, "items"),))?
+                        rule.call_method1(attr, (intern!(py, "items"),))?
                     } else {
-                        let props = rule.call_method1(get, (intern!(py, "properties"),))?;
+                        let props = rule.call_method1(attr, (intern!(py, "properties"),))?;
                         if props.is_truthy()? {
-                            props.call_method1(get, (key,))?
+                            props.call_method1(attr, (key,))?
                         } else {
                             null.clone()
                         }
@@ -127,7 +139,7 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
             } else if item.is_instance_of::<PyList>() {
                 PyList::empty(py).into_any()
             } else if item.is_instance_of::<PyString>() && item.contains(intern!(py, "{{"))? {
-                render.call1((item, &rule))?
+                render(item, &rule)?
             } else {
                 item.clone()
             };
@@ -146,6 +158,131 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
             Ok(true)
         })?;
         Ok(result)
+    }
+
+    // Preserve the host Unicode tables. Only a whole placeholder is typed;
+    // one failed lookup must discard all partial replacements in this string.
+    fn substitute<'p>(
+        text: &Obj<'p>,
+        split: &Obj<'p>,
+        mut resolve: impl FnMut(&Obj<'p>, bool) -> PyResult<Option<Obj<'p>>>,
+    ) -> PyResult<Obj<'p>> {
+        let py = text.py();
+        let parts = split.call1((text,))?.cast_into::<PyList>()?;
+        let strip = intern!(py, "strip");
+        let full = parts.len() == 3
+            && !parts.get_item(0)?.call_method0(strip)?.is_truthy()?
+            && !parts.get_item(2)?.call_method0(strip)?.is_truthy()?;
+        for i in (1..parts.len()).step_by(2) {
+            let Some(v) = resolve(&parts.get_item(i)?, full)? else {
+                return Ok(text.clone());
+            };
+            if full {
+                return Ok(v);
+            }
+            parts.set_item(i, v.str()?)?;
+        }
+        intern!(py, "").call_method1(intern!(py, "join"), (parts,))
+    }
+
+    #[pyfunction]
+    fn select_reference<'p>(
+        text: &Obj<'p>,
+        path: &Obj<'p>,
+        selected: &Obj<'p>,
+        split: &Obj<'p>,
+    ) -> PyResult<(Obj<'p>, bool)> {
+        let py = text.py();
+        let strip = intern!(py, "strip");
+        let key = path.call_method0(strip)?;
+        let mut found = false;
+        let out = substitute(text, split, |raw, full| {
+            if raw.call_method0(strip)?.eq(&key)? {
+                found = true;
+                let out = if full {
+                    clone_contract(selected)?
+                } else {
+                    selected.clone()
+                };
+                Ok(Some(out))
+            } else {
+                let prefix = intern!(py, "{{").as_any().add(raw)?;
+                Ok(Some(prefix.add(intern!(py, "}}"))?))
+            }
+        })?;
+        Ok((out, found))
+    }
+
+    fn tokens(path: &Obj<'_>, tokenize: &Obj<'_>, limit: usize) -> PyResult<Vec<Option<String>>> {
+        let key = path.call_method0(intern!(path.py(), "strip"))?;
+        super::reference_tokens(tokenize.call1((key,))?.extract()?, limit)
+            .map_err(PyValueError::new_err)
+    }
+
+    fn independent<'p>(v: Obj<'p>) -> PyResult<Obj<'p>> {
+        if v.is_instance_of::<PyList>() || v.is_instance_of::<PyDict>() {
+            clone_contract(&v)
+        } else {
+            Ok(v)
+        }
+    }
+
+    #[pyfunction]
+    fn render_references<'p>(
+        value: &Obj<'p>,
+        schema: &Obj<'p>,
+        outputs: &Obj<'p>,
+        syntax: (Obj<'p>, Obj<'p>, usize),
+        reject: &Obj<'p>,
+    ) -> PyResult<Obj<'p>> {
+        let py = value.py();
+        let (split, tokenize, limit) = syntax;
+        resolve_tree(value, schema, |text, rule| {
+            substitute(text, &split, |raw, full| {
+                let mut expected = intern!(py, "").clone();
+                if full && rule.is_truthy()? {
+                    let kind = rule.call_method1(intern!(py, "get"), (intern!(py, "type"),))?;
+                    if kind.is_truthy()? {
+                        expected = kind.str()?;
+                    }
+                }
+                let parsed = match tokens(raw, &tokenize, limit) {
+                    Ok(v) => v,
+                    Err(e) if e.is_instance_of::<PyValueError>(py) => {
+                        reject.call1((raw, rule, e.value(py).str()?, py.None(), true))?;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let (v, reason) = reference(outputs, parsed, expected.extract()?, None, get)?;
+                if reason.is_empty() {
+                    return independent(v).map(Some);
+                }
+                reject.call1((raw, rule, reason, v, false))?;
+                Ok(None)
+            })
+        })
+    }
+
+    #[pyfunction]
+    fn reference_projections<'p>(
+        outputs: &Obj<'p>,
+        path: &Obj<'p>,
+        expected: &str,
+        rows: &Bound<'p, PyList>,
+        tokenize: &Obj<'p>,
+        limit: usize,
+    ) -> PyResult<Vec<Obj<'p>>> {
+        let parsed = tokens(path, tokenize, limit)?;
+        let mut values = Vec::with_capacity(rows.len().min(20));
+        for row in rows.iter().take(20) {
+            let (v, reason) = reference_value(outputs, parsed.clone(), expected, &row)?;
+            if !reason.is_empty() {
+                return Ok(Vec::new());
+            }
+            values.push(independent(v)?);
+        }
+        Ok(values)
     }
 
     #[pyfunction]
@@ -176,7 +313,6 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         params: &Bound<'py, PyDict>,
         validate: &Obj<'py>,
     ) -> PyResult<(Obj<'py>, Bound<'py, PyList>)> {
-        use crate::schema::clone_contract;
         let py = params.py();
         let unchanged = || Ok((params.clone().into_any(), PyList::empty(py)));
         if tool_id.ne(intern!(py, "employee"))? || action.ne(intern!(py, "execute"))? {
@@ -244,5 +380,5 @@ pub(super) fn register(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRe
         Ok((host, deferred))
     }
 
-    native_functions!(m; reference_value, resolve_argument_tree, apply_reference_values, employee_reference_params)
+    native_functions!(m; reference_value, resolve_argument_tree, apply_reference_values, employee_reference_params, render_references, select_reference, reference_projections)
 }

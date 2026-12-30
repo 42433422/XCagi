@@ -234,3 +234,32 @@ def test_task_and_replay_preserve_late_unsettled_receipt(late):
     assert not run_outcome_uncertain(run)
     run.steps.append(AgentStep("read", "customer", "list", output=late))
     assert run_outcome_uncertain(run)
+
+
+@pytest.mark.parametrize("change", ["revive", "foreign", "switch", "unpause"])
+def test_observation_delta_cannot_reopen_or_relabel_original_work(change):
+    from xcagi_core import interrupted_run
+
+    from app.application.agent_orchestrator.run_state_dimensions import (
+        valid_stream_interruption_update,
+    )
+
+    run = AgentRun("owner", "running task", status="running")
+    if change == "switch":
+        candidate = copy.deepcopy(run)
+        RunLifecycleMixin._mark_controlled(candidate, "pause")
+        candidate.events[-1].event_type = "run.cancelled"
+        assert not valid_control_update(candidate, run)
+        return
+    if change == "unpause":
+        RunLifecycleMixin._mark_controlled(run, "pause")
+    candidate = interrupted_run(run, True, "disconnect", copy.deepcopy)
+    candidate.add_event("run.observation_interrupted")
+    assert valid_stream_interruption_update(candidate, run)
+    if change == "revive":
+        run = interrupted_run(run, False, "lost", copy.deepcopy)
+    elif change == "foreign":
+        candidate.events[-1].run_id = "other-run"
+    else:
+        candidate.status = "running"
+    assert not valid_stream_interruption_update(candidate, run)
