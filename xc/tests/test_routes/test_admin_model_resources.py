@@ -150,3 +150,25 @@ def test_existing_mimo_quota_projection_uses_only_exact_current_window():
     row.update(remaining_percent=0, resources=[{"resource": "general", "total_credits": 100,
         "used_credits": 105, "interval_reset_at_ms": future}])
     assert project_model_resources({}, snapshot)["providers"][1]["quota_windows"][0]["remaining"] == 0
+
+
+def test_bound_codex_snapshot(tmp_path, monkeypatch):
+    import json
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("XCAGI_CODEX_QUOTA_FILE", str(path))
+    monkeypatch.setenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", "owner")
+    now = datetime.now(UTC)
+    data = {"accountId": "owner", "checked_at": now.isoformat(), "rateLimits": {
+        "limitId": "codex", "primary": {"usedPercent": 93, "windowDurationMins": 10080,
+                                       "resetsAt": int(now.timestamp()) + 600}}}
+
+    def read():
+        return next(p for p in project_model_resources({})["providers"] if p["provider"] == "Codex")
+
+    assert read()["quota_status"] == "unknown"
+    path.write_text(json.dumps(data))
+    assert read()["quota_windows"][0]["remaining"] == 7
+    assert "owner" not in str(read())
+    monkeypatch.setenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", "other")
+    assert read()["quota_windows"] == []

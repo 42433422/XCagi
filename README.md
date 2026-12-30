@@ -602,3 +602,5 @@
 | Q99 | C | P140 | 宪章修订与根本控制 |
 | Q100 | D | P101 | 使命与产业终态 |
 | Q101 | A | P140 | 宪章修订与根本控制 |
+
+管理端额度采集复用 [OpenAI Codex CLI 0.153.4](https://github.com/openai/codex/tree/rust-v0.153.4)（Apache-2.0）的 app-server。采集进程与管理端配置相同的 XCAGI_PLATFORM_CODEX_ACCOUNT_ID（独立授权的账号 ID）和 XCAGI_CODEX_QUOTA_FILE（受保护的本地绝对路径）。在已登录的平台账号下每分钟运行一次 xc/scripts/dev/sample_codex_quota.py，管理端只读五分钟内的快照。
