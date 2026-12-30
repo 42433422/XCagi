@@ -33,6 +33,7 @@ from app.application.employee_runtime.office_workers import (
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
 from app.application.employee_runtime.risk_gate import gate_action_or_block
+from app.domain.employee.invocation import employee_invocation
 from app.domain.employee.memory_scope import MemoryScope
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -253,10 +254,7 @@ class EmployeeAgent:
         if denial := employee_admission_denial(employee_id, trusted_context, payload=payload):
             return denial
 
-        from app.application.employee_runtime.management_skills import (
-            employee_business_input,
-            management_dispatch_input,
-        )
+        from app.application.employee_runtime.management_skills import management_dispatch_input
 
         try:
             management_input = management_dispatch_input(
@@ -269,27 +267,15 @@ class EmployeeAgent:
                 "error": str(exc),
             }
 
-        from app.application.admin_control.solution_reception import cooperation_action, reception_action
+        from app.application.admin_control.solution_reception import (
+            cooperation_action,
+            reception_action,
+        )
 
         solution_task = bool(management_input and reception_action(employee_id, management_input))
         if session_id:
             trusted_context.setdefault("session_id", session_id)
-        payload = employee_business_input(payload)
-        for key in ("invoke_mode", "source", "client_surface"):
-            if trusted_context.get(key):
-                payload[key] = trusted_context[key]
-        if trusted_context.get("employee_collaboration_run") is True:
-            outputs = trusted_context.get("node_outputs")
-            payload.update(
-                invoke_mode="collaboration_context",
-                source="employee_collaboration",
-                client_surface="employee_runtime",
-                root_employee_id=str(trusted_context.get("employee_id") or employee_id),
-                upstream_outputs=dict(outputs) if isinstance(outputs, dict) else {},
-                skip_collaboration=True,
-            )
-        elif trusted_context.get("employee_collaboration_skip") is True:
-            payload["skip_collaboration"] = True
+        payload = employee_invocation(payload, trusted_context, employee_id)
         if workspace_root:
             payload["workspace_root"] = workspace_root
         logger.info("employee_agent_run task_len=%s", len(task or ""))

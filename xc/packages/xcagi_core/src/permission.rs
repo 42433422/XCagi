@@ -10,7 +10,7 @@ use pyo3::{
 
 pub mod ledger;
 #[cfg(feature = "python")]
-mod turn;
+pub(crate) mod turn;
 
 type Denial = (&'static str, &'static str);
 

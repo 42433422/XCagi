@@ -19,52 +19,32 @@ PARAMS = {"idempotency_key": "same-call", "name": "fixture"}
 @pytest.mark.parametrize("field,value", [("user_id", "other-user"), ("mod_id", "other-mod")])
 def test_replay_cannot_disclose_another_actor_or_mod_result(claims, field, value):
     context = {**CONTEXT, "mod_id": "mod-a"}
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
-    assert replay is None
+    key = _claim(context)
     permissions.finish_idempotent_replay(
         key, {"success": True, "data": {"private": "original-scope"}}
     )
     permissions.drop_process_idempotency_memory()
-    changed_key, denied = permissions.begin_idempotent_replay(
-        {**context, field: value},
-        "products",
-        "create",
-        PARAMS,
-    )
+    changed_key, denied = _begin({**context, field: value})
     assert changed_key == key
     assert denied["error_code"] == "idempotency_conflict" and denied["retryable"] is False
     assert "original-scope" not in str(denied)
-    assert (
-        permissions.begin_idempotent_replay(context, "products", "create", PARAMS)[1]["success"]
-        is True
-    )
+    assert _begin(context)[1]["success"] is True
 
 
 def test_same_actor_and_mod_session_renewal_replays_original_effect(claims):
-    context = {
-        **CONTEXT,
-        "_actor_authorization": {
-            "user_id": "421",
-            "mod_id": "mod-a",
-            "session_row_id": 1,
-        },
-    }
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
-    assert replay is None
+    actor = {"user_id": "421", "mod_id": "mod-a", "session_row_id": 1}
+    context = {**CONTEXT, "_actor_authorization": actor}
+    key = _claim(context)
     permissions.finish_idempotent_replay(key, {"success": True, "data": {"id": 7}})
-    context["_actor_authorization"]["session_row_id"] = 2
-    assert permissions.begin_idempotent_replay(context, "products", "create", PARAMS)[1] == {
-        "success": True,
-        "data": {"id": 7},
-    }
+    actor["session_row_id"] = 2
+    assert _begin(context)[1] == {"success": True, "data": {"id": 7}}
 
 
 @pytest.mark.parametrize(
     "output", [{"success": True, "data": {"private": "legacy"}}, {"outcome": "unknown"}]
 )
 def test_legacy_unbound_identity_neither_replays_nor_reclaims_effect(claims, output):
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     permissions.finish_idempotent_replay(key, output)
     with sqlite3.connect(claims) as conn:
         conn.execute(
@@ -78,12 +58,22 @@ def test_legacy_unbound_identity_neither_replays_nor_reclaims_effect(claims, out
     assert denied["retryable"] is False and "legacy" not in str(denied)
     with sqlite3.connect(claims) as conn:
         assert conn.execute("select count(*) from tool_idempotency").fetchone()[0] == 1
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     assert result["effect"] == "unknown" and result["committed"] is False
 
 
-def _begin():
-    return permissions.begin_idempotent_replay(CONTEXT, "products", "create", PARAMS)
+def _begin(context=CONTEXT, params=PARAMS):
+    return permissions.begin_idempotent_replay(context, "products", "create", params)
+
+
+def _claim(context=CONTEXT, params=PARAMS):
+    key, replay = _begin(context, params)
+    assert replay is None
+    return key
+
+
+def _reconcile(turn=PARAMS["idempotency_key"], *, tenant=CONTEXT["tenant_id"]):
+    return permissions.reconcile_turn_effect(tenant_id=tenant, idempotency_key=turn)
 
 
 @pytest.fixture
@@ -100,8 +90,7 @@ def claims(tmp_path, monkeypatch):
 def test_receipt_lookup_filters_before_decoding_and_matches_literal_turn_keys(claims):
     turn = "出库_%:A"
     context = {**CONTEXT, "idempotency_key": turn}
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
-    assert replay is None
+    key = _claim(context)
     permissions.finish_idempotent_replay(key, {"success": True})
     with sqlite3.connect(claims) as db:
         for scope in ("4210:x:" + turn, "421:x:出库_abc:A", "421:x:出库_%:a"):
@@ -109,16 +98,15 @@ def test_receipt_lookup_filters_before_decoding_and_matches_literal_turn_keys(cl
                 "insert into tool_idempotency values (?, 'foreign', 'owner', 0, cast(x'ff' as text), 'write')",
                 (scope,),
             )
-    effect = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key=turn)
+    effect = _reconcile(turn)
     assert effect["committed"] and effect["records"] == 1
 
 
 def test_reconcile_turn_effect_reports_committed(claims):
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     permissions.finish_idempotent_replay(key, {"success": True, "data": {"ok": True}})
 
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
 
     assert result["effect"] == "committed"
     assert result["committed"] is True
@@ -137,12 +125,10 @@ def test_reconcile_read_success_is_not_a_write(claims, monkeypatch, memory):
     if not memory:
         permissions.drop_process_idempotency_memory()
     assert permissions.begin_idempotent_replay(CONTEXT, "products", "query", params)[1] == output
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     assert result["effect"] == "none" and result["committed"] is False
     assert result["records"] == 1 and result["unknown"] == 0
-    assert permissions.reconcile_turn_effect(
-        tenant_id="422", idempotency_key="same-call"
-    )["records"] == 0
+    assert _reconcile(tenant="422")["records"] == 0
 
 
 @pytest.mark.parametrize(
@@ -155,7 +141,7 @@ def test_reconcile_mixed_read_write_does_not_hide_unknown(claims, write_output):
     if write_output is not None:
         permissions.finish_idempotent_replay(write, write_output)
     permissions.drop_process_idempotency_memory()
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     committed = write_output == {"success": True}
     assert result["effect"] == ("committed" if committed else "unknown")
     assert result["committed"] is committed
@@ -181,7 +167,7 @@ def test_reconcile_conditional_read_contract(claims, writes):
     assert replay is None
     permissions.finish_idempotent_replay(key, {"success": True})
     permissions.drop_process_idempotency_memory()
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     assert result["effect"] == ("committed" if writes else "none")
     assert result["committed"] is writes
 
@@ -203,9 +189,7 @@ def test_reconcile_uses_executor_verdict_before_dispatch_context(claims):
     assert replay is None
     permissions.finish_idempotent_replay(key, {"success": True})
     permissions.drop_process_idempotency_memory()
-    assert permissions.reconcile_turn_effect(
-        tenant_id="421", idempotency_key="same-call"
-    )["effect"] == "none"
+    assert _reconcile()["effect"] == "none"
 
 
 def test_reconcile_pre_upgrade_ledger_is_unknown_and_not_mutated(tmp_path, monkeypatch):
@@ -223,7 +207,7 @@ def test_reconcile_pre_upgrade_ledger_is_unknown_and_not_mutated(tmp_path, monke
             "insert into tool_idempotency values (?, ?, 'legacy', 0, ?)",
             (key, fingerprint, '{"success":true}'),
         )
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     assert result["effect"] == "unknown" and not result["committed"]
     with sqlite3.connect(path) as conn:
         assert "effect_kind" not in {r[1] for r in conn.execute("pragma table_info(tool_idempotency)")}
@@ -233,13 +217,11 @@ def test_reconcile_pre_upgrade_ledger_is_unknown_and_not_mutated(tmp_path, monke
     with sqlite3.connect(path) as conn:
         assert conn.execute("select effect_kind from tool_idempotency").fetchone() == (None,)
     permissions.drop_process_idempotency_memory()
-    assert permissions.reconcile_turn_effect(
-        tenant_id="421", idempotency_key="same-call"
-    )["effect"] == "unknown"
+    assert _reconcile()["effect"] == "unknown"
 
 
 def test_reconcile_turn_effect_none_without_records(claims):
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="unknown-turn")
+    result = _reconcile("unknown-turn")
 
     assert result == {
         "effect": "none",
@@ -253,7 +235,7 @@ def test_reconcile_turn_effect_none_without_records(claims):
 def test_reconcile_turn_effect_unknown_while_inflight(claims):
     _begin()
 
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
 
     assert result["effect"] == "unknown"
     assert result["in_flight"] == 1
@@ -261,18 +243,15 @@ def test_reconcile_turn_effect_unknown_while_inflight(claims):
 
 @pytest.mark.parametrize("unresolved", [None, {"success": False, "outcome": "unknown"}])
 def test_reconcile_turn_does_not_hide_an_unresolved_effect_after_a_success(claims, unresolved):
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     permissions.finish_idempotent_replay(key, {"success": True, "data": {"id": 7}})
-    second, replay = permissions.begin_idempotent_replay(
-        {**CONTEXT, "task_id": "second-task"}, "products", "create", PARAMS
-    )
+    second, replay = _begin({**CONTEXT, "task_id": "second-task"})
     assert replay is None and second != key
     if unresolved is not None:
         permissions.finish_idempotent_replay(second, unresolved)
     permissions.drop_process_idempotency_memory()
 
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
 
     assert result["committed"] is True
     assert result["records"] == 2
@@ -286,7 +265,7 @@ def test_reconcile_turn_requires_a_tenant_before_reading_any_receipt(claims):
     permissions.finish_idempotent_replay(key, {"success": True, "data": {"id": 7}})
 
     with pytest.raises(ValueError, match="tenant"):
-        permissions.reconcile_turn_effect(tenant_id="", idempotency_key="same-call")
+        _reconcile(tenant="")
 
 
 @pytest.mark.parametrize("missing", ["file", "table"])
@@ -301,7 +280,7 @@ def test_reconcile_does_not_replace_missing_evidence_with_an_empty_ledger(
             conn.execute("create table unrelated(id integer primary key)")
 
     with pytest.raises(sqlite3.OperationalError):
-        permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+        _reconcile()
 
     if missing == "file":
         assert not path.parent.exists()
@@ -316,8 +295,7 @@ def test_reconcile_does_not_replace_missing_evidence_with_an_empty_ledger(
 def test_known_wait_keeps_the_original_effect_claim_across_restart(claims, state):
     from app.domain.task_lifecycle.results import execution_result_pending_state
 
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     with sqlite3.connect(claims) as conn:
         conn.execute("insert into effects default values")
     permissions.finish_idempotent_replay(key, {"success": False, "status": state})
@@ -328,7 +306,7 @@ def test_known_wait_keeps_the_original_effect_claim_across_restart(claims, state
     assert replay is not None and replay["retryable"] is False
     assert execution_result_pending_state(replay) == state
     assert replay.get("outcome") != "unknown"
-    result = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="same-call")
+    result = _reconcile()
     assert result["effect"] == "unknown" and result["failed"] == 0
     assert _effect_count(claims) == 1
 
@@ -345,7 +323,7 @@ def _process_claim(path, sender, barrier, release, mode, context, params):
     report = permissions.recover_idempotent_claims() if mode == "recover" else None
     if barrier is not None:
         barrier.wait(timeout=30)
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", params)
+    key, replay = _begin(context, params)
     if replay is None:
         # Deliberately no business-key uniqueness: a duplicate dispatch really writes twice.
         with sqlite3.connect(path) as conn:
@@ -423,7 +401,7 @@ def test_two_live_processes_cannot_claim_the_same_tool_effect(claims, different_
         for process, _receiver in workers:
             process.join(timeout=30)
             assert process.exitcode == 0
-        _key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
+        _key, replay = _begin(context)
         assert replay == {"success": True, "data": {"effect_id": 1}}
         assert _effect_count(claims) == 1
     finally:
@@ -486,8 +464,7 @@ def test_fresh_process_retains_a_crashed_workers_committed_effect(claims, differ
     ],
 )
 def test_unsettled_receipt_is_retained_across_restart(claims, output):
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     permissions.finish_idempotent_replay(key, output)
     permissions.drop_process_idempotency_memory()
     assert permissions.recover_idempotent_claims()["retained_unknown"] == 1
@@ -499,9 +476,7 @@ def test_unsettled_receipt_is_retained_across_restart(claims, output):
     else:
         assert replay["outcome"] == "unknown"
         assert replay["reconciliation_required"] is True
-    _key, conflict = permissions.begin_idempotent_replay(
-        CONTEXT, "products", "create", {**PARAMS, "name": "changed"}
-    )
+    _key, conflict = _begin(params={**PARAMS, "name": "changed"})
     assert conflict["error_code"] == "idempotency_conflict"
 
 
@@ -510,24 +485,20 @@ def test_known_failure_releases_claim_and_success_stays_replayable(claims, monke
     if backend == "memory":
         monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", "memory")
     context = {**CONTEXT, "idempotency_key": "known-failure-server"}
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
-    assert replay is None
+    key = _claim(context)
     permissions.finish_idempotent_replay(key, {"success": False, "error_code": "tool_bad_request"})
-    reclaimed, replay = permissions.begin_idempotent_replay(
-        context, "products", "create", {**PARAMS, "idempotency_key": "changed-after-no-effect"}
-    )
+    reclaimed, replay = _begin(context, {**PARAMS, "idempotency_key": "changed-after-no-effect"})
     assert reclaimed == key
     assert replay is None
     result = {"success": True, "data": {"id": 7}}
     permissions.finish_idempotent_replay(key, result)
-    assert permissions.begin_idempotent_replay(context, "products", "create", PARAMS)[1] == result
+    assert _begin(context)[1] == result
     assert permissions.recover_idempotent_claims()["replayable"] == 1
 
 
 @pytest.mark.parametrize("output", [{"success": True}, {"success": False}, {"outcome": "unknown"}])
 def test_stale_owner_cannot_finish_or_delete_another_claim(claims, output):
-    key, replay = _begin()
-    assert replay is None
+    key = _claim()
     with sqlite3.connect(claims) as conn:
         conn.execute(
             "update tool_idempotency set owner = ? where scope_key = ?", ("another-owner", key)
@@ -538,6 +509,18 @@ def test_stale_owner_cannot_finish_or_delete_another_claim(claims, output):
         assert conn.execute(
             "select owner, inflight, output_json from tool_idempotency"
         ).fetchone() == ("another-owner", 1, "")
+
+
+def _office_step(monkeypatch, dispatch, node_id="write"):
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    return AgentStep(
+        node_id=node_id,
+        tool_id="generate_office_document",
+        action="execute",
+        params={"user_request": "fixture export", "output_format": "docx"},
+    )
 
 
 @pytest.mark.parametrize(
@@ -558,16 +541,8 @@ def test_executor_keeps_ambiguous_dispatch_non_replayable(claims, monkeypatch, m
             return {"success": True, "data": None}
         return {"success": True, "file_name": "fixture.docx"}
 
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
-    )
     executor = AgentToolExecutor()
-    step = AgentStep(
-        node_id="write",
-        tool_id="generate_office_document",
-        action="execute",
-        params={"user_request": "fixture export", "output_format": "docx"},
-    )
+    step = _office_step(monkeypatch, dispatch)
     context = {**CONTEXT, "idempotency_key": "uncertain-dispatch"}
     if mode == "runtime_error":
         with pytest.raises(RuntimeError, match="fixture interrupted"):
@@ -587,6 +562,7 @@ def test_executor_keeps_ambiguous_dispatch_non_replayable(claims, monkeypatch, m
         429,
         500,
         503,
+        "explicit_refusal",
         "hidden_io",
         "nested_unknown",
         "generic_false",
@@ -613,6 +589,8 @@ def test_valid_receipt_cannot_release_or_complete_an_uncertain_effect(claims, mo
             }
             if isinstance(failure, int):
                 result["status_code"] = failure
+            elif failure == "explicit_refusal":
+                result.update(http_status="503", retryable=False)
             elif failure == "hidden_io":
                 budget.uncertain.append({"kind": "http_transport_error", "method": "POST"})
             elif failure == "nested_unknown":
@@ -623,21 +601,14 @@ def test_valid_receipt_cannot_release_or_complete_an_uncertain_effect(claims, mo
                 conn.execute("insert into effects default values")
             return result
 
-        monkeypatch.setattr(
-            "app.application.facades.tools_facade.execute_registered_workflow_tool",
-            dispatch,
-        )
         executor = AgentToolExecutor()
-        step = AgentStep(
-            node_id="write",
-            tool_id="generate_office_document",
-            action="execute",
-            params={"user_request": "fixture export", "output_format": "docx"},
-        )
+        step = _office_step(monkeypatch, dispatch)
         context = {**CONTEXT, "idempotency_key": "valid-uncertain-dispatch"}
         result = executor.execute(step, runtime_context=context)
     assert result["success"] is False and result["outcome"] == "unknown"
     assert result.get("error_code") != "output_schema_validation_failed"
+    if failure == "explicit_refusal":
+        assert result["error_code"] == "tool_unavailable" and result["retryable"] is False
     permissions.drop_process_idempotency_memory()
     replay = executor.execute(step, runtime_context=context)
     assert replay["success"] is False and replay["outcome"] == "unknown"
@@ -677,16 +648,7 @@ def test_first_executor_receipt_matches_durable_unfinished_replay(
             **marker,
         }
 
-    monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        dispatch,
-    )
-    step = AgentStep(
-        node_id="export",
-        tool_id="generate_office_document",
-        action="execute",
-        params={"user_request": "fixture export", "output_format": "docx"},
-    )
+    step = _office_step(monkeypatch, dispatch, "export")
     context = {**CONTEXT, "idempotency_key": "unknown-export"}
     first = AgentToolExecutor().execute(step, runtime_context=context)
     assert first["success"] is False and first["retryable"] is False
@@ -704,12 +666,7 @@ def test_first_executor_receipt_matches_durable_unfinished_replay(
     replay = AgentToolExecutor().execute(step, runtime_context=context)
     assert replay == first
     assert _effect_count(claims) == 1
-    assert (
-        permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="unknown-export")[
-            "effect"
-        ]
-        == "unknown"
-    )
+    assert _reconcile("unknown-export")["effect"] == "unknown"
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "memory"])
@@ -731,28 +688,21 @@ def test_client_receipt_replays_across_runs_and_remains_bound_to_each_server_int
         for run in ("run-a", "run-b")
     ]
     params = {**PARAMS, "idempotency_key": "server-run-a"}
-    key, replay = permissions.begin_idempotent_replay(contexts[0], "products", "create", params)
-    assert replay is None
+    key = _claim(contexts[0], params)
     permissions.finish_idempotent_replay(key, output)
     if backend == "sqlite":
         permissions.drop_process_idempotency_memory()
 
-    next_key, replay = permissions.begin_idempotent_replay(
-        contexts[1], "products", "create", params
-    )
+    next_key, replay = _begin(contexts[1], params)
     assert next_key == key and replay is not None
     for context in contexts:
         changed = {**PARAMS, "idempotency_key": "replacement-client"}
-        bound_key, bound_replay = permissions.begin_idempotent_replay(
-            context, "products", "create", changed
-        )
+        bound_key, bound_replay = _begin(context, changed)
         assert bound_key == key and bound_replay == replay
         # Independent business verification must read the same original receipt.
         assert permissions.idempotency_scope_key(context, "products", "create", changed) == key
         assert permissions._reread_claim(key)["output"] == replay
-        reconciled = permissions.reconcile_turn_effect(
-            tenant_id="421", idempotency_key=context["idempotency_key"]
-        )
+        reconciled = _reconcile(context["idempotency_key"])
         assert reconciled["effect"] == effect and reconciled["records"] == 1
 
 
@@ -760,8 +710,7 @@ def test_client_receipt_replays_across_runs_and_remains_bound_to_each_server_int
 def test_old_server_only_receipt_cannot_be_bypassed_by_adding_a_client_key(claims, output):
     context = {**CONTEXT, "idempotency_key": "old-server-intent"}
     params = {"name": "fixture"}
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", params)
-    assert replay is None
+    key = _claim(context, params)
     if output is not None:
         permissions.finish_idempotent_replay(key, output)
     with sqlite3.connect(claims) as conn:
@@ -770,42 +719,33 @@ def test_old_server_only_receipt_cannot_be_bypassed_by_adding_a_client_key(claim
 
     changed = {**params, "idempotency_key": "added-after-upgrade"}
     assert permissions.idempotency_scope_key(context, "products", "create", changed) == key
-    before = permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="old-server-intent")
+    before = _reconcile("old-server-intent")
     assert before["records"] == 1
-    rebound, replay = permissions.begin_idempotent_replay(context, "products", "create", changed)
+    rebound, replay = _begin(context, changed)
     assert rebound == key and replay is not None
     assert (
         replay.get("success") is True
         if output == {"success": True}
         else replay["outcome"] == "unknown"
     )
-    assert (
-        permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="old-server-intent")
-        == before
-    )
+    assert _reconcile("old-server-intent") == before
     with sqlite3.connect(claims) as conn:
         assert conn.execute("select count(*) from tool_idempotency").fetchone()[0] == 1
 
 
 def test_old_client_only_receipt_can_bind_a_new_server_intent_without_reexecution(claims):
     client_context = {**CONTEXT, "task_id": "", "run_id": "old-run"}
-    key, replay = permissions.begin_idempotent_replay(client_context, "products", "create", PARAMS)
-    assert replay is None
+    key = _claim(client_context)
     receipt = {"success": True, "data": {"id": 7}}
     permissions.finish_idempotent_replay(key, receipt)
     with sqlite3.connect(claims) as conn:
         conn.execute("drop table tool_idempotency_bindings")
     permissions.drop_process_idempotency_memory()
     context = {**client_context, "run_id": "new-run", "idempotency_key": "new-server"}
-    rebound, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
+    rebound, replay = _begin(context)
     assert rebound == key and replay == receipt
-    assert permissions.begin_idempotent_replay(
-        context, "products", "create", {"name": "fixture"}
-    ) == (key, receipt)
-    assert (
-        permissions.reconcile_turn_effect(tenant_id="421", idempotency_key="new-server")["records"]
-        == 1
-    )
+    assert _begin(context, {"name": "fixture"}) == (key, receipt)
+    assert _reconcile("new-server")["records"] == 1
 
 
 @pytest.mark.parametrize(
@@ -813,8 +753,7 @@ def test_old_client_only_receipt_can_bind_a_new_server_intent_without_reexecutio
 )
 def test_server_binding_preserves_actor_mod_and_parameter_fingerprint(claims, field, value):
     context = {**CONTEXT, "mod_id": "mod-a", "idempotency_key": "bound-server"}
-    key, replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
-    assert replay is None
+    key = _claim(context)
     permissions.finish_idempotent_replay(key, {"success": True, "data": {"private": "original"}})
     permissions.drop_process_idempotency_memory()
     changed_context = {**context, **({field: value} if field != "name" else {})}
@@ -823,22 +762,18 @@ def test_server_binding_preserves_actor_mod_and_parameter_fingerprint(claims, fi
         "idempotency_key": "new-client",
         **({field: value} if field == "name" else {}),
     }
-    rebound, denied = permissions.begin_idempotent_replay(
-        changed_context, "products", "create", changed_params
-    )
+    rebound, denied = _begin(changed_context, changed_params)
     assert rebound == key and denied["error_code"] == "idempotency_conflict"
     assert "original" not in str(denied)
 
 
 def test_server_binding_cannot_be_erased_by_a_stale_claim_owner(claims):
     context = {**CONTEXT, "idempotency_key": "bound-server"}
-    key, _replay = permissions.begin_idempotent_replay(context, "products", "create", PARAMS)
+    key, _replay = _begin(context)
     with sqlite3.connect(claims) as conn:
         conn.execute("update tool_idempotency set owner = 'new-owner' where scope_key = ?", (key,))
     with pytest.raises(RuntimeError, match="执行权已变化"):
         permissions.finish_idempotent_replay(key, {"success": False})
     permissions.drop_process_idempotency_memory()
-    rebound, replay = permissions.begin_idempotent_replay(
-        context, "products", "create", {"name": "fixture"}
-    )
+    rebound, replay = _begin(context, {"name": "fixture"})
     assert rebound == key and replay["outcome"] == "unknown" and replay["retryable"] is False

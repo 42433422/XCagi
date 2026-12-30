@@ -10,43 +10,20 @@ import pytest
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.infrastructure.tenant_scope import current_tenant_id, tenant_scope
 from app.infrastructure.workflow.langgraph_runtime import XCAGILangGraphRuntime as WorkflowEngine
-
-
-def _engine_with_dispatch(dispatch):
-    return WorkflowEngine(tool_dispatcher=dispatch)
+from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
 
 
 def _plan(nodes):
-    return PlanGraph(
-        plan_id="p1",
-        intent="parallel_test",
-        todo_steps=["t"],
-        nodes=nodes,
-        risk_level="low",
-    )
+    return PlanGraph("p1", "parallel_test", todo_steps=["t"], nodes=nodes)
 
 
 def _read_node(node_id: str, marker: str = "", **kw) -> WorkflowNode:
-    return WorkflowNode(
-        node_id=node_id,
-        tool_id="products",
-        action="query",
-        params={"marker": marker},
-        risk="low",
-        idempotent=True,
-        **kw,
-    )
+    return WorkflowNode(node_id, "products", "query", {"marker": marker}, idempotent=True, **kw)
 
 
 def _artifact_write(node_id, output):
-    return WorkflowNode(
-        node_id=node_id,
-        tool_id="excel_analyzer",
-        action="analyze",
-        params={"file_path": "input.xlsx", "output_json": output},
-        risk="low",
-        idempotent=True,
-    )
+    params = {"file_path": "input.xlsx", "output_json": output}
+    return WorkflowNode(node_id, "excel_analyzer", "analyze", params, idempotent=True)
 
 
 class _ConcurrentCalls:
@@ -75,76 +52,73 @@ class TestWorkflowParallel:
         rendezvous = threading.Barrier(3, timeout=3)
         dispatch = _ConcurrentCalls(rendezvous.wait, return_tool=True)
 
-        engine = _engine_with_dispatch(dispatch)
+        engine = WorkflowEngine(dispatch)
         plan = _plan([_read_node("n1"), _read_node("n2"), _read_node("n3")])
 
         result = engine.run(plan)
-        max_active = dispatch.peak
         assert result.success is True
         assert len(result.node_results) == 3
-        assert max_active >= 3
+        assert dispatch.peak >= 3
 
     def test_write_nodes_run_serially(self):
         dispatch = _ConcurrentCalls(lambda: time.sleep(0.05))
 
-        engine = _engine_with_dispatch(dispatch)
-        nodes = [
-            WorkflowNode(
-                node_id=node_id,
-                tool_id="business_db",
-                action="write",
-                params={},
-                risk="high",
-                idempotent=False,
-            )
-            for node_id in ("w1", "w2")
-        ]
+        engine = WorkflowEngine(dispatch)
+        nodes = [WorkflowNode(name, "business_db", "write", risk="high") for name in ("w1", "w2")]
         result = engine.run(_plan(nodes))
-        max_active = dispatch.peak
         assert result.success is True
-        assert max_active == 1
+        assert dispatch.peak == 1
 
     @pytest.mark.parametrize("tenant_id", [None, 41, 42])
     def test_parallel_results_merged_into_node_outputs(self, tenant_id):
         def dispatch(tool_id, action, params):
             return {"success": True, "data": params.get("marker"), "tenant": current_tenant_id()}
 
-        engine = _engine_with_dispatch(dispatch)
-        nodes = [
-            _read_node("n1", marker="a"),
-            _read_node("n2", marker="b"),
-            _read_node("n3", marker="c"),
-        ]
+        engine = WorkflowEngine(dispatch)
+        expected = {"n1": "a", "n2": "b", "n3": "c"}
+        nodes = [_read_node(name, marker) for name, marker in expected.items()]
         with tenant_scope(tenant_id):
             result = engine.run(_plan(nodes))
 
         outputs = result.final_context["node_outputs"]
-        assert outputs["n1"]["data"] == "a"
-        assert outputs["n2"]["data"] == "b"
-        assert outputs["n3"]["data"] == "c"
+        assert {k: output["data"] for k, output in outputs.items()} == expected
         assert {output["tenant"] for output in outputs.values()} == {tenant_id}
         assert len(result.final_context["workflow_trace"]) == 3
 
     def test_parallel_false_falls_back_to_serial(self):
         dispatch = _ConcurrentCalls(lambda: time.sleep(0.02), return_tool=True)
 
-        engine = _engine_with_dispatch(dispatch)
+        engine = WorkflowEngine(dispatch)
         plan = _plan([_read_node("n1"), _read_node("n2")])
         result = engine.run(plan, parallel=False)
-        max_active = dispatch.peak
         assert result.success is True
-        assert max_active == 1
+        assert dispatch.peak == 1
         assert "n1" in result.final_context["node_outputs"]
         assert "n2" in result.final_context["node_outputs"]
 
 
+def test_invalid_plan_risk_retains_the_callers_default():
+    from app.application.workflow.workflow_types import normalize_workflow_risk
+
+    assert normalize_workflow_risk("\udfff") == "medium"
+    assert normalize_workflow_risk("blocked", default="high") == "high"
+
+
+def test_approval_wins_before_employee_lookup_and_reader_rechecks_each_call(monkeypatch):
+    from app.application.workflow import planning_graph_policy as policy
+
+    node = WorkflowNode("n", "employee", "execute", idempotent=True)
+    decisions = iter([("low", True), ("high", False)])
+    monkeypatch.setattr(policy, "employee_policy", lambda params: next(decisions))
+    assert policy.bound_execution_policy(node, node, True) == ("high", True)
+    assert policy.bound_execution_policy(node, node, False) == ("low", True)
+    assert not _ReadersWriterGate.is_reader(node)
+    assert next(decisions, None) is None
+
+
 @pytest.mark.parametrize("tool,action", [("products", "delete"), ("unknown_tool", "query")])
 def test_model_read_flags_cannot_grant_parallel_mutation(tool, action):
-    from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
-
-    forged = WorkflowNode(
-        node_id="forged", tool_id=tool, action=action, risk="low", idempotent=True
-    )
+    forged = WorkflowNode("forged", tool, action, idempotent=True)
     assert _ReadersWriterGate.is_reader(forged) is False
     assert _ReadersWriterGate.is_reader(_read_node("legitimate")) is True
 
@@ -154,13 +128,8 @@ def test_failed_employee_read_only_blocks_its_dependency_branch(parallel):
     calls = []
     nodes = [
         WorkflowNode(
-            node_id=node_id,
-            tool_id="employee",
-            action="context",
-            params={"employee_id": node_id, "task": "review"},
-            risk="low",
-            idempotent=True,
-            depends_on=deps,
+            node_id, "employee", "context", {"employee_id": node_id, "task": "review"},
+            idempotent=True, depends_on=deps,
         )
         for node_id, deps in (
             ("failed", []),
@@ -298,7 +267,6 @@ def test_low_risk_idempotent_artifact_writes_are_exclusive():
 def test_independent_signed_employee_assignments_run_concurrently(monkeypatch):
     from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
     from app.domain.workbook_write_contract import WORKBOOK_READER
-    from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
 
     monkeypatch.setenv("XCAGI_PLAN_PARALLEL_MAX", "2")
     assignments = [
@@ -320,7 +288,7 @@ def test_independent_signed_employee_assignments_run_concurrently(monkeypatch):
         barrier.wait()
         return {"success": True, "source": params["input"]["upload_id"]}
 
-    result = _engine_with_dispatch(dispatch).run(plan)
+    result = WorkflowEngine(dispatch).run(plan)
     assert result.success
     outputs = result.final_context["node_outputs"]
     assert {out["source"] for out in outputs.values()} == {"north", "south"}
@@ -333,8 +301,6 @@ def test_independent_signed_employee_assignments_run_concurrently(monkeypatch):
 
 @pytest.mark.parametrize("failed_read", [True, False])
 def test_workflow_gate_releases_failed_call_without_losing_tenant(failed_read):
-    from app.infrastructure.workflow.langgraph_runtime import _ReadersWriterGate
-
     gate = _ReadersWriterGate(parallel=True, max_readers=1)
     reader, writer = _read_node("read"), _artifact_write("write", "result.json")
 
@@ -362,7 +328,7 @@ def test_deferred_admission_never_overrides_uncertain_effects(unknown):
             "retry_after": 7, "requires_reconciliation": unknown,
         }
 
-    run = _engine_with_dispatch(dispatch).run(_plan([_read_node("read")]), max_retries=7)
+    run = WorkflowEngine(dispatch).run(_plan([_read_node("read")]), max_retries=7)
     result = run.node_results[0]
     assert len(calls) == 1 and not result.success and result.retries == 0
     assert result.retryable is not unknown

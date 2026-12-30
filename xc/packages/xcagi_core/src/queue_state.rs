@@ -295,6 +295,39 @@ mod python {
         Ok(Some(!metadata.field("runtime_type")?.equals("xiaox")?))
     }
 
+    /// As with Codex stage-1 claims, classify the original record before writing.
+    /// A stored run which failed decoding is never a standalone queue.
+    #[pyfunction]
+    fn queue_approval_expiry<'py>(
+        run: &Value<'py>,
+        row: &Value<'py>,
+        standalone: bool,
+        due: bool,
+        same: &Value<'py>,
+        approval: &Value<'py>,
+    ) -> PyResult<Option<&'static str>> {
+        if run.is_none() {
+            return Ok(standalone.then_some(if due { "queue" } else { "pending" }));
+        }
+        let Some(owns) = queue_owns_approval(&run.getattr("metadata")?)? else {
+            return Ok(None);
+        };
+        if !same.call1((run, row))?.is_truthy()? {
+            return Ok(None);
+        }
+        Ok(Some(if !due {
+            "pending"
+        } else if !owns {
+            "delegated"
+        } else if run.getattr("status")?.eq("waiting_user")?
+            && approval.call1((run,))?.eq("pending")?
+        {
+            "run"
+        } else {
+            "queue"
+        }))
+    }
+
     #[pyfunction]
     pub(super) fn queue_initial(current: &Row<'_>, pending: &Row<'_>) -> PyResult<bool> {
         Ok(dict_field!(current, "generation").eq(0)?
@@ -457,7 +490,7 @@ mod python {
             queue_record_model, queue_record_models, queue_parent_status, queue_owns_approval,
             queue_initial, queue_effects_open, queue_verdict, queue_release, queue_enqueue,
             queue_admission, queue_approval, queue_recovery_admission, queue_remember,
-            queue_change, queue_takeover,
+            queue_change, queue_takeover, queue_approval_expiry,
         )?;
         super::worker::register(m)?;
         super::strict_json::register(m)

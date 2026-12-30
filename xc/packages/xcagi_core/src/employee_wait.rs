@@ -301,6 +301,57 @@ pub fn employee_wait_summary(receipts: Vec<(String, bool)>) -> (&'static str, us
     )
 }
 
+// As in Codex agent/control/completion.rs, a parent notification cannot
+// complete a separate turn. Only a bound single-step handoff may request
+// independent readback. An ambiguous failure keeps the original claim open.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_handoff_outcome<'py>(
+    child: &Bound<'py, PyAny>,
+    linked: &Bound<'py, PyAny>,
+    state: &str,
+    envelopes: &Bound<'py, PyAny>,
+) -> PyResult<&'static str> {
+    use crate::{
+        outcomes::{execution_outcome, result_error},
+        runtime_receipts::attr,
+        verification::flag,
+    };
+    let steps = attr!(child, "steps");
+    if state == "unknown"
+        || steps.len()? != 1
+        || execution_outcome(&envelopes.call1((linked,))?, false, true)?.2
+    {
+        return Ok("unknown");
+    }
+    if crate::employee::employee_handoff_pending(state) {
+        return Ok("pending");
+    }
+    let step = steps.get_item(0)?;
+    let status = attr!(step, "status");
+    let output = attr!(step, "output");
+    let result = attr!(child, "final_output");
+    match attr!(child, "status").extract::<&str>()? {
+        "completed"
+            if status.eq("completed")?
+                && result_error(&envelopes.call1((&result,))?)?.is_empty()
+                && result_error(&envelopes.call1((&output,))?)?.is_empty() =>
+        {
+            return Ok("verify");
+        }
+        "blocked" if status.eq("failed")? && flag(output.cast::<PyDict>()?, "success", false)? => {}
+        "failed" | "cancelled" | "rejected" => {}
+        _ => return Ok("unknown"),
+    }
+    for row in [result, output] {
+        let (wait, _, _, reconcile) = execution_outcome(&envelopes.call1((row,))?, false, false)?;
+        if !wait.is_empty() || reconcile {
+            return Ok("unknown");
+        }
+    }
+    Ok("failed")
+}
+
 /// A pending child keeps its first published identities. As in Codex's
 /// completion path, notification never dispatches the child again.
 #[cfg(feature = "python")]
@@ -373,7 +424,7 @@ fn employee_pending_result<'py>(
 #[cfg(feature = "python")]
 native_functions!(pub(crate) register;
     employee_pending_result, employee_receipts, employee_collaboration_receipts,
-    employee_wait_summary, employee_wait,
+    employee_wait_summary, employee_wait, employee_handoff_outcome,
 );
 
 #[test]

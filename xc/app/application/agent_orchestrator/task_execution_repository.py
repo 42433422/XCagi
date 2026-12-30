@@ -18,11 +18,12 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
-    _approval_timeout_run,
     approval_deadline_elapsed,
+    approval_expiry,
     approval_outcome,
     approval_request_time,
     approval_timeout_fields,
+    approval_timeout_run,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
     claim_enqueue_key,
@@ -37,7 +38,6 @@ from app.application.agent_orchestrator.task_execution_models import (
     remember_approval_timeout,
     require_execution_identity,
     resumed_execution_state,
-    same_execution_run,
     stage_enqueue,
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
@@ -397,20 +397,20 @@ class InMemoryTaskExecutionRepository:
                 continue
             body = self._book.get("agent", row.tenant_id, row.run_id)
             started = approval_request_time(body, row.updated_at)
-            if not approval_deadline_elapsed(
+            due = approval_deadline_elapsed(
                 started, current, self._approval_timeout_seconds, expiry_scan=expiry_scan
-            ):
+            )
+            if not due and expiry_scan:
+                continue
+            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
+            action = approval_expiry(run, row, standalone=run is None, due=due, expiry_scan=expiry_scan)
+            if action == "pending":
                 continue
             elapsed = True
-            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
-            if (
-                same_execution_run(run, row)
-                and run is not None
-                and run.metadata.get("runtime_type") == "xiaox"
-            ):
+            if action == "delegated":
                 continue
-            updated = _approval_timeout_run(run, row, current=current, requested_at=started)
-            if updated is not None and run is not None and self._run_repository is not None:
+            if action == "run" and run is not None and self._run_repository is not None:
+                updated = approval_timeout_run(run, row, current, started)
                 if not self._run_repository.save_if_unchanged(updated, run):
                     continue
             previous = row.state

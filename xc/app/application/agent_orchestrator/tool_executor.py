@@ -14,6 +14,7 @@ from xcagi_core import (
     executor_deadline,
     executor_employee_call,
     executor_failure,
+    executor_output,
     executor_receipt,
     executor_settlement,
     executor_unknown,
@@ -52,7 +53,6 @@ from app.domain.task_lifecycle.failure_protocol import failure_details, recovery
 from app.domain.task_lifecycle.results import (
     StepOutputs,
     execution_result_proven_not_executed,
-    execution_result_requires_reconciliation,
 )
 from app.request_active_mod_ctx import without_request_active_mod
 from app.utils.deployment import env_flag
@@ -95,11 +95,8 @@ def _execution_failure(exc: Exception, failure: dict[str, Any], category: str | 
 
 def _validation_failure(validation: Any, **extra: Any) -> dict[str, Any]:
     return _tool_failure(
-        validation.error_code,
-        message=validation.message,
-        tool_id=validation.tool_id,
-        action=validation.action,
-        **extra,
+        validation.error_code, message=validation.message,
+        tool_id=validation.tool_id, action=validation.action, **extra,
     )
 
 
@@ -680,40 +677,10 @@ class AgentToolExecutor:
                 "raw_result_type": type(result).__name__,
             }
 
-        status_code = result.get("status_code", result.get("http_status"))
-        try:
-            status_value = int(status_code) if status_code not in (None, "") else 0
-        except (TypeError, ValueError):
-            status_value = 0
-        if status_value >= 400:
-            refused_retry = result.get("retryable") is False
-            result = {**result, **permits.classify_http_status(status_value)}
-            if refused_retry:
-                result["retryable"] = False
-            result.update(recovery_decision(result))
-        empty = permits.reject_empty_business_result(result, action="read" if call_read_only else action)
-        if empty is not None:
-            result = {**empty, "outcome": "unknown", "reconciliation_required": True}
-
-        output_validation = validate_tool_result(tool, action, result)
-        if not output_validation.ok:
-            # A completed read with an invalid response is a contract failure.
-            # Mutations and any pre-existing uncertainty must retain their claim.
-            requires_reconciliation = (
-                not call_read_only
-                or invocation_requires_reconciliation()
-                or _unknown_receipt(result)
-                or execution_result_requires_reconciliation(result)
-            )
-            result = _validation_failure(
-                output_validation,
-                raw_success=result.get("success"),
-                raw_message=result.get("message") or result.get("error"),
-                raw_error_code=result.get("error_code"),
-                output_keys=sorted(str(key) for key in result.keys()),
-            )
-            if requires_reconciliation:
-                result.update(_UNKNOWN)
+        result = executor_output(
+            result, tool, action, call_read_only, StepOutputs, _UNKNOWN,
+            (recovery_decision, validate_tool_result, invocation_requires_reconciliation),
+        )
 
         # Verify host admissions before settling the original durable claim.
         result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))

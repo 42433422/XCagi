@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from xcagi_core import bind_plan_questions, deferred_plan_fields, plan_question_index
+from xcagi_core import (
+    bind_plan_questions,
+    deferred_plan_fields,
+    plan_question_index,
+    workflow_policy,
+)
 
 from app.application import desktop_consent
 from app.application.workflow.clarification_node import build_clarify_node, needs_clarification
@@ -12,7 +17,6 @@ from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
 from app.application.workflow.workflow_types import (
     PlanGraph,
     RiskLevel,
-    normalize_workflow_risk,
     validate_plan_graph,
 )
 from app.utils.deployment import env_flag
@@ -103,21 +107,32 @@ def effective_execution_policy(
     approval_required: bool = False,
 ) -> tuple[RiskLevel, bool]:
     """Use the same host policy before publication, resume and actual dispatch."""
-    normalized = normalize_workflow_risk(risk, default="high")
-    if approval_required:
-        return "high", bool(idempotent)
-    if (tool_id, action) == ("employee", "execute"):
-        from app.application.agent_orchestrator.verification_development import (
-            development_execution_policy,
-        )
-        from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
+    return workflow_policy(
+        tool_id, action, params, risk, bool(idempotent), bool(approval_required), employee_policy
+    )
 
-        development = development_execution_policy(params)
-        if development is not None:
-            return normalize_workflow_risk(development[0], default="high"), development[1]
-        if trusted_workbook_reader(params):
-            return "low", True
-    return normalized, bool(idempotent)
+
+def bound_execution_policy(
+    node: Any, spec: Any, approval_required: bool, *, dispatch: bool = False
+) -> tuple[RiskLevel, bool]:
+    """Bind the current tool contract to the original node, including revised plans."""
+    risk = spec.risk
+    if dispatch and risk not in {"low", "medium", "high"}:
+        risk = "high"
+    return effective_execution_policy(
+        node.tool_id, node.action, node.params or {}, risk=risk,
+        idempotent=spec.idempotent, approval_required=approval_required,
+    )
+
+
+def employee_policy(params: dict[str, Any]) -> tuple[str, bool] | None:
+    """Read live, host-verified overrides only when the kernel requests them."""
+    from app.application.agent_orchestrator.verification_development import (
+        development_execution_policy,
+    )
+    from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
+
+    return development_execution_policy(params) or (("low", True) if trusted_workbook_reader(params) else None)
 
 
 def validate_required_params(

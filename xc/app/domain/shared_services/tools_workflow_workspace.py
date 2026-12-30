@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from xcagi_core import employee_payload, requested_employee
 
+from app.domain.employee.invocation import collaboration_input, employee_business_input
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -435,17 +436,7 @@ def _registered_router_employee(
     ).strip()
     if not task:
         return {"success": False, "message": "缺少 task：请说明要让员工执行什么任务。"}
-    payload = employee_payload(params)
-    for key in (
-        "invoke_mode",
-        "mode",
-        "source",
-        "client_surface",
-        "root_employee_id",
-        "upstream_outputs",
-        "skip_collaboration",
-    ):
-        payload.pop(key, None)
+    payload = employee_business_input(employee_payload(params))
     if "assignments" in payload and (
         action != "execute"
         or runtime_context.get("employee_collaboration_run") is True
@@ -469,15 +460,7 @@ def _registered_router_employee(
     if action == "context" or runtime_context.get("employee_collaboration_run") is True:
         runtime_context = dict(runtime_context)
         runtime_context["employee_collaboration_run"] = True
-        outputs = runtime_context.get("node_outputs")
-        payload.update(
-            invoke_mode="collaboration_context",
-            source="employee_collaboration",
-            client_surface="employee_runtime",
-            root_employee_id=str(runtime_context.get("employee_id") or ""),
-            upstream_outputs=dict(outputs) if isinstance(outputs, dict) else {},
-            skip_collaboration=True,
-        )
+        payload.update(collaboration_input(runtime_context))
     payload.setdefault("source", "workflow_tool.employee")
     payload.setdefault("user_message", user_message)
     workspace_root = str(runtime_context.get("workspace_root") or "").strip() or None

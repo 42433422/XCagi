@@ -24,6 +24,7 @@ from app.application.employee_runtime.loader import (
 )
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
 from app.domain.employee.collaboration_graph import CollaborationGraph
+from app.domain.employee.invocation import collaboration_origin
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.subtask_contract import EmployeeAssignment, SubtaskContractError
 from app.mod_sdk.duty_roster import load_duty_roster_document
@@ -234,10 +235,7 @@ class EmployeeOrchestrator:
                 "task": task if include_root and node_eid == root else f"上游协作：{node_eid}",
                 "input": {
                     **({"management_skill_id": skill_id} if skill_id is not None else {}),
-                    "invoke_mode": "collaboration_context",
-                    "source": "employee_collaboration",
-                    "client_surface": "employee_runtime",
-                    "root_employee_id": eid,
+                    **collaboration_origin(eid),
                     **({"management_context_source": "declared_duties"} if groups is not None else {}),
                 },
             }

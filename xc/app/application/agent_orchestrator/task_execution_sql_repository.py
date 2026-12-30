@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlalchemy import and_, bindparam, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
-from xcagi_core import QUEUE_RECORD_FIELDS, queue_owns_approval
+from xcagi_core import QUEUE_RECORD_FIELDS
 
 from app.application.agent_orchestrator.queue_claim_filters import (
     claimable_fields,
@@ -26,11 +26,12 @@ from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionControlConflict,
     ExecutionStorage,
-    _approval_timeout_run,
     approval_deadline_elapsed,
+    approval_expiry,
     approval_outcome,
     approval_request_time,
     approval_timeout_fields,
+    approval_timeout_run,
     can_park_unclaimed_execution,
     cancellation_preserves_unknown,
     claim_enqueue_key,
@@ -324,8 +325,9 @@ def expire_sql_approvals(
             acquired, saved = _try_lock_expiry_rows(db, record, has_runs=has_runs)
             if not acquired:
                 continue
+        scope = ("agent", str(record.tenant_id or ""), str(record.run_id))
         try:
-            body = book.get("agent", str(record.tenant_id or ""), str(record.run_id), strict=True)
+            body = book.get(*scope, strict=True)
         except TaskLifecycleError:
             if candidate is not None:
                 raise
@@ -338,40 +340,24 @@ def expire_sql_approvals(
             continue
         if has_runs and not background_pg:
             saved = _locked_run(db, record.run_id)
-        # A standalone queue owns its deadline. A damaged or mismatched
-        # existing run never grants that authority to a parked parent.
-        parent = None
-        owns = True
-        if saved is not None:
-            parent = _record_to_run(saved, require_object_metadata=True)
-            owns = queue_owns_approval(
-                parent.metadata if parent is not None and same_execution_run(parent, record) else None
-            )
-            if owns is None:
-                if candidate is not None:
-                    raise TaskLifecycleError("审批关联的原任务无法核实，请核对原件")
-                continue
-        if not due:
+        parent = _record_to_run(saved, require_object_metadata=True) if saved is not None else None
+        action = approval_expiry(
+            parent, record, standalone=saved is None, due=due, expiry_scan=candidate is None
+        )
+        if action == "pending":
             continue
         elapsed = True
-        if not owns:
+        if action == "delegated":
             continue
-        updated = _approval_timeout_run(parent, record, current=current, requested_at=started)
         previous = str(record.state)
         # SQLite ignores FOR UPDATE. The expired snapshot must win a
         # conditional write before it can reject or replace lifecycle data.
         with db.begin_nested() as expiry:
-            if (
-                queue_snapshot(db, record)
-                .filter(intact_approval(db))
-                .update(
-                    approval_timeout_fields(current),
-                    synchronize_session=False,
-                )
-                != 1
-            ):
+            snapshot = queue_snapshot(db, record).filter(intact_approval(db))
+            if snapshot.update(approval_timeout_fields(current), synchronize_session=False) != 1:
                 continue
-            if updated is not None and parent is not None:
+            if action == "run" and parent is not None:
+                updated = approval_timeout_run(parent, record, current, started)
                 runs = SQLAlchemyAgentRunRepository(auto_create=False)
                 if not runs.save_if_unchanged_in_session(db, updated, parent):
                     expiry.rollback()
@@ -383,16 +369,14 @@ def expire_sql_approvals(
 
                     expire_parked_import_approval(db, parent, at=current)
             try:
-                body = book.get(
-                    "agent", str(record.tenant_id or ""), str(record.run_id), strict=True
-                )
+                body = book.get(*scope, strict=True)
             except TaskLifecycleError:
                 if candidate is not None:
                     raise
                 expiry.rollback()
                 continue
             remember_approval_timeout(body, previous, current)
-            book.put("agent", str(record.tenant_id or ""), str(record.run_id), body)
+            book.put(*scope, body)
 
     return elapsed
 

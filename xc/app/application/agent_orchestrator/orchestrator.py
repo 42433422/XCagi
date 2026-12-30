@@ -916,17 +916,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
     @staticmethod
     def _step_from_node(node: WorkflowNode, *, approval_required: bool = False) -> AgentStep:
-        from app.application.workflow.planning_graph_policy import effective_execution_policy
+        from app.application.workflow.planning_graph_policy import bound_execution_policy
 
         spec = get_tool_action_spec(node.tool_id, node.action)
-        risk, idempotent = effective_execution_policy(
-            node.tool_id,
-            node.action,
-            node.params or {},
-            risk=spec.risk if spec is not None else node.risk,
-            idempotent=bool(spec.idempotent) if spec is not None else bool(node.idempotent),
-            approval_required=approval_required,
-        )
+        risk, idempotent = bound_execution_policy(node, spec if spec is not None else node, approval_required)
         return AgentStep(
             node_id=node.node_id,
             tool_id=node.tool_id,
@@ -1176,23 +1169,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             )
             if not validation.ok or validation.spec is None:
                 return reject_validation(step, validation)
-            contract_risk = (
-                validation.spec.risk
-                if validation.spec.risk in {"low", "medium", "high"}
-                else "high"
-            )
-            # A server policy may elevate a node to require approval. Runtime
-            # normalization must never lower that reviewed high-risk boundary
-            # back to the base ToolSpec risk after the plan audit.
-            from app.application.workflow.planning_graph_policy import effective_execution_policy
+            from app.application.workflow.planning_graph_policy import bound_execution_policy
 
-            server_risk, server_idempotent = effective_execution_policy(
-                tool_id,
-                action,
-                step.params,
-                risk=contract_risk,
-                idempotent=bool(validation.spec.idempotent),
-                approval_required=step.node_id in approval_ids,
+            server_risk, server_idempotent = bound_execution_policy(
+                step, validation.spec, step.node_id in approval_ids, dispatch=True
             )
             if step.risk != server_risk or step.idempotent != server_idempotent:
                 run.add_event(

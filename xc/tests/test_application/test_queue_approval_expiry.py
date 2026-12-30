@@ -10,6 +10,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.application.agent_orchestrator.approval_grant import (
+    ApprovalGrantError,
+    issue_approval_grant,
+)
+from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -17,6 +22,15 @@ from app.application.agent_orchestrator.task_execution_repository import (
     InMemoryTaskExecutionRepository,
     SQLAlchemyTaskExecutionRepository,
 )
+from app.application.agent_orchestrator.tool_permission import _approval_expired
+from app.db.models.agent_approval import AgentApprovalConsumption
+from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError
+
+
+def _approve(runs, queue, run_id, grant):
+    approve_and_enqueue(
+        runs, queue, run_id=run_id, token=grant, principal_id="owner", runtime_context={}
+    )
 
 
 @pytest.fixture(params=["memory", "sql"])
@@ -117,6 +131,11 @@ def test_expiry_cannot_modify_another_run_scope(approval_storage, mismatch):
     else:
         foreign.metadata.setdefault("task_context", {})["task_id"] = "other-task"
     _expire(state, foreign)
+    assert state.queue.get(foreign.run_id).state == "waiting_approval"
+    history = state.queue.lifecycle(foreign.run_id)
+    with pytest.raises(TaskLifecycleError, match="审批关联的原任务无法核实"):
+        state.queue.resolve_approval(foreign.run_id, "approve", "owner")
+    assert state.queue.lifecycle(foreign.run_id) == history
     restored = state.runs.get(state.run.run_id)
     assert "approval_timeout" not in restored.metadata
     assert restored.to_dict() == state.run.to_dict()
@@ -137,10 +156,9 @@ def test_lost_run_cas_keeps_expiry_uncommitted(approval_storage, monkeypatch):
     assert state.runs.get(state.run.run_id).to_dict()["approval_status"] == "expired"
 
 
+@pytest.mark.parametrize("approval_storage", ["sql"], indirect=True)
 def test_sql_failure_after_expiry_projection_rolls_back_both_ledgers(approval_storage, monkeypatch):
     state = approval_storage
-    if state.engine is None:
-        pytest.skip("SQL transaction rollback")
     original = state.queue._expire_approvals
 
     def interrupt(*args, **kwargs):
@@ -207,13 +225,6 @@ def test_late_decision_expires_the_original_before_worker_poll(approval_storage,
 def test_signed_grant_due_at_queue_deadline_commits_expiry_without_consumption(
     tmp_path, monkeypatch
 ):
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.db.models.agent_approval import AgentApprovalConsumption
-
     monkeypatch.setenv("SECRET_KEY", "deadline-approval-test-" * 4)
     engine = create_engine(f"sqlite:///{tmp_path / 'late-signed.db'}")
     try:
@@ -230,14 +241,7 @@ def test_signed_grant_due_at_queue_deadline_commits_expiry_without_consumption(
         AgentApprovalConsumption.__table__.create(engine, checkfirst=True)
         grant = issue_approval_grant(run, principal_id="owner")["grant"]
         with pytest.raises(ApprovalGrantError, match="已超时"):
-            approve_and_enqueue(
-                runs,
-                queue,
-                run_id=run.run_id,
-                token=grant,
-                principal_id="owner",
-                runtime_context={},
-            )
+            _approve(runs, queue, run.run_id, grant)
         engine.dispose()
         assert queue.get(run.run_id).state == "rejected"
         assert runs.get(run.run_id).to_dict()["approval_status"] == "expired"
@@ -250,8 +254,6 @@ def test_signed_grant_due_at_queue_deadline_commits_expiry_without_consumption(
 
 
 def _replace_approval_history(state, waiting, history):
-    from app.domain.task_lifecycle.control import SessionBook
-
     if state.engine is None:
         state.queue._book.put("agent", waiting.tenant_id, waiting.run_id, history)
     else:
@@ -259,13 +261,18 @@ def _replace_approval_history(state, waiting, history):
             SessionBook(db).put("agent", waiting.tenant_id, waiting.run_id, history)
 
 
+def _claim_peer(state, waiting, peer):
+    future = (datetime.fromisoformat(waiting.updated_at) + timedelta(days=2)).isoformat()
+    claimed = state.queue.claim("peer-worker", tenant_id="peer", lease_seconds=30, now=future)
+    assert claimed is not None and claimed.run_id == peer.run_id
+    assert (claimed.tenant_id, claimed.execution_count) == ("peer", 1)
+    return future
+
+
 @pytest.mark.parametrize("corrupt", ["unreadable", False, 0, [], {}, 20260101])
 def test_malformed_approval_time_cannot_block_another_tenant_or_grant_execution(
     approval_storage, corrupt
 ):
-    from app.application.agent_orchestrator.tool_permission import _approval_expired
-    from app.domain.task_lifecycle.control import TaskLifecycleError
-
     state = approval_storage
     waiting = state.queue.enqueue_waiting_approval(state.run, approver="owner")
     run_before = state.runs.get(waiting.run_id).to_dict()
@@ -277,10 +284,7 @@ def test_malformed_approval_time_cannot_block_another_tenant_or_grant_execution(
         AgentRun("peer-owner", "peer task", metadata={"runtime_context": {"tenant_id": "peer"}})
     )
     state.queue.enqueue(peer)
-    future = (datetime.fromisoformat(waiting.updated_at) + timedelta(days=2)).isoformat()
-    claimed = state.queue.claim("peer-worker", tenant_id="peer", lease_seconds=30, now=future)
-    assert claimed is not None and claimed.run_id == peer.run_id
-    assert (claimed.tenant_id, claimed.execution_count) == ("peer", 1)
+    future = _claim_peer(state, waiting, peer)
 
     with pytest.raises(TaskLifecycleError, match="审批申请时间无效"):
         state.queue.resolve_approval(waiting.run_id, "approve", "owner")
@@ -313,14 +317,6 @@ def test_missing_legacy_approval_time_expires_using_original_row(approval_storag
 
 
 def test_bad_time_refuses_signed_approval_without_consuming_grant(approval_storage, monkeypatch):
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.db.models.agent_approval import AgentApprovalConsumption
-    from app.domain.task_lifecycle.control import TaskLifecycleError
-
     state = approval_storage
     monkeypatch.setenv("SECRET_KEY", "unreadable-approval-test-" * 3)
     waiting = state.queue.enqueue_waiting_approval(state.run, approver="owner")
@@ -333,14 +329,7 @@ def test_bad_time_refuses_signed_approval_without_consuming_grant(approval_stora
     with pytest.raises(
         (ApprovalGrantError, TaskLifecycleError), match="审批申请时间无效|当前执行状态不能审批入队"
     ):
-        approve_and_enqueue(
-            state.runs,
-            state.queue,
-            run_id=waiting.run_id,
-            token=grant,
-            principal_id="owner",
-            runtime_context={},
-        )
+        _approve(state.runs, state.queue, waiting.run_id, grant)
     assert state.queue.get(waiting.run_id).to_dict() == waiting.to_dict()
     assert state.queue.lifecycle(waiting.run_id) == history
     if state.engine is not None:
@@ -364,7 +353,6 @@ def test_idle_sweep_reads_waiting_clocks_together_without_sqlite_writer_lock(tmp
     )
     from app.db.models.agent import AgentTaskExecutionRecord as Queue
     from app.db.models.task_lifecycle import TaskLifecycleRecord as Lifecycle
-    from app.domain.task_lifecycle.control import SessionBook
 
     engine = create_engine(f"sqlite:///{tmp_path / 'waiting.db'}")
     factory = sessionmaker(bind=engine)
@@ -427,23 +415,13 @@ def test_idle_sweep_reads_waiting_clocks_together_without_sqlite_writer_lock(tmp
         pytest.param('{"extension":' + "[" * 10000 + "0" + "]" * 10000 + "}", id="deep-extension"),
     ],
 )
+@pytest.mark.parametrize("approval_storage", ["sql"], indirect=True)
 def test_corrupt_sql_approval_receipt_does_not_block_peer_or_invent_history(
     approval_storage, payload, monkeypatch
 ):
     from sqlalchemy import text
 
-    from app.application.agent_orchestrator.approval_grant import (
-        ApprovalGrantError,
-        issue_approval_grant,
-    )
-    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.application.agent_orchestrator.tool_permission import _approval_expired
-    from app.db.models.agent_approval import AgentApprovalConsumption
-    from app.domain.task_lifecycle.control import TaskLifecycleError
-
     state = approval_storage
-    if state.engine is None:
-        pytest.skip("SQL receipt corruption")
     monkeypatch.setenv("SECRET_KEY", "corrupt-approval-test-" * 4)
     waiting = state.queue.enqueue_waiting_approval(state.run, approver="owner")
     grant = issue_approval_grant(state.run, principal_id="owner")["grant"]
@@ -471,23 +449,14 @@ def test_corrupt_sql_approval_receipt_does_not_block_peer_or_invent_history(
         )
     )
     state.queue.enqueue_waiting_approval(other, approver="peer-owner")
-    future = (datetime.fromisoformat(waiting.updated_at) + timedelta(days=2)).isoformat()
-    claimed = state.queue.claim("peer-worker", tenant_id="peer", lease_seconds=30, now=future)
-    assert claimed is not None and claimed.run_id == peer.run_id
+    _claim_peer(state, waiting, peer)
     assert state.queue.get(other.run_id).last_error_code == "approval_timeout"
     with pytest.raises(TaskLifecycleError, match="审批原始回执无效"):
         state.queue.resolve_approval(waiting.run_id, "approve", "owner")
     with pytest.raises(TaskLifecycleError, match="审批原始回执无效"):
         _approval_expired(state.queue, waiting.run_id)
     with pytest.raises((TaskLifecycleError, ApprovalGrantError)):
-        approve_and_enqueue(
-            state.runs,
-            state.queue,
-            run_id=waiting.run_id,
-            token=grant,
-            principal_id="owner",
-            runtime_context={},
-        )
+        _approve(state.runs, state.queue, waiting.run_id, grant)
     assert state.queue.get(waiting.run_id).to_dict() == waiting.to_dict()
     assert state.runs.get(waiting.run_id).to_dict() == run_before
     with state.queue.transaction(read_only=True) as db:

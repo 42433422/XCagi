@@ -57,7 +57,7 @@ def freeze_plan_contracts(plan: PlanGraph, context: dict[str, Any] | None = None
 
 def freeze_revision_execution_contracts(previous: AgentRun, plan: PlanGraph) -> None:
     """Bind revised nodes to current host schemas and effective execution policy."""
-    from app.application.workflow.planning_graph_policy import effective_execution_policy
+    from app.application.workflow.planning_graph_policy import bound_execution_policy
 
     _freeze_desktop_app_targets(plan, previous)
     specs = _execution_specs(plan, previous.metadata.get("runtime_context") or {})
@@ -66,10 +66,7 @@ def freeze_revision_execution_contracts(previous: AgentRun, plan: PlanGraph) -> 
     approvals = set(plan.metadata.get("approval_required_node_ids") or [])
 
     def apply(node, spec, approval_required):
-        node.risk, node.idempotent = effective_execution_policy(
-            node.tool_id, node.action, node.params, risk=spec.risk,
-            idempotent=spec.idempotent, approval_required=approval_required,
-        )
+        node.risk, node.idempotent = bound_execution_policy(node, spec, approval_required)
 
     plan.metadata["tool_schema_digests"] = freeze_execution_specs(
         plan.nodes, specs, revision=(old_steps, old_digests, approvals, apply)

@@ -149,26 +149,30 @@ def cancellation_preserves_unknown(row: Any) -> bool:
     return False
 
 
-def _approval_timeout_run(
-    run: AgentRun | None, execution: Any, *, current: str, requested_at: str
-) -> AgentRun | None:
-    """Bind the queue's actual timeout to its original run without changing execution."""
-    if (
-        not same_execution_run(run, execution)
-        or run is None
-        or run.status != "waiting_user"
-        or run.metadata.get("runtime_type") == "xiaox"
-    ):
-        return None
-    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+def approval_expiry(
+    run: AgentRun | None, execution: Any, *, standalone: bool, due: bool, expiry_scan: bool
+) -> str:
+    from app.application.agent_orchestrator.run_state_dimensions import (
+        _approval_status,
+        _child_receipts,
+    )
 
-    if run_state_dimensions(run)["approval_status"] != "pending":
-        return None
+    action = xcagi_core.queue_approval_expiry(
+        run, execution, standalone, due, same_execution_run,
+        lambda original: _approval_status(original, _child_receipts(original)),
+    )
+    if action is None and not expiry_scan:
+        raise TaskLifecycleError("审批关联的原任务无法核实，请核对原件")
+    return action or "pending"
+
+
+def approval_timeout_run(run: AgentRun, execution: Any, current: str, started: str) -> AgentRun:
+    """Stage evidence only for a verified, pending original approval."""
     updated = copy.deepcopy(run)
     updated.metadata["approval_timeout"] = {
         "auto_approved": False,
         "at": current,
-        "requested_at": requested_at,
+        "requested_at": started,
         "task_id": execution.task_id,
         "run_id": execution.run_id,
         "execution_count": int(execution.execution_count or 0),

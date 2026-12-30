@@ -402,6 +402,99 @@ mod python {
                 .contains("unknown")?)
     }
 
+    // Preserve an adapter's explicit retry refusal, even for HTTP 429 or 503.
+    fn http_failure(output: &Row<'_>) -> PyResult<Option<(&'static str, bool)>> {
+        use pyo3::exceptions::{PyTypeError, PyValueError};
+        let py = output.py();
+        let status = intern!(py, "status_code");
+        let http = intern!(py, "http_status");
+        let raw = if output.is_exact_instance_of::<PyDict>() {
+            match output.get_item(status)? {
+                Some(value) => value,
+                None => match output.get_item(http)? {
+                    Some(value) => value,
+                    None => return Ok(None),
+                },
+            }
+        } else {
+            let get = intern!(py, "get");
+            output.call_method1(get, (status, output.call_method1(get, (http,))?))?
+        };
+        if raw.is_none() || raw.eq("")? {
+            return Ok(None);
+        }
+        match py.get_type::<PyInt>().call1((raw,)) {
+            Ok(code) => crate::permission::tool_http_error(code.cast()?),
+            Err(e)
+                if e.is_instance_of::<PyTypeError>(py) || e.is_instance_of::<PyValueError>(py) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Classify the original return before schema diagnostics replace its evidence.
+    /// Only an uninterrupted, certain read can release a malformed receipt.
+    #[pyfunction]
+    fn executor_output<'py>(
+        output: &Row<'py>,
+        tool: &Bound<'py, PyString>,
+        action: &Bound<'py, PyString>,
+        read_only: bool,
+        steps: &Value<'py>,
+        unresolved: &Row<'py>,
+        witnesses: Witnesses<'py>,
+    ) -> PyResult<Row<'py>> {
+        use crate::{
+            envelopes::python_rows, memory_graph::object, outcomes::Outcome,
+            permission::turn::reject_empty_business_result, runtime_receipts::attr,
+        };
+        let (recover, validate, interrupted) = witnesses;
+        let py = output.py();
+        let mut result = output.clone();
+        if let Some((code, retry)) = http_failure(output)? {
+            result = output.copy()?;
+            result.set_item("success", false)?;
+            result.set_item("error_code", code)?;
+            result.set_item("retryable", retry && !flag(output, "retryable", false)?)?;
+            result.update(recover.call1((&result,))?.cast()?)?;
+        }
+        if let Some(empty) = reject_empty_business_result(
+            &result,
+            if read_only { "read" } else { action.extract()? },
+        )? {
+            empty.set_item("outcome", "unknown")?;
+            empty.set_item("reconciliation_required", true)?;
+            result = empty;
+        }
+        let check = validate.call1((tool, action, &result))?;
+        if attr!(check, "ok").is_truthy()? {
+            return Ok(result);
+        }
+        let retain = !read_only
+            || interrupted.call0()?.is_truthy()?
+            || executor_unknown(&result, steps)?
+            || Outcome::scan(python_rows(&result, steps.cast()?, false), false, false)?
+                .project()
+                .3;
+        let keys = PyList::empty(py);
+        for key in result.keys() {
+            keys.append(key.str()?)?;
+        }
+        keys.sort()?;
+        let message = dict_field!(&result, "message");
+        let failure = object!(py; success: false, error_code: attr!(check, "error_code"),
+            message: attr!(check, "message"), tool_id: attr!(check, "tool_id"),
+            action: attr!(check, "action"), raw_success: dict_field!(&result, "success"),
+            raw_message: if message.is_truthy()? { message } else { dict_field!(&result, "error") },
+            raw_error_code: dict_field!(&result, "error_code"), output_keys: keys);
+        if retain {
+            failure.update(unresolved.as_mapping())?;
+        }
+        Ok(failure)
+    }
+
     /// Reuse the admission scan's wait and reconciliation facts. Live proof is
     /// consulted only for an eligible refusal and never overrides uncertain I/O.
     #[pyfunction]
@@ -453,7 +546,7 @@ mod python {
         super::process::register(m)?;
         native_functions!(m;
             executor_employee_call, executor_deadline, executor_unknown, executor_settlement,
-            worker_disposition, executor_receipt, executor_failure, worker_environment, worker_interruption,
+            worker_disposition, executor_receipt, executor_failure, worker_environment, worker_interruption, executor_output,
         )
     }
 }

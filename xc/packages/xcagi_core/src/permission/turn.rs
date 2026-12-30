@@ -9,7 +9,7 @@ use pyo3::{
 };
 
 #[pyfunction(signature = (result, *, action))]
-fn reject_empty_business_result<'py>(
+pub(crate) fn reject_empty_business_result<'py>(
     result: &Fields<'py>,
     action: &str,
 ) -> PyResult<Option<Fields<'py>>> {
