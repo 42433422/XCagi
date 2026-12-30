@@ -25,7 +25,8 @@ from app.application.dataset_rag.rebuild_coordinator import (
 from app.application.dataset_rag.repository import DatasetRepository
 from app.application.dataset_rag.vector_index import VectorIndexService, _chunks_source_digest
 from app.domain.app_pure.dataset_rag_queue import DatasetStateLock, configured_store_path
-from app.infrastructure.rag import RetrievedChunk, SemanticChunker
+from app.domain.ports import component_method
+from app.infrastructure.rag import SemanticChunker
 from app.infrastructure.rag.dataset_vector_index import (
     DatasetVectorIndexBackend,
     default_dataset_vector_index_path,
@@ -161,100 +162,47 @@ class DatasetStorageRuntime:
         if need_sync or dirty or recovered_jobs:
             state.index["_persist_after_load"] = True
 
-    def _schedule_rebuild_jobs(self) -> None:
-        self._rebuild._schedule_rebuild_jobs()
-
-    def _claim_next_rebuild_jobs_locked(self, *, limit: int | None = None) -> list[tuple[str, str]]:
-        return self._rebuild._claim_next_rebuild_jobs_locked(limit=limit)
-
-    def _start_rebuild_threads(self, starts: list[tuple[str, str]]) -> None:
-        self._rebuild._start_rebuild_threads(starts)
-
-    def _run_rebuild_job(
-        self, dataset_id: str, job_id: str, *, claimed: bool = False, schedule_next: bool = True
-    ) -> None:
-        self._rebuild._run_rebuild_job(
-            dataset_id, job_id, claimed=claimed, schedule_next=schedule_next
-        )
-
+    _schedule_rebuild_jobs = component_method("_rebuild", RebuildCoordinator._schedule_rebuild_jobs)
+    _claim_next_rebuild_jobs_locked = component_method(
+        "_rebuild", RebuildCoordinator._claim_next_rebuild_jobs_locked
+    )
+    _start_rebuild_threads = component_method("_rebuild", RebuildCoordinator._start_rebuild_threads)
+    _run_rebuild_job = component_method("_rebuild", RebuildCoordinator._run_rebuild_job)
     def _rebuild_job_to_dict_locked(
         self, state: _DatasetState, job: DatasetRebuildJob
     ) -> dict[str, Any]:
         return self._rebuild._rebuild_job_to_dict_locked(state, job)
+    _rebuild_queue_summary_locked = component_method(
+        "_rebuild", RebuildCoordinator._rebuild_queue_summary_locked
+    )
 
-    def _rebuild_queue_summary_locked(
-        self, state: _DatasetState, *, tenant_id_filter: str = ""
-    ) -> dict[str, Any]:
-        return self._rebuild._rebuild_queue_summary_locked(state, tenant_id_filter=tenant_id_filter)
+    _resolve_file_path = component_method("_parser", DocumentParser._resolve_file_path)
+    _allowed_file_roots = component_method("_parser", DocumentParser._allowed_file_roots)
+    _extract_file_text = component_method("_parser", DocumentParser._extract_file_text)
+    _extract_pdf_text = component_method("_parser", DocumentParser._extract_pdf_text)
+    _extract_docx_text = component_method("_parser", DocumentParser._extract_docx_text)
+    _extract_pptx_text = component_method("_parser", DocumentParser._extract_pptx_text)
+    _extract_excel_text = component_method("_parser", DocumentParser._extract_excel_text)
+    _extract_xlsx_text = component_method("_parser", DocumentParser._extract_xlsx_text)
+    _extract_xls_text = component_method("_parser", DocumentParser._extract_xls_text)
+    _split_text = component_method("_parser", DocumentParser._split_text)
 
-    def _resolve_file_path(self, file_path: str) -> Path:
-        return self._parser._resolve_file_path(file_path)
+    _query_vector_index_candidates = component_method(
+        "_vector", VectorIndexService._query_vector_index_candidates
+    )
+    _sync_vector_index_locked = component_method(
+        "_vector", VectorIndexService._sync_vector_index_locked
+    )
+    _vector_index_backend_name = component_method(
+        "_vector", VectorIndexService._vector_index_backend_name
+    )
+    _vector_index_status = component_method("_vector", VectorIndexService._vector_index_status)
+    _refresh_index_metadata = component_method(
+        "_vector", VectorIndexService._refresh_index_metadata
+    )
 
-    def _allowed_file_roots(self) -> list[Path]:
-        return self._parser._allowed_file_roots()
-
-    def _extract_file_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_file_text(path)
-
-    def _extract_pdf_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_pdf_text(path)
-
-    def _extract_docx_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_docx_text(path)
-
-    def _extract_pptx_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_pptx_text(path)
-
-    def _extract_excel_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_excel_text(path)
-
-    def _extract_xlsx_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_xlsx_text(path)
-
-    def _extract_xls_text(self, path: Path) -> tuple[str, str, dict[str, Any]]:
-        return self._parser._extract_xls_text(path)
-
-    def _split_text(self, text: str, *, strategy: str, chunk_size: int, chunk_overlap: int):
-        return self._parser._split_text(
-            text, strategy=strategy, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-
-    def _query_vector_index_candidates(
-        self,
-        *,
-        dataset_id: str,
-        query: str,
-        top_k: int,
-        tenant_id: str,
-        version: str | int,
-        metadata_filter: dict[str, Any],
-    ) -> list[RetrievedChunk] | None:
-        return self._vector._query_vector_index_candidates(
-            dataset_id=dataset_id,
-            query=query,
-            top_k=top_k,
-            tenant_id=tenant_id,
-            version=version,
-            metadata_filter=metadata_filter,
-        )
-
-    def _sync_vector_index_locked(self, state: _DatasetState) -> None:
-        self._vector._sync_vector_index_locked(state)
-
-    def _vector_index_backend_name(self) -> str:
-        return self._vector._vector_index_backend_name()
-
-    def _vector_index_status(self, dataset_id: str) -> dict[str, Any]:
-        return self._vector._vector_index_status(dataset_id)
-
-    def _refresh_index_metadata(self, state: _DatasetState) -> None:
-        self._vector._refresh_index_metadata(state)
-
-    def _load_persisted_state(self) -> None:
-        self._repository._load_persisted_state()
-
-    def _persist_locked(self) -> None:
-        self._repository._persist_locked()
+    _load_persisted_state = component_method("_repository", DatasetRepository._load_persisted_state)
+    _persist_locked = component_method("_repository", DatasetRepository._persist_locked)
 
     _renumber_chunks = staticmethod(_renumber_chunks)
 

@@ -17,7 +17,7 @@ from app.domain.auth.ports import (
     PasswordBackend,
     RouteResult,
 )
-from app.fastapi_routes._route_helpers import route_success
+from app.fastapi_routes._route_helpers import route_error, route_success
 from app.http.error_codes import (
     INTERNAL_ERROR,
     INVALID_INPUT,
@@ -74,7 +74,7 @@ class AccountRecovery:
         """Look up local PostgreSQL users by email (same DB as login)."""
         email = self.normalize_email(str(body.get("email") or ""))
         if not email or "@" not in email:
-            return JSONResponse(error_envelope(INVALID_INPUT, "请填写有效邮箱"), status_code=400)
+            return route_error(400, INVALID_INPUT, "请填写有效邮箱")
         users = self.find_users(email)
         usernames = [str(u.username) for u in users if u.username]
         if usernames:
@@ -87,7 +87,7 @@ class AccountRecovery:
         """Send reset code via Xiuci market API; uses XCAGI_MARKET_BASE_URL (e.g. production server)."""
         email = self.normalize_email(str(body.get("email") or ""))
         if not email or "@" not in email:
-            return JSONResponse(error_envelope(INVALID_INPUT, "请填写有效邮箱"), status_code=400)
+            return route_error(400, INVALID_INPUT, "请填写有效邮箱")
         local_users = self.find_users(email)
         try:
             local_result = self.send_local_code(email)
@@ -103,7 +103,7 @@ class AccountRecovery:
             hint = result.get("message", "发送失败")
             if local_users:
                 hint = f"{hint}（本机库中有该邮箱用户，请确认修茈市场服务与邮件配置正常）"
-            return JSONResponse(error_envelope(SEND_CODE_FAILED, hint), status_code=502)
+            return route_error(502, SEND_CODE_FAILED, hint)
         return route_success(
             message=result.get("message", "若该邮箱已注册，将收到验证码"),
             data={
@@ -118,17 +118,12 @@ class AccountRecovery:
         code = str(body.get("code") or body.get("verification_code") or "").strip()
         new_password = str(body.get("new_password") or body.get("password") or "")
         if not email or "@" not in email:
-            return JSONResponse(error_envelope(INVALID_INPUT, "请填写有效邮箱"), status_code=400)
+            return route_error(400, INVALID_INPUT, "请填写有效邮箱")
         if len(new_password) < 6:
-            return JSONResponse(
-                error_envelope(WEAK_PASSWORD, "新密码至少 6 个字符"), status_code=400
-            )
+            return route_error(400, WEAK_PASSWORD, "新密码至少 6 个字符")
         market_result = await self.reset_market_password(email, code, new_password)
         if not market_result.get("success"):
-            return JSONResponse(
-                error_envelope(MARKET_RESET_FAILED, market_result.get("message", "重置失败")),
-                status_code=400,
-            )
+            return route_error(400, MARKET_RESET_FAILED, market_result.get("message", "重置失败"))
         # The market may have consumed the one-time code. Never present a local
         # failure as a failed market reset or advise replaying that code.
         try:

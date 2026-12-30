@@ -183,6 +183,23 @@ def _capability_http_receipt(receipt: dict[str, Any]) -> tuple[dict[str, Any], i
     return output, failure_status if 400 <= failure_status <= 599 else 400
 
 
+def tool_route_response(
+    submit: Callable[..., tuple[dict[str, Any], int]],
+    tool_id: str,
+    request: Request,
+    action: str,
+    params: dict[str, Any],
+    route_path: str,
+) -> JSONResponse:
+    """Use the declared route template as the original capability receipt scope."""
+    result, status = submit(
+        request=request,
+        body={"tool_id": tool_id, "action": action, "params": params},
+        route_path=route_path,
+    )
+    return JSONResponse(result, status_code=status)
+
+
 def run_tools_execute_agent(
     *,
     request: Request,

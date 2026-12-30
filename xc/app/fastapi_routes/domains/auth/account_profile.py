@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session as DatabaseSession
 
 from app.db.models.user import Session, User
@@ -21,7 +21,7 @@ from app.domain.auth.ports import (
     RouteResult,
     UserDirectory,
 )
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_error, route_failure
 from app.http.error_codes import (
     INVALID_FILE,
     INVALID_INPUT,
@@ -30,7 +30,6 @@ from app.http.error_codes import (
     NOT_FOUND,
     SAVE_FAILED,
     UPDATE_FAILED,
-    error_envelope,
 )
 
 
@@ -68,35 +67,31 @@ class AccountProfile:
         if email is not None:
             kwargs["email"] = str(email).strip()[:128]
         if not kwargs:
-            return JSONResponse(error_envelope(INVALID_INPUT, "无有效字段"), status_code=400)
+            return route_error(400, INVALID_INPUT, "无有效字段")
         result = self.directory().update_user(user.id, **kwargs)
         if not result.get("success"):
-            return JSONResponse(
-                error_envelope(UPDATE_FAILED, result.get("message", "更新失败")), status_code=400
-            )
+            return route_error(400, UPDATE_FAILED, result.get("message", "更新失败"))
         with self.database() as db:
             row = db.query(User).filter(User.id == user.id).first()
             if row is None:
-                return JSONResponse(error_envelope(NOT_FOUND, "用户不存在"), status_code=404)
+                return route_error(404, NOT_FOUND, "用户不存在")
             payload = self.public_user(row)
         return {"success": True, "data": {"user": payload}}
 
     async def upload_avatar(self, file: UploadFile | None, user: User) -> RouteResult:
         """上传并替换当前用户头像（png/jpg/gif/webp，≤4MB）。"""
         if file is None or not file.filename:
-            return JSONResponse(error_envelope(INVALID_INPUT, "请选择图片文件"), status_code=400)
+            return route_error(400, INVALID_INPUT, "请选择图片文件")
         safe_name = self.safe_filename(file.filename) or "avatar.png"
         ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else "png"
         content = await file.read(self.max_avatar_bytes + 1)
         try:
             self.save_avatar(user.id, content, ext)
         except ValueError:
-            return JSONResponse(
-                error_envelope(INVALID_FILE, "头像文件无效，请检查图片格式与大小"), status_code=400
-            )
+            return route_error(400, INVALID_FILE, "头像文件无效，请检查图片格式与大小")
         except OSError:
             self.logger.exception("avatar save failed user_id=%s", user.id)
-            return JSONResponse(error_envelope(SAVE_FAILED, "头像保存失败"), status_code=500)
+            return route_error(500, SAVE_FAILED, "头像保存失败")
         with self.database() as db:
             row = db.query(User).filter(User.id == user.id).first()
             if row is not None:
@@ -116,12 +111,10 @@ class AccountProfile:
         """保存当前账号的公司名，确认市场写入后再更新宿主工作区。"""
         brand = str(body.get("company_brand") or body.get("company") or "").strip()[:256]
         if not brand:
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "请输入公司或团队名称"), status_code=400
-            )
+            return route_error(400, INVALID_INPUT, "请输入公司或团队名称")
         sid = self.session_id(request)
         if not sid:
-            return JSONResponse(error_envelope(NO_SESSION, "无会话"), status_code=400)
+            return route_error(400, NO_SESSION, "无会话")
         meta = self.load_meta(sid) or {}
         market_bound = bool(
             meta.get("market_user_id")
@@ -135,10 +128,7 @@ class AccountProfile:
             tok = None
             market_bound = True
         if market_bound and (not tok):
-            return JSONResponse(
-                error_envelope(MARKET_NOT_BOUND, "企业账号登录已失效，请重新登录后保存公司名称"),
-                status_code=409,
-            )
+            return route_error(409, MARKET_NOT_BOUND, "企业账号登录已失效，请重新登录后保存公司名称")
         if tok:
             auth = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
             try:
@@ -151,10 +141,7 @@ class AccountProfile:
                 and (result.get("ok") is True or result.get("success") is True)
                 and (str(result.get("company") or "").strip() == brand)
             ):
-                return JSONResponse(
-                    error_envelope(UPDATE_FAILED, "公司名称未能同步到企业账号，请稍后重试"),
-                    status_code=502,
-                )
+                return route_error(502, UPDATE_FAILED, "公司名称未能同步到企业账号，请稍后重试")
         try:
             with self.host_database() as db:
                 db_user = db.query(User).filter(User.id == user.id).first()
@@ -175,7 +162,7 @@ class AccountProfile:
                 if tok
                 else "当前工作区名称保存失败，请重新登录后重试"
             )
-            return JSONResponse(error_envelope(SAVE_FAILED, message), status_code=500)
+            return route_error(500, SAVE_FAILED, message)
         return {
             "success": True,
             "company_brand": brand,

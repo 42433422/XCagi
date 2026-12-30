@@ -216,7 +216,7 @@ def test_executor_rechecks_approved_contract_before_each_attempt(pending_approva
 
 @pytest.mark.parametrize(
     "drift",
-    [None, "employee", "contract", "legacy_receipt", "params_after_first_attempt"],
+    [None, "employee", "contract", "legacy_receipt", "params_after_first_attempt", "revoked_retry"],
 )
 def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch, tmp_path, drift):
 
@@ -227,10 +227,11 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
 
     def execute(step, **_):
         calls.append(dict(step.params))
+        retry = drift in {"params_after_first_attempt", "revoked_retry"}
         return {
-            "success": drift != "params_after_first_attempt",
+            "success": not retry,
             "data": {"id": 7},
-            "retryable": drift == "params_after_first_attempt",
+            "retryable": retry,
         }
 
     repo = InMemoryAgentRunRepository()
@@ -285,6 +286,18 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
     elif drift == "legacy_receipt":
         queued.metadata["approval_receipt"].pop("authorization_scope_sha256")
         repo.save(queued)
+    elif drift == "revoked_retry":
+        from app.application.agent_orchestrator import tool_permission
+
+        original_denial = tool_permission.actor_tool_denial
+
+        def live_denial(*args, **kwargs):
+            if calls:
+                return {"success": False, "error_code": "tool_permission_denied", "reason": "revoked"}
+            return original_denial(*args, **kwargs)
+
+        monkeypatch.setattr(tool_permission, "actor_tool_denial", live_denial)
+        monkeypatch.setattr(orchestrator, "_prepare_repair_or_retry", lambda *_a, **_kw: len(calls) == 1)
     elif drift == "params_after_first_attempt":
 
         def repair(_run, step, **_):
@@ -293,7 +306,12 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
 
         monkeypatch.setattr(orchestrator, "_prepare_repair_or_retry", repair)
     finished = orchestrator.execute_dispatched_run(run.run_id)
-    if drift is None:
+    if drift == "revoked_retry":
+        assert len(calls) == len(finished.tool_calls) == 1
+        assert finished.status == "failed"
+        assert finished.steps[0].output["error_code"] == "tool_permission_denied"
+        assert any(e.event_type == "tool.permission_denied" for e in finished.events)
+    elif drift is None:
         assert finished.status == "blocked" and len(calls) == 1, (
             finished.error,
             [step.output for step in finished.steps],

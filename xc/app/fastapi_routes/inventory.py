@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.fastapi_routes.inventory_exports import router as export_router
 from app.fastapi_routes.inventory_review_duty import router as review_duty_router
-from app.fastapi_routes.tools_execute import run_tools_execute_agent
+from app.fastapi_routes.tools_execute import run_tools_execute_agent, tool_route_response
 
 router = export_router
 
@@ -23,18 +23,9 @@ def _svc():
 
 
 def _run_inventory_agent(
-    *,
-    request: Request,
-    action: str,
-    params: dict[str, Any],
-    route_path: str,
+    request: Request, action: str, params: dict[str, Any], route_path: str
 ) -> JSONResponse:
-    result, status = run_tools_execute_agent(
-        request=request,
-        body={"tool_id": "inventory", "action": action, "params": params},
-        route_path=route_path,
-    )
-    return JSONResponse(result, status_code=status)
+    return tool_route_response(run_tools_execute_agent, "inventory", request, action, params, route_path)
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -116,10 +107,7 @@ def inventory_locations(
 @router.post("/api/inventory/locations")
 def inventory_locations_post(request: Request, body: dict = Body(default_factory=dict)):
     return _run_inventory_agent(
-        request=request,
-        action="create_storage_location",
-        params=dict(body or {}),
-        route_path="/api/inventory/locations",
+        request, "create_storage_location", dict(body or {}), "/api/inventory/locations"
     )
 
 
@@ -130,10 +118,7 @@ def inventory_locations_put(
     body: dict = Body(default_factory=dict),
 ):
     return _run_inventory_agent(
-        request=request,
-        action="update_storage_location",
-        params={"location_id": location_id, **dict(body or {})},
-        route_path="/api/inventory/locations/{location_id}",
+        request, "update_storage_location", {"location_id": location_id, **dict(body or {})}, "/api/inventory/locations/{location_id}"
     )
 
 
@@ -170,12 +155,7 @@ def inventory_warehouse_setup_status(request: Request):
 @router.post("/api/inventory/setup/warehouse")
 def inventory_warehouse_setup_init(request: Request):
     """通过统一权限和审批初始化当前企业默认仓库。"""
-    return _run_inventory_agent(
-        request=request,
-        action="setup_warehouse",
-        params={},
-        route_path="/api/inventory/setup/warehouse",
-    )
+    return _run_inventory_agent(request, "setup_warehouse", {}, "/api/inventory/setup/warehouse")
 
 
 @router.get("/api/inventory/warehouses")
@@ -191,10 +171,7 @@ def inventory_warehouses_get(warehouse_id: int):
 @router.post("/api/inventory/warehouses")
 def inventory_warehouses_post(request: Request, body: dict = Body(default_factory=dict)):
     return _run_inventory_agent(
-        request=request,
-        action="create_warehouse",
-        params=dict(body or {}),
-        route_path="/api/inventory/warehouses",
+        request, "create_warehouse", dict(body or {}), "/api/inventory/warehouses"
     )
 
 
@@ -205,20 +182,14 @@ def inventory_warehouses_put(
     body: dict = Body(default_factory=dict),
 ):
     return _run_inventory_agent(
-        request=request,
-        action="update_warehouse",
-        params={"warehouse_id": warehouse_id, **dict(body or {})},
-        route_path="/api/inventory/warehouses/{warehouse_id}",
+        request, "update_warehouse", {"warehouse_id": warehouse_id, **dict(body or {})}, "/api/inventory/warehouses/{warehouse_id}"
     )
 
 
 @router.delete("/api/inventory/warehouses/{warehouse_id}")
 def inventory_warehouses_delete(request: Request, warehouse_id: int):
     return _run_inventory_agent(
-        request=request,
-        action="delete_warehouse",
-        params={"warehouse_id": warehouse_id},
-        route_path="/api/inventory/warehouses/{warehouse_id}",
+        request, "delete_warehouse", {"warehouse_id": warehouse_id}, "/api/inventory/warehouses/{warehouse_id}"
     )
 
 
@@ -245,21 +216,13 @@ def _stock_params(data: dict[str, Any]) -> dict[str, Any]:
 
 @router.post("/api/inventory/in")
 def inventory_in(request: Request, body: dict = Body(default_factory=dict)):
-    return _run_inventory_agent(
-        request=request,
-        action="stock_in",
-        params=_stock_params(body or {}),
-        route_path="/api/inventory/in",
-    )
+    return _run_inventory_agent(request, "stock_in", _stock_params(body or {}), "/api/inventory/in")
 
 
 @router.post("/api/inventory/out")
 def inventory_out(request: Request, body: dict = Body(default_factory=dict)):
     return _run_inventory_agent(
-        request=request,
-        action="stock_out",
-        params=_stock_params(body or {}),
-        route_path="/api/inventory/out",
+        request, "stock_out", _stock_params(body or {}), "/api/inventory/out"
     )
 
 

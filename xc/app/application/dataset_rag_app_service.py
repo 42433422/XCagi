@@ -94,10 +94,11 @@ from app.application.dataset_rag.rebuild_coordinator import (
     REBUILD_TERMINAL_STATUSES as REBUILD_TERMINAL_STATUSES,
 )
 from app.application.dataset_rag.rebuild_coordinator import (
-    _empty_rebuild_queue_summary as _empty_rebuild_queue_summary,
+    RebuildCoordinator,
+    read_rebuild_job,
 )
 from app.application.dataset_rag.rebuild_coordinator import (
-    read_rebuild_job,
+    _empty_rebuild_queue_summary as _empty_rebuild_queue_summary,
 )
 from app.application.dataset_rag.repository import DatasetRepository
 from app.application.dataset_rag.retrieval import DatasetRetrieval
@@ -429,45 +430,10 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
     diff_versions = component_method("_documents", DocumentLifecycle.diff_versions)
     rollback_document_version = component_method("_documents", DocumentLifecycle.rollback_document_version)
 
-    def start_rebuild_index(
-        self,
-        *,
-        dataset_id: str,
-        tenant_id: str = "",
-        metadata_filter: dict[str, Any] | None = None,
-        background: bool = True,
-        max_attempts: int = 1,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.start_rebuild_index(
-            dataset_id=dataset_id,
-            tenant_id=tenant_id,
-            metadata_filter=metadata_filter,
-            background=background,
-            max_attempts=max_attempts,
-            access_context=access_context,
-        )
-
-    def cancel_rebuild_job(
-        self,
-        dataset_id: str,
-        job_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.cancel_rebuild_job(dataset_id, job_id, access_context=access_context)
-
-    def drain_rebuild_queue(self, *, max_jobs: int | None = None) -> dict[str, Any]:
-        return self._rebuild.drain_rebuild_queue(max_jobs=max_jobs)
-
-    def get_rebuild_job(
-        self,
-        dataset_id: str,
-        job_id: str,
-        *,
-        access_context: DatasetAccessContext | dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._rebuild.get_rebuild_job(dataset_id, job_id, access_context=access_context)
+    start_rebuild_index = component_method("_rebuild", RebuildCoordinator.start_rebuild_index)
+    cancel_rebuild_job = component_method("_rebuild", RebuildCoordinator.cancel_rebuild_job)
+    drain_rebuild_queue = component_method("_rebuild", RebuildCoordinator.drain_rebuild_queue)
+    get_rebuild_job = component_method("_rebuild", RebuildCoordinator.get_rebuild_job)
 
     def status(
         self,

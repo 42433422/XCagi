@@ -879,3 +879,29 @@ def test_scope_projection_preserves_immutable_authority_for_nonmaximum_rows(tmp_
         assert reader.list_run_scopes(user_id="owner")["original-task"] == [
             ("owner", "tenant", "a")
         ]
+
+
+def test_memory_cancel_propagation_uses_original_command_despite_rejected_audit():
+    from dataclasses import replace
+
+    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
+    from tests.test_application.test_subtask_contract_lifecycle import _run
+
+    repo = InMemoryAgentRunRepository()
+    service = AgentOrchestrator(repository=repo)
+    root = _run("root")
+    child = _run("child", parent=root)
+    repo.save(root)
+    repo.save(child)
+    assert attach_child_result(root, child)
+    repo.save(root)
+    service._cancel_run_only(root.run_id, requested_by="7")
+    original = repo.latest_task_control(root.run_id)
+    assert original and original.status == "applied"
+    # A legacy audit with the same timestamp sorts later by command ID.
+    rejected = replace(original, action="pause", status="rejected", command_id="zz-pause")
+    repo._commands[rejected.command_id] = rejected
+    service._cancel_bound_children(root.run_id, requested_by="7", command_id=original.command_id)
+    assert repo.get(child.run_id).status == "cancelled"
+    assert repo.latest_task_control(child.run_id).action == "cancel"
+    assert repo.latest_task_control(root.run_id) == rejected

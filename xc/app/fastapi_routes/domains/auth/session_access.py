@@ -17,7 +17,7 @@ from app.domain.auth.ports import (
     RouteResult,
     SessionBackend,
 )
-from app.fastapi_routes._route_helpers import route_success
+from app.fastapi_routes._route_helpers import route_error, route_success
 from app.http.error_codes import (
     ACCOUNT_DISABLED,
     INVALID_INPUT,
@@ -73,7 +73,7 @@ class SessionAccess:
                 {**error_envelope(UNAUTHORIZED, "请先登录"), "valid": False}, status_code=200
             )
         if not getattr(user, "is_active", True):
-            return JSONResponse(error_envelope(ACCOUNT_DISABLED, "账户已被禁用"), status_code=403)
+            return route_error(403, ACCOUNT_DISABLED, "账户已被禁用")
         auth_app_service = self.backend()
         permissions = auth_app_service.get_user_permissions(user)
         session_meta = self.session_meta(request, user)
@@ -194,9 +194,9 @@ class SessionAccess:
         """当前登录用户的试用/付费订阅状态（SaasPricingView 与订阅门禁共用）。"""
         user = self.resolve_user(request)
         if not user:
-            return JSONResponse(error_envelope(UNAUTHORIZED, "请先登录"), status_code=200)
+            return route_error(200, UNAUTHORIZED, "请先登录")
         if getattr(user, "is_active", True) is False:
-            return JSONResponse(error_envelope(ACCOUNT_DISABLED, "账户已被禁用"), status_code=403)
+            return route_error(403, ACCOUNT_DISABLED, "账户已被禁用")
         status = self.subscription(int(user.id))
         return route_success(data=status)
 
@@ -205,15 +205,13 @@ class SessionAccess:
         rt = str(body.get("refresh_token") or "").strip()
         tokens = self.refresh_tokens(rt)
         if not tokens:
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "refresh token 无效或已使用"), status_code=401
-            )
+            return route_error(401, INVALID_INPUT, "refresh token 无效或已使用")
         return route_success(data=tokens)
 
     def logout(self, request: Request) -> RouteResult:
         sid = self.session_id(request)
         if not sid:
-            return JSONResponse(error_envelope(NO_SESSION, "无有效会话"), status_code=400)
+            return route_error(400, NO_SESSION, "无有效会话")
         auth_app_service = self.backend()
         result = auth_app_service.logout(sid)
         self.clear_market_token(sid)

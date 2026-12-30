@@ -25,7 +25,7 @@ from app.domain.auth.ports import (
     RouteResult,
     UserDirectory,
 )
-from app.fastapi_routes._route_helpers import route_failure
+from app.fastapi_routes._route_helpers import route_error, route_failure
 from app.http.error_codes import (
     CREATE_FAILED,
     INVALID_INPUT,
@@ -34,7 +34,6 @@ from app.http.error_codes import (
     MARKET_REGISTER_FAILED,
     REGISTRATION_DISABLED,
     WEAK_PASSWORD,
-    error_envelope,
 )
 
 
@@ -134,21 +133,16 @@ class Registration:
         industry_id = (body.get("industry_id") or "").strip()
         budget_range = (body.get("budget_range") or "").strip()
         if not username or not password:
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "用户名和密码不能为空"), status_code=400
-            )
+            return route_error(400, INVALID_INPUT, "用户名和密码不能为空")
         if len(password) < 6:
-            return JSONResponse(error_envelope(WEAK_PASSWORD, "密码至少 6 个字符"), status_code=400)
+            return route_error(400, WEAK_PASSWORD, "密码至少 6 个字符")
         sku = self.product_sku() or "generic"
         if sku == "enterprise" and industry_id:
             from app.mod_sdk.industry_baseline import industry_choice_error
 
             error = industry_choice_error(industry_id, None)
             if error or industry_id == "管理端":
-                return JSONResponse(
-                    error_envelope(INVALID_INPUT, error or "管理端是平台账号身份"),
-                    status_code=422,
-                )
+                return route_error(422, INVALID_INPUT, error or "管理端是平台账号身份")
         auth_app_service = self.backend()
         if sku == "enterprise":
             reg_email = email
@@ -156,12 +150,7 @@ class Registration:
                 username, password, reg_email, verification_code
             )
             if not market_reg.get("success"):
-                return JSONResponse(
-                    error_envelope(
-                        MARKET_REGISTER_FAILED, market_reg.get("message", "修茈市场注册失败")
-                    ),
-                    status_code=400,
-                )
+                return route_error(400, MARKET_REGISTER_FAILED, market_reg.get("message", "修茈市场注册失败"))
             if not bool(market_reg.get("desktop_access")):
                 payload = self.pending_registration(market_reg)
                 return JSONResponse(payload)
@@ -169,12 +158,7 @@ class Registration:
             self.jit_create(username, password, email_market)
             result = auth_app_service.login(username, password)
             if not result.get("success"):
-                return JSONResponse(
-                    error_envelope(
-                        LOCAL_LOGIN_AFTER_REGISTER, result.get("message", "注册成功但本地登录失败")
-                    ),
-                    status_code=500,
-                )
+                return route_error(500, LOCAL_LOGIN_AFTER_REGISTER, result.get("message", "注册成功但本地登录失败"))
             session_id = result.get("session_id")
             mtok = str(market_reg.get("token") or "").strip()
             mrefresh = str(market_reg.get("refresh_token") or "").strip()
@@ -192,12 +176,7 @@ class Registration:
             )
         else:
             if not self.open_allowed(sku):
-                return JSONResponse(
-                    error_envelope(
-                        REGISTRATION_DISABLED, "本部署未开放自助注册，请联系管理员创建账号"
-                    ),
-                    status_code=403,
-                )
+                return route_error(403, REGISTRATION_DISABLED, "本部署未开放自助注册，请联系管理员创建账号")
             user_service = self.directory()
             created = user_service.create_user(
                 username=username,
@@ -210,15 +189,10 @@ class Registration:
                 msg = created.get("message", "创建用户失败")
                 if "已存在" in msg or "unique" in msg.lower():
                     msg = "用户名已存在"
-                return JSONResponse(error_envelope(CREATE_FAILED, msg), status_code=400)
+                return route_error(400, CREATE_FAILED, msg)
             result = auth_app_service.login(username, password)
             if not result.get("success"):
-                return JSONResponse(
-                    error_envelope(
-                        LOGIN_AFTER_REGISTER, result.get("message", "注册成功但登录失败")
-                    ),
-                    status_code=500,
-                )
+                return route_error(500, LOGIN_AFTER_REGISTER, result.get("message", "注册成功但登录失败"))
             session_id = result.get("session_id")
             try:
                 market_result = await self.login_market(username, password)
@@ -298,12 +272,7 @@ class Registration:
                         verified_account_sync=verified,
                     )
                 if active_plan_id == "saas-trial-30" and not applied:
-                    return JSONResponse(
-                        error_envelope(
-                            MARKET_REGISTER_FAILED, "体验授权到期信息未同步，请重新登录"
-                        ),
-                        status_code=503,
-                    )
+                    return route_error(503, MARKET_REGISTER_FAILED, "体验授权到期信息未同步，请重新登录")
         self.apply_profile(
             username, "enterprise" if sku == "enterprise" else "personal", industry_id, budget_range
         )

@@ -8,6 +8,8 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from typing import Any, Protocol, cast
 
+from xcagi_core import matches_control
+
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_events import notify_control
 from app.application.agent_orchestrator.run_models import (
@@ -19,7 +21,9 @@ from app.application.agent_orchestrator.run_models import (
 from app.application.agent_orchestrator.run_sql_repository import (
     SQLAlchemyAgentRunRepository,
     _archive_revision,
+    _cancelled,
     _checked_projection,
+    _command_order,
     _matches_task,
     _prepare_run_write,
     _RunOperations,
@@ -515,23 +519,29 @@ class InMemoryAgentRunRepository(_RunOperations):
             return command
 
     def latest_task_controls(self, run_ids: list[str]) -> dict[str, TaskControlCommand]:
-        wanted = set(run_ids)
-        latest: dict[str, TaskControlCommand] = {}
         with self._lock:
-            for command in self._commands.values():
-                if command.run_id not in wanted:
-                    continue
-                prior = latest.get(command.run_id)
-                if prior is None or (command.created_at, command.command_id) > (
-                    prior.created_at,
-                    prior.command_id,
-                ):
-                    latest[command.run_id] = command
-            return copy.deepcopy(latest)
+            return self._latest_commands(set(run_ids))
+
+    def _latest_commands(
+        self, wanted: set[str], *, cancel_only: bool = False
+    ) -> dict[str, TaskControlCommand]:
+        latest: dict[str, TaskControlCommand] = {}
+        for command in self._commands.values():
+            if command.run_id not in wanted or (cancel_only and not matches_control(command, "cancel")):
+                continue
+            prior = latest.get(command.run_id)
+            if prior is None or _command_order(command) > _command_order(prior):
+                latest[command.run_id] = command
+        return copy.deepcopy(latest)
 
     def latest_task_control(self, run_id: str) -> TaskControlCommand | None:
         key = str(run_id or "")
         return self.latest_task_controls([key]).get(key)
+
+    def latest_cancel_propagation_control(self, run_id: str) -> TaskControlCommand | None:
+        key = str(run_id or "")
+        with self._lock:
+            return self._latest_commands({key}, cancel_only=_cancelled(self._runs.get(key))).get(key)
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""

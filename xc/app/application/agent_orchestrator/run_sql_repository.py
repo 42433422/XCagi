@@ -503,6 +503,15 @@ def _scoped_runs(runs, tenant_id, mod_id, runtime_scope, matches):
     )
 
 
+# The audit stream always uses the newest command. Once the root is
+# cancelled, only an active cancellation can own the remaining child cursor.
+_command_order = attrgetter("created_at", "command_id")
+
+
+def _cancelled(run) -> bool:
+    return run is not None and run.status == "cancelled"
+
+
 class _RunOperations(Protocol):
     """Stores bind native scope scans and stream CAS to their own read/write fences."""
 
@@ -1346,7 +1355,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                     func.row_number()
                     .over(
                         partition_by=Command.run_id,
-                        order_by=(Command.created_at.desc(), Command.command_id.desc()),
+                        order_by=tuple(col.desc() for col in _command_order(Command)),
                     )
                     .label("position"),
                 )
@@ -1377,7 +1386,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
 
         run = db.get(AgentRunRecord, str(run_id or ""))
         return SQLAlchemyAgentRunRepository._latest_control_record(
-            db, run_id, cancel_only=run is not None and run.status == "cancelled"
+            db, run_id, cancel_only=_cancelled(run)
         )
 
     @staticmethod
@@ -1387,7 +1396,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         query = db.query(Command).filter_by(run_id=str(run_id or ""))
         if cancel_only:
             query = query.filter_by(action="cancel").filter(Command.status.in_(("requested", "applied")))
-        return query.order_by(Command.created_at.desc(), Command.command_id.desc()).first()
+        return query.order_by(*(col.desc() for col in _command_order(Command))).first()
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""

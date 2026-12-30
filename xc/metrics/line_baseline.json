@@ -1,5 +1,5 @@
 {
-  "lines": 3170961,
+  "lines": 3170958,
   "updated": "2026-12-31",
-  "note": "Unify graph preflight, dispatch and completion in Rust and retire redundant service forwarding"
+  "note": "Consolidate approvals, retries and usage settlement in Rust; reuse existing response and storage ports"
 }

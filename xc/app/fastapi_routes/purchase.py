@@ -22,7 +22,7 @@ from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.fastapi_routes._route_helpers import route_failure
-from app.fastapi_routes.tools_execute import run_tools_execute_agent
+from app.fastapi_routes.tools_execute import run_tools_execute_agent, tool_route_response
 
 logger = logging.getLogger(__name__)
 
@@ -36,18 +36,9 @@ def _svc():
 
 
 def _run_purchase_agent(
-    *,
-    request: Request,
-    action: str,
-    params: dict[str, Any],
-    route_path: str,
+    request: Request, action: str, params: dict[str, Any], route_path: str
 ) -> JSONResponse:
-    result, status = run_tools_execute_agent(
-        request=request,
-        body={"tool_id": "purchase", "action": action, "params": params},
-        route_path=route_path,
-    )
-    return JSONResponse(result, status_code=status)
+    return tool_route_response(run_tools_execute_agent, "purchase", request, action, params, route_path)
 
 
 # ──────────────────────────── 供应商 ────────────────────────────
@@ -74,10 +65,7 @@ def purchase_supplier_get(supplier_id: int):
 @router.post("/api/purchase/suppliers")
 def purchase_suppliers_post(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
     return _run_purchase_agent(
-        request=request,
-        action="create_supplier",
-        params=dict(body or {}),
-        route_path="/api/purchase/suppliers",
+        request, "create_supplier", dict(body or {}), "/api/purchase/suppliers"
     )
 
 
@@ -88,20 +76,14 @@ def purchase_suppliers_put(
     body: dict[str, Any] = Body(default_factory=dict),
 ):
     return _run_purchase_agent(
-        request=request,
-        action="update_supplier",
-        params={"supplier_id": supplier_id, **dict(body or {})},
-        route_path="/api/purchase/suppliers/{supplier_id}",
+        request, "update_supplier", {"supplier_id": supplier_id, **dict(body or {})}, "/api/purchase/suppliers/{supplier_id}"
     )
 
 
 @router.delete("/api/purchase/suppliers/{supplier_id}")
 def purchase_supplier_delete(request: Request, supplier_id: int):
     return _run_purchase_agent(
-        request=request,
-        action="delete_supplier",
-        params={"supplier_id": supplier_id},
-        route_path="/api/purchase/suppliers/{supplier_id}",
+        request, "delete_supplier", {"supplier_id": supplier_id}, "/api/purchase/suppliers/{supplier_id}"
     )
 
 
@@ -136,12 +118,7 @@ def purchase_order_get(order_id: int):
 
 @router.post("/api/purchase/orders")
 def purchase_orders_post(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
-    return _run_purchase_agent(
-        request=request,
-        action="create_order",
-        params=dict(body or {}),
-        route_path="/api/purchase/orders",
-    )
+    return _run_purchase_agent(request, "create_order", dict(body or {}), "/api/purchase/orders")
 
 
 @router.put("/api/purchase/orders/{order_id}")
@@ -151,10 +128,7 @@ def purchase_orders_put(
     body: dict[str, Any] = Body(default_factory=dict),
 ):
     return _run_purchase_agent(
-        request=request,
-        action="update_order",
-        params={"order_id": order_id, **dict(body or {})},
-        route_path="/api/purchase/orders/{order_id}",
+        request, "update_order", {"order_id": order_id, **dict(body or {})}, "/api/purchase/orders/{order_id}"
     )
 
 
@@ -165,20 +139,14 @@ def purchase_orders_approve(
     approver: str = Query(default="system"),
 ):
     return _run_purchase_agent(
-        request=request,
-        action="approve_order",
-        params={"order_id": order_id, "approver": approver},
-        route_path="/api/purchase/orders/{order_id}/approve",
+        request, "approve_order", {"order_id": order_id, "approver": approver}, "/api/purchase/orders/{order_id}/approve"
     )
 
 
 @router.post("/api/purchase/orders/{order_id}/cancel")
 def purchase_orders_cancel(request: Request, order_id: int):
     return _run_purchase_agent(
-        request=request,
-        action="cancel_order",
-        params={"order_id": order_id},
-        route_path="/api/purchase/orders/{order_id}/cancel",
+        request, "cancel_order", {"order_id": order_id}, "/api/purchase/orders/{order_id}/cancel"
     )
 
 
@@ -209,10 +177,7 @@ def purchase_inbounds(
 @router.post("/api/purchase/inbounds")
 def purchase_inbounds_post(request: Request, body: dict[str, Any] = Body(default_factory=dict)):
     return _run_purchase_agent(
-        request=request,
-        action="create_inbound",
-        params=dict(body or {}),
-        route_path="/api/purchase/inbounds",
+        request, "create_inbound", dict(body or {}), "/api/purchase/inbounds"
     )
 
 

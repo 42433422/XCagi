@@ -181,7 +181,7 @@ mod workflow {
         outcomes::{execution_outcome, message},
         queue,
         runtime_receipts::attr,
-        verification::{child, Row},
+        verification::Row,
     };
     use pyo3::{
         exceptions::{PyBaseException, PyConnectionError, PyTimeoutError},
@@ -265,9 +265,19 @@ mod workflow {
         let (mut stopped, enterprise) = waits;
         let (clarify, readback, unknown) = interaction;
         let (compensate, verify, reconcile, completed) = settlement;
-        let save = || attr!(host, "_repo").call_method1("save", (run,)).map(drop);
+        // Intern protocol literals only. Re-read host state and methods at each
+        // boundary: a save or user hook may replace either one.
+        let status = intern!(py, "status");
+        let error = intern!(py, "error");
+        let blocked = intern!(py, "blocked");
+        let add_event = intern!(py, "add_event");
+        let save = || {
+            attr!(host, "_repo")
+                .call_method1(intern!(py, "save"), (run,))
+                .map(drop)
+        };
         let remember = || {
-            host.call_method1("_remember_run_outcome_for", (run,))
+            host.call_method1(intern!(py, "_remember_run_outcome_for"), (run,))
                 .map(drop)
         };
         let context = attr!(graph, "final_context");
@@ -278,12 +288,12 @@ mod workflow {
                 else {
                     continue;
                 };
-                if let Some(outcome) = child(row, "business_outcome")? {
+                if let Ok(outcome) = dict_field!(row, "business_outcome").cast_into::<PyDict>() {
                     outputs.set_item(id, outcome.copy()?)?;
                 } else {
                     outputs.set_item(id, row)?;
                 }
-                if attr!(step, "tool_id").eq("clarify")?
+                if attr!(step, "tool_id").eq(intern!(py, "clarify"))?
                     && dict_field!(row, "requires_confirmation").is_truthy()?
                 {
                     clarify.call1((step, row))?;
@@ -295,18 +305,18 @@ mod workflow {
             readback.call0()?;
         }
         if stopped
-            || attr!(run, "status").eq("waiting_user")?
-            || attr!(run, "status").eq("blocked")?
+            || run.getattr(status)?.eq(intern!(py, "waiting_user"))?
+            || run.getattr(status)?.eq(blocked)?
         {
             save()?;
-            if !attr!(run, "status").eq("blocked")? {
+            if !run.getattr(status)?.eq(blocked)? {
                 return Ok(());
             }
             let recovery = attr!(run, metadata, "recovery");
             if recovery.is_truthy()?
                 && recovery
-                    .call_method1("get", ("state",))?
-                    .eq("result_pending")?
+                    .call_method1(intern!(py, "get"), (intern!(py, "state"),))?
+                    .eq(intern!(py, "result_pending"))?
             {
                 let kw = object!(py;include_execution:true);
                 let mut uncertain = false;
@@ -334,59 +344,66 @@ mod workflow {
                 "executed"
             );
             if ids.is_truthy()? {
-                executed.call_method1("update", (ids,))?;
+                executed.call_method1(intern!(py, "update"), (ids,))?;
             }
             for step in steps.iter() {
-                if attr!(step, "status").eq("pending")?
+                if step.getattr(status)?.eq(intern!(py, "pending"))?
                     && !executed.contains(attr!(step, "node_id"))?
                 {
-                    step.setattr("status", "skipped")?;
-                    step.setattr("error", "条件路由未选中该步骤")?;
+                    step.setattr(status, intern!(py, "skipped"))?;
+                    step.setattr(error, intern!(py, "条件路由未选中该步骤"))?;
                     let identity =
                         object!(py;step_id:attr!(step,"step_id"),node_id:attr!(step,"node_id"));
                     run.call_method1(
-                        "add_event",
-                        ("step.skipped", attr!(step, "error"), identity),
+                        add_event,
+                        (intern!(py, "step.skipped"), step.getattr(error)?, identity),
                     )?;
                 }
             }
             if host
-                .call_method1("_apply_requested_control", (run,))?
+                .call_method1(intern!(py, "_apply_requested_control"), (run,))?
                 .is_truthy()?
             {
                 return Ok(());
             }
             let proof = verify.call1((run,))?;
-            if !proof.get_item("accepted")?.is(PyBool::new(py, true)) {
-                run.setattr("status", "blocked")?;
-                run.setattr("error", "独立结果核验尚未通过，请先核验原执行回执")?;
-                reconcile.call1((run, "result_verification_required"))?;
-                attr!(run, "final_output").set_item("node_outputs", completed.call0()?)?;
+            if !proof
+                .get_item(intern!(py, "accepted"))?
+                .is(PyBool::new(py, true))
+            {
+                run.setattr(status, blocked)?;
+                run.setattr(
+                    error,
+                    intern!(py, "独立结果核验尚未通过，请先核验原执行回执"),
+                )?;
+                reconcile.call1((run, intern!(py, "result_verification_required")))?;
+                attr!(run, "final_output")
+                    .set_item(intern!(py, "node_outputs"), completed.call0()?)?;
                 save()?;
                 remember()?;
                 return save();
             }
-            run.setattr("status", "completed")?;
-            host.call_method1("_ingest_confirmed_plan_artifacts", (run,))?;
+            run.setattr(status, intern!(py, "completed"))?;
+            host.call_method1(intern!(py, "_ingest_confirmed_plan_artifacts"), (run,))?;
             object!(py;verification:proof)
         } else {
             let mut failed = None;
             for step in steps.iter() {
-                if attr!(step, "status").eq("failed")? {
+                if step.getattr(status)?.eq(intern!(py, "failed"))? {
                     failed = Some(step);
                     break;
                 }
             }
-            run.setattr("status", "failed")?;
-            if !attr!(run, "error").is_truthy()? {
+            run.setattr(status, intern!(py, "failed"))?;
+            if !run.getattr(error)?.is_truthy()? {
                 if let Some(step) = &failed {
-                    run.setattr("error", attr!(step, "error"))?;
+                    run.setattr(error, step.getattr(error)?)?;
                 } else {
                     let msg = attr!(graph, "message");
                     if msg.is_truthy()? {
-                        run.setattr("error", msg)?;
+                        run.setattr(error, msg)?;
                     } else {
-                        run.setattr("error", "workflow graph failed")?;
+                        run.setattr(error, intern!(py, "workflow graph failed"))?;
                     }
                 }
             }
@@ -395,10 +412,10 @@ mod workflow {
                 // Compensation may itself emit a new budget receipt. Charge
                 // against the last projected overrun before refreshing costs.
                 for event in attr!(run, "events").cast::<PyList>()?.iter().rev() {
-                    if attr!(event, "event_type").eq("budget.exceeded")? {
+                    if attr!(event, "event_type").eq(intern!(py, "budget.exceeded"))? {
                         let payload = attr!(event, "data").cast::<PyDict>()?.copy()?;
                         host.call_method(
-                            "_mark_budget_exceeded",
+                            intern!(py, "_mark_budget_exceeded"),
                             (run, step, payload),
                             Some(&object!(py;node_outputs:&outputs)),
                         )?;
@@ -410,20 +427,24 @@ mod workflow {
                 object!(py;failure:"")
             }
         };
-        attr!(host, "_usage").call_method1("refresh_run_cost_metadata", (run,))?;
-        attr!(host, "_usage").call_method1("refresh_repair_metadata", (run,))?;
-        host.call_method("_project_execution", (run, outputs), Some(&projection))?;
+        attr!(host, "_usage").call_method1(intern!(py, "refresh_run_cost_metadata"), (run,))?;
+        attr!(host, "_usage").call_method1(intern!(py, "refresh_repair_metadata"), (run,))?;
+        host.call_method(
+            intern!(py, "_project_execution"),
+            (run, outputs),
+            Some(&projection),
+        )?;
         if success {
             run.call_method1(
-                "add_event",
+                add_event,
                 (
-                    "run.completed",
-                    "Agent run 执行完成",
+                    intern!(py, "run.completed"),
+                    intern!(py, "Agent run 执行完成"),
                     attr!(run, "final_output"),
                 ),
             )?;
         }
-        attr!(host, "_knowledge").call_method1("stage_terminal_feedback", (run,))?;
+        attr!(host, "_knowledge").call_method1(intern!(py, "stage_terminal_feedback"), (run,))?;
         save()?;
         remember()?;
         if !success {

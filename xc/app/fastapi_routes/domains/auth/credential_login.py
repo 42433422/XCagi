@@ -22,9 +22,9 @@ from app.domain.auth.ports import (
     OfflineLogin,
     RouteResult,
 )
+from app.fastapi_routes._route_helpers import route_error
 from app.http.error_codes import (
     INVALID_INPUT,
-    error_envelope,
 )
 
 
@@ -53,9 +53,7 @@ class CredentialLogin:
         password = body.get("password", "")
         if not username or not password:
             self.observe_login("password", self.clock() - login_start)
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "用户名和密码不能为空"), status_code=200
-            )
+            return route_error(200, INVALID_INPUT, "用户名和密码不能为空")
         auth_app_service = self.backend()
         sku = self.product_sku() or "personal"
         account_kind = self.normalize_kind(
@@ -92,9 +90,7 @@ class CredentialLogin:
         password = body.get("password", "")
         if not username or not password:
             self.observe_login("offline", self.clock() - login_start)
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "用户名和密码不能为空"), status_code=200
-            )
+            return route_error(200, INVALID_INPUT, "用户名和密码不能为空")
         result, err = await self.run_offline(
             username=username,
             password=password,
@@ -134,8 +130,6 @@ class CredentialLogin:
         code = str(body.get("code") or "").strip()
         if not phone or not code:
             self.observe_login("phone_code", self.clock() - login_start)
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "手机号和验证码不能为空"), status_code=400
-            )
+            return route_error(400, INVALID_INPUT, "手机号和验证码不能为空")
         self.observe_login("phone_code", self.clock() - login_start)
         return JSONResponse(sms_auth_unavailable(), status_code=501)

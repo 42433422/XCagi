@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.domain.shared_services import service_failure, service_success
+from app.http.error_codes import error_envelope
 from app.runtime_integrity import record_runtime_component
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,13 @@ route_success = service_success
 def route_failure(status_code: int, /, **fields: Any) -> JSONResponse:
     """Preserve each route's error fields and their order in the wire response."""
     return JSONResponse(service_failure(**fields), status_code=status_code)
+
+
+def route_error(
+    status: int, code: str, message: str, *, details: dict[str, Any] | None = None
+) -> JSONResponse:
+    """Keep the nested error contract separate from flat service failures."""
+    return JSONResponse(error_envelope(code, message, details=details), status_code=status)
 
 
 def require_execution_host(request: Request) -> None:

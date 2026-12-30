@@ -14,6 +14,7 @@ from app.domain.auth.ports import (
     RouteResult,
     UserDirectory,
 )
+from app.fastapi_routes._route_helpers import route_error
 from app.http.error_codes import (
     CREATE_FAILED,
     INVALID_INPUT,
@@ -23,7 +24,6 @@ from app.http.error_codes import (
     SELF_DELETE,
     UPDATE_FAILED,
     WEAK_PASSWORD,
-    error_envelope,
 )
 
 
@@ -43,21 +43,19 @@ class UserAdministration:
         user_service = self.directory()
         user = user_service.get_user(user_id)
         if not user:
-            return JSONResponse(error_envelope(NOT_FOUND, "用户不存在"), status_code=404)
+            return route_error(404, NOT_FOUND, "用户不存在")
         return {"success": True, "data": {"user": user}}
 
     def create(self, body: JsonObject, _user: User) -> RouteResult:
         username = (body.get("username") or "").strip()
         password = body.get("password", "")
         if not username or not password:
-            return JSONResponse(
-                error_envelope(INVALID_INPUT, "用户名和密码不能为空"), status_code=400
-            )
+            return route_error(400, INVALID_INPUT, "用户名和密码不能为空")
         if len(password) < 6:
-            return JSONResponse(error_envelope(WEAK_PASSWORD, "密码至少6个字符"), status_code=400)
+            return route_error(400, WEAK_PASSWORD, "密码至少6个字符")
         role = body.get("role", "viewer")
         if role not in ["viewer", "operator", "admin"]:
-            return JSONResponse(error_envelope(INVALID_ROLE, "无效的角色"), status_code=400)
+            return route_error(400, INVALID_ROLE, "无效的角色")
         user_service = self.directory()
         result = user_service.create_user(
             username=username,
@@ -67,18 +65,13 @@ class UserAdministration:
             role=role,
         )
         if not result["success"]:
-            return JSONResponse(
-                error_envelope(
-                    CREATE_FAILED, str(result.get("error") or result.get("message") or "创建失败")
-                ),
-                status_code=400,
-            )
+            return route_error(400, CREATE_FAILED, str(result.get("error") or result.get("message") or "创建失败"))
         return JSONResponse({"success": True, "data": {"user": result["user"]}}, status_code=201)
 
     def update(self, user_id: int, body: JsonObject, _user: User) -> RouteResult:
         role = body.get("role")
         if role and role not in ["viewer", "operator", "admin"]:
-            return JSONResponse(error_envelope(INVALID_ROLE, "无效的角色"), status_code=400)
+            return route_error(400, INVALID_ROLE, "无效的角色")
         user_service = self.directory()
         result = user_service.update_user(
             user_id=user_id,
@@ -88,17 +81,12 @@ class UserAdministration:
             is_active=body.get("is_active"),
         )
         if not result["success"]:
-            return JSONResponse(
-                error_envelope(
-                    UPDATE_FAILED, str(result.get("error") or result.get("message") or "更新失败")
-                ),
-                status_code=400,
-            )
+            return route_error(400, UPDATE_FAILED, str(result.get("error") or result.get("message") or "更新失败"))
         return {"success": True, "data": {"user": result["user"]}}
 
     def delete(self, user_id: int, user: User) -> RouteResult:
         if user.id == user_id:
-            return JSONResponse(error_envelope(SELF_DELETE, "不能删除自己"), status_code=400)
+            return route_error(400, SELF_DELETE, "不能删除自己")
         user_service = self.directory()
         result = user_service.delete_user(user_id)
         if not result.get("success"):
@@ -108,9 +96,9 @@ class UserAdministration:
     def reset_password(self, user_id: int, body: JsonObject, _user: User) -> RouteResult:
         new_password = body.get("new_password", "")
         if not new_password:
-            return JSONResponse(error_envelope(MISSING_PASSWORD, "新密码不能为空"), status_code=400)
+            return route_error(400, MISSING_PASSWORD, "新密码不能为空")
         if len(new_password) < 6:
-            return JSONResponse(error_envelope(WEAK_PASSWORD, "密码至少6个字符"), status_code=400)
+            return route_error(400, WEAK_PASSWORD, "密码至少6个字符")
         auth_app_service = self.backend()
         result = auth_app_service.reset_password(user_id, new_password)
         if not result["success"]:

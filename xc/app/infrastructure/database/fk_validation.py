@@ -19,101 +19,50 @@ class ForeignKeyValidator:
         self._valid_unit_ids: set[int] | None = None
         self._cache_ttl = 60  # 缓存60秒
 
-    def validate_purchase_unit_exists(self, unit_id: int | None) -> bool:
-        """
-        验证 purchase_unit ID 是否存在
-
-        Args:
-            unit_id: 要验证的购买单位ID
-
-        Returns:
-            bool: True 如果 unit_id 有效或 None，False 如果不存在
-        """
-        if unit_id is None:
+    @staticmethod
+    def _exists(value: int | None, entity: str, field: str, query: str) -> bool:
+        if value is None:
             return True
-
-        if not isinstance(unit_id, int) or unit_id <= 0:
-            logger.warning("Invalid unit_id format: %s (must be positive integer)", unit_id)
+        if not isinstance(value, int) or value <= 0:
+            suffix = " (must be positive integer)" if field == "unit_id" else ""
+            logger.warning("Invalid %s format: %s%s", field, value, suffix)
             return False
-
         try:
             with SessionLocal() as db:
-                # 查询 purchase_units 表验证 ID 存在
                 from sqlalchemy import text
 
-                result = db.execute(
-                    text("SELECT 1 FROM purchase_units WHERE id = :unit_id LIMIT 1"),
-                    {"unit_id": unit_id},
-                ).fetchone()
-
-                exists = result is not None
+                exists = db.execute(text(query), {field: value}).fetchone() is not None
                 if not exists:
-                    logger.warning(
-                        "Foreign key violation: purchase_units.id=%s does not exist", unit_id
-                    )
+                    logger.warning("Foreign key violation: %ss.id=%s does not exist", entity, value)
                 return exists
-        except RECOVERABLE_ERRORS as e:
-            # 数据库查询失败时，记录错误但允许操作继续（降级模式）
-            logger.error("Failed to validate purchase_unit FK: %s", e)
-            # 生产环境应该返回 False，但这里选择保守策略
-            # 因为查询失败可能是网络/DB问题而非数据问题
-            return True  # 保守策略：验证失败时允许操作
+        except RECOVERABLE_ERRORS as exc:
+            # Retain the existing cross-database policy on unavailable storage.
+            logger.error("Failed to validate %s FK: %s", entity, exc)
+            return True
+
+    def validate_purchase_unit_exists(self, unit_id: int | None) -> bool:
+        return self._exists(
+            unit_id,
+            "purchase_unit",
+            "unit_id",
+            "SELECT 1 FROM purchase_units WHERE id = :unit_id LIMIT 1",
+        )
 
     def validate_product_exists(self, product_id: int | None) -> bool:
-        """验证 product ID 是否存在"""
-        if product_id is None:
-            return True
-
-        if not isinstance(product_id, int) or product_id <= 0:
-            logger.warning("Invalid product_id format: %s", product_id)
-            return False
-
-        try:
-            with SessionLocal() as db:
-                from sqlalchemy import text
-
-                result = db.execute(
-                    text("SELECT 1 FROM products WHERE id = :product_id LIMIT 1"),
-                    {"product_id": product_id},
-                ).fetchone()
-
-                exists = result is not None
-                if not exists:
-                    logger.warning(
-                        "Foreign key violation: products.id=%s does not exist", product_id
-                    )
-                return exists
-        except RECOVERABLE_ERRORS as e:
-            logger.error("Failed to validate product FK: %s", e)
-            return True  # 保守策略
+        return self._exists(
+            product_id,
+            "product",
+            "product_id",
+            "SELECT 1 FROM products WHERE id = :product_id LIMIT 1",
+        )
 
     def validate_customer_exists(self, customer_id: int | None) -> bool:
-        """验证 customer ID 是否存在"""
-        if customer_id is None:
-            return True
-
-        if not isinstance(customer_id, int) or customer_id <= 0:
-            logger.warning("Invalid customer_id format: %s", customer_id)
-            return False
-
-        try:
-            with SessionLocal() as db:
-                from sqlalchemy import text
-
-                result = db.execute(
-                    text("SELECT 1 FROM customers WHERE id = :customer_id LIMIT 1"),
-                    {"customer_id": customer_id},
-                ).fetchone()
-
-                exists = result is not None
-                if not exists:
-                    logger.warning(
-                        "Foreign key violation: customers.id=%s does not exist", customer_id
-                    )
-                return exists
-        except RECOVERABLE_ERRORS as e:
-            logger.error("Failed to validate customer FK: %s", e)
-            return True  # 保守策略
+        return self._exists(
+            customer_id,
+            "customer",
+            "customer_id",
+            "SELECT 1 FROM customers WHERE id = :customer_id LIMIT 1",
+        )
 
 
 # 全局验证器实例
