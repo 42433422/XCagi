@@ -19,6 +19,7 @@ from app.application.mobile_extensions.protocols import (
     SyncDatabaseCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     SyncAckBody,
     SyncPullBody,
@@ -77,10 +78,7 @@ class SyncRoutes:
             from app.db.models.user import User
             from app.db.session import get_host_db
 
-            denied = JSONResponse(
-                format_mobile_response(None, "账号身份尚未绑定", success=False, code=403),
-                status_code=403,
-            )
+            denied = mobile_error("账号身份尚未绑定", 403)
             uid = getattr(user, "id", None)
             if type(uid) is not int or uid <= 0:
                 return denied
@@ -97,17 +95,12 @@ class SyncRoutes:
             return (uid, tenant)
 
         def unavailable():
-            return JSONResponse(
-                format_mobile_response(None, "同步服务暂不可用", success=False, code=503),
-                status_code=503,
-            )
+            return mobile_error("同步服务暂不可用", 503)
 
         @router.get("/sync/status", response_model=None)
         async def mobile_sync_status(user: MobilePrincipal | None = Depends(get_user)) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             scope = reader(user)
             if isinstance(scope, JSONResponse):
                 return scope
@@ -138,9 +131,7 @@ class SyncRoutes:
             body: SyncPullBody, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             scope = reader(user)
             if isinstance(scope, JSONResponse):
                 return scope
@@ -184,16 +175,9 @@ class SyncRoutes:
             body: SyncPushBody, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             if body.items:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "请通过对应业务接口提交并授权变更", success=False, code=403
-                    ),
-                    status_code=403,
-                )
+                return mobile_error("请通过对应业务接口提交并授权变更", 403)
             scope = reader(user)
             if isinstance(scope, JSONResponse):
                 return scope
@@ -206,9 +190,7 @@ class SyncRoutes:
             body: SyncAckBody, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             scope = reader(user)
             if isinstance(scope, JSONResponse):
                 return scope
@@ -216,10 +198,7 @@ class SyncRoutes:
                 state = ports.sync_database().mobile_progress(*scope, ack=body.cursor)
                 return format_mobile_response(data={"acked": state["acked"]})
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(None, "游标尚未交付给当前账号", success=False, code=409),
-                    status_code=409,
-                )
+                return mobile_error("游标尚未交付给当前账号", 409)
             except RECOVERABLE_ERRORS:
                 return unavailable()
 
@@ -228,9 +207,7 @@ class SyncRoutes:
         @router.get("/sync/conflicts", response_model=None)
         async def mobile_sync_conflicts(user: MobilePrincipal | None = Depends(get_user)) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
             scope = reader(user)
             if isinstance(scope, JSONResponse):
                 return scope

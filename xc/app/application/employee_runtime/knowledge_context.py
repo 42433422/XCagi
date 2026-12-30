@@ -9,24 +9,28 @@ deterministic offline fallback.
 from __future__ import annotations
 
 import logging
-import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from xcagi_core import rank_knowledge
+from xcagi_core import (
+    employee_knowledge_datasets,
+    employee_knowledge_prompt,
+    employee_pack_sections,
+    rank_knowledge,
+)
+from xcagi_core import (
+    employee_knowledge_settings as knowledge_settings,
+)
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
 _MAX_QUERY_CHARS = 4000
-_MAX_CHUNKS = 6
-_MAX_CHUNK_CHARS = 1200
-_MAX_CONTEXT_CHARS = 7000
 _MAX_FILE_BYTES = 300_000
 _MAX_FILES = 24
 _SUFFIXES = frozenset({".md", ".txt"})
-_SECTION_SPLIT = re.compile(r"(?m)^(?=#{1,3}\s)")
 _QUERY_STOPWORDS = frozenset(
     {
         "下列", "各项", "关于", "正确", "错误", "的有", "应当", "属于",
@@ -36,53 +40,28 @@ _QUERY_STOPWORDS = frozenset(
 )
 
 
-def knowledge_settings(manifest: dict[str, Any]) -> dict[str, Any]:
-    v2 = manifest.get("employee_config_v2") if isinstance(manifest, dict) else None
-    memory = v2.get("memory") if isinstance(v2, dict) else None
-    memory = memory if isinstance(memory, dict) else {}
-    raw = memory.get("knowledge_datasets")
-    datasets = (
-        list(dict.fromkeys(x.strip() for x in raw if isinstance(x, str) and x.strip()))
-        if isinstance(raw, list)
-        else []
-    )
-    pack_dir = str(memory.get("knowledge_pack_dir") or "knowledge").strip() or "knowledge"
-    try:
-        top_k = max(1, min(int(memory.get("knowledge_top_k") or 4), 10))
-    except (TypeError, ValueError):
-        top_k = 4
-    return {"datasets": [str(x) for x in datasets], "pack_dir": pack_dir, "top_k": top_k}
-
-
-def _dataset_sections(
+def _dataset_results(
     datasets: list[str], query: str, runtime_context: dict[str, Any] | None, top_k: int
-) -> list[dict[str, str]]:
-    if not datasets:
-        return []
+) -> Iterator[tuple[str, dict[str, Any]]]:
     from app.application.agent_runtime.pipeline import recall_knowledge_context
 
-    sections: list[dict[str, str]] = []
     for dataset_id in datasets:
-        result = recall_knowledge_context(
-            query=query,
-            dataset_id=dataset_id,
-            top_k=top_k,
-            runtime_context=runtime_context,
+        yield dataset_id, recall_knowledge_context(
+            query=query, dataset_id=dataset_id, top_k=top_k, runtime_context=runtime_context,
         )
-        if result.get("status") != "completed":
+
+
+def _pack_files(directory: Path, root: Path) -> Iterator[tuple[str, str]]:
+    from itertools import islice
+
+    files = (p for p in sorted(directory.rglob("*")) if p.is_file() and p.suffix.lower() in _SUFFIXES)
+    for path in islice(files, _MAX_FILES):
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_FILE_BYTES).decode("utf-8", errors="replace")
+        except OSError:
             continue
-        for chunk in result.get("chunks") or []:
-            if not isinstance(chunk, dict):
-                continue
-            text = str(chunk.get("text") or "").strip()
-            if not text:
-                continue
-            metadata = chunk.get("metadata") if isinstance(chunk.get("metadata"), dict) else {}
-            source = str(metadata.get("source") or chunk.get("source") or dataset_id)
-            sections.append({"source": f"知识库:{dataset_id}·{source}", "text": text[:_MAX_CHUNK_CHARS]})
-            if len(sections) >= _MAX_CHUNKS:
-                return sections
-    return sections
+        yield path.relative_to(root).as_posix(), raw
 
 
 def _pack_sections(employee_id: str, pack_dir: str) -> list[dict[str, str]]:
@@ -97,55 +76,7 @@ def _pack_sections(employee_id: str, pack_dir: str) -> list[dict[str, str]]:
     directory = root / relative
     if not directory.is_dir():
         return []
-    sections: list[dict[str, str]] = []
-    files = [
-        path
-        for path in sorted(directory.rglob("*"))
-        if path.is_file() and path.suffix.lower() in _SUFFIXES
-    ]
-    for path in files[:_MAX_FILES]:
-        try:
-            raw = path.read_bytes()[:_MAX_FILE_BYTES].decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        for block in _SECTION_SPLIT.split(raw):
-            text = block.strip()
-            if len(text) < 20:
-                continue
-            sections.append(
-                {"source": f"知识库包:{path.relative_to(root).as_posix()}", "text": text[:_MAX_CHUNK_CHARS]}
-            )
-    return sections
-
-
-def _rank_sections(sections: list[dict[str, str]], query: str, top_k: int) -> list[dict[str, str]]:
-    ranked = rank_knowledge(
-        query[:_MAX_QUERY_CHARS].lower(), _QUERY_STOPWORDS, (row["text"].lower() for row in sections)
-    )
-    return [sections[index] for index in ranked[:top_k]]
-
-
-def _format_context(sections: list[dict[str, str]]) -> str:
-    if not sections:
-        return ""
-    lines = [
-        "【知识库参考】",
-        "以下片段来自本员工绑定的知识库（与题目相关的会计准则、财管公式、法规和答题规范）。"
-        "请优先据此作答并核对计算；如片段与题干给定口径或现行准则不一致，以题干和现行准则为准。",
-    ]
-    chunks: list[str] = []
-    used = 0
-    for index, item in enumerate(sections, 1):
-        block = f"[{index}] 来源：{item['source']}\n{item['text']}"
-        if used + len(block) > _MAX_CONTEXT_CHARS:
-            remaining = _MAX_CONTEXT_CHARS - used
-            if remaining > 200:
-                chunks.append(block[:remaining])
-            break
-        chunks.append(block)
-        used += len(block)
-    lines.extend(chunks)
-    return "\n\n".join(lines)
+    return employee_pack_sections(_pack_files(directory, root))
 
 
 def employee_knowledge_context(
@@ -159,18 +90,17 @@ def employee_knowledge_context(
     if not text:
         return ""
     settings = knowledge_settings(manifest)
-    try:
-        sections = _dataset_sections(
-            settings["datasets"], text[:_MAX_QUERY_CHARS], runtime_context, settings["top_k"]
-        )
-    except RECOVERABLE_ERRORS:
-        logger.debug("employee knowledge dataset recall unavailable", exc_info=True)
-        sections = []
-    if not sections:
-        sections = _rank_sections(
-            _pack_sections(employee_id, settings["pack_dir"]), text, settings["top_k"]
-        )
-    return _format_context(sections)
+    query = text[:_MAX_QUERY_CHARS]
+    if settings["datasets"]:
+        try:
+            results = _dataset_results(settings["datasets"], query, runtime_context, settings["top_k"])
+            if context := employee_knowledge_datasets(results):
+                return context
+        except RECOVERABLE_ERRORS:
+            logger.debug("employee knowledge dataset recall unavailable", exc_info=True)
+    sections = _pack_sections(employee_id, settings["pack_dir"])
+    ranked = rank_knowledge(query.lower(), _QUERY_STOPWORDS, (row["text"].lower() for row in sections))
+    return employee_knowledge_prompt(sections, ranked[:settings["top_k"]])
 
 
 __all__ = ["employee_knowledge_context", "knowledge_settings"]

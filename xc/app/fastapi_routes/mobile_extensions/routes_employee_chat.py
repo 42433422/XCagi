@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from app.application.mobile_extensions.protocols import (
     ChunkEmployeeReplyCall,
@@ -28,7 +28,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_states,
 )
 from app.fastapi_routes._route_helpers import require_execution_host
-from app.utils.device_system.mobile_api import format_mobile_response
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -293,23 +293,14 @@ class EmployeeChatRoutes:
             except (TypeError, ValueError):
                 user_id = 0
             if user is None or user_id <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             require_execution_host(request)
             pid = str(employee_id or "").strip()
             if not pid:
-                return JSONResponse(
-                    format_mobile_response(None, "employee_id 必填", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("employee_id 必填", 400)
             message = str((body or {}).get("message") or "").strip()
             if not message:
-                return JSONResponse(
-                    format_mobile_response(None, "message 必填", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("message 必填", 400)
             from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 
             runtime_context = request_runtime_context(request)

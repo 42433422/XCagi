@@ -24,6 +24,7 @@ from app.application.mobile_extensions.protocols import (
     ResolveMarketTokenCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -142,10 +143,7 @@ class PaymentRoutes:
                 return format_mobile_response(data=payload)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile payment plans failed")
-                return JSONResponse(
-                    format_mobile_response(None, "支付服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("支付服务暂不可用", 500)
 
         self.mobile_payment_plans = mobile_payment_plans
 
@@ -158,12 +156,7 @@ class PaymentRoutes:
                 return ports.mobile_unauthorized_response()
             authorization = ports.mobile_market_authorization(request, user)
             if not authorization:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "尚未绑定市场账号；请重新登录", success=False, code=401
-                    ),
-                    status_code=401,
-                )
+                return mobile_error("尚未绑定市场账号；请重新登录", 401)
             try:
                 checkout_body = dict(body or {})
                 checkout_body["channel"] = ports.normalize_mobile_payment_channel(
@@ -206,10 +199,7 @@ class PaymentRoutes:
                 return format_mobile_response(data=payload, message="下单成功")
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile payment checkout failed")
-                return JSONResponse(
-                    format_mobile_response(None, "支付服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("支付服务暂不可用", 500)
 
         self.mobile_payment_checkout = mobile_payment_checkout
 
@@ -241,10 +231,7 @@ class PaymentRoutes:
                 return format_mobile_response(data=payload)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile payment query failed")
-                return JSONResponse(
-                    format_mobile_response(None, "支付服务暂不可用", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("支付服务暂不可用", 500)
 
         self.mobile_payment_query = mobile_payment_query
 
@@ -258,9 +245,7 @@ class PaymentRoutes:
             任一上游不可用时返回降级空值，保持 200 以便客户端渲染占位 UI。
             """
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401), status_code=401
-                )
+                return mobile_error("未授权", 401)
 
             user_id = getattr(user, "id", None)
             sid = ports.mobile_session_id_from_request(request)

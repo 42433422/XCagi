@@ -12,6 +12,7 @@ import xcagi_core as core
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import observe_run_phase
+from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.utils.operational_errors import BOUNDARY_ERRORS
@@ -19,18 +20,29 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def _lease_scope(run: AgentRun) -> tuple[str, str, str]:
+    return run.user_id, tenant_id_of_run(run), mod_id_of_run(run)
+
+
 def owns_ancestor_lease(repository, run: AgentRun, lease_run_id: str) -> bool:
-    """Keep ancestor execution ownership inside the original user, tenant and Mod."""
-    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-
-    def scope(item: AgentRun):
-        return item.user_id, tenant_id_of_run(item), mod_id_of_run(item)
-
+    """Check one edge at a time. Never read beyond a failed ownership check."""
     def parent(item: AgentRun):
         key = (item.metadata.get("runtime_context") or {}).get("parent_run_id")
-        return repository.get(str(key)) if key else None
+        return read(str(key)) if key else None
 
-    return core.owns_ancestor_lease(run, lease_run_id, scope, parent)
+    read = repository.get
+    if hasattr(type(repository), "lease_parents"):
+        from app.application.agent_orchestrator.run_sql_repository import (
+            SQLAlchemyAgentRunRepository,
+        )
+
+        if (
+            type(repository) is SQLAlchemyAgentRunRepository
+            and getattr(read, "__func__", None) is SQLAlchemyAgentRunRepository.get
+        ):
+            with repository.lease_parents() as read:
+                return core.owns_ancestor_lease(run, lease_run_id, _lease_scope, parent)
+    return core.owns_ancestor_lease(run, lease_run_id, _lease_scope, parent)
 
 
 class DurableExecutionLeaseMixin:

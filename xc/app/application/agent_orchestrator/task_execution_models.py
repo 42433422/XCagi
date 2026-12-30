@@ -6,7 +6,7 @@ import copy
 import random
 import threading
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -311,12 +311,13 @@ def _execution_schema_tables() -> tuple[Table, ...]:
 
 
 def ensure_execution_schema(
-    repo: Any, *, tables_for_repository: Callable[[], tuple[Table, ...]] = _execution_schema_tables
+    repo: Any, *, tables_for_repository: Callable[[], tuple[Table, ...]] = _execution_schema_tables,
+    session: Session | None = None,
 ) -> None:
     if not repo._auto_create:
         return
     with repo._schema_lock:
-        with repo._session_scope(read_only=True) as db:
+        with (nullcontext(session) if session is not None else repo._session_scope(read_only=True)) as db:
             from sqlalchemy import Engine
 
             from app.db.bootstrap.orm_tables import _serialized_schema_bind

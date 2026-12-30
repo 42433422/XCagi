@@ -1064,6 +1064,24 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             record = db.get(AgentRunRecord, str(run_id or ""))
             return self._record_to_run(record) if record is not None else None
 
+    @contextmanager
+    def lease_parents(self):
+        """Follow only requested parent edges using one connection and the normal decoder."""
+        from sqlalchemy import bindparam
+
+        from app.db.models.agent import AgentRunRecord as Row
+
+        with self._session_scope(read_only=True) as db:
+            self._ensure_schema(session=db)
+            conn = db.connection()
+            query = select(Row.run_id, Row.payload_json).where(Row.run_id == bindparam("parent_id"))
+
+            def read(parent_id: str) -> AgentRun | None:
+                row = conn.execute(query, {"parent_id": parent_id}).first()
+                return self._record_to_run(row) if row is not None else None
+
+            yield read
+
     def get_many(
         self, run_ids: list[str], *, observed: dict[str, str] | None = None, _decode=None
     ) -> dict[str, AgentRun]:
@@ -1451,10 +1469,10 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
                 synchronize_session=False
             )
 
-    def _ensure_schema(self) -> None:
+    def _ensure_schema(self, *, session: Session | None = None) -> None:
         from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema
 
-        ensure_execution_schema(self, tables_for_repository=_run_schema_tables)
+        ensure_execution_schema(self, tables_for_repository=_run_schema_tables, session=session)
 
     @staticmethod
     def _task_record_values(task: AgentTask) -> dict:

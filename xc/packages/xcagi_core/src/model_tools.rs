@@ -1,6 +1,8 @@
 //! Codex core/src/tools/router.rs::exposes_tool, restricted to XCAGI's
 //! bound MCP functions and native progress. Never normalize a provider's call id.
 mod calls;
+#[cfg(feature = "python")]
+mod views;
 pub use calls::{plan_tool, ModelCall, ToolKind};
 
 #[cfg(feature = "python")]
@@ -852,7 +854,7 @@ fn tool_search_keys<'py>(
 
 #[cfg(feature = "python")]
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    native_functions!(m; normalize_action, tool_projection, tool_model_fields, tool_search_candidates, tool_search_keys, model_authority_override)?;
+    native_functions!(m; normalize_action, tool_projection, tool_model_fields, tool_search_candidates, tool_search_keys, model_authority_override, views::tool_model_view)?;
     let aliases = PyDict::new(m.py());
     for (name, keys) in WORKFLOW {
         for k in *keys {

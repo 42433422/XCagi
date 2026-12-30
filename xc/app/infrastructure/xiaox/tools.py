@@ -12,7 +12,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +26,7 @@ from xcagi_core import (
     publish_contracts,
     published_digest,
     tool_model_fields,
+    tool_model_view,
     tool_projection,
     tool_search_candidates,
     tool_search_keys,
@@ -246,36 +247,20 @@ def _original_batches(binding):
     return {} if batches and goal_answers(binding.run) else batches
 
 
-def _model_result(receipt, call, output, *, assignment=False) -> dict[str, Any]:
-    """Keep only public fields in the model view. SQL retains the original audit evidence."""
-    view = tool_model_fields(receipt, "assignment" if assignment else "catalog")
-    view["verification"] = tool_model_fields(receipt["verification"], "verification")
-    public = tool_model_fields(call, "call")
-    public["output"] = output
-    view["tool_calls"] = [public]
-    return view
-
-
 def _catalog_view(binding: XiaoxBinding, arguments: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     from app.domain.task_lifecycle.runtime_receipts import catalog_summary
 
-    call = tool_projection(receipt, "catalog")
-    if call is None or goal_answers(binding.run):
-        return receipt
-    goal = binding.run.metadata.get("runtime_goal_contract") or {}
-    summary = catalog_summary(goal, arguments, call)
-    return _model_result(receipt, call, summary) if summary else receipt
+    def summary(call: dict[str, Any]) -> Any:
+        if goal_answers(binding.run):
+            return None
+        return catalog_summary(binding.run.metadata.get("runtime_goal_contract") or {}, arguments, call)
+
+    return tool_model_view(receipt, "catalog", summary)
 
 
 def _employee_list_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     """Keep the complete authorized roster and execution contract on the model side."""
-    call = tool_projection(receipt, "published")
-    if call is None:
-        return receipt
-    view = {k: value for k, value in receipt.items() if k not in {"call_receipts", "result_manifest"}}
-    view["tool_calls"] = [{k: value for k, value in call.items() if k != "metadata"}]
-    view["receipt_detail"] = {"tool": "task_evidence", "call_id": receipt["call_id"]}
-    return view
+    return tool_model_view(receipt, "published")
 
 
 def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -283,22 +268,7 @@ def _assignment_model_view(receipt: dict[str, Any]) -> dict[str, Any]:
     group = receipt.get("receipts")
     if isinstance(group, list):
         return {**receipt, "receipts": [_assignment_model_view(item) if isinstance(item, dict) else item for item in group]}
-    delivery = tool_projection(receipt, "assignment")
-    if delivery is None:
-        return receipt
-    manifest = receipt["result_manifest"]
-    data = delivery.copy()
-    data.pop("node_outputs", None)
-    sources = manifest.get("sources", ())
-    if not isinstance(sources, (list, Iterable)):
-        return receipt
-    groups = [s.get("artifacts", ()) for s in sources if isinstance(s, dict)]
-    if not all(isinstance(items, (list, Iterable)) for items in groups):
-        return receipt
-    refs = [item for items in groups for item in items if isinstance(item, dict)]
-    view = _model_result(receipt, receipt["tool_calls"][0], {"success": True, "data": data}, assignment=True)
-    return {**view, "original_artifact_refs": refs, "model_view": "assignment_outputs_once",
-            "result_manifest_digest": manifest.get("digest")}
+    return tool_model_view(receipt, "assignment")
 
 
 class XiaoxToolBridge:

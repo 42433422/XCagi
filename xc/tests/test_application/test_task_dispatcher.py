@@ -674,6 +674,31 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
     scenarios.check_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail(trusted_actor, monkeypatch, tmp_path, admission_sessions, request)
 
 
+def test_ancestor_lease_uses_one_session_and_stops_at_foreign_mod(admission_sessions):
+    from app.application.agent_orchestrator.execution_lease import owns_ancestor_lease
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+    sessions = []
+
+    def connect():
+        sessions.append(1)
+        return admission_sessions()
+
+    repo = SQLAlchemyAgentRunRepository(session_factory=connect)
+    runs = [AgentRun("owner", "lease", status="running") for _ in range(5)]
+    for index, run in enumerate(runs):
+        run.metadata["runtime_context"] = {
+            "tenant_id": "tenant", "_mod_authorization": {"mod_id": "sales"},
+            "parent_run_id": runs[index - 1].run_id if index else "",
+        }
+        repo.save(run)
+    sessions.clear()
+    assert owns_ancestor_lease(repo, runs[-1], runs[0].run_id)
+    assert len(sessions) == 1
+    runs[2].metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "other"
+    assert not owns_ancestor_lease(repo, runs[2], runs[0].run_id)
+
+
 def test_unrelated_live_worker_cannot_supply_child_time_authority(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):

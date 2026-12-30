@@ -365,6 +365,135 @@ fn advance_queue_time<'p>(
     Ok((changed, mismatch))
 }
 
+/// A child's run and task must match the very same parent call, even
+/// when several model turns refer to one dispatched child.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn time_child_owned<'py>(
+    parent: &Bound<'py, PyAny>,
+    child: &Bound<'py, PyAny>,
+    call: &Bound<'py, PyAny>,
+    tenant: &Bound<'py, PyAny>,
+    module: &Bound<'py, PyAny>,
+) -> PyResult<bool> {
+    use pyo3::intern;
+    let py = child.py();
+    use crate::goal_admission::CheckpointFields;
+    let context = child
+        .getattr(intern!(py, "metadata"))?
+        .read("runtime_context")?;
+    if child
+        .getattr(intern!(py, "user_id"))?
+        .ne(parent.getattr(intern!(py, "user_id"))?)?
+        || tenant.call1((child,))?.ne(tenant.call1((parent,))?)?
+        || module.call1((child,))?.ne(module.call1((parent,))?)?
+    {
+        return Ok(false);
+    }
+    let field = |key| {
+        if context.is_truthy()? {
+            context.read(key)
+        } else {
+            Ok(py.None().into_bound(py))
+        }
+    };
+    if field("parent_run_id")?.ne(parent.getattr(intern!(py, "run_id"))?)? {
+        return Ok(false);
+    }
+    let task = field("task_id")?;
+    let task = if task.is_truthy()? {
+        task.str()?
+    } else {
+        intern!(py, "").clone()
+    };
+    Ok(task.as_any().eq(call.read("child_task_id")?)?
+        && call
+            .read("child_run_id")?
+            .eq(child.getattr(intern!(py, "run_id"))?)?)
+}
+
+#[cfg(feature = "python")]
+type TimeEntry<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+/// Return a fold input, an unresolved legacy marker, or no charge for a
+/// pristine waiting child. Missing evidence cannot replenish the budget.
+#[cfg(feature = "python")]
+#[pyfunction]
+fn child_time_entry<'py>(
+    child: &Bound<'py, PyAny>,
+    parent_id: &Bound<'py, PyAny>,
+    child_id: &Bound<'py, PyAny>,
+    call_id: &Bound<'py, PyAny>,
+    calls: &Bound<'py, PyAny>,
+    state: &Bound<'py, PyAny>,
+    error: &Bound<'py, PyAny>,
+) -> PyResult<Option<TimeEntry<'py>>> {
+    use crate::goal_admission::CheckpointFields;
+    use pyo3::types::{PyDict, PyTuple};
+    let py = child.py();
+    let meta = child.getattr("metadata")?;
+    let get = |obj: &Bound<'py, PyAny>, key: &'static str| {
+        if obj.is_truthy()? {
+            obj.read(key)
+        } else {
+            Ok(py.None().into_bound(py))
+        }
+    };
+    let execution = meta.read("execution")?;
+    let active = get(&execution, "active_time")?;
+    if active.is_truthy()? {
+        let key = get(&active, "parent_call_id")?;
+        if get(&active, "version")?.ne(1)?
+            || get(&active, "parent_run_id")?.ne(parent_id)?
+            || !calls.contains(&key)?
+            || calls
+                .get_item(active.get_item("parent_call_id")?)?
+                .read("child_run_id")?
+                .ne(child_id)?
+        {
+            return Err(PyErr::from_value(
+                error.call1(("evidence_mismatch", "原子任务活动记录身份无效"))?,
+            ));
+        }
+        return Ok(Some((child_id.clone(), active.get_item("segments")?)));
+    }
+    let started = || -> PyResult<bool> {
+        if child.getattr("tool_calls")?.is_truthy()?
+            || get(&execution, "started_at")?.is_truthy()?
+            || get(&meta.read("dispatch")?, "started_at")?.is_truthy()?
+        {
+            return Ok(true);
+        }
+        for step in child.getattr("steps")?.try_iter()? {
+            let step = step?;
+            if step.getattr("started_at")?.is_truthy()?
+                || step.getattr("attempt_count")?.is_truthy()?
+            {
+                return Ok(true);
+            }
+        }
+        let status = child.getattr("status")?;
+        status.hash()?;
+        Ok(!matches!(
+            status.extract::<&str>().unwrap_or(""),
+            "queued" | "waiting_user" | "waiting_approval" | "waiting_input" | "waiting_auth"
+        ))
+    };
+    if !started()? {
+        return Ok(None);
+    }
+    let marker = PyDict::new(py);
+    marker.set_item("reason", "missing_execution_intervals")?;
+    marker.set_item("parent_call_id", call_id)?;
+    state
+        .call_method1("setdefault", ("legacy_unresolved", PyDict::new(py)))?
+        .call_method1("setdefault", (child_id, marker))?;
+    Ok(Some((
+        py.None().into_bound(py),
+        PyTuple::empty(py).into_any(),
+    )))
+}
+
 /// Only host observations can advance an open child. Post evidence before
 /// replacing its reserve, including the deadline tail of a lost lease.
 #[cfg(feature = "python")]
@@ -680,7 +809,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         verification_time_seconds, review_envelope, review_output_tokens, verification_window,
         active_time_remaining, time_seconds, interval_union, validate_active_time,
         preserve_time_budget, fold_time_segments, active_time_totals,
-        time_claim_matches, advance_queue_time,
+        time_claim_matches, advance_queue_time, time_child_owned, child_time_entry,
     )
 }
 

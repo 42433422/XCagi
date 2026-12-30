@@ -8,6 +8,9 @@ import pytest
 from starlette.requests import Request
 
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.employee_test_identity import (
+    installed_super_employee_gate as installed_super_employee_gate,
+)
 from tests.fixtures.mobile_routes import (
     admin_actor,
     mobile_user,
@@ -128,6 +131,7 @@ class TestMobileAdminCursorSuperEmployeeMessages:
         assert result.status_code == 500
 
 
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestMobileAdminCursorSuperEmployeeInvoke:
     def _body(self):
         b = MagicMock()
@@ -153,7 +157,8 @@ class TestMobileAdminCursorSuperEmployeeInvoke:
     async def test_uid_zero(self, mobile_api):
         with admin_actor(0):
             result = await mobile_api.mobile_admin_cursor_super_employee_invoke(
-                request=Request({"type": "http", "headers": []}), body=self._body(), user=mobile_user()
+                request=Request({"type": "http", "path": "/api/mobile/v1/admin/cursor-super-employee/messages", "headers": []}),
+                body=self._body(), user=mobile_user()
             )
         assert result.status_code == 401
 
@@ -230,6 +235,7 @@ class TestMobileAdminCodexSuperEmployeeMessages:
 
 
 @pytest.mark.usefixtures("offline_circle_reports")
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestMobileAdminCodexSuperEmployeeInvoke:
     def _body(self):
         b = MagicMock()
@@ -257,7 +263,8 @@ class TestMobileAdminCodexSuperEmployeeInvoke:
         """branch [1202,1203]: uid <= 0 → 401."""
         with admin_actor(0):
             result = await mobile_api.mobile_admin_codex_super_employee_invoke(
-                request=Request({"type": "http", "headers": []}), body=self._body(), user=mobile_user()
+                request=Request({"type": "http", "path": "/api/mobile/v1/admin/codex-super-employee/messages", "headers": []}),
+                body=self._body(), user=mobile_user()
             )
         assert result.status_code == 401
 
@@ -325,6 +332,7 @@ class TestMobileAdminClaudeSuperEmployeeMessages:
 
 
 @pytest.mark.usefixtures("offline_circle_reports")
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestMobileAdminClaudeSuperEmployeeInvoke:
     def _body(self):
         b = MagicMock()
@@ -352,7 +360,8 @@ class TestMobileAdminClaudeSuperEmployeeInvoke:
         """branch [1270,1271]: uid <= 0 → 401."""
         with admin_actor(0):
             result = await mobile_api.mobile_admin_claude_super_employee_invoke(
-                request=Request({"type": "http", "headers": []}), body=self._body(), user=mobile_user()
+                request=Request({"type": "http", "path": "/api/mobile/v1/admin/claude-super-employee/messages", "headers": []}),
+                body=self._body(), user=mobile_user()
             )
         assert result.status_code == 401
 

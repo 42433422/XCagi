@@ -11,6 +11,7 @@ from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 
 from app.application.mobile_extensions.protocols import MobilePrincipal, UserDependency
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.presence import mobile_presence_scope
 from app.utils.device_system.mobile_api import format_mobile_response
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -71,10 +72,7 @@ class DesktopDeviceRoutes:
         self.router = router = APIRouter()
 
         def _unauthorized() -> JSONResponse:
-            return JSONResponse(
-                format_mobile_response(None, "未授权", success=False, code=401),
-                status_code=401,
-            )
+            return mobile_error("未授权", 401)
 
         def _scope(user: MobilePrincipal) -> tuple[int, str]:
             return int(user.id), str(getattr(user, "tenant_id", "") or "")
@@ -89,10 +87,7 @@ class DesktopDeviceRoutes:
                 return _unauthorized()
             device_id = str((body or {}).get("device_id") or "").strip()
             if not device_id:
-                return JSONResponse(
-                    format_mobile_response(None, "缺少设备标识", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("缺少设备标识", 400)
             user_id, tenant_id = _scope(user)
             scope = mobile_presence_scope(request, user)
             if not scope:
@@ -110,12 +105,7 @@ class DesktopDeviceRoutes:
                     capabilities=capabilities if isinstance(capabilities, dict) else {},
                 )
             except RECOVERABLE_ERRORS:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "设备状态上报失败，请稍后重试", success=False, code=500
-                    ),
-                    status_code=500,
-                )
+                return mobile_error("设备状态上报失败，请稍后重试", 500)
             return format_mobile_response(_session_payload(device))
 
         @router.get("/devices/desktop", response_model=None)
@@ -138,12 +128,7 @@ class DesktopDeviceRoutes:
                     online_within_seconds=ONLINE_WINDOW_SECONDS,
                 )
             except RECOVERABLE_ERRORS:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "设备列表加载失败，请稍后重试", success=False, code=500
-                    ),
-                    status_code=500,
-                )
+                return mobile_error("设备列表加载失败，请稍后重试", 500)
             items = [
                 {
                     "device_id": device["relay_id"],

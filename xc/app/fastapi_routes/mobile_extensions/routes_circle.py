@@ -6,7 +6,6 @@ import logging
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import JSONResponse
 
 from app.application.mobile_extensions.protocols import (
     AddCommentCall,
@@ -19,6 +18,7 @@ from app.application.mobile_extensions.protocols import (
     ToggleLikeCall,
     UserDependency,
 )
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     AiCircleCommentBody,
     AiCirclePostBody,
@@ -51,10 +51,7 @@ class CircleRoutes:
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             try:
                 await ports.sync_circle()
@@ -77,10 +74,7 @@ class CircleRoutes:
             body: AiCirclePostBody, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             uid, name, avatar = ports.ai_circle_user(user)
             try:
@@ -89,10 +83,7 @@ class CircleRoutes:
                 )
                 return format_mobile_response(data={"id": post_id}, message="发布成功")
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(None, "动态内容无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("动态内容无效", 400)
 
         self.mobile_ai_circle_create_post = mobile_ai_circle_create_post
 
@@ -101,20 +92,14 @@ class CircleRoutes:
             post_id: int, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             uid, _, _ = ports.ai_circle_user(user)
             try:
                 liked = ports.toggle_like(post_id=post_id, user_id=uid)
                 return format_mobile_response(data={"liked": liked})
             except LookupError:
-                return JSONResponse(
-                    format_mobile_response(None, "动态不存在", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("动态不存在", 404)
 
         self.mobile_ai_circle_toggle_like = mobile_ai_circle_toggle_like
 
@@ -125,10 +110,7 @@ class CircleRoutes:
             user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             if user is None:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
 
             uid, name, _ = ports.ai_circle_user(user)
             try:
@@ -137,14 +119,8 @@ class CircleRoutes:
                 )
                 return format_mobile_response(data={"id": comment_id}, message="评论成功")
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(None, "评论内容无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("评论内容无效", 400)
             except LookupError:
-                return JSONResponse(
-                    format_mobile_response(None, "动态不存在", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("动态不存在", 404)
 
         self.mobile_ai_circle_add_comment = mobile_ai_circle_add_comment

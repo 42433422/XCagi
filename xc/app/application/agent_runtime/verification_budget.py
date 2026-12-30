@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, Any
 from xcagi_core import (
     active_time_remaining,
     advance_queue_time,
+    child_time_entry,
     clone_contract,
     fold_time_segments,
     parent_headroom,
     review_envelope,
     review_reserve,
+    time_child_owned,
     time_claim_matches,
     validate_active_time,
     verification_time_seconds,
@@ -394,15 +396,7 @@ def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
 def _owned_time_child(parent, child, call) -> bool:
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
-    context = child.metadata.get("runtime_context") or {}
-    return (
-        child.user_id == parent.user_id
-        and tenant_id_of_run(child) == tenant_id_of_run(parent)
-        and mod_id_of_run(child) == mod_id_of_run(parent)
-        and context.get("parent_run_id") == parent.run_id
-        and str(context.get("task_id") or "") == call.get("child_task_id")
-        and call.get("child_run_id") == child.run_id
-    )
+    return time_child_owned(parent, child, call, tenant_id_of_run, mod_id_of_run)
 
 
 def _queue_observation(repository, run, segment, *, starting_at=None):
@@ -500,27 +494,9 @@ def _child_activity(repository, run, calls, state, reads):
             raise XiaoxBindingError("evidence_mismatch", "原子任务时间账的归属或调用绑定已变化")
         if reads:
             reads["children"][child_id] = payloads.get(child_id) or child.to_dict()
-        execution = child.metadata.get("execution") or {}
-        activity = execution.get("active_time")
-        if activity:
-            if (
-                activity.get("version") != 1
-                or activity.get("parent_run_id") != run.run_id
-                or activity.get("parent_call_id") not in calls
-                or calls[activity["parent_call_id"]].get("child_run_id") != child_id
-            ):
-                raise XiaoxBindingError("evidence_mismatch", "原子任务活动记录身份无效")
-            yield child_id, activity["segments"]
-        elif (
-            child.tool_calls or execution.get("started_at")
-            or (child.metadata.get("dispatch") or {}).get("started_at")
-            or any(step.started_at or step.attempt_count for step in child.steps)
-            or child.status not in {"queued", "waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-        ):
-            state.setdefault("legacy_unresolved", {}).setdefault(
-                child_id, {"reason": "missing_execution_intervals", "parent_call_id": call_id}
-            )
-            yield None, ()
+        entry = child_time_entry(child, run.run_id, child_id, call_id, calls, state, XiaoxBindingError)
+        if entry is not None:
+            yield entry
 
 
 def prepare_child_time(repository, run):

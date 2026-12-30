@@ -25,6 +25,7 @@ from app.application.mobile_relay_ports import (
     RelayTaskConflict,
 )
 from app.application.super_employee.relay import mobile_task_result, redact_result_key
+from app.fastapi_routes.mobile_extensions import mobile_error
 from app.fastapi_routes.mobile_extensions.models import (
     RelayDesktopCompleteBody,
     RelayDesktopPollBody,
@@ -66,10 +67,7 @@ class RelayRoutes:
         ) -> object:
             """Desktop runtime registers a long-lived cloud relay binding session."""
             if not body.device_id.strip():
-                return JSONResponse(
-                    format_mobile_response(None, "设备身份无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("设备身份无效", 400)
             from app.security.lan_ip import get_client_ip
 
             trusted = os.environ.get("LAN_TRUSTED_PROXIES", "").split(",")
@@ -77,10 +75,7 @@ class RelayRoutes:
             if not ip or not ports.pairing_rate_allowed(
                 ip, "mobile-relay-desktop-register", 100, 86400
             ):
-                return JSONResponse(
-                    format_mobile_response(None, "注册过于频繁", success=False, code=429),
-                    status_code=429,
-                )
+                return mobile_error("注册过于频繁", 429)
             try:
                 data = ports.mobile_relay_service().register_desktop(
                     label=body.label,
@@ -91,16 +86,10 @@ class RelayRoutes:
                 )
                 return format_mobile_response(data=data)
             except RelayInvalidPort:
-                return JSONResponse(
-                    format_mobile_response(None, "设备端口无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("设备端口无效", 400)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_desktop_register")
-                return JSONResponse(
-                    format_mobile_response(None, "桌面端注册失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("桌面端注册失败", 500)
 
         self.mobile_relay_desktop_register = mobile_relay_desktop_register
 
@@ -115,10 +104,7 @@ class RelayRoutes:
             if not ip or not ports.pairing_rate_allowed(
                 ip, "mobile-relay-desktop-renew", 1000, 86400
             ):
-                return JSONResponse(
-                    format_mobile_response(None, "刷新过于频繁", success=False, code=429),
-                    status_code=429,
-                )
+                return mobile_error("刷新过于频繁", 429)
             try:
                 data = ports.mobile_relay_service().renew_desktop_pairing(
                     relay_id=body.relay_id,
@@ -128,21 +114,12 @@ class RelayRoutes:
                 )
                 if data:
                     return format_mobile_response(data=data)
-                return JSONResponse(
-                    format_mobile_response(None, "设备不存在或已撤销", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("设备不存在或已撤销", 404)
             except RelayInvalidEndpoint:
-                return JSONResponse(
-                    format_mobile_response(None, "设备本地地址无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("设备本地地址无效", 400)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_desktop_renew")
-                return JSONResponse(
-                    format_mobile_response(None, "设备码刷新失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("设备码刷新失败", 500)
 
         self.mobile_relay_desktop_renew = mobile_relay_desktop_renew
 
@@ -154,21 +131,12 @@ class RelayRoutes:
         ) -> object:
             uid, username = ports.mobile_user_identity(user)
             if user is None or uid <= 0 or not getattr(user, "is_active", False):
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             code = body.pairing_code.strip()
             if len(code) != 6 or not code.isdigit():
-                return JSONResponse(
-                    format_mobile_response(None, "设备码无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("设备码无效", 400)
             if not ports.pairing_rate_allowed(str(uid), "mobile-relay-pairing-code", 5, 3600):
-                return JSONResponse(
-                    format_mobile_response(None, "尝试过多，请稍后重试", success=False, code=429),
-                    status_code=429,
-                )
+                return mobile_error("尝试过多，请稍后重试", 429)
             try:
                 scope = mobile_presence_scope(request, user)
                 desktop = ports.mobile_relay_service().bind_mobile_by_account(
@@ -179,12 +147,7 @@ class RelayRoutes:
                     pairing_code=body.pairing_code,
                 )
                 if not desktop:
-                    return JSONResponse(
-                        format_mobile_response(
-                            None, "未找到可绑定的电脑执行端", success=False, code=404
-                        ),
-                        status_code=404,
-                    )
+                    return mobile_error("未找到可绑定的电脑执行端", 404)
                 user_public = ports.mobile_user_public_dict(user)
                 if scope:
                     user_public["account_kind"] = scope.partition(":")[0]
@@ -197,10 +160,7 @@ class RelayRoutes:
                 )
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_bind_account")
-                return JSONResponse(
-                    format_mobile_response(None, "账号绑定失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("账号绑定失败", 500)
 
         self.mobile_relay_bind_account = mobile_relay_bind_account
 
@@ -210,10 +170,7 @@ class RelayRoutes:
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if user is None or uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             try:
                 items = ports.mobile_relay_service().list_presence_desktops(
                     user_id=uid, presence_scope=mobile_presence_scope(request, user)
@@ -221,10 +178,7 @@ class RelayRoutes:
                 return format_mobile_response(data={"items": items, "count": len(items)})
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_desktops")
-                return JSONResponse(
-                    format_mobile_response(None, "暂时无法获取桌面端", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("暂时无法获取桌面端", 500)
 
         self.mobile_relay_desktops = mobile_relay_desktops
 
@@ -236,10 +190,7 @@ class RelayRoutes:
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if user is None or uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             try:
                 payload = dict(body.payload or {})
                 payload["user_id"] = uid
@@ -252,35 +203,17 @@ class RelayRoutes:
                     presence_scope=mobile_presence_scope(request, user),
                 )
                 if not task:
-                    return JSONResponse(
-                        format_mobile_response(
-                            None, "未找到已绑定的电脑执行端", success=False, code=404
-                        ),
-                        status_code=404,
-                    )
+                    return mobile_error("未找到已绑定的电脑执行端", 404)
                 return format_mobile_response(data={"task": mobile_task_result(task)})
             except RelayDesktopOffline:
                 return _offline_response("电脑离线，未创建任务；请连接原电脑后重新发起。")
             except RelayTaskConflict:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "该请求标识已绑定其他任务内容，请查询原任务", success=False, code=409
-                    ),
-                    status_code=409,
-                )
+                return mobile_error("该请求标识已绑定其他任务内容，请查询原任务", 409)
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "任务请求标识无效或内容未端到端加密", success=False, code=400
-                    ),
-                    status_code=400,
-                )
+                return mobile_error("任务请求标识无效或内容未端到端加密", 400)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_create_task")
-                return JSONResponse(
-                    format_mobile_response(None, "任务创建失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("任务创建失败", 500)
 
         self.mobile_relay_create_task = mobile_relay_create_task
 
@@ -293,25 +226,16 @@ class RelayRoutes:
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if user is None or uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             try:
                 task = ports.mobile_relay_service().get_task_by_request(
                     user_id=uid, relay_id=relay_id, client_request_id=client_request_id,
                     presence_scope=mobile_presence_scope(request, user),
                 )
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(None, "任务请求标识无效", success=False, code=400),
-                    status_code=400,
-                )
+                return mobile_error("任务请求标识无效", 400)
             if not task:
-                return JSONResponse(
-                    format_mobile_response(None, "任务不存在", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("任务不存在", 404)
             return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_by_request = mobile_relay_task_by_request
@@ -324,18 +248,12 @@ class RelayRoutes:
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if user is None or uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             task = ports.mobile_relay_service().get_task(
                 user_id=uid, task_id=task_id, presence_scope=mobile_presence_scope(request, user)
             )
             if not task:
-                return JSONResponse(
-                    format_mobile_response(None, "任务不存在", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("任务不存在", 404)
             return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_status = mobile_relay_task_status
@@ -346,10 +264,7 @@ class RelayRoutes:
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if user is None or uid <= 0:
-                return JSONResponse(
-                    format_mobile_response(None, "未授权", success=False, code=401),
-                    status_code=401,
-                )
+                return mobile_error("未授权", 401)
             try:
                 task = ports.mobile_relay_service().cancel_task(
                     user_id=uid, task_id=task_id, presence_scope=mobile_presence_scope(request, user)
@@ -357,10 +272,7 @@ class RelayRoutes:
             except RelayDesktopOffline:
                 return _offline_response("电脑离线，未取消任务；可查询原任务回执。")
             if not task:
-                return JSONResponse(
-                    format_mobile_response(None, "任务不存在", success=False, code=404),
-                    status_code=404,
-                )
+                return mobile_error("任务不存在", 404)
             return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_cancel = mobile_relay_task_cancel
@@ -374,17 +286,11 @@ class RelayRoutes:
                     max_tasks=body.max_tasks,
                 )
                 if not data:
-                    return JSONResponse(
-                        format_mobile_response(None, "中继桌面凭证无效", success=False, code=404),
-                        status_code=404,
-                    )
+                    return mobile_error("中继桌面凭证无效", 404)
                 return format_mobile_response(data=data)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_desktop_poll")
-                return JSONResponse(
-                    format_mobile_response(None, "轮询桌面任务失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("轮询桌面任务失败", 500)
 
         self.mobile_relay_desktop_poll = mobile_relay_desktop_poll
 
@@ -401,23 +307,12 @@ class RelayRoutes:
                     result=body.result,
                 )
                 if not task:
-                    return JSONResponse(
-                        format_mobile_response(None, "任务或桌面凭证无效", success=False, code=404),
-                        status_code=404,
-                    )
+                    return mobile_error("任务或桌面凭证无效", 404)
                 return format_mobile_response(data={"task": redact_result_key(task)})
             except ValueError:
-                return JSONResponse(
-                    format_mobile_response(
-                        None, "任务结果必须端到端加密后回传", success=False, code=400
-                    ),
-                    status_code=400,
-                )
+                return mobile_error("任务结果必须端到端加密后回传", 400)
             except RECOVERABLE_ERRORS:
                 logger.exception("mobile_relay_desktop_complete")
-                return JSONResponse(
-                    format_mobile_response(None, "任务完成回传失败", success=False, code=500),
-                    status_code=500,
-                )
+                return mobile_error("任务完成回传失败", 500)
 
         self.mobile_relay_desktop_complete = mobile_relay_desktop_complete

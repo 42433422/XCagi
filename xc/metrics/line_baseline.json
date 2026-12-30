@@ -1,5 +1,5 @@
 {
-  "lines": 3172235,
+  "lines": 3172072,
   "updated": "2026-12-31",
-  "note": "Keep relay method signatures in the existing application ports"
+  "note": "Consolidate mobile responses and move knowledge, timing and receipt rules into XCAGI Rust"
 }
