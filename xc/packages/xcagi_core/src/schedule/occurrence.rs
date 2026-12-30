@@ -68,8 +68,9 @@ pub fn advance<E>(
         return Ok(Some(false));
     }
     let status = state()?;
+    use crate::task::TERMINAL;
     Ok(Some(
-        status == "completed" || crate::task::TERMINAL.contains(&status.as_str()),
+        status == "completed" || TERMINAL.contains(&status.as_str()),
     ))
 }
 
@@ -264,20 +265,22 @@ mod host {
         parse: &Obj<'p>,
         classify: &Obj<'p>,
     ) -> PyResult<Option<bool>> {
-        let before = original.getattr("metadata")?;
-        let after = candidate.getattr("metadata")?;
-        let slot = |m: &Obj<'p>| m.get_item("cron_occurrence")?.get_item("scheduled_for");
+        let py = original.py();
+        let metadata = intern!(py, "metadata");
+        let (before, after) = (original.getattr(metadata)?, candidate.getattr(metadata)?);
+        let cron = intern!(py, "cron_occurrence");
+        let time = intern!(py, "scheduled_for");
+        let slot = |m: &Obj<'p>| m.get_item(cron)?.get_item(time);
         let (a, b) = (slot(&before)?, slot(&after)?);
         if automatic && a.eq(&b)? {
             return Ok(Some(false));
         }
         let (a, b) = (parse.call1((a,))?, parse.call1((b,))?);
+        let fingerprint = "task_request_fingerprint";
         super::advance(
             locked,
             a.eq(&b)?,
-            before
-                .field("task_request_fingerprint")?
-                .ne(after.field("task_request_fingerprint")?)?,
+            before.field(fingerprint)?.ne(after.field(fingerprint)?)?,
             || a.lt(&b),
             || classify.call1((original,))?.extract(),
         )

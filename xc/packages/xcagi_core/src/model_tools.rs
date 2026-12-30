@@ -766,56 +766,51 @@ fn tool_search_candidates<'py>(
     score: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
     let py = registry.py();
+    let join = intern!(py, ".").getattr(intern!(py, "join"))?;
     let mut entries = Vec::with_capacity(registry.len());
     for (key, spec) in registry {
-        let (tool, action): (&str, &str) = key.extract()?;
-        let id = PyString::new(py, &format!("{tool}.{action}"));
-        let hit = !exact.is_none() && id.as_any().eq(exact)?;
-        if hit {
-            entries.clear();
-        }
-        entries.push((id, key, spec));
-        if hit {
+        let id = join.call1((&key,))?;
+        if !exact.is_none() && id.eq(exact)? {
+            entries = vec![(id, key, spec)];
             break;
         }
+        entries.push((id, key, spec));
     }
     let candidates = PyDict::new(py);
     let rows = PyList::empty(py);
+    let mut ranked = Vec::with_capacity(entries.len());
     for (id, key, spec) in entries {
-        if (allowed.is_none() || allowed.contains(&id)?)
-            && (inline.is_none() || inline.call1((&spec,))?.is_truthy()?)
+        if (!allowed.is_none() && !allowed.contains(&id)?)
+            || (!inline.is_none() && !inline.call1((&spec,))?.is_truthy()?)
         {
-            candidates.set_item(key, &spec)?;
-            if !score.is_none() {
-                rows.append((id, spec))?;
-            }
+            continue;
+        }
+        if score.is_none() {
+            candidates.set_item(key, spec)?;
+        } else {
+            rows.append((&id, &spec))?;
+            ranked.push((id, key, spec));
         }
     }
     if score.is_none() {
         return Ok((candidates, PyDict::new(py)));
     }
     let scores = score.call1((&rows, false))?.cast_into::<PyDict>()?;
-    let matched = |id: &Bound<'py, PyAny>| match scores.get_item(id)? {
-        Some(weight) => weight.gt(0),
-        None => Ok(false),
-    };
     if !inline.is_none() {
         // Prior user context can only restore an unmatched, host-approved read.
         let prior = score.call1((&rows, true))?;
+        let get = scores.getattr(intern!(py, "get"))?;
         for (key, weight) in prior.cast::<PyDict>()? {
-            if weight.gt(0)?
-                && !scores
-                    .call_method1(intern!(py, "get"), (&key,))?
-                    .is_truthy()?
-            {
+            if weight.gt(0)? && !get.call1((&key,))?.is_truthy()? {
                 scores.set_item(key, 1)?;
             }
         }
     }
-    for (key, row) in candidates.keys().iter().zip(rows.iter()) {
-        let id = row.get_item(0)?;
-        if !preferred.contains(&id)? && !matched(&id)? {
-            candidates.del_item(key)?;
+    for (id, key, spec) in ranked {
+        let weight = scores.get_item(&id)?;
+        let matched = weight.map(|w| w.gt(0)).transpose()?.unwrap_or(false);
+        if matched || preferred.contains(id)? {
+            candidates.set_item(key, spec)?;
         }
     }
     Ok((candidates, scores))
