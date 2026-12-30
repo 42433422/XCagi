@@ -161,7 +161,7 @@ class Store:
 
     def observe_model_turn(self, token):
         metadata = self.authenticate(token, "model").metadata
-        XiaoxBindingStore._check_model_stop(metadata)
+        XiaoxBindingStore.check_tool_start(metadata)
         return metadata
 
     def record_thread(self, run_id, thread_id, *, generation=None):
