@@ -4,17 +4,14 @@
 订单领域事件：创建、更新、支付、发货、完成
 """
 
-import logging
 from decimal import Decimal
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel, _registry_lock
 from app.neuro_bus.domains.order_domain_handlers import register_order_domain_handlers
 from app.neuro_bus.events.events_base import EventPriority
 
-logger = logging.getLogger(__name__)
 
-
-class OrderNeuroDomain(NeuroDomain):
+class OrderNeuroDomain(BuiltinDomain):
     """
     订单神经域
 
@@ -31,19 +28,9 @@ class OrderNeuroDomain(NeuroDomain):
     domain_name = "order"
     default_channel = DomainChannel.RELIABLE
 
-    def __init__(self, bus=None):
-        super().__init__(bus)
-        self._setup_handlers()
-
     def _setup_handlers(self):
         """设置默认处理器"""
         register_order_domain_handlers(self)
-
-    async def initialize(self):
-        logger.info("OrderNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("OrderNeuroDomain shutdown")
 
     def emit_order_created(
         self,
@@ -82,7 +69,7 @@ _order_domain: OrderNeuroDomain | None = None
 
 def get_order_domain() -> OrderNeuroDomain:
     global _order_domain
-    if _order_domain is None:
-        _order_domain = OrderNeuroDomain()
-        get_domain_registry().register(_order_domain)
-    return _order_domain
+    # A legacy reset clears this reference. Always read the live registry on reuse.
+    with _registry_lock:
+        _order_domain = OrderNeuroDomain.registered(refresh=_order_domain is None)
+        return _order_domain

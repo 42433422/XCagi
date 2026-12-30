@@ -9,7 +9,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from threading import RLock
+from typing import Any, Self
 
 from app.neuro_bus.bus import NeuroBus, get_neuro_bus
 from app.neuro_bus.bus_primitives import HandlerSubscription
@@ -220,6 +221,43 @@ class NeuroDomain(ABC):
         }
 
 
+class BuiltinDomain(NeuroDomain):
+    """Shared lifecycle for host domains. Mods retain the NeuroDomain contract."""
+
+    _lifecycle_level = logging.INFO
+
+    def __init__(self, bus=None):
+        super().__init__(bus)
+        self._setup_handlers()
+
+    @abstractmethod
+    def _setup_handlers(self):
+        pass
+
+    async def initialize(self):
+        logging.getLogger(type(self).__module__).log(
+            self._lifecycle_level, "%s initialized", type(self).__name__
+        )
+
+    async def shutdown(self):
+        logging.getLogger(type(self).__module__).log(
+            self._lifecycle_level, "%s shutdown", type(self).__name__
+        )
+
+    @classmethod
+    def registered(cls, *, refresh: bool = False) -> Self:
+        # Publish only after every subscription succeeds. A failed attempt can retry.
+        with _registry_lock:
+            registry = get_domain_registry()
+            domain = registry.get(cls.domain_name)
+            if domain is None or refresh:
+                domain = cls()
+                registry.register(domain)
+            if not isinstance(domain, cls):
+                raise TypeError(f"Domain {cls.domain_name!r} already registered as {type(domain)}")
+            return domain
+
+
 class DomainRegistry:
     """
     领域注册表
@@ -232,12 +270,18 @@ class DomainRegistry:
 
     def register(self, domain: NeuroDomain):
         """注册领域实例"""
+        with _registry_lock:
+            self._register(domain)
+
+    def _register(self, domain: NeuroDomain):
         previous = self._domains.get(domain.domain_name)
         if previous is not None and previous is not domain:
             previous.unregister()
         try:
             domain.register()
         except Exception:
+            if domain is not previous and domain._subscriptions:
+                domain.unregister()
             if previous is not None and previous is not domain:
                 previous.register()
             raise
@@ -267,15 +311,17 @@ class DomainRegistry:
 
 
 # 全局注册表
+_registry_lock = RLock()
 _domain_registry: DomainRegistry | None = None
 
 
 def get_domain_registry() -> DomainRegistry:
     """获取全局领域注册表"""
     global _domain_registry
-    if _domain_registry is None:
-        _domain_registry = DomainRegistry()
-    return _domain_registry
+    with _registry_lock:
+        if _domain_registry is None:
+            _domain_registry = DomainRegistry()
+        return _domain_registry
 
 
 def register_domain(domain: NeuroDomain) -> NeuroDomain:

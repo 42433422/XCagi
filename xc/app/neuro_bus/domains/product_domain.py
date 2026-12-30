@@ -7,14 +7,14 @@
 import logging
 from decimal import Decimal
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.events.events_base import EventPriority
 from app.neuro_bus.neuro_trace_config import bump_domain_handler_metric
 
 logger = logging.getLogger(__name__)
 
 
-class ProductNeuroDomain(NeuroDomain):
+class ProductNeuroDomain(BuiltinDomain):
     """
     产品神经域
 
@@ -29,10 +29,6 @@ class ProductNeuroDomain(NeuroDomain):
     domain_name = "product"
     default_channel = DomainChannel.STANDARD
 
-    def __init__(self, bus=None):
-        super().__init__(bus)
-        self._setup_handlers()
-
     def _setup_handlers(self):
         @self.on("product.price_changed", priority=2)
         async def on_price_changed(event):
@@ -41,12 +37,6 @@ class ProductNeuroDomain(NeuroDomain):
             new_price = event.payload.get("new_price")
             logger.info("Price changed: %s %s -> %s", product_id, old_price, new_price)
             bump_domain_handler_metric("product.price_changed")
-
-    async def initialize(self):
-        logger.info("ProductNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("ProductNeuroDomain shutdown")
 
     def emit_product_created(
         self,
@@ -85,12 +75,5 @@ class ProductNeuroDomain(NeuroDomain):
         )
 
 
-_product_domain: ProductNeuroDomain | None = None
-
-
 def get_product_domain() -> ProductNeuroDomain:
-    global _product_domain
-    if _product_domain is None:
-        _product_domain = ProductNeuroDomain()
-        get_domain_registry().register(_product_domain)
-    return _product_domain
+    return ProductNeuroDomain.registered()

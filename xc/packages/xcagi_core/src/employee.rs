@@ -201,6 +201,41 @@ pub fn employee_tool_intersection(layers: Vec<Vec<String>>) -> Option<Vec<String
     allowed.map(|names| names.into_iter().map(str::to_owned).collect())
 }
 
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_explicit_tools<'py>(
+    config: &Bound<'py, PyDict>,
+    manifest: &Bound<'py, PyDict>,
+) -> PyResult<Option<Vec<String>>> {
+    use crate::context::View;
+    let actions = config.as_any().field("actions")?;
+    let agent = actions.field("agent")?;
+    let pack = manifest.as_any().field("employee_config_v2")?;
+    let mut layers = Vec::new();
+    for layer in [config.as_any(), &actions, &agent, &pack, manifest.as_any()] {
+        if let Some(items) = layer.get("tools")? {
+            let Some(names) = items.list() else {
+                return Ok(Some(Vec::new()));
+            };
+            let tools = names.filter(View::is_string).map(|s| s.extract::<String>());
+            layers.push(tools.collect::<PyResult<_>>()?);
+        }
+    }
+    Ok(employee_tool_intersection(layers))
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn employee_read_only(manifest: &Bound<'_, PyDict>, config: &Bound<'_, PyDict>) -> PyResult<bool> {
+    use crate::context::View;
+    let agent = config.as_any().field("actions")?.field("agent")?;
+    let pack = manifest.as_any().field("employee_config_v2")?;
+    let read_only = |policy: Bound<'_, PyAny>| policy.field("read_only")?.truthy();
+    Ok(read_only(agent.field("workspace")?)?
+        || read_only(config.as_any().field("workspace_policy")?)?
+        || read_only(pack.field("workspace_policy")?)?)
+}
+
 // Existing hints only select from the actor's visible registry, and only
 // when no layer declared tools. Interactive chat never consults these hints.
 #[cfg_attr(feature = "python", pyfunction)]
@@ -1120,6 +1155,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         employee_memory_owner, employee_run_source, employee_memory_matches,
         employee_observation_scope, employee_observation, employee_handoff_actions,
         employee_handoff_pending, employee_tool_intersection, employee_default_tools,
+        employee_explicit_tools, employee_read_only,
         employee_conversation, employee_flag, memory_options, perception_file,
         perception_options,
     )

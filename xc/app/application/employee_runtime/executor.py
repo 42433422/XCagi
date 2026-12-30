@@ -14,6 +14,8 @@ from typing import Any
 from xcagi_core import employee_handler_receipt, employee_handlers_conflict, employee_local_actions
 
 from app.application.employee_runtime.agent_runner import run_agent_handler
+from app.application.employee_runtime.config_v2_adapter import _mapping as _get_section
+from app.application.employee_runtime.config_v2_adapter import _stripped_items
 from app.application.employee_runtime.loader import (
     DIRECT_PYTHON_RUNTIME_MISSING_MSG,
     direct_python_pack_trust_error,
@@ -72,11 +74,6 @@ def _build_enriched_ctx(employee_id: str, workspace_root: str) -> dict[str, Any]
     return ctx
 
 
-def _get_section(config: dict[str, Any], key: str) -> dict[str, Any]:
-    val = config.get(key) if isinstance(config, dict) else None
-    return val if isinstance(val, dict) else {}
-
-
 def _normalize_actions_cfg(config: dict[str, Any]) -> dict[str, Any]:
     actions_cfg = _get_section(config, "actions")
     inner = actions_cfg.get("actions")
@@ -84,8 +81,7 @@ def _normalize_actions_cfg(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handler_list(actions_cfg: dict[str, Any]) -> list[str]:
-    raw = actions_cfg.get("handlers") or ["echo"]
-    return [str(x).strip() for x in raw if str(x).strip()]
+    return _stripped_items(actions_cfg.get("handlers") or ["echo"])
 
 
 def _perception_real(config: dict[str, Any], input_data: dict[str, Any]) -> dict[str, Any]:
@@ -585,6 +581,7 @@ def execute_employee_task_local(
     try:
         with scope as payload:
             output_name = payload.pop("output_name", None) if writer and payload else None
+            pack_options: dict[str, Any] = {"pack_entry": pack_entry} if pack_entry else {}
             result = EmployeeAgent(employee_id).run(
                 task,
                 payload,
@@ -595,7 +592,7 @@ def execute_employee_task_local(
                 session_id=session_id,
                 runtime_context=context,
                 scoped_workbook=scoped_workbook,
-                **({"pack_entry": pack_entry} if pack_entry else {}),
+                **pack_options,
             )
             if development:
                 return publish_development_result(result, context)

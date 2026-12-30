@@ -40,6 +40,26 @@ def _seal(binding: Any, evidence: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _preview_evidence(child, record, *, independent=True):
+    from app.application.elt.preview_verification import read_preview_evidence
+
+    native = read_preview_evidence(record, record.output, child.metadata.get("runtime_context") or {})
+    if (
+        not independent
+        or native.get("status") != "verified"
+        or native.get("code") != "result_preview_verified"
+        or not any(
+            check.get("status") == "passed"
+            and check.get("source") == "elt_preview"
+            and (check.get("evidence") or {}).get("scope") == "preview_only"
+            and (check.get("evidence") or {}).get("business_effect_verified") is False
+            for check in native.get("checks", [])
+        )
+    ):
+        raise XiaoxBindingError("strategy_preview_unverified", "原生预演事实已变化或尚未核验")
+    return native
+
+
 def collect_strategy_evidence(
     bridge: Any, binding: Any, probe_call_ids: list[str]
 ) -> list[dict[str, Any]]:
@@ -73,36 +93,13 @@ def collect_strategy_evidence(
         receipt = read_call_receipt(bridge.store, binding, original)
         # The preliminary native-preview check is specific to previews.
         # Ordinary reads need only the fresh scoped child below.
-        child = (
-            bridge.store.repository.get(
-                str(receipt.get("run_id") or original.get("child_run_id") or "")
-            )
-            if preview
-            else None
-        )
-        if preview and child is not None:
-            from app.application.elt.preview_verification import read_preview_evidence
-
-            steps = active_plan_steps(child, include_compensations=True)
-            record = latest_step_call(child, steps[0]) if len(steps) == 1 else None
-            if record is not None:
-                native = read_preview_evidence(
-                    record, record.output, child.metadata.get("runtime_context") or {}
-                )
-                if (
-                    native.get("status") != "verified"
-                    or native.get("code") != "result_preview_verified"
-                    or not any(
-                        check.get("status") == "passed"
-                        and check.get("source") == "elt_preview"
-                        and (check.get("evidence") or {}).get("scope") == "preview_only"
-                        and (check.get("evidence") or {}).get("business_effect_verified") is False
-                        for check in native.get("checks", [])
-                    )
-                ):
-                    raise XiaoxBindingError(
-                        "strategy_preview_unverified", "原生预演事实已变化或尚未核验"
-                    )
+        if preview:
+            child = bridge.store.repository.get(str(receipt.get("run_id") or original.get("child_run_id") or ""))
+            if child is not None:
+                steps = active_plan_steps(child, include_compensations=True)
+                record = latest_step_call(child, steps[0]) if len(steps) == 1 else None
+                if record is not None:
+                    _preview_evidence(child, record)
         if (
             receipt.get("verified") is not True
             or receipt.get("success") is not True
@@ -155,26 +152,7 @@ def collect_strategy_evidence(
         )
         native = {}
         if preview:
-            from app.application.elt.preview_verification import read_preview_evidence
-
-            native = read_preview_evidence(
-                record, record.output, child.metadata.get("runtime_context") or {}
-            )
-            if (
-                level != "independent_readback"
-                or native.get("status") != "verified"
-                or native.get("code") != "result_preview_verified"
-                or not any(
-                    check.get("status") == "passed"
-                    and check.get("source") == "elt_preview"
-                    and (check.get("evidence") or {}).get("scope") == "preview_only"
-                    and (check.get("evidence") or {}).get("business_effect_verified") is False
-                    for check in native.get("checks", [])
-                )
-            ):
-                raise XiaoxBindingError(
-                    "strategy_preview_unverified", "原生预演事实已变化或尚未核验"
-                )
+            native = _preview_evidence(child, record, independent=level == "independent_readback")
             level = "native_preview"
         result.append(
             _seal(

@@ -18,7 +18,16 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
-from xcagi_core import ReadWindow, model_unsettled, thread_identity
+from xcagi_core import (
+    ReadWindow,
+    model_routes_match,
+    model_unsettled,
+    runtime_binding_supported,
+    thread_identity,
+)
+from xcagi_core import (
+    has_legacy_runtime_binding as has_legacy_runtime_binding,
+)
 
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
@@ -55,25 +64,6 @@ _TOOL_STOP_MESSAGES = {
 }
 
 
-def has_legacy_runtime_binding(run: AgentRun) -> bool:
-    """Detect unreconciled persisted runtime protocols, including partial upgrades."""
-    return (
-        run.intent == "codex.runtime"
-        or run.metadata.get("runtime_type") == "codex"
-        or "codex_runtime" in run.metadata
-        or any(
-            key in run.metadata
-            for key in (
-                "_codex_queued_request",
-                "_codex_system_prompt",
-                "_codex_input_data",
-                "_codex_history",
-            )
-        )
-        or "codex_result" in run.final_output
-    )
-
-
 class XiaoxBindingError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -98,21 +88,7 @@ def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_model_routes(run: AgentRun, identities: list[str]) -> None:
-    primary = identities[0]
-    configured = (run.metadata.get("xiaox_runtime") or {}).get("runtime_config")
-    if (
-        run.metadata.get("runtime_route_identity") != primary
-        or run.metadata.get("runtime_authorized_model_routes", [primary]) != identities
-        or run.metadata.get("runtime_effective_model_route", primary) not in identities
-        or (
-            configured is not None
-            and (
-                not isinstance(configured, dict)
-                or configured.get("route_identity") != primary
-                or configured.get("authorized_model_routes", [primary]) != identities
-            )
-        )
-    ):
+    if not model_routes_match(run.metadata, identities):
         raise XiaoxBindingError("runtime_changed", "原任务的模型路由及备用授权不能改变")
 
 
@@ -147,7 +123,7 @@ class XiaoxBinding:
 
     @property
     def generation(self) -> int:
-        return self.run.metadata[_KEY]["generation"]
+        return cast(int, self.run.metadata[_KEY]["generation"])
 
     def call_snapshot(self, call_id: str) -> dict[str, Any]:
         return copy.deepcopy(self.run.metadata[_KEY]["calls"][call_id])
@@ -262,7 +238,8 @@ class XiaoxBindingStore:
                             record = db.get(AgentRunRecord, run_id, populate_existing=True)
                             if record is None:
                                 raise XiaoxBindingError("binding_missing", "原任务不存在")
-                            if self.repository._record_to_run(record).to_dict() != previous.to_dict():
+                            saved = self.repository._record_to_run(record)
+                            if saved is None or saved.to_dict() != previous.to_dict():
                                 continue
                             guard(db, current, metadata, credential_current)
                             mutation(current, metadata)
@@ -289,31 +266,7 @@ class XiaoxBindingStore:
     def _validate_goal(run: AgentRun, metadata: dict[str, Any]) -> str:
         from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
 
-        legacy_unstarted = (
-            "version" not in metadata
-            and type(metadata.get("generation")) is int
-            and metadata["generation"] == 0
-            and metadata.get("runtime_status") == "not_started"
-            and metadata.get("coordinator_active") is False
-            and metadata.get("revoked") is True
-            and not any(
-                metadata.get(key)
-                for key in (
-                    "calls",
-                    "token_hashes",
-                    "thread_id",
-                    "model_requests",
-                    "active_started_at",
-                    "active_seconds",
-                    "model_reconciliation_required",
-                )
-            )
-        )
-        if (
-            metadata
-            and not legacy_unstarted
-            and (type(metadata.get("version")) is not int or metadata["version"] != 1)
-        ):
+        if not runtime_binding_supported(metadata):
             raise XiaoxBindingError(
                 "runtime_contract_unsupported", "原运行绑定版本不受支持，请保留原件并核对兼容性"
             )

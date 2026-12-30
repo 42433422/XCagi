@@ -11,7 +11,13 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from xcagi_core import observation_authority, tool_observation
+from xcagi_core import (
+    missing_observations,
+    observation_authority,
+    observation_count,
+    observation_view,
+    tool_observation,
+)
 
 from app.application.agent_orchestrator.run_events import RunEvent, events_after
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
@@ -183,24 +189,16 @@ def record_observation(
     if step is not None:
         actual_step = next(item for item in run.steps if item.step_id == step.step_id)
         actual_step.observations.append(copy.deepcopy(observation))
-    run.metadata["observation_count"] = sum(
-        item.event_type == "observation.recorded" and item.data.get("protocol") == PROTOCOL
-        for item in run.events
-    )
+    run.metadata["observation_count"] = observation_count(run.events, PROTOCOL)
     return copy.deepcopy(observation)
 
 
 def _tool_source_id(call: ToolCall) -> str:
-    return (
-        call.call_id
-        + ":"
-        + canonical_hash(
-            {
-                "output_sha256": call.metadata.get("verification_output_sha256"),
-                "verification": call.metadata.get("verification") or {},
-            }
-        )
-    )
+    evidence = {
+        "output_sha256": call.metadata.get("verification_output_sha256"),
+        "verification": call.metadata.get("verification") or {},
+    }
+    return call.call_id + ":" + canonical_hash(evidence)
 
 
 def append_runtime_user_answer(
@@ -323,16 +321,7 @@ def _tool_payload(step: AgentStep, call: ToolCall, proof: str) -> tuple[dict[str
 
 
 def missing_tool_observations(run: AgentRun) -> list[str]:
-    observed = {
-        event.data.get("source_id")
-        for event in run.events
-        if event.event_type == "observation.recorded" and event.data.get("protocol") == PROTOCOL
-    }
-    return [
-        call.call_id
-        for call in run.tool_calls
-        if call.status in {"completed", "failed"} and _tool_source_id(call) not in observed
-    ]
+    return missing_observations(run, PROTOCOL, _tool_source_id)
 
 
 def recover_tool_observations(run: AgentRun) -> int:
@@ -360,22 +349,10 @@ def list_observations(
 ) -> list[dict[str, Any]]:
     """Expiry changes the view, never the stored fact or permission to replay."""
     instant = _instant(now)
-    rows = []
-    for event in events_after(run.run_id, run.events, after_event_id):
-        if event.event_type != "observation.recorded" or event.data.get("protocol") != PROTOCOL:
-            continue
-        row = {**copy.deepcopy(event.data), "sequence": event.sequence}
-        row["freshness"] = "expired" if _instant(row["expires_at"]) <= instant else "fresh"
-        row["recollection_required"] = row["freshness"] == "expired"
-        if row["recollection_required"]:
-            row["knowledge_kind"] = "unknown"
-            row["confidence_level"] = "unknown"
-            row["observed_status"] = row.get("status")
-            row["status"] = "unknown"
-            row["success"] = False
-            row["recovery_action"] = "read_original_receipt"
-        rows.append(row)
-    return rows
+    return observation_view(
+        events_after(run.run_id, run.events, after_event_id),
+        PROTOCOL, copy.deepcopy, _instant, instant,
+    )
 
 
 import logging

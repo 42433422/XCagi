@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import logging
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.neuro_trace_config import bump_domain_handler_metric
 
 logger = logging.getLogger(__name__)
 
 
-class ShipmentNeuroDomain(NeuroDomain):
+class ShipmentNeuroDomain(BuiltinDomain):
     domain_name = "shipment"
     _flat_subscriptions = True  # Catalog clients also publish with the global domain.
     default_channel = DomainChannel.STANDARD
 
-    def __init__(self, bus=None):
-        super().__init__(bus)
-        self._setup_handlers()
+    _lifecycle_level = logging.DEBUG
 
     def _setup_handlers(self):
         @self.on("shipment.created", priority=2, channel=DomainChannel.STANDARD)
@@ -51,19 +49,6 @@ class ShipmentNeuroDomain(NeuroDomain):
         async def on_inv_deducted(event):
             bump_domain_handler_metric("shipment.inventory_deducted")
 
-    async def initialize(self):
-        logger.debug("ShipmentNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.debug("ShipmentNeuroDomain shutdown")
-
-
-_shipment_domain: ShipmentNeuroDomain | None = None
-
 
 def get_shipment_domain() -> ShipmentNeuroDomain:
-    global _shipment_domain
-    if _shipment_domain is None:
-        _shipment_domain = ShipmentNeuroDomain()
-        get_domain_registry().register(_shipment_domain)
-    return _shipment_domain
+    return ShipmentNeuroDomain.registered()

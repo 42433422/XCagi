@@ -8,7 +8,8 @@ from typing import Any
 
 from xcagi_core import EmployeePathGlob, employee_glob_pattern, employee_workspace_paths
 
-from app.application.employee_runtime.tool_scope import _as_dict, is_read_only
+from app.application.employee_runtime.config_v2_adapter import _mapping
+from app.application.employee_runtime.tool_scope import is_read_only
 
 _glob_to_regex = employee_glob_pattern
 _extract_paths = employee_workspace_paths
@@ -25,8 +26,7 @@ def _matches_any(rel_path: str, patterns: list[EmployeePathGlob]) -> bool:
 
 
 def _workspace_policy(manifest: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    v2 = _as_dict(manifest.get("employee_config_v2"))
-    return _as_dict(config.get("workspace_policy")) or _as_dict(v2.get("workspace_policy"))
+    return _mapping(config, "workspace_policy") or _mapping(manifest, "employee_config_v2", "workspace_policy")
 
 
 def _normalize_rel(path: str, workspace_root: str | None) -> str:
@@ -54,16 +54,8 @@ def build_employee_gate(
     """构造员工工作空间 gate；无可强制项时返回 None（零开销）。"""
     # An execution override can narrow, but never erase, the pack's policy.
     policies = (_workspace_policy(manifest, {}), _workspace_policy({}, config))
-    scopes = [
-        compiled
-        for policy in policies
-        if (compiled := _compile_globs(policy.get("scope_globs") or []))
-    ]
-    forbidden = [
-        pattern
-        for policy in policies
-        for pattern in _compile_globs(policy.get("forbidden_globs") or [])
-    ]
+    scopes = [globs for p in policies if (globs := _compile_globs(p.get("scope_globs") or []))]
+    forbidden = [glob for p in policies for glob in _compile_globs(p.get("forbidden_globs") or [])]
     read_only = is_read_only(manifest, config)
 
     if not scopes and not forbidden and not read_only:

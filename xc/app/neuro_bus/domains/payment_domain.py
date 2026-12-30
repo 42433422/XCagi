@@ -4,18 +4,15 @@
 支付领域事件：创建、处理、完成、退款
 """
 
-import logging
 from decimal import Decimal
 from typing import Any
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.domains.payment_domain_handlers import register_payment_domain_handlers
 from app.neuro_bus.events.events_base import EventPriority
 
-logger = logging.getLogger(__name__)
 
-
-class PaymentNeuroDomain(NeuroDomain):
+class PaymentNeuroDomain(BuiltinDomain):
     """
     支付神经域
 
@@ -32,20 +29,13 @@ class PaymentNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.CRITICAL
 
     def __init__(self, bus=None):
-        super().__init__(bus)
         self._total_amount = Decimal("0")
         self._transaction_count = 0
         self._failed_count = 0
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         register_payment_domain_handlers(self)
-
-    async def initialize(self):
-        logger.info("PaymentNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("PaymentNeuroDomain shutdown")
 
     def emit_payment_created(
         self,
@@ -135,12 +125,5 @@ class PaymentNeuroDomain(NeuroDomain):
         }
 
 
-_payment_domain: PaymentNeuroDomain | None = None
-
-
 def get_payment_domain() -> PaymentNeuroDomain:
-    global _payment_domain
-    if _payment_domain is None:
-        _payment_domain = PaymentNeuroDomain()
-        get_domain_registry().register(_payment_domain)
-    return _payment_domain
+    return PaymentNeuroDomain.registered()

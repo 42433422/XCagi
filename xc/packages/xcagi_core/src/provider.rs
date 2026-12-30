@@ -1068,6 +1068,81 @@ mod python {
     }
 
     #[pyfunction]
+    fn has_legacy_runtime_binding(run: &Obj<'_>) -> PyResult<bool> {
+        let py = run.py();
+        let intent = run.getattr(intern!(py, "intent"))?;
+        if intent.eq(intern!(py, "codex.runtime"))? {
+            return Ok(true);
+        }
+        let meta = run.getattr(intern!(py, "metadata"))?;
+        let row = meta.cast::<PyDict>()?;
+        Ok(dict_field!(row, "runtime_type").eq(intern!(py, "codex"))?
+            || row.contains(intern!(py, "codex_runtime"))?
+            || row.contains(intern!(py, "_codex_queued_request"))?
+            || row.contains(intern!(py, "_codex_system_prompt"))?
+            || row.contains(intern!(py, "_codex_input_data"))?
+            || row.contains(intern!(py, "_codex_history"))?
+            || run
+                .getattr(intern!(py, "final_output"))?
+                .contains(intern!(py, "codex_result"))?)
+    }
+
+    #[pyfunction]
+    fn runtime_binding_supported(metadata: &Row<'_>) -> PyResult<bool> {
+        use pyo3::types::PyBool;
+        let py = metadata.py();
+        if let Some(version) = metadata.get_item(intern!(metadata.py(), "version"))? {
+            return Ok(version.is_exact_instance_of::<PyInt>() && version.eq(1)?);
+        }
+        let generation = dict_field!(metadata, "generation");
+        Ok(metadata.is_empty()
+            || (generation.is_exact_instance_of::<PyInt>()
+                && generation.eq(0)?
+                && dict_field!(metadata, "runtime_status").eq("not_started")?
+                && dict_field!(metadata, "coordinator_active").is(PyBool::new(py, false))
+                && dict_field!(metadata, "revoked").is(PyBool::new(py, true))
+                && !dict_field!(metadata, "calls").is_truthy()?
+                && !dict_field!(metadata, "token_hashes").is_truthy()?
+                && !dict_field!(metadata, "thread_id").is_truthy()?
+                && !dict_field!(metadata, "model_requests").is_truthy()?
+                && !dict_field!(metadata, "active_started_at").is_truthy()?
+                && !dict_field!(metadata, "active_seconds").is_truthy()?
+                && !dict_field!(metadata, "model_reconciliation_required").is_truthy()?))
+    }
+
+    // Codex thread_processor::collect_resume_override_mismatches compares the
+    // original snapshot. XCAGI also freezes fallback order and the effective route.
+    #[pyfunction]
+    fn model_routes_match(metadata: &Row<'_>, identities: &Bound<'_, PyList>) -> PyResult<bool> {
+        let primary = identities.get_item(0)?;
+        let runtime = dict_field!(metadata, "xiaox_runtime");
+        let py = metadata.py();
+        let config = if let Ok(row) = runtime.cast_exact::<PyDict>() {
+            dict_field!(row, "runtime_config")
+        } else if runtime.is_truthy()? {
+            runtime.call_method1(intern!(py, "get"), (intern!(py, "runtime_config"),))?
+        } else {
+            py.None().into_bound(py)
+        };
+        let matches = |row: &Row<'_>, key: &Bound<'_, PyString>| match row.get_item(key)? {
+            Some(value) => value.eq(identities),
+            None => Ok(identities.len() == 1),
+        };
+        let effective = metadata.get_item(intern!(py, "runtime_effective_model_route"))?;
+        if dict_field!(metadata, "runtime_route_identity").ne(&primary)?
+            || !matches(metadata, intern!(py, "runtime_authorized_model_routes"))?
+            || !identities.contains(effective.as_ref().unwrap_or(&primary))?
+        {
+            return Ok(false);
+        }
+        match config.cast::<PyDict>() {
+            Ok(row) => Ok(dict_field!(row, "route_identity").eq(primary)?
+                && matches(row, intern!(py, "authorized_model_routes"))?),
+            Err(_) => Ok(config.is_none()),
+        }
+    }
+
+    #[pyfunction]
     fn provider_rejection(response: &Obj<'_>) -> PyResult<Option<Rejection>> {
         rejection(response)
     }
@@ -1077,7 +1152,8 @@ mod python {
         native_functions!(m; single_gateway_attempt, provider_rejection, provider_failure)?;
         m.add_class::<PyGatewayAttempts>()?;
         native_functions!(m; provider_identity, response_terminal_status, reconcile_provider_receipt)?;
-        m.add_class::<EventSequence>()
+        m.add_class::<EventSequence>()?;
+        native_functions!(m; has_legacy_runtime_binding, runtime_binding_supported, model_routes_match)
     }
 }
 

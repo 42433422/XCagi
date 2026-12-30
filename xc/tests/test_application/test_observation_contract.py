@@ -387,7 +387,12 @@ def test_expired_fact_is_unknown_view_without_rewriting_original(repository):
     original = user_observation(run, "correct", observed_at="2026-01-01T00:00:00+00:00")
     repository.save(run)
     saved = repository.get(run.run_id)
-    view = list_observations(saved, now="2026-01-01T00:06:00+00:00")[0]
+    fresh = list_observations(saved, now="2026-01-01T00:04:59+00:00")[0]
+    assert fresh["freshness"] == "fresh"
+    fresh["payload"]["correction"] = "changed"
+    view = list_observations(saved, now="2026-01-01T08:05:00+08:00")[0]
+    assert view["payload"]["correction"] == "correct"
+    assert view["freshness"] == "expired"
     assert view["knowledge_kind"] == "unknown"
     assert view["success"] is False
     assert view["recollection_required"] is True

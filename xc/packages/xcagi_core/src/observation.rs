@@ -69,8 +69,9 @@ mod python {
         outcomes::{Outcome, Receipt},
     };
     use pyo3::{
+        intern,
         prelude::*,
-        types::{PyDict, PyType},
+        types::{PyDict, PyList, PySet, PyType},
     };
 
     #[pyfunction]
@@ -126,5 +127,168 @@ mod python {
         Ok(fields)
     }
 
-    native_functions!(pub(crate) register; observation_authority, tool_observation);
+    type Obj<'p> = Bound<'p, PyAny>;
+
+    #[inline]
+    fn value<'p>(data: &Obj<'p>, key: &Bound<'p, pyo3::types::PyString>) -> PyResult<Obj<'p>> {
+        let py = data.py();
+        match data.cast_exact::<PyDict>() {
+            Ok(row) => Ok(row
+                .get_item(key)?
+                .unwrap_or_else(|| py.None().into_bound(py))),
+            Err(_) => data.call_method1(intern!(py, "get"), (key,)),
+        }
+    }
+
+    #[inline]
+    fn recorded<'p>(event: &Obj<'p>, protocol: &Obj<'p>) -> PyResult<Option<Obj<'p>>> {
+        let py = event.py();
+        if !event
+            .getattr(intern!(py, "event_type"))?
+            .eq(intern!(py, "observation.recorded"))?
+        {
+            return Ok(None);
+        }
+        let data = event.getattr(intern!(py, "data"))?;
+        let tag = value(&data, intern!(py, "protocol"))?;
+        Ok(tag.eq(protocol)?.then_some(data))
+    }
+
+    fn snapshot<'p>(
+        copy: &Obj<'p>,
+        data: &Obj<'p>,
+        event: &Obj<'p>,
+    ) -> PyResult<Bound<'p, PyDict>> {
+        let key = intern!(event.py(), "sequence");
+        let row = copy.call1((data,))?.cast_into::<PyDict>()?;
+        row.set_item(key, event.getattr(key)?)?;
+        Ok(row)
+    }
+
+    // Like rollout reconstruction, replay the original events in commit order.
+    // Only the writer may assign missing ordinals, after validating the entire log.
+    #[pyfunction]
+    fn commit_observations<'p>(
+        run: &Obj<'p>,
+        events: &Bound<'p, PyList>,
+        protocol: &Obj<'p>,
+        copy: &Obj<'p>,
+    ) -> PyResult<()> {
+        let py = run.py();
+        let by_step = PyDict::new(py);
+        let mut count = 0;
+        for (i, event) in events.iter().enumerate() {
+            let key = intern!(py, "sequence");
+            if !event.getattr(key)?.is_truthy()? {
+                event.setattr(key, i + 1)?;
+            }
+            if let Some(data) = recorded(&event, protocol)? {
+                count += 1;
+                let id = value(&data, intern!(py, "step_id"))?;
+                let id = if id.is_truthy()? {
+                    id.str()?
+                } else {
+                    intern!(py, "").clone()
+                };
+                let rows = by_step.call_method1("setdefault", (&id, PyList::empty(py)))?;
+                rows.cast::<PyList>()?
+                    .append(snapshot(copy, &data, &event)?)?;
+            }
+        }
+        for step in run.getattr("steps")?.try_iter()? {
+            let step = step?;
+            let rows = PyList::empty(py);
+            for row in step.getattr("observations")?.try_iter()? {
+                let row = row?;
+                if value(&row, intern!(py, "protocol"))?.ne(protocol)? {
+                    rows.append(row)?;
+                }
+            }
+            if let Some(saved) = by_step.get_item(step.getattr("step_id")?)? {
+                rows.call_method1("extend", (saved,))?;
+            }
+            step.setattr("observations", rows)?;
+        }
+        if count != 0 {
+            run.getattr("metadata")?
+                .set_item("observation_count", count)?;
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn observation_view<'p>(
+        events: &Bound<'p, PyList>,
+        protocol: &Obj<'p>,
+        copy: &Obj<'p>,
+        parse: &Obj<'p>,
+        now: &Obj<'p>,
+    ) -> PyResult<Bound<'p, PyList>> {
+        let py = events.py();
+        let rows = PyList::empty(py);
+        let unknown = intern!(py, "unknown");
+        for event in events.iter() {
+            let Some(data) = recorded(&event, protocol)? else {
+                continue;
+            };
+            let row = snapshot(copy, &data, &event)?;
+            let expires = row.as_any().get_item(intern!(py, "expires_at"))?;
+            let expired = parse.call1((expires,))?.le(now)?;
+            let freshness = if expired {
+                intern!(py, "expired")
+            } else {
+                intern!(py, "fresh")
+            };
+            row.set_item(intern!(py, "freshness"), freshness)?;
+            row.set_item(intern!(py, "recollection_required"), expired)?;
+            if expired {
+                row.set_item(intern!(py, "knowledge_kind"), unknown)?;
+                row.set_item(intern!(py, "confidence_level"), unknown)?;
+                row.set_item(intern!(py, "observed_status"), dict_field!(&row, "status"))?;
+                row.set_item(intern!(py, "status"), unknown)?;
+                row.set_item(intern!(py, "success"), false)?;
+                row.set_item(
+                    intern!(py, "recovery_action"),
+                    intern!(py, "read_original_receipt"),
+                )?;
+            }
+            rows.append(row)?;
+        }
+        Ok(rows)
+    }
+
+    #[pyfunction]
+    fn observation_count<'p>(events: &Bound<'p, PyList>, protocol: &Obj<'p>) -> PyResult<usize> {
+        events.iter().try_fold(0, |n, event| {
+            Ok(n + usize::from(recorded(&event, protocol)?.is_some()))
+        })
+    }
+
+    #[pyfunction]
+    fn missing_observations<'p>(
+        run: &Obj<'p>,
+        protocol: &Obj<'p>,
+        source_id: &Obj<'p>,
+    ) -> PyResult<Bound<'p, PyList>> {
+        let py = run.py();
+        let observed = PySet::empty(py)?;
+        for event in run.getattr("events")?.cast::<PyList>()?.iter() {
+            if let Some(data) = recorded(&event, protocol)? {
+                observed.add(value(&data, intern!(py, "source_id"))?)?;
+            }
+        }
+        let missing = PyList::empty(py);
+        for call in run.getattr("tool_calls")?.try_iter()? {
+            let call = call?;
+            let state = call.getattr("status")?;
+            if (state.eq("completed")? || state.eq("failed")?)
+                && !observed.contains(source_id.call1((&call,))?)?
+            {
+                missing.append(call.getattr("call_id")?)?;
+            }
+        }
+        Ok(missing)
+    }
+
+    native_functions!(pub(crate) register; observation_authority, tool_observation, commit_observations, observation_view, observation_count, missing_observations);
 }

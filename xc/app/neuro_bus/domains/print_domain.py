@@ -7,14 +7,14 @@
 import logging
 from typing import Any
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.events.events_base import EventPriority
 from app.neuro_bus.neuro_trace_config import bump_domain_handler_metric
 
 logger = logging.getLogger(__name__)
 
 
-class PrintNeuroDomain(NeuroDomain):
+class PrintNeuroDomain(BuiltinDomain):
     """
     打印神经域
 
@@ -30,10 +30,9 @@ class PrintNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.STANDARD
 
     def __init__(self, bus=None):
-        super().__init__(bus)
         self._active_jobs = 0
         self._completed_jobs = 0
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         @self.on("print.job.started", priority=2)
@@ -50,12 +49,6 @@ class PrintNeuroDomain(NeuroDomain):
             job_id = event.payload.get("job_id")
             logger.info("Print completed: %s", job_id)
             bump_domain_handler_metric("print.job.completed")
-
-    async def initialize(self):
-        logger.info("PrintNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("PrintNeuroDomain shutdown")
 
     def emit_job_submitted(
         self,
@@ -100,12 +93,5 @@ class PrintNeuroDomain(NeuroDomain):
         }
 
 
-_print_domain: PrintNeuroDomain | None = None
-
-
 def get_print_domain() -> PrintNeuroDomain:
-    global _print_domain
-    if _print_domain is None:
-        _print_domain = PrintNeuroDomain()
-        get_domain_registry().register(_print_domain)
-    return _print_domain
+    return PrintNeuroDomain.registered()

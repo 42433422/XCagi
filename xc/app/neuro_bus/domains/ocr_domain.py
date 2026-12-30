@@ -7,14 +7,14 @@ OCR识别事件：请求、识别完成、失败
 import logging
 from typing import Any
 
-from app.neuro_bus.domains.domains_base import DomainChannel, NeuroDomain, get_domain_registry
+from app.neuro_bus.domains.domains_base import BuiltinDomain, DomainChannel
 from app.neuro_bus.events.events_base import EventPriority
 from app.neuro_bus.neuro_trace_config import bump_domain_handler_metric
 
 logger = logging.getLogger(__name__)
 
 
-class OCRNeuroDomain(NeuroDomain):
+class OCRNeuroDomain(BuiltinDomain):
     """
     OCR神经域
 
@@ -29,10 +29,9 @@ class OCRNeuroDomain(NeuroDomain):
     default_channel = DomainChannel.STANDARD
 
     def __init__(self, bus=None):
-        super().__init__(bus)
         self._request_count = 0
         self._success_count = 0
-        self._setup_handlers()
+        super().__init__(bus)
 
     def _setup_handlers(self):
         @self.on("ocr.completed", priority=1)
@@ -42,12 +41,6 @@ class OCRNeuroDomain(NeuroDomain):
             confidence = event.payload.get("confidence")
             logger.debug("OCR completed: %s, confidence=%s", request_id, confidence)
             bump_domain_handler_metric("ocr.completed")
-
-    async def initialize(self):
-        logger.info("OCRNeuroDomain initialized")
-
-    async def shutdown(self):
-        logger.info("OCRNeuroDomain shutdown")
 
     def emit_ocr_requested(
         self,
@@ -96,12 +89,5 @@ class OCRNeuroDomain(NeuroDomain):
         }
 
 
-_ocr_domain: OCRNeuroDomain | None = None
-
-
 def get_ocr_domain() -> OCRNeuroDomain:
-    global _ocr_domain
-    if _ocr_domain is None:
-        _ocr_domain = OCRNeuroDomain()
-        get_domain_registry().register(_ocr_domain)
-    return _ocr_domain
+    return OCRNeuroDomain.registered()
