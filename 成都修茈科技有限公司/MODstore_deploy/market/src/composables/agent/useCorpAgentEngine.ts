@@ -31,7 +31,7 @@ export function useCorpAgentEngine(options?: { publicSupport?: () => boolean }) 
   const handleInput: AgentHandleInputFn = async (userText, opts) => {
     const text = userText.trim()
     const imageDataUrl = opts?.imageDataUrl?.trim()
-    if ((!text && !imageDataUrl) || (agentStore.isLoading && !opts?.skipUserInsert)) return
+    if ((!text && !imageDataUrl) || agentStore.isLoading) return
     const pathname = location.pathname
     const publicSupport = options?.publicSupport?.() === true
     const pageId = publicSupport ? 'customer-service' : resolveCorpPageId(pathname)
@@ -62,7 +62,7 @@ export function useCorpAgentEngine(options?: { publicSupport?: () => boolean }) 
       // Only an explicit interaction with the legacy intake form can execute a form skill.
       const intake = !imageDataUrl && pageId === 'contact' && matchCorpIntakeIntent(context)
       const result = intake ? await executeCorpIntakeMatch(intake, context) : null
-      const reply = result?.assistantReply ? { content: result.assistantReply } : await tryCorpLlmChat(
+      const reply: Pick<AgentMessage, 'content' | 'manifestRequirements' | 'isError'> = result?.assistantReply ? { content: result.assistantReply } : await tryCorpLlmChat(
         text || '请根据我附带的图片说明一下', pageId, context.pageSummary, context.history, imageDataUrl,
         message => {
           if (generation === agentStore.conversationGeneration) pending.progressText = message
@@ -74,7 +74,7 @@ export function useCorpAgentEngine(options?: { publicSupport?: () => boolean }) 
       )
       if (generation !== agentStore.conversationGeneration) return
       agentStore.updateMessage(pending.id, { ...reply, progressText: undefined, isLoading: false })
-      agentStore.setMode('idle')
+      agentStore.setMode(reply.isError ? 'error' : 'idle')
     } catch (error) {
       if (generation !== agentStore.conversationGeneration) return
       const status = error instanceof ApiError ? error.status : undefined
@@ -91,7 +91,14 @@ export function useCorpAgentEngine(options?: { publicSupport?: () => boolean }) 
         : pageId === 'solutions'
           ? '咨询暂不可用，请稍后重试，或在本页提交需求。'
           : '这次咨询暂时没有收到答复，请稍后重试。您也可以查看[官网价格](/pricing.html)、[产品介绍](/services.html)，或[联系顾问](/solutions.html)。'
-      agentStore.updateMessage(pending.id, { content, progressText: undefined, isLoading: false, isError: true })
+      // The last server reset is authoritative. Never resurrect a discarded
+      // generation or expose an incomplete preview as a verified business answer.
+      const preview = (status === 408 || status === 504) && pageId === 'solutions'
+        ? safeTimeoutPreview(pending.content) : ''
+      agentStore.updateMessage(pending.id, {
+        content: preview ? `${content}\n\n**已生成但尚未核实的片段（本轮未完成，不作为报价或办理结果）：**\n\n${preview}` : content,
+        manifestRequirements: undefined, progressText: undefined, isLoading: false, isError: true,
+      })
       agentStore.setMode('error')
     } finally {
       if (generation === agentStore.conversationGeneration) {
@@ -147,6 +154,16 @@ export function useCorpAgentEngine(options?: { publicSupport?: () => boolean }) 
 }
 
 const INTAKE_TOO_LONG = '手填业务说明超过咨询容量，请精简问卷中的长段文字后重试。'
+// Only retain a bounded customer-facing fragment already released by the
+// server. Drafts, commerce claims, links and operation confirmations still
+// require normal complete-response validation; timeout never promotes them.
+function safeTimeoutPreview(value: string): string {
+  const text = value.trim()
+  if (!text || Array.from(text).length > 4000 || isPublicAssistantDraft(text)
+      || /[¥￥$]|(?:\d|[一二三四五六七八九十百千万])\s*(?:元|块钱)|买断|起价|报价|已(?:完成|付款|支付|购买|授权|开通|签署|退款|办理)|https?:\/\/|\]\s*\(/i.test(text)) return ''
+  return text
+}
+
 const INCOMPLETE_HISTORY = '历史需求超出可核对范围。请新开咨询，把当前预算上限、已有系统和实施范围放在同一条消息中。'
 const INCOMPLETE_REPLY = '本轮未收到完整答复，请重试。'
 const INVALID_SOLUTION = '本轮方案的交接清单与原需求不一致，请重新生成方案。'
@@ -241,7 +258,7 @@ async function tryCorpLlmChat(
   onProgress?: (message: string) => void,
   onContent?: (text: string) => void,
   signal?: AbortSignal,
-): Promise<Pick<AgentMessage, 'content' | 'manifestRequirements'>> {
+): Promise<Pick<AgentMessage, 'content' | 'manifestRequirements' | 'isError'>> {
   const userSize = Array.from(userText).length
   if (userSize > MAX_PUBLIC_QUESTION_LENGTH || (imageDataUrl?.length || 0) > 7 * 1024 * 1024) {
     throw new ApiError('咨询内容或附件过长', 413)
@@ -262,10 +279,15 @@ async function tryCorpLlmChat(
     page_id: pageId,
     page_context: pageContext,
     visitor_id: visitorId,
-  }, onProgress, onContent, signal)) as { content?: string; message?: string; success?: boolean; manifest_draft?: unknown; manifest_requirements?: unknown; answer_source?: unknown }
+  }, onProgress, onContent, signal)) as { content?: string; message?: string; success?: boolean; manifest_draft?: unknown; manifest_requirements?: unknown; answer_source?: unknown; analysis_status?: unknown }
 
   const text = (res?.content || res?.message || '').trim()
   if (res?.success === false || !text || isPublicAssistantDraft(text)) throw new Error(INCOMPLETE_REPLY)
+  if (res?.analysis_status === 'incomplete') {
+    // A displayable timeout fallback is not a completed consultation. Keep the
+    // original question retryable, and never pass its answer into plan intake.
+    return { content: text, isError: true }
+  }
   if (pageId === 'solutions' && (res.manifest_draft != null || res.manifest_requirements != null
       || res.answer_source === 'semantic_solution')) {
     const userTurns = [...historyMsgs.filter(m => m.role === 'user').map(m => m.content), userText]

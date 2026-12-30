@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import re
+from time import monotonic
 from contextlib import aclosing, suppress
 from typing import Any, Callable, Dict
 
@@ -890,8 +891,7 @@ async def _semantic_solution_requirements(
         provider, model, api_key, base_url = _facade()._resolve_corp_credentials(db)
         async with _public_model_budget():
             for attempt in range(2):
-                if attempt:
-                    _require_public_model_retry_budget()
+                started = monotonic()
                 raw = await _public_model_attempt(
                     provider,
                     api_key=api_key,
@@ -908,6 +908,8 @@ async def _semantic_solution_requirements(
                         db, provider, model, questions, _public_final_answer(raw), catalog[0]
                     )
                 except (RuntimeError, ValueError):
+                    if attempt == 0:
+                        _require_public_model_retry_budget(monotonic() - started)
                     if preview is not None:
                         preview("")
                     messages = [
@@ -1249,6 +1251,7 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
             token_budget = max(3072 if advisor else 2048, body.max_tokens or 2048)
             retry_budget = 8192 if advisor else 4096
             progress("answering")
+            started = monotonic()
             raw_response = await _public_model_attempt(
                 provider,
                 api_key=api_key,
@@ -1265,8 +1268,8 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
                 and _public_reply_looks_cut_off(raw_response.get("content"))
             )
             if cut_off and token_budget < retry_budget:
+                _require_public_model_retry_budget(monotonic() - started)
                 reset_preview()
-                _require_public_model_retry_budget()
                 progress("retrying")
                 # Restart from the question and trusted inputs. Omit the partial text and trace.
                 retry_messages = [

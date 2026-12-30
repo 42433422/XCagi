@@ -2182,3 +2182,67 @@ def test_public_cooperation_selector_is_not_identity_or_authorization(messages, 
     from modstore_server.xiaoc_cs_ssot import public_partner_start
 
     assert public_partner_start(messages) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["answer", "planner"])
+async def test_public_model_retries_require_measured_attempt_budget(
+    monkeypatch, mock_db, stage
+):
+    from fastapi import Request
+
+    from modstore_server import agent_butler_api as butler
+    from modstore_server import agent_butler_api_merged as implementation
+    from modstore_server import agent_butler_orchestrate as budget
+
+    # 20 seconds available exceeds the old 15-second threshold, but is
+    # not long enough to repeat the observed first 65-second model attempt.
+    monkeypatch.setattr(budget, "_PUBLIC_CHAT_TIMEOUT_SECONDS", 25.0)
+    clock = iter([0.0, 65.0, 130.0, 195.0])
+    monkeypatch.setattr(implementation, "monotonic", lambda: next(clock), raising=False)
+    monkeypatch.setattr(butler, "_corp_chat_rate_allow", lambda *_: None)
+    monkeypatch.setattr(
+        butler, "_resolve_corp_credentials", lambda *_: ("openai", "test", "test-key", None)
+    )
+    monkeypatch.setattr(
+        butler,
+        "_build_corp_messages",
+        lambda body, *args, **kwargs: [
+            {"role": "system", "content": "公开咨询"},
+            {"role": "user", "content": body.messages[-1].content},
+        ],
+    )
+    completion = AsyncMock(
+        return_value={"ok": True, "content": "未完成的正文", "finish_reason": "length"}
+    )
+    monkeypatch.setattr(butler, "chat_dispatch", completion)
+    question = "如何准备业务资料？"
+    if stage == "planner":
+        monkeypatch.setattr(
+            "modstore_server.solution_capabilities.public_planning_catalog", lambda *_: ({}, {})
+        )
+        monkeypatch.setattr(
+            "modstore_server.solution_capabilities.public_capability_context",
+            lambda *args, **kwargs: {},
+        )
+        monkeypatch.setattr(
+            "modstore_server.solution_manifest.semantic_planning_messages",
+            lambda *args, **kwargs: [{"role": "system", "content": "规划业务流程"}],
+        )
+        completion.return_value = {"ok": True, "content": "{}", "finish_reason": "stop"}
+
+        async def plan(*args):
+            await implementation._semantic_solution_requirements(mock_db, [question])
+            pytest.fail("an incomplete first plan must not pass validation")
+
+        monkeypatch.setattr(implementation, "_run_public_corp_chat_impl", plan)
+    request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1)})
+    body = implementation.CorpChatDTO(
+        page_id="solutions", messages=[{"role": "user", "content": question}]
+    )
+    result = await implementation._run_public_corp_chat(request, body, mock_db, None)
+    _assert_incomplete_public_receipt(result)
+    assert result["answer_source"] == "consultation_timeout_fallback"
+    assert completion.await_count == 1
+    assert completion.await_args.kwargs["max_tokens"] == (8192 if stage == "planner" else 3072)
+    assert budget._PUBLIC_CHAT_DEADLINE.get() is None
