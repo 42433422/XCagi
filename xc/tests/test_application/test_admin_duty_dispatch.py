@@ -905,3 +905,37 @@ def test_maintenance_requires_current_original_and_ordinary_employee_admission(r
     with state.actor.factory() as db:
         message = db.query(ImMessage).filter(ImMessage.body.contains(run_id)).one()
         assert "待核对" in message.body and "完成并核验" not in message.body
+
+
+def test_marketing_cron_uses_original_verified_slot_only():
+    from datetime import datetime
+
+    from app.application.admin_control.cron_handoff import _scheduled_brief, original_cron_order
+    from app.utils.path_io.json_records import canonical_digest
+
+    detail = _deferred_slot()
+    item, = detail["tasks"]
+    contract = {**item["work_contract"], "management_skill_id": "", "trigger": {"cron": "0 9 * * *"}}
+    source = {
+        **detail["source_record"],
+        "job_id": "employee_cron:site-content-editor",
+        "scheduled_for": "2024-01-01T09:00:00+08:00",
+        "cron": "0 9 * * *",
+        "contract_sha256": canonical_digest(contract),
+        "task_brief_sha256": canonical_digest(_scheduled_brief(contract)),
+    }
+    task_id = f"cron-site-content-editor-duty-{int(datetime.fromisoformat(source['scheduled_for']).timestamp())}"
+    item.update(management_skill_id="", work_contract=contract, source_record=source, task_id=task_id)
+    detail["source_record"] = source
+    order = original_cron_order(detail, 77)
+    assert order
+    assert order["params"]["input"] == {
+        "management_source_ref": source,
+        "action": "prepare_daily_marketing",
+        "content_change": {"date": "2024-01-01"},
+    }
+    assert original_cron_order(detail, 78) is None
+    item["requires_approval"] = True
+    assert original_cron_order(detail, 77) is None
+    legacy = original_cron_order(_deferred_slot(), 77)
+    assert legacy and "action" not in legacy["params"]["input"]

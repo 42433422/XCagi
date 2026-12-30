@@ -13,18 +13,20 @@
   "contracts": [
     {
       "employee_id": "site-content-editor",
-      "mission": "维护官网页面内容、素材引用与内容数据，输出可验证变更摘要",
+      "mission": "维护官网页面内容、素材引用与内容数据；每日09:00准备至少一条朋友圈图文待审稿，优先当天真实完成事实，缺新事实选既有已验证真实用法；保留官网更新，指标未知明确标记",
       "mode": "event",
       "risk_level": "medium",
       "trigger": {
         "events": [
           "doc_change",
           "change_request.created"
-        ]
+        ],
+        "cron": "0 9 * * *"
       },
       "acceptance": [
         "HTML/JSON 校验通过",
-        "变更路径在岗位白名单内"
+        "变更路径在岗位白名单内",
+        "每日最低1份朋友圈图文待审稿，内容灵活、不强制版本号；无今日真实完成事实可引用既有已核实使用知识，不冒充当天改动。默认2–3张真实授权截图需求，不准备海报或视频；无任何真实来源明确阻塞。实际发送与对外发布未授权不执行"
       ],
       "skills": {
         "seo-sitemap-curator": {

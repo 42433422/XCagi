@@ -25,8 +25,8 @@ const adminDutyRosterEmployees = <DutyRosterEmployee>[
   ),
   DutyRosterEmployee(
     id: 'site-content-editor',
-    label: '静态站内容编辑员',
-    summary: '维护 xiu-ci.com 营销静态页面的内容、文案、图片引用与数据 JSON；不涉及服务器配置或后端逻辑。',
+    label: '市场营销经理',
+    summary: '负责真实版本更新日志、市场推广与渠道文案、原创素材任务、营销指标研判及客服交接，保留官网内容与 SEO 职责。',
   ),
   DutyRosterEmployee(
     id: 'daily-orchestrator',

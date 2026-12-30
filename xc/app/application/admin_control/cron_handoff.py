@@ -96,6 +96,11 @@ def original_cron_order(detail: dict, record_id: int) -> dict[str, Any] | None:
             "input": {
                 "management_source_ref": expected,
                 **({"management_skill_id": skill} if skill else {}),
+                **(
+                    {"action": "prepare_daily_marketing",
+                     "content_change": {"date": when.astimezone(zone).date().isoformat()}}
+                    if owner == "site-content-editor" and not skill else {}
+                ),
             },
         },
         "runtime_context": {"source": "admin_employee_workspace"},

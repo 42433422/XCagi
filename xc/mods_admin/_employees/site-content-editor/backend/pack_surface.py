@@ -8,7 +8,7 @@ from app.mod_sdk.employee_pack_runtime import build_employee_pack
 
 EMPLOYEE_ID = "site-content-editor"
 STEM = "site_content_editor"
-LABEL = "静态站内容编辑员"
+LABEL = "市场营销经理"
 
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
