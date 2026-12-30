@@ -10,6 +10,12 @@ from fastapi.testclient import TestClient
 from app.fastapi_routes.admin_control.usage_summary import UsageSummary, project_model_resources
 
 
+@pytest.fixture(autouse=True)
+def isolate_platform_account(monkeypatch):
+    monkeypatch.setenv("XCAGI_CODEX_QUOTA_FILE", "")
+    monkeypatch.delenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", raising=False)
+
+
 @pytest.fixture
 def resource_api(monkeypatch):
     sample = {

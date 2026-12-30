@@ -1,7 +1,6 @@
 import hashlib
 import json
 import uuid
-from pathlib import Path
 
 import av
 from PIL import Image
@@ -115,6 +114,55 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
         and v["sha256"] == hashlib.sha256(data).hexdigest()
     )
     assert v["duration_ms"] == 3000 and not v["privacy_reviewed"]
+    from modstore_server import llm_api_merged
+
+    calls = []
+
+    async def vision(request, body, db, user):
+        assert body.model == "auto" and not body.allow_failover
+        parts = body.messages[-1].content
+        assert len(parts) == 6 and parts[1]["image_url"]["url"].startswith(
+            "data:image/jpeg;base64,"
+        )
+        calls.append(body.client_request_id)
+        return {
+            "ok": True,
+            "content": json.dumps(
+                dict(
+                    steps=["1000 ms 红色"],
+                    requirements=["切换颜色"],
+                    issues=[],
+                    acceptance=["确认蓝色"],
+                    questions=[],
+                )
+            ),
+            "request_id": "reviewed",
+        }
+
+    monkeypatch.setattr(llm_api_merged, "llm_chat", vision)
+    analysis = f"{url}/{v['asset_id']}/analyze"
+    review = {"owner_reviewed": "true", "sha256": v["sha256"]}
+    assert (
+        client.post(analysis, headers=h1, data={"sha256": v["sha256"]}).status_code
+        == 400
+    )
+    assert client.post(analysis, headers=h2, data=review).status_code == 404
+    assert (
+        client.post(
+            analysis, headers=h1, data={**review, "sha256": "wrong"}
+        ).status_code
+        == 404
+    )
+    assert not calls
+    for _ in range(2):
+        got = client.post(analysis, headers=h1, data=review)
+        assert got.status_code == 200, got.text
+        assert got.json()["brief"]["acceptance"] == ["确认蓝色"]
+    assert len(calls) == 1
+    assert (
+        client.get(url, headers=h1).json()["recordings"][0]["brief"]
+        == got.json()["brief"]
+    )
     assert post(h1).status_code == 409
     assert post(h1, segment_index="2", source_start_ms="3000").status_code == 409
     ok2 = post(h1, segment_index="2", source_start_ms="4000")

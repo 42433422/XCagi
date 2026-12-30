@@ -42,9 +42,11 @@ async def read_limits():
 
 if __name__ == "__main__":
     path = Path(os.environ["XCAGI_CODEX_QUOTA_FILE"])
-    owner = os.environ["XCAGI_PLATFORM_CODEX_ACCOUNT_ID"]
+    owner = os.getenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID") or path.with_name("account").read_text().strip()
     result = asyncio.run(read_limits())
     if not owner or result.get("accountId") != owner:
+        if path.name == "snapshot.json" and path.parent.name == "CodexQuota":
+            path.unlink(missing_ok=True)
         raise SystemExit("Codex account binding mismatch")
     buckets = result.get("rateLimitsByLimitId")
     row = buckets.get("codex") if isinstance(buckets, dict) else result.get("rateLimits") if buckets is None else None

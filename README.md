@@ -604,3 +604,5 @@
 | Q101 | A | P140 | 宪章修订与根本控制 |
 
 管理端额度采集复用 [OpenAI Codex CLI 0.153.4](https://github.com/openai/codex/tree/rust-v0.153.4)（Apache-2.0）的 app-server。采集进程与管理端配置相同的 XCAGI_PLATFORM_CODEX_ACCOUNT_ID（独立授权的账号 ID）和 XCAGI_CODEX_QUOTA_FILE（受保护的本地绝对路径）。在已登录的平台账号下每分钟运行一次 xc/scripts/dev/sample_codex_quota.py，管理端只读五分钟内的快照。
+
+原工单录像抽帧复用 [PyAV 17.1.0](https://github.com/PyAV-Org/PyAV/tree/v17.1.0)（BSD-3-Clause）及现有视觉计费网关。每段最多采样 16 帧，需本人确认隐私和模型处理。XCAGI_SUPER_CODEX_MODEL 只指定超级员工调用的模型。macOS 本机授权时可使用 ~/Library/Application Support/XCAGI/CodexQuota 下的 account 与 snapshot.json，分别保存绑定 ID 和定时采集结果。

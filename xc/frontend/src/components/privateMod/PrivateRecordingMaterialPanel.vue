@@ -39,6 +39,14 @@
           {{ row.integrity_ok === true ? '原件完整性通过' : '原件完整性未通过' }} ·
           {{ row.privacy_reviewed === true ? '隐私审核已完成' : '待隐私审查（尚未分析）' }}
           <button type="button" :disabled="busy || row.integrity_ok !== true" @click="download(row)">下载原件</button>
+          <button v-if="!row.brief" type="button" :disabled="busy || !row.integrity_ok || !row.sha256" @click="analyze(row)">授权 AI 分析</button>
+          <section v-else-if="row.integrity_ok">
+            <strong>原工单需求草稿 · 待客户确认</strong>
+            <div v-for="(title,key) in sections" :key="key">
+              <b>{{title}}</b>
+              <ol><li v-for="(item,i) in row.brief[key]" :key="i">{{item}}</li></ol>
+            </div>
+          </section>
         </li>
       </ul>
       <p v-else-if="!busy && !error">尚未上传工作录像，可继续通过客服说明需求。</p>
@@ -90,6 +98,22 @@ function report(e,cause){if(e===epoch)error.value=cause instanceof Error?cause.m
 async function json(response){const body=await response.json().catch(()=>({}));if(!response.ok)throw new Error(body.detail||'原工单私有录像请求失败');return body}
 function toggle(){if(open.value){reset();return}open.value=true;void load()}
 async function load(){if(!open.value||busy.value)return;const {e,signal}=begin();try{const body=await json(await apiFetch(endpoint(),{signal,timeoutMs:90000}));if(e!==epoch)return;if(body.ticket_id!==props.ticketId||!Array.isArray(body.recordings))throw new Error('工单材料身份不一致');records.value=body.recordings;total.value=Number(body.total)||records.value.length}catch(cause){report(e,cause)}finally{finish(e)}}
+const sections = {steps:'操作流程', requirements:'待实现需求', issues:'可见问题', acceptance:'验收步骤', questions:'待澄清'}
+async function analyze(row){
+  if(busy.value || editing.value || row.owner_id!==Number(account.marketUserId) || account.impersonatingMarketUserId) return
+  if(!window.confirm(`我已审查第 ${row.segment_index} 段，确认无敏感内容。同意将抽帧交给当前账号的视觉模型处理，按账号套餐计费，结果写入本工单。抽帧可能遗漏瞬时操作，不分析声音。`)) return
+  const {e,signal}=begin()
+  try {
+    const form=new FormData()
+    form.append('owner_reviewed','true')
+    form.append('sha256',row.sha256)
+    const result=await json(await apiFetch(`${endpoint()}/${row.asset_id}/analyze`,{method:'POST',body:form,signal,timeoutMs:95000}))
+    if(e!==epoch)return
+    if(result.asset_id!==row.asset_id || result.ticket_id!==props.ticketId || result.owner_id!==row.owner_id || result.sha256!==row.sha256 || !result.brief)throw new Error('分析回执不匹配')
+    finish(e)
+    await load()
+  } catch(cause){report(e,cause)} finally {finish(e)}
+}
 async function upload(){
   if(busy.value||editing.value||!consent.value||!file.value||account.impersonatingMarketUserId||account.marketUserId==null||!previewReady.value)return
   const selected=file.value, manifest=clipManifest.value
