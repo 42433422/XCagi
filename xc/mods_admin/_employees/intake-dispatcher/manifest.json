@@ -1,7 +1,7 @@
 {
   "id": "intake-dispatcher",
   "name": "需求接入员",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "admin",
   "description": "把外部输入（admin 自然语言下达、邮件、微信、客服工单、`mianshi/` 候补包、外部 webhook）规整成结构化 task，写入「待派发」队列；本岗只做语义解析与归一化，不直接选员工、不直接改业务代码。",
   "artifact": "employee_pack",
@@ -22,7 +22,7 @@
   "employee_config_v2": {
     "identity": {
       "id": "intake-dispatcher",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "artifact": "employee_pack",
       "name": "需求接入员",
       "description": "把外部输入（admin 自然语言下达、邮件、微信、客服工单、`mianshi/` 候补包、外部 webhook）规整成结构化 task，写入「待派发」队列；本岗只做语义解析与归一化，不直接选员工、不直接改业务代码。",
@@ -182,7 +182,8 @@
   "triggers": {
     "on_error": true,
     "on_quality_fail": true,
-    "on_coverage_miss": false
+    "on_coverage_miss": false,
+    "on_campus_report_ready": true
   },
   "management_skill_dependencies": [
     "doc-knowledge-curator",

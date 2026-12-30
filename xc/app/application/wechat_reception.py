@@ -356,6 +356,32 @@ def sync_wechat_memory(
         )
 
 
+async def _reply_configured_boss_chat_only(
+    request: Any, context: dict[str, Any], body: dict[str, Any], contact: str, message: str, uid: int
+) -> dict[str, Any]:
+    """A routing preference, not sender authentication: no tools or memory."""
+    if not message:
+        return {"action": "skip", "reason": "当前仅支持文字对话；业务文件或任务请走已认证管理端"}
+    # Reuse the host's existing direct single-turn model adapter. It passes
+    # only system/user messages to the model, never the agent tool registry.
+    # The configured contact label cannot grant owner privileges.
+    try:
+        llm = _campus_llm_caller(request, context, contact, uid)
+        result = await llm(
+            "你是小X。对方身份尚未经微信发送者凭据验证，仅自然简短回应本轮消息。"
+            "不披露私人记忆、业务资料或身份关系，不承诺执行、派工、付款或对外操作。"
+            "如对方希望处理任务，请引导其使用已认证管理端，不能声称已执行。",
+            message[:_MAX_MESSAGE],
+        )
+        reply = clean_wechat_reply(result)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("小X普通微信对话失败：%s", type(exc).__name__)
+        return {"action": "skip", "reason": "小X普通微信对话暂不可用"}
+    if not reply:
+        return {"action": "skip", "reason": "小X未给出可用回复"}
+    return {"action": "send", "reply": reply, "event": str(body.get("event") or ""), "status": "已生成回复"}
+
+
 async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     from app.application.ai_chat.compat.entry import execute_compat_chat
     from app.application.ai_chat.compat.models import XcagiCompatChatBody
@@ -377,6 +403,13 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
         if cs_first is not None:
             return cs_first
     campus_role = campus_role_for_contact(uid, contact)
+    if campus_role == "boss" and uid > 0 and not (body.get("is_group") or user_cs_im_bridge.looks_like_group(contact)):
+        from app.infrastructure.auth.agent_mod_scope import primary_admin
+
+        # Host-issued scoped admin session identifies the routing preference
+        # owner; it does not authenticate the external private-chat sender.
+        if primary_admin(context):
+            return await _reply_configured_boss_chat_only(request, context, body, contact, message, uid)
     if campus_role:
         return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
 
