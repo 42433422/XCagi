@@ -55,6 +55,7 @@ from modstore_server.customer_service_orchestrator_merged import (
 )
 from modstore_server.customer_ticket_intake_review import (
     NegativeIntakeConfirmation,
+    pending_intake_review,
     intake_dispatch_block_reason,
     review_report_async,
 )
@@ -169,9 +170,25 @@ async def customer_service_chat(
         raise HTTPException(status_code=422, detail="原工单和会话编号无效")
     from modstore_server.customer_service_employee import serve_website_turn
 
+    from modstore_server.customer_service_chat_reply import support_offer_followup
+
+    accepted_report = receipt_number = None
+    if not image and not body.intake_confirmation and target_ticket_id is None:
+        accepted_report, receipt_number = support_offer_followup(
+            db, session_id=body.session_id, owner_id=user.id, message=message
+        )
+
     async def process(status_number: str | None = None):
         return await _process_customer_turn(
-            body, db, user, message, ctx, target_ticket_id, status_number
+            body,
+            db,
+            user,
+            message,
+            ctx,
+            target_ticket_id,
+            status_number or receipt_number,
+            accepted_report,
+            receipt_number,
         )
 
     return await serve_website_turn(
@@ -179,7 +196,7 @@ async def customer_service_chat(
         answer=process,
         submit=process,
         lookup=process,
-        intake_required=bool(image or body.intake_confirmation),
+        intake_required=bool(image or body.intake_confirmation or accepted_report),
     )
 
 
@@ -191,9 +208,13 @@ async def _process_customer_turn(
     ctx: dict,
     target_ticket_id: int | None,
     status_number: str | None,
+    accepted_report: str | None = None,
+    receipt_number: str | None = None,
 ):
     report = review = None
-    if body.intake_confirmation is None and status_number is None:
+    if accepted_report:
+        report, review = accepted_report, pending_intake_review()
+    elif body.intake_confirmation is None and status_number is None:
         report, review = intake_report_for_message(
             db,
             user=user,
@@ -215,6 +236,8 @@ async def _process_customer_turn(
             target_ticket_id=target_ticket_id,
             intake_confirmation=body.intake_confirmation,
             status_number=status_number,
+            accepted_support_offer=bool(accepted_report),
+            support_receipt_number=receipt_number,
         )
     except InactiveTicketConversation as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

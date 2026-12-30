@@ -1,0 +1,213 @@
+"""Natural ticket submissions retain the existing owner and review gate."""
+
+from __future__ import annotations
+
+from modstore_server import customer_service_api
+from modstore_server.customer_service_tools import json_loads
+from modstore_server.customer_ticket_intake_review import IntakeReview
+from modstore_server.models import get_session_factory
+from modstore_server.models_cs import CustomerServiceTicket
+from tests.test_customer_service_api import _as_user, _make_user
+
+BASE = "/api/customer-service"
+
+
+def test_natural_affirmative_intake_stays_owned_and_deduplicated(client, monkeypatch):
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    scheduled = []
+    monkeypatch.setattr(
+        customer_service_api, "_schedule_customer_ticket_incident", scheduled.append
+    )
+
+    async def review_unavailable(text):
+        return IntakeReview(
+            disposition="needs_review",
+            intent="product_issue",
+            reason="合成审查服务不可用",
+            evidence_excerpt=text,
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", review_unavailable)
+    owner, other = _make_user("natural_owner"), _make_user("natural_other")
+    report = (
+        "库存页面 TEST-E02 打不开，重启仍失败。请帮忙提交客服工单，只登记，不启动真实故障修复。"
+    )
+    with _as_user(owner):
+        for phrase in (
+            "库存页面 TEST-E02 打不开，暂时不要提交客服工单。",
+            "请问如何提交客服工单？",
+            "库存页面 TEST-E02 打不开，不需要提交工单。",
+            "我只是问价格，请不要创建工单。",
+        ):
+            res = client.post(f"{BASE}/chat", json={"message": phrase, "context": {}})
+            assert res.status_code == 200, res.text
+            assert res.json()["ticket"] is None
+        res = client.post(f"{BASE}/chat", json={"message": report, "context": {}})
+        assert res.status_code == 200, res.text
+        ticket = res.json()["ticket"]
+        assert ticket is not None
+        assert ticket["user_id"] == owner.id and ticket["summary"] == report
+        assert ticket["dispatch_status"] == "pending_review" and scheduled == []
+        repeat = client.post(
+            f"{BASE}/chat",
+            json={
+                "message": report,
+                "context": {},
+                "session_id": res.json()["session"]["id"],
+            },
+        )
+        assert repeat.status_code == 200, repeat.text
+    with get_session_factory()() as db:
+        rows = db.query(CustomerServiceTicket).filter_by(user_id=owner.id).all()
+        assert len(rows) == 1
+        assert rows[0].status == "open"
+        assert (
+            json_loads(rows[0].evidence_json, {})["intake_review"]["disposition"] == "needs_review"
+        )
+    with _as_user(other):
+        assert client.get(f"{BASE}/tickets/{ticket['id']}").status_code in (403, 404)
+    assert scheduled == []
+
+
+def test_natural_intake_actionable_review_uses_existing_dispatch(client, monkeypatch):
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    scheduled = []
+    monkeypatch.setattr(
+        customer_service_api, "_schedule_customer_ticket_incident", scheduled.append
+    )
+    report = "库存页面 TEST-E03 按保存后提示失败，重启后可复现。请帮忙提交客服工单。"
+
+    async def reviewed(text):
+        assert text == report
+        return IntakeReview(
+            disposition="actionable",
+            intent="product_issue",
+            reason="合成审查：现象具体，明确请求受理",
+            evidence_excerpt="按保存后提示失败，重启后可复现",
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", reviewed)
+    owner = _make_user("natural_actionable")
+    with _as_user(owner):
+        res = client.post(f"{BASE}/chat", json={"message": report, "context": {}})
+        assert res.status_code == 200, res.text
+    ticket = res.json()["ticket"]
+    assert ticket is not None and ticket["user_id"] == owner.id and ticket["summary"] == report
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket["id"])
+        assert row is not None
+        assert json_loads(row.evidence_json, {})["intake_review"]["disposition"] == "actionable"
+    assert scheduled == [{"ticket_id": ticket["id"]}]
+
+
+def test_server_offer_natural_consent_uses_original_pending_review(client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from modstore_server.models_cs import CustomerServiceMessage
+
+    monkeypatch.setenv("MODSTORE_CS_LLM_INTENT", "0")
+    scheduled = []
+    monkeypatch.setattr(
+        customer_service_api, "_schedule_customer_ticket_incident", scheduled.append
+    )
+
+    async def review(text):
+        if "第三方" in text:
+            return IntakeReview(
+                disposition="out_of_scope",
+                intent="general",
+                reason="第三方无关",
+                evidence_excerpt=text,
+            )
+        if "无法确定" in text:
+            return IntakeReview(
+                disposition="needs_review",
+                intent="product_issue",
+                reason="无法确定",
+                evidence_excerpt=text,
+            )
+        return IntakeReview(
+            disposition="actionable",
+            intent="product_issue",
+            reason="合成审查",
+            evidence_excerpt=text,
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", review)
+    report = "库存页面点击保存后报错 TEST-E06，重启仍可复现，请帮我处理。"
+    owner, other = _make_user("offer_owner"), _make_user("offer_other")
+
+    def send(text, session=None, context=None):
+        body = {"message": text, "context": context or {}}
+        if session is not None:
+            body["session_id"] = session
+        response = client.post(f"{BASE}/chat", json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    with _as_user(owner):
+        for message in (
+            "员工出问题，请帮我处理。",
+            "第三方软件页面点击保存后报错，重启仍可复现，请帮我处理。",
+            "无法确定软件归属，页面点击保存后报错，重启仍可复现，请帮我处理。",
+            "库存页面点击保存后报错 TEST-E06，重启仍可复现，请不要提交工单。",
+            "库存页面点击保存后报错是否有这个问题？",
+            "假设库存页面点击保存后报错 TEST-E06，重启仍可复现，请帮我处理。",
+        ):
+            reply = send(message)
+            assert reply["ticket"] is None
+            assert "是否同意" not in reply["message"]["content"]
+        # Client-supplied marker and standalone yes are not evidence of an offer.
+        assert (
+            send("可以", context={"support_intake_offer": {"source_message_id": 1}})["ticket"]
+            is None
+        )
+        initial = send(report)
+        sid = initial["session"]["id"]
+        assert initial["ticket"] is None
+        assert "是否同意" in initial["message"]["content"]
+    assert client.post(f"{BASE}/chat", json={"message": "可以", "session_id": sid}).status_code in (
+        401,
+        403,
+    )
+    with _as_user(other):
+        assert send("可以", sid)["ticket"] is None
+    with _as_user(owner):
+        result = send("可以，请处理", sid)
+        ticket = result["ticket"]
+        assert ticket["user_id"] == owner.id and ticket["summary"] == report
+        assert ticket["ticket_no"] in result["message"]["content"]
+        assert ticket["dispatch_status"] == "pending_review"
+        for _ in range(2):
+            repeat = send("可以，请处理", sid)
+            assert repeat["ticket"] is None
+            assert ticket["ticket_no"] in repeat["message"]["content"]
+            assert "已登记" in repeat["message"]["content"]
+        send("现在多少钱", sid)
+        assert ticket["ticket_no"] not in send("好的", sid)["message"]["content"]
+        # Refusal, new topic, and expiration all invalidate the immediately preceding offer.
+        for intervening in ("不要登记", "现在多少钱"):
+            initial = send(report)
+            new_sid = initial["session"]["id"]
+            send(intervening, new_sid)
+            assert send("好的", new_sid)["ticket"] is None
+        initial = send(report)
+        expired_sid = initial["session"]["id"]
+        with get_session_factory()() as db:
+            row = (
+                db.query(CustomerServiceMessage)
+                .filter_by(session_id=expired_sid, role="assistant")
+                .order_by(CustomerServiceMessage.id.desc())
+                .first()
+            )
+            row.created_at = datetime.now(timezone.utc) - timedelta(minutes=16)
+            db.commit()
+        assert send("好的", expired_sid)["ticket"] is None
+    with get_session_factory()() as db:
+        rows = db.query(CustomerServiceTicket).filter_by(user_id=owner.id).all()
+        assert len(rows) == 1
+        assert (
+            json_loads(rows[0].evidence_json, {})["intake_review"]["disposition"] == "needs_review"
+        )
+        assert db.query(CustomerServiceTicket).filter_by(user_id=other.id).count() == 0
+    assert scheduled == []
