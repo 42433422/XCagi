@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from .outbox import acknowledge_xiaox_report, claim_outbox, enqueue_outbox, pending_xiaox_reports
+
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -526,63 +528,13 @@ def guard_money_decision(
     return out, forced_report
 
 
-def enqueue_outbox(
-    user_id: int, target: str, text: str = "", files: list[str] | None = None,
-    source: str = "manual", kind: str = "chat", visibility: str = "",
-) -> dict[str, Any]:
-    uid = int(user_id or 0)
-    target = str(target or "").strip()
-    kind = "moment" if kind == "moment" else "chat"
-    vis = str(visibility or "public") if kind == "moment" else ""
-    if kind == "moment" and vis not in ("private", "public"):
-        return {"ok": False, "error": "visibility 仅支持 private（仅自己可见）或 public（公开）"}
-    text = clean_outbound_text(str(text or ""))
-    if text and not is_safe_outbound_text(text):
-        return {"ok": False, "rejected": True, "error": "外发文本含工具标签/本机路径/原始JSON，已安全拦截不发送"}
-    paths: list[str] = []
-    for f in files or []:
-        fp = Path(str(f)).expanduser()
-        if fp.is_file() and fp.stat().st_size > 0 and fp.stat().st_size < 100 * 1024 * 1024:
-            paths.append(str(fp.resolve()))
-    if not text and not paths:
-        return {"ok": False, "error": "空消息且无附件，未入队"}
 
-    def _do(st: dict[str, Any]) -> dict[str, Any]:
-        cfg = st["config"]
-        legal = {str(cfg.get("client_contact") or "").strip(), str(cfg.get("boss_contact") or "").strip()} - {""}
-        if kind != "moment" and target not in legal:
-            return {"ok": False, "error": f"目标「{target}」不在允许外发联系人内（仅 {sorted(legal)}）"}
-        now = time.time()
-        outbox = st.get("outbox") or []
-        nt = _norm_text(text)
-        for it in outbox:
-            if it.get("target") != target:
-                continue
-            if it.get("status") in ("pending", "sending") and _norm_text(it.get("text")) == nt and (it.get("files") or []) == paths:
-                return {"ok": True, "id": it["id"], "deduped": True}
-            if it.get("status") == "sent" and now - float(it.get("done_at") or 0) < 900 and nt and _norm_text(it.get("text")) == nt and (it.get("files") or []) == paths:
-                return {"ok": True, "id": it["id"], "deduped": True}
-        item = {
-            "id": uuid.uuid4().hex[:16],
-            "kind": kind,
-            "visibility": vis,
-            "target": target,
-            "text": text,
-            "files": paths,
-            "source": source,
-            "status": "pending",
-            "attempts": 0,
-            "created_at": now,
-            "updated_at": now,
-            "done_at": 0.0,
-            "error": "",
-            "detail": "",
-        }
-        outbox.append(item)
-        st["outbox"] = outbox[-300:]
-        return {"ok": True, "id": item["id"], "deduped": False}
 
-    return update(uid, _do)
+
+
+
+
+
 
 
 def enqueue_moment(
@@ -615,21 +567,6 @@ def moment_status(user_id: int, item_id: str = "") -> dict[str, Any]:
     return {"ok": True, "items": slim}
 
 
-def claim_outbox(user_id: int) -> dict[str, Any] | None:
-    uid = int(user_id or 0)
-
-    def _do(st: dict[str, Any]) -> dict[str, Any] | None:
-        now = time.time()
-        todo = [it for it in st.get("outbox") or [] if it.get("status") == "pending" and float(it.get("next_try") or 0) <= now]
-        if todo:
-            it = sorted(todo, key=lambda x: float(x.get("created_at") or 0))[0]
-            it["status"] = "sending"
-            it["attempts"] = int(it.get("attempts") or 0) + 1
-            it["updated_at"] = now
-            return copy.deepcopy(it)
-        return None
-
-    return update(uid, _do)
 
 
 def ack_outbox(user_id: int, item_id: str, ok: bool, detail: str = "", error: str = "") -> dict[str, Any]:
@@ -789,7 +726,7 @@ def status_snapshot(user_id: int) -> dict[str, Any]:
     outbox = st.get("outbox", [])
     counts = {
         s: sum(1 for it in outbox if it.get("status") == s)
-        for s in ("pending", "sending", "sent", "failed")
+        for s in ("pending", "sending", "sent", "failed", "awaiting_xiaox", "held_target_changed", "xiaox_received")
     }
     recent_ob = [
         {

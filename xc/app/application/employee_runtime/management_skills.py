@@ -68,7 +68,7 @@ def load_management_skill(
 
 
 def verify_management_call(
-    employee_id: str, task: str, payload: dict[str, Any], context: dict[str, Any]
+    employee_id: str, task: str, payload: dict[str, Any], context: dict[str, Any], *, verified_scope: dict[str, str] | None = None
 ) -> dict[str, Any]:
     """Bind the requested employee/skill and business input to the original XiaoX SQL call."""
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
@@ -108,6 +108,8 @@ def verify_management_call(
     original = child.metadata.get("runtime_context") or {}
     if original.get("_actor_authorization") != context.get("_actor_authorization"):
         raise ValueError("管理端员工的原账号授权不匹配")
+    if verified_scope is not None and str(context.get("parent_run_id") or "") != str(original.get("parent_run_id") or ""):
+        raise ValueError("小X父任务与原持久派工不一致")
     parent = repo.get(str(original.get("parent_run_id") or ""))
     if (
         step.action == "context"
@@ -157,6 +159,13 @@ def verify_management_call(
         for call in calls.values()
     ):
         raise ValueError("管理端员工派工未绑定小X的原工具调用")
+    if verified_scope is not None:
+        tenant = tenant_id_of_run(child)
+        owner = str(actor.id)
+        if (not tenant or tenant != tenant_id_of_run(parent) or str(parent.user_id) != owner
+                or str(context.get("tenant_id") or "") != tenant or mod_id_of_run(child) != mod_id_of_run(parent)):
+            raise ValueError("小X父任务报告归属不一致")
+        verified_scope.update(tenant=tenant, owner=owner, parent_run=str(parent.run_id), child_run=str(child.run_id))
     return dict(saved_input)
 
 

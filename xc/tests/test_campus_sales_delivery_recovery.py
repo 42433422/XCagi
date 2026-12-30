@@ -76,7 +76,7 @@ def test_retry_failed_bypasses_dedupe_and_stale_sending_recovers(mod):
     assert mod.outbox_claim(7) is None  # attempts 达上限不再无限重试
 
     # 超过 1 小时的历史 sending 僵尸项：标记 failed 停止悬挂，绝不自动重发陈旧消息
-    old_r = mod.queue_message(7, "泷", "三小时前的旧消息")
+    old_r = mod.queue_message(7, "变树", "三小时前的旧消息")
     old_id = old_r["id"]
 
     def _age(st):
@@ -169,7 +169,7 @@ def test_generate_passes_members_json_and_deliver_revision_dedupes(mod, monkeypa
     assert len(to_client) == 1 and to_client[0]["source"] == "revision_delivery_client"
     assert len(to_client[0]["files"]) == 2  # zip + division_xlsx 两份文件都附上
     assert all(Path(f).is_file() for f in to_client[0]["files"])
-    assert any(it["target"] == "泷" and it["source"] == "revision_delivery_boss" for it in ob)
+    assert any(it["target"] == "泷" and it["source"] == "revision_delivery_boss" and it["status"] == "awaiting_xiaox" for it in ob)
 
     # 相同内容哈希再次触发：不重复给客户发同一份文件
     r2 = mod.brain._deliver_revision(7, to_client=True, to_boss=True)

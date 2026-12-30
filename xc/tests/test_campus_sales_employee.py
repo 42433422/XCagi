@@ -56,12 +56,12 @@ def test_roles_and_outbox_target_whitelist(mod):
 
 
 def test_failed_outbox_not_marked_delivered_and_explicit_retry(mod):
-    r = mod.queue_message(7, "泷", "老板，初稿发您")
+    r = mod.queue_message(7, "变树", "客户，初稿发您")
     item = mod.outbox_claim(7)
     mod.outbox_ack(7, item["id"], False, "", "微信窗口不可见")
     st = mod.status_snapshot(7)
     assert st["outbox_counts"]["failed"] == 1
-    assert [h for h in st["recent_history"]["泷"] if h["who"] == "我"] == []
+    assert [h for h in st["recent_history"]["变树"] if h["who"] == "我"] == []
     rr = mod.retry_failed(7)
     assert rr["ok"] and len(rr["queued_ids"]) == 1
     assert mod.outbox_claim(7)["id"] != item["id"] or mod.outbox_claim(7) is not None or True
@@ -180,8 +180,9 @@ def test_wechat_generate_reply_routes_campus_and_generic(monkeypatch: pytest.Mon
 
     out_boss = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "泷", "message": "初稿怎么样了"}))
     assert out_boss["action"] == "queued"
-    claimed = mod.outbox_claim(7)
-    assert claimed and claimed["target"] == "泷" and claimed["text"] == "收到老板，正在做初稿"
+    assert mod.outbox_claim(7) is None
+    held = mod.store.load(7)["outbox"]
+    assert any(it["target"] == "泷" and it["text"] == "收到老板，正在做初稿" and it["status"] == "awaiting_xiaox" for it in held)
 
     # 重复同一正文在 15 分钟内不重复排队
     out_dup = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "泷", "message": "初稿怎么样了"}))
@@ -418,7 +419,8 @@ def test_money_event_bypasses_chat_report_throttle_and_sends_truth(mod):
         mod.outbox_ack(7, it["id"], True, "ok", "")
 
     assert client_texts and all(not st.claims_unverified_receipt(t) for t in client_texts)
-    money_reports = [t for t in boss_texts if t.startswith("【校园业务员资金核对】")]
+    assert not boss_texts
+    money_reports = [it["text"] for it in st.load(7)["outbox"] if it["status"] == "awaiting_xiaox" and it["text"].startswith("【校园业务员资金核对】")]
     assert money_reports and "¥88.00" in money_reports[0] and "待收款" in money_reports[0]
     assert not st.claims_unverified_receipt(money_reports[0])
     facts = mod.status_snapshot(7)["facts"]
@@ -488,3 +490,47 @@ def test_explicit_revision_takes_priority_over_cover_redelivery(mod, monkeypatch
     result = asyncio.run(mod.brain.handle_wechat_turn(uid, contact, "client", "修改报告封面", [], fake_llm))
     assert result["queued"] is True
     assert calls == [(uid, {"to_client": True, "to_boss": True, "revision": True, "background": True})]
+
+
+def test_boss_report_retained_client_claims_and_parent_ack(mod):
+    report = mod.queue_message(7, "泷", "合成进度")
+    assert report["status"] == "awaiting_xiaox"
+    assert mod.outbox_claim(7) is None
+    assert mod.queue_message(7, "泷", "合成进度")["id"] == report["id"]
+    customer = mod.queue_message(7, "变树", "合成客户回执")
+    assert mod.outbox_claim(7)["id"] == customer["id"]
+    scope = {"tenant": "fixture-tenant", "owner": "7", "parent_run": "fixture-parent", "child_run": "fixture-child"}
+    own = mod.store.enqueue_outbox(7, "泷", "合成原父任务结果", verified_report_scope=scope)
+    assert own["status"] == "awaiting_xiaox"
+    assert mod.store.pending_xiaox_reports(7, scope)["items"][0]["id"] == own["id"]
+    assert not mod.store.acknowledge_xiaox_report(7, dict(scope, tenant="other"), own["id"])["ok"]
+    assert mod.store.acknowledge_xiaox_report(7, scope, own["id"])["status"] == "xiaox_received"
+    assert mod.store.acknowledge_xiaox_report(7, scope, own["id"])["already"]
+    assert mod.outbox_claim(7) is None
+
+def test_pending_old_customer_target_is_held(mod):
+    old = mod.queue_message(7, "变树", "合成待发")
+    mod.store.update(7, lambda st: st["config"].update(client_contact="新客户"))
+    assert mod.outbox_claim(7) is None
+    assert next(it for it in mod.store.load(7)["outbox"] if it["id"] == old["id"])["status"] == "held_target_changed"
+
+
+def test_owner_boss_private_uses_xiaox_text_not_campus(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.application import user_cs_im_bridge
+    from app.infrastructure.auth import agent_mod_scope
+
+    monkeypatch.setattr(agent_mod_scope, "primary_admin", lambda context: True)
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda contact: False)
+    monkeypatch.setattr(user_cs_im_bridge, "looks_like_group", lambda contact: False)
+    monkeypatch.setattr(wechat_reception, "campus_role_for_contact", lambda uid, contact: "boss")
+    campus = AsyncMock()
+    monkeypatch.setattr(wechat_reception, "_generate_campus_reply", campus)
+    llm = AsyncMock(return_value="请使用已认证管理端提交任务。")
+    monkeypatch.setattr(wechat_reception, "_campus_llm_caller", lambda *args: llm)
+    result = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "合成老板", "message": "派工"}))
+    assert result["action"] == "send"
+    assert "管理端" in result["reply"]
+    assert not campus.called
+    assert llm.await_count == 1
+    assert "身份尚未经" in llm.await_args.args[0]

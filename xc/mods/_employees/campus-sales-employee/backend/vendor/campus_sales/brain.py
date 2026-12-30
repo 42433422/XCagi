@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import store
+from .report_chat import chat_reply
 from .roles import is_client_revision_request as _is_client_revision_request, parse_role_members
 
 logger = logging.getLogger(__name__)
@@ -232,7 +233,7 @@ def _redeliver_after_cover(user_id: int, gen_res: dict[str, Any], to_client: boo
         store.enqueue_outbox(user_id, boss, f"老板，按新封面信息重新生成实习资料时失败了：{str(err)[:120]}。文件暂未重发，我正在排查原因。", [], source="gen_fail_boss")
 
 
-def _initial_delivery(user_id: int) -> dict[str, Any] | None:
+def _initial_delivery(user_id: int, *, to_boss: bool = True) -> dict[str, Any] | None:
     """首次把已生成的完整初稿交付给客户，并向老板汇报；返回是否触发了交付。"""
     st = store.load(user_id)
     ck = _cover_key(st["cover"])
@@ -258,16 +259,20 @@ def _initial_delivery(user_id: int) -> dict[str, Any] | None:
         "规范和政策文号都真实可查；现场调研明细先按自洽口径填了完整示例并在附录注明，可按实测替换；现场照片没伪造，包里附了拍摄点位清单，按机位实地补拍至少3张放进去就行。"
         + (f" {ask}" if ask else "封面信息也已按你给的填好了，要改哪部分直接跟我说。")
     )
-    store.enqueue_outbox(user_id, client, txt, all_c, source="initial_delivery_client")
+    queued = store.enqueue_outbox(user_id, client, txt, all_c, source="initial_delivery_client", require_client=True)
+    if not queued.get("ok"):
+        return {"ok": False, "client_queue": queued, "boss_notified": False}
     bfiles = preview or zip_files
     btxt = (
         f"老板，变树的《交通综合实习》初稿已做好并主动发给变树了（选题01：{st['config']['topic_title']}，含报告Word/PDF、15篇日志、成绩评定表和计算底稿打包）。"
         + ("封面姓名/学号/班级已问变树要，收到后我会自动补封面重打包发他。" if miss else "封面信息已填齐。")
         + "报告PDF也发您一份方便直接查看，有要调整的地方您直接跟我说。"
     )
-    store.enqueue_outbox(user_id, boss, btxt, bfiles, source="initial_delivery_boss")
+    boss_queue = None
+    if to_boss:
+        boss_queue = store.enqueue_outbox(user_id, boss, btxt, bfiles, source="initial_delivery_boss")
     store.mark_notified(user_id, f"delivered:{ck}", True)
-    return {"client_files": len(all_c), "boss_preview": bool(bfiles)}
+    return {"ok": True, "client_queue": queued, "client_files_queued": len(all_c), "boss_queue": boss_queue, "boss_notified": False}
 
 
 def _deliver_revision(user_id: int, to_client: bool = True, to_boss: bool = True) -> dict[str, Any] | None:
@@ -284,17 +289,21 @@ def _deliver_revision(user_id: int, to_client: bool = True, to_boss: bool = True
     m = parse_role_members(st["cover"].get("group") or "")
     who = f"（{'、'.join(m.values())}）" if len(m) == 5 else ""
     miss = store.missing_cover_fields(user_id)
+    queued = None
     if to_client:
         txt = (
             f"按你们要求改好新版了：报告表1和附录A分工表已把岗位A到E对应到人{who}并写明各阶段分工，另做了《小组分工与原始资料清单.xlsx》，2张CAD图（.dxf）、计算底稿和复算脚本也都放进压缩包了。清单表格单独发你一份。"
             + (f"封面还差{'、'.join(miss)}，我先留空，发来再补。" if miss else "")
         )
-        store.enqueue_outbox(user_id, client, txt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_client")
+        queued = store.enqueue_outbox(user_id, client, txt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_client", require_client=True)
+        if not queued.get("ok"):
+            return {"ok": False, "client_queue": queued, "boss_notified": False}
+    boss_queue = None
     if to_boss:
         btxt = "老板，变树要的ABCDE分工、各阶段任务和原始资料清单表（含CAD图）已重出好" + ("并已发给变树，新包和清单表给您存档。" if to_client else "，文件已就绪。")
-        store.enqueue_outbox(user_id, boss, btxt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_boss")
+        boss_queue = store.enqueue_outbox(user_id, boss, btxt, store.resolve_file_keys(user_id, ["zip", "division_xlsx"]), source="revision_delivery_boss")
     store.mark_notified(user_id, nkey, True)
-    return {"delivered": bool(to_client), "boss_notified": bool(to_boss)}
+    return {"ok": True, "client_queue": queued, "boss_queue": boss_queue, "boss_notified": False}
 
 
 def _run_bg_deliver(user_id: int, to_client: bool, to_boss: bool, redeliver_cover: bool, revision: bool = False) -> None:
@@ -529,42 +538,23 @@ async def handle_wechat_turn(
     return {"queued": True, "reply": data.get("reply") or "", "queued_ids": queued, "role": role, "moment_ids": moment_ids}
 
 
-async def chat_reply(user_id: int, message: str, llm: LlmFn) -> dict[str, Any]:
-    """工作台/管理端同步对话：直接返回给提问者回复文本，并可执行文件生成或投递动作。"""
-    st = store.load(user_id)
-    client = st["config"]["client_contact"]
-    boss = st["config"]["boss_contact"]
-    brief = _state_brief(user_id)
-    sys_prompt = pack_system_prompt()
-    prompt = (
-        "【场景】老板（或管理员同事）正在管理端/员工工作台直接和你「校园业务员」对话，你的回答会直接显示在对话窗口里（不是发微信给提问者本人）。\n"
-        f"【实时业务状态】\n{brief}\n\n【最近与客户 {client} 的记录】\n{_format_history(user_id, client, [])}\n\n"
-        f"【提问内容】{message}\n\n"
-        "请只输出 JSON：{\"reply\": \"给提问者的口语化中文回答（简洁、有事实数字）\", "
-        "\"file_keys_to_boss\": [\"需要微信发给老板泷的文件 key（老板要看文件且本人在微信另一头时才填），没有就 []\"], "
-        "\"run_deliverables\": false（对方明确要求现在生成/重出资料才 true）, "
-        "\"deliver_client\": false（对方明确要求做完发给客户变树才 true）, "
-        "\"send_client_text\": \"老板明确要求你微信发给变树的话，没有就空字符串\", "
-        "\"send_client_files\": []}\n"
-        "注意：回答里如实说明文件是否已生成/已发微信（看实时文件清单和外发账本），不要虚构。"
-    )
-    try:
-        raw = await llm(sys_prompt, prompt)
-        data = extract_json(raw)
-    except Exception as exc:  # noqa: BLE001 - 同步对话模型异常直接反馈调用方
-        return {"ok": False, "reply": f"我这轮调用模型没成功：{str(exc)[:100]}", "files": []}
+def generate_parent_receipt(user_id: int, *, to_client: bool) -> dict[str, Any]:
+    """Synchronous ordinary generation; parent receives the actual result, no boss outbox."""
+    if to_client:
+        config = store.load(user_id)["config"]
+        if config["client_contact"] == config["boss_contact"]:
+            return {"ok": False, "error": "客户与老板联系人冲突，未生成或外发", "boss_notified": False}
+    result = generate_deliverables_sync(user_id)
+    if not result.get("ok"):
+        return {"ok": False, "error": "校园资料生成未成功", "boss_notified": False}
+    delivery = None
+    if to_client:
+        delivery = _initial_delivery(user_id, to_boss=False)
+        if delivery is None:
+            delivery = _deliver_revision(user_id, to_client=True, to_boss=False)
+    return {"ok": not (isinstance(delivery, dict) and delivery.get("ok") is False), "generation": {key: result[key] for key in ("elapsed_sec", "file_count", "keys") if key in result}, "client_queue_receipt": delivery, "boss_notified": False}
 
-    reply = str(data.get("reply") or "").strip() or "收到。"
-    files_for_boss = store.resolve_file_keys(user_id, data.get("file_keys_to_boss") if isinstance(data.get("file_keys_to_boss"), list) else [])
-    if files_for_boss:
-        store.enqueue_outbox(user_id, boss, f"【校园业务员】按老板要求发送文件：{reply[:80]}", files_for_boss, source="chat_files_boss")
-    if str(data.get("send_client_text") or "").strip():
-        st_client_files = store.resolve_file_keys(user_id, data.get("send_client_files") if isinstance(data.get("send_client_files"), list) else [])
-        store.enqueue_outbox(user_id, client, str(data.get("send_client_text")).strip(), st_client_files, source="chat_instruct_client")
-    if data.get("run_deliverables") is True:
-        kick_generate(user_id, to_client=bool(data.get("deliver_client")), to_boss=True, background=True)
-        reply = reply.rstrip("。") + "（已在后台开始生成，完成后我会把结果和文件发给你。）"
-    return {"ok": True, "reply": reply, "files": files_for_boss}
+
 
 
 async def proactive_tick(user_id: int, llm: LlmFn, force: bool = False) -> dict[str, Any]:
