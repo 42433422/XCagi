@@ -1,16 +1,31 @@
 # XCAGI Backend Dockerfile
 # Multi-stage build for optimized production image
 
+# Keep the official Rust toolchain on the target architecture. Debian's cargo
+# and rustc currently resolve to 1.85.1, below the locked SQLite crates' MSRV.
+FROM rust:1.96.0-slim-trixie@sha256:c37af730be4fd8104cbf9aedbd6ab259e51ca2d5437817a0f8680edf66ac6c28 AS rust-toolchain
+
+# Exact current python:3.11-slim index; use the same Debian/glibc base for all
+# Python stages so build-time native wheels remain compatible with production.
+FROM python:3.11-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS rust-python-builder
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    RUSTUP_TOOLCHAIN=1.96.0 \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustc --version | grep -E '^rustc 1\.96\.0 ' \
+    && cargo --version | grep -E '^cargo 1\.96\.0 '
+
 # ============================================
 # Stage 1: Builder
 # ============================================
-FROM python:3.11-slim AS builder
+FROM rust-python-builder AS builder
 
 WORKDIR /build
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cargo rustc \
-    && rm -rf /var/lib/apt/lists/*
 
 # 生产镜像用 server-api 锁定依赖；XCAGI/requirements.txt 含 -e .. 仅适合本地 editable 安装
 COPY requirements-server-api.txt requirements.txt
@@ -23,7 +38,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ============================================
 # Stage 2: Production
 # ============================================
-FROM python:3.11-slim AS production
+FROM python:3.11-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS production
 
 LABEL maintainer="XCAGI Team"
 LABEL version="1.0.2.6"
@@ -68,7 +83,7 @@ CMD ["gunicorn", "--config", "gunicorn_config.py", "run:app"]
 # ============================================
 # Stage 3: Development
 # ============================================
-FROM python:3.11-slim AS development
+FROM rust-python-builder AS development
 
 WORKDIR /app
 
@@ -81,7 +96,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    git cargo rustc build-essential \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements-server-api.txt requirements.txt
