@@ -359,7 +359,8 @@ pub static SCREEN: std::sync::LazyLock<ScreenCatalog> = std::sync::LazyLock::new
             "ref": {"type": "string","description": "可选：只截取该节点"},
             "selector": {"type": "string","description": "可选：只截取该选择器"},
             "max_width": {"type": "integer","description": "最大像素宽度，默认 1280，超出会等比缩小"},
-            "session_id": "string"
+            "session_id": "string",
+            "save_artifact": {"type": "boolean", "description": "任务明确要求交付文件时，在原授权任务保存私有PNG附件；须指定当前会话和区域。默认不保存。"}
         })),
         spec(Write, "ui_scroll", "滚动页面或将指定元素滚动到可见区域。优先使用 ref。",
             None, false, json!({
@@ -387,6 +388,33 @@ fn screen_roles_are_disjoint() {
     assert_eq!((SCREEN.reads.len(), SCREEN.writes.len()), (5, 6));
     assert!(SCREEN.reads.iter().all(|a| !screen_write(a)));
     assert!(screen_write("ui_click") && !screen_write("operation_call"));
+}
+
+#[test]
+fn screenshot_file_is_opt_in_without_new_authority() {
+    let catalog: Value = serde_json::from_str(&SCREEN.tools).unwrap();
+    let screenshot = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "ui_screenshot")
+        .unwrap();
+    let input = &screenshot["inputSchema"];
+    assert_eq!(input["properties"]["save_artifact"]["type"], "boolean");
+    assert!(input.get("required").is_none());
+    assert!(SCREEN.reads.contains(&"ui_screenshot"));
+    assert!(!screen_write("ui_screenshot"));
+    assert_eq!(
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["inputSchema"]["properties"]
+                .get("save_artifact")
+                .is_some())
+            .count(),
+        1
+    );
 }
 
 #[cfg(feature = "python")]
