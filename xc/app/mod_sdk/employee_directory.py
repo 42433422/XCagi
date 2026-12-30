@@ -222,6 +222,90 @@ def build_employee_directory(
     return employees
 
 
+def company_duty_directory(
+    context: dict[str, Any],
+) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Project release-owned duty packs only for the current verified platform actor.
+
+    These are not marketplace-installed tenant assets. Do not register them as
+    global discovery roots or cache this request-scoped authorization.
+    """
+    from app.application.employee_runtime import loader
+    from app.infrastructure.auth.agent_mod_scope import (
+        AgentModAuthorizationError,
+        _bound_actor,
+        employee_admin,
+    )
+    from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
+
+    try:
+        if not employee_admin(context, _bound_actor(context)):
+            return {}
+    except AgentModAuthorizationError:
+        return {}
+    packs: dict[str, dict[str, Any]] = {}
+    for employee_id in sorted(all_planned_duty_employee_ids()):
+        try:
+            pack = loader.company_duty_pack(employee_id, context)
+            if not pack:
+                continue
+            manifest, pack_dir = pack["manifest"], Path(pack["pack_dir"])
+            handlers = loader.manifest_actions_handlers(manifest)
+            if (
+                not loader.pack_has_direct_python_runtime(pack_dir)
+                or not loader.verify_direct_python_pack_trust(pack_dir, context=context)[0]
+            ):
+                continue
+            if handlers == ["direct_python"]:
+                direct = (
+                    loader.parse_employee_config_v2(manifest)
+                    .get("actions", {})
+                    .get("direct_python")
+                    or {}
+                )
+                module = direct.get("module")
+                if not isinstance(module, str) or not module.isidentifier():
+                    continue
+                entry = pack_dir / "backend" / "employees" / f"{module}.py"
+                if entry.resolve() != entry or not entry.is_file():
+                    continue
+            packs[employee_id] = pack
+        except RECOVERABLE_ERRORS:
+            continue
+    skills = _management_skills(packs)
+    areas = _roster_area_labels()
+    rows = {}
+    for employee_id, pack in packs.items():
+        manifest = pack["manifest"]
+        identity = _manifest_identity(manifest)
+        area = str(identity.get("area") or "").strip() or _roster_area_for_employee(employee_id)
+        handlers = loader.manifest_actions_handlers(manifest)
+        rows[employee_id] = (
+            pack,
+            {
+                "pack_id": employee_id,
+                "label": _display_label(manifest, employee_id),
+                "description": _description(manifest),
+                "area": area,
+                "department": areas.get(area, ""),
+                "enterprise_layer": "",
+                "runtime_ok": True,
+                "prompt_only": False,
+                "runtime_kind": _display_runtime_kind(handlers, prompt_only=False),
+                "handlers": handlers,
+                "management_employee": True,
+                "management_skills": skills.get(employee_id, []),
+                "source": "company_duty_builtin",
+            },
+        )
+    try:
+        if not employee_admin(context, _bound_actor(context)):
+            return {}
+    except AgentModAuthorizationError:
+        return {}
+    return rows
+
+
 def employee_directory_admin(request: Any, user: Any) -> bool:
     from app.application.admin_control.duty_dispatch import platform_employee_actor
     from app.application.agent_orchestrator.runtime_context import request_runtime_context
@@ -247,11 +331,23 @@ def visible_employee_directory(request: Any, *, include_admin: bool) -> list[dic
         if record.get("pack_id") and isinstance(record.get("manifest"), dict)
     ]
     allowed = {str(row["id"]) for row in visible_mod_rows(request, manifests)}
-    return [
-        row
+    rows = {
+        row["pack_id"]: row
         for row in build_employee_directory(include_prompt_only=True, include_admin=include_admin)
         if row["pack_id"] in allowed
-    ]
+    }
+    if include_admin:
+        from app.application.agent_orchestrator.runtime_context import request_runtime_context
+        from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
+
+        try:
+            for employee_id, (_, row) in company_duty_directory(
+                request_runtime_context(request)
+            ).items():
+                rows[employee_id] = row
+        except AgentModAuthorizationError:
+            pass
+    return sorted(rows.values(), key=lambda row: (row["label"], row["pack_id"]))
 
 
 def employee_ssot_for_request(request: Any, *, include_admin: bool) -> dict[str, Any]:

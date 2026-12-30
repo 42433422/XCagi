@@ -13,6 +13,9 @@ from dataclasses import replace
 from functools import cache
 from typing import Any
 
+from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
+from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 from xcagi_core import (
     CapabilityLexicon,
     clone_contract,
@@ -20,10 +23,6 @@ from xcagi_core import (
     discovery_order,
     merge_recall,
 )
-
-from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
-from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
-from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _EMPLOYEE_OBSERVATION_LIMIT = 100
 
@@ -273,7 +272,7 @@ def available_employees(
         host_employee_denial,
     )
     from app.infrastructure.auth.agent_mod_scope import _bound_actor, employee_admin
-    from app.mod_sdk.employee_directory import build_employee_directory
+    from app.mod_sdk.employee_directory import build_employee_directory, company_duty_directory
 
     platform = employee_admin(context, _bound_actor(context))
     registry = workflow_registry(context)
@@ -283,32 +282,53 @@ def available_employees(
     directory = build_employee_directory(include_management=True, include_admin=bool(platform))
     if "execute" not in employee_actions or actor_tool_denial("employee", "execute", context):
         return []
-    selected_ids = employee_actions["execute"]["input_schema"]["properties"]["employee_id"].get("enum")
-    employees = [
-        {"employee_id": row["pack_id"], **row}
-        for row in directory
-        if (selected_ids is None or row["pack_id"] in selected_ids)
-        and row.get("runtime_ok") is True
-        and row.get("enabled") is not False
-        and (pack_dir := resolve_pack_dir(str(row["pack_id"]))) is not None
-        and (
-            not pack_has_direct_python_runtime(pack_dir)
-            or verify_direct_python_pack_trust(pack_dir)[0]
-        )
-        and host_employee_denial(candidate_pack_ids(str(row["pack_id"])), {}, context) is None
-    ]
-    for row in employees:
-        row.update(allowed_actions=[], actions_status="unknown")
+    selected_ids = employee_actions["execute"]["input_schema"]["properties"]["employee_id"].get(
+        "enum"
+    )
+    # Merge only the current actor's formally release-owned packs.
+    company = company_duty_directory(context) if platform else {}
+    directory = [row for row in directory if row["pack_id"] not in company]
+    directory.extend(row for _, row in company.values())
+    employees = []
+    for row in directory:
+        employee_id = str(row["pack_id"])
+        if (
+            (selected_ids is not None and employee_id not in selected_ids)
+            or row.get("runtime_ok") is not True
+            or row.get("enabled") is False
+            or host_employee_denial(candidate_pack_ids(employee_id), {}, context) is not None
+        ):
+            continue
+        pack = company[employee_id][0] if employee_id in company else None
+        pack_dir = Path(pack["pack_dir"]) if pack else resolve_pack_dir(employee_id)
+        if pack_dir is None or (
+            pack_has_direct_python_runtime(pack_dir)
+            and not verify_direct_python_pack_trust(pack_dir, context=context if pack else None)[0]
+        ):
+            continue
+        projected = {
+            "employee_id": employee_id,
+            **row,
+            "allowed_actions": [],
+            "actions_status": "unknown",
+        }
         try:
-            # Optional installed metadata never expands the live account gate.
-            # A missing/corrupt pack observation remains explicit, not a grant.
-            if not isinstance(resolve_pack_dir(row["employee_id"]), Path):
-                continue
-            manifest = load_employee_pack_from_disk(row["employee_id"])["manifest"]
-            row["allowed_actions"] = catalog_action_names(registry, manifest, parse_employee_config_v2(manifest))
-            row["actions_status"] = "observed"
+            manifest = (
+                pack["manifest"] if pack else load_employee_pack_from_disk(employee_id)["manifest"]
+            )
+            config = parse_employee_config_v2(manifest)
+            projected["allowed_actions"] = catalog_action_names(registry, manifest, config)
+            projected["actions_status"] = "observed"
+            if pack:
+                # Declared input schema describes the original action; it grants no new permission.
+                direct = (config.get("actions") or {}).get("direct_python") or {}
+                contract = direct.get("input_schema")
+                if isinstance(contract, dict):
+                    projected["employee_input_schema"] = clone_contract(contract)
         except RECOVERABLE_ERRORS:
             pass
+        employees.append(projected)
+    employees.sort(key=lambda row: (row.get("label", ""), row["employee_id"]))
     if not include_execution_facts:
         return employees
     facts = _employee_execution_facts(context, {row["employee_id"] for row in employees})
