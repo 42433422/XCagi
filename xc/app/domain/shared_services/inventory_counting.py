@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
-import logging
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
@@ -14,14 +12,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
 from app.domain.shared_services.inventory_movements import _stock_balance_matches
+from app.domain.shared_services.inventory_warehouses import _facade
 from app.domain.task_lifecycle.write_authority import write_transaction_guard
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-logger = logging.getLogger("app.domain.shared_services.inventory_service")
-
-
-def _facade():
-    return importlib.import_module("app.domain.shared_services.inventory_service")
 
 
 def _count_baseline(ledger: Any, movement_id: int, actual: Decimal, location_id: int | None) -> str:

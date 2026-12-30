@@ -10,6 +10,7 @@ from xcagi_core import (
 )
 from xcagi_core import (
     clone_contract,
+    latest_by_step,
     verification_binding,
     verification_observation,
 )
@@ -236,7 +237,7 @@ def verified_execution_frontier(run: AgentRun) -> bool:
     )
     from app.application.super_employee.para_recovery import verified_original
 
-    latest = {call.step_id: call for call in run.tool_calls}
+    latest = latest_by_step(run.tool_calls)
     step_ids = {step.step_id for step in run.steps}
     if not run.steps or len(step_ids) != len(run.steps) or set(latest) - step_ids:
         return False

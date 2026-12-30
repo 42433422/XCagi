@@ -22,6 +22,7 @@ from xcagi_core import (
 )
 from xcagi_core import (
     clone_contract,
+    latest_by_step,
     preview_proof,
     receipt_retention,
     verification_binding,
@@ -535,7 +536,7 @@ def _active_step_calls(run: AgentRun) -> Iterator[tuple[AgentStep, ToolCall | No
     steps = active_plan_steps(run, include_compensations=True)
     # Last attempt wins, including an unverified retry. Never cache across projections.
     try:
-        latest = {call.step_id: call for call in run.tool_calls} if len(steps) > 1 else None
+        latest = latest_by_step(run.tool_calls) if len(steps) > 1 else None
     except (AttributeError, TypeError):
         # Preserve the original lookup and its errors for malformed in-memory calls.
         latest = None

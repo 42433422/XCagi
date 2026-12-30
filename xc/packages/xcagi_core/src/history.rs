@@ -372,7 +372,7 @@ mod python {
             matches,
             |e, old| {
                 if let Some(layout) = layout {
-                    layout.same_event(e, old)
+                    layout.matches(e, old)
                 } else {
                     let dump = intern!(py, "to_dict");
                     e.call_method0(dump)?.eq(old.call_method0(dump)?)

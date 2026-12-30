@@ -399,7 +399,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "RETRYABLE_CODES",
         PyFrozenSet::new(m.py(), queue::RETRYABLE)?,
     )?;
-    native_functions!(m; queue::queue_claim, queue::queue_settle)?;
+    native_functions!(m; queue::queue_claim, queue::queue_settle, queue::queue_recovery, queue::queue_unsubmitted)?;
     m.add_class::<memory::MemoryQuery>()?;
     native_functions!(m;
         memory::memory_transitions, memory::memory_adjust_patterns,

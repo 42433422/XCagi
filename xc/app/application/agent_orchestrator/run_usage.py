@@ -16,7 +16,12 @@ from app.application.agent_orchestrator.run_model_support import (
     project_llm_totals,
     refresh_llm_totals,
 )
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    AgentStep,
+    ToolCall,
+    same_run_snapshot,
+)
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
 from app.application.agent_orchestrator.task_models import usage_scope_of_run
 from app.infrastructure.billing.tenant_budget import TenantBudgetExceeded
@@ -227,7 +232,7 @@ def reconcile_pending_tool_refunds(
             if previous is None:
                 previous = copy.deepcopy(run)
             RunUsageLedger.record_tool_usage_refund(run, call, reason=call.error)
-        if previous is not None and run.to_dict() != previous.to_dict():
+        if previous is not None and not same_run_snapshot(run, previous):
             RunUsageLedger.append_llm_summary_to_final_output(run)
             if repository.save_if_unchanged(run, previous):
                 changed += 1

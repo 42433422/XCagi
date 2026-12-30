@@ -30,7 +30,12 @@ from xcagi_core import (
 )
 
 from app.application.agent_orchestrator.run_control import run_operation_lock
-from app.application.agent_orchestrator.run_models import AgentRun, RunEvent, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    RunEvent,
+    same_run_snapshot,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime.verification_budget import (
     INTERACTIVE_BUDGET_KEY,
@@ -239,11 +244,11 @@ class XiaoxBindingStore:
                             if record is None:
                                 raise XiaoxBindingError("binding_missing", "原任务不存在")
                             saved = self.repository._record_to_run(record)
-                            if saved is None or saved.to_dict() != previous.to_dict():
+                            if saved is None or not same_run_snapshot(saved, previous):
                                 continue
                             guard(db, current, metadata, credential_current)
                             mutation(current, metadata)
-                            accepted = skip_unchanged and current.to_dict() == previous.to_dict()
+                            accepted = skip_unchanged and same_run_snapshot(current, previous)
                             if not accepted:
                                 accepted = self.repository.save_if_unchanged_in_session(
                                     db, current, previous, allow_safe_retry=retry_failed

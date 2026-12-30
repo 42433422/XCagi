@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-from xcagi_core import compensation_admission, compensation_identity
+from xcagi_core import compensation_admission, compensation_identity, latest_by_step
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
@@ -351,7 +351,7 @@ def registered_compensation_steps(run: AgentRun) -> list[Any]:
     from app.application.agent_orchestrator.result_verification import _binding_valid, _scope
 
     planned = {node.get("node_id") for node in (run.metadata.get("plan") or {}).get("nodes", [])}
-    steps = {step.step_id: step for step in run.steps}
+    steps = latest_by_step(run.steps)
     calls = {call.call_id: call for call in run.tool_calls}
     context = run.metadata.get("runtime_context") or {}
     result = []

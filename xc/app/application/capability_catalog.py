@@ -19,6 +19,7 @@ from xcagi_core import (
     clone_contract,
     descriptor_matches,
     discovery_order,
+    latest_by_step,
     merge_recall,
 )
 
@@ -537,7 +538,7 @@ def _limited_completion_reports(run: Any) -> bool:
     from app.application.agent_orchestrator.run_state_dimensions import _child_receipts
     from app.domain.task_lifecycle.results import verification_supports_business_completion
 
-    latest = {call.step_id: call for call in run.tool_calls}
+    latest = latest_by_step(run.tool_calls)
     reports = [
         call.metadata["verification"]
         for call in latest.values()

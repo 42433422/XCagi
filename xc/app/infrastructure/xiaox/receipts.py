@@ -14,6 +14,7 @@ from xcagi_core import (
     child_call_projection,
     child_completion,
     child_effects,
+    latest_by_step,
     receipt_attempts,
     receipt_disposition,
     receipt_http_failure,
@@ -238,7 +239,7 @@ def _failure_proof(
     if run_lifecycle.requires_retry_reconciliation(child):
         return None
     if steps is None:
-        steps = {step.step_id: step for step in child.steps}
+        steps = latest_by_step(child.steps)
     calls = {record.call_id: record for record in child.tool_calls}
     if len(steps) != len(child.steps) or len(calls) != len(child.tool_calls):
         return None
@@ -366,7 +367,7 @@ def _observe_call(store, binding, call, read_child) -> dict[str, Any] | Callable
 
     verification = summarize_verification(child)
     settled: dict[str, str] = {}
-    steps = {step.step_id: step for step in child.steps}
+    steps = latest_by_step(child.steps)
     compensations = registered_compensation_steps(child)
     execution = _failure_proof(child, settled, steps=steps, compensations=compensations)
     if child.status in ACTIVE_STATES:

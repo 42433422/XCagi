@@ -45,6 +45,7 @@ from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
     RunEvent,
+    same_run_snapshot,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_record_mapping import (
@@ -885,7 +886,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
         if run.run_id != previous.run_id:
             return False
         # An unchanged poll still validates the entire read set but does not publish.
-        if skip_unchanged and (run is previous or run.to_dict() == previous.to_dict()):
+        if skip_unchanged and (run is previous or same_run_snapshot(run, previous)):
             return self._lock_expected(db, run, previous, require_uncontrolled) is not None
         try:
             self.save_in_session(
@@ -918,7 +919,7 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             lock_subtask_parent(db, run)
         record = self._lock_run_record(db, run.run_id)
         current = self._record_to_run(record) if record is not None else None
-        if current is None or current.to_dict() != expected.to_dict():
+        if current is None or not same_run_snapshot(current, expected):
             return None
         if require_uncontrolled and control_stops_execution(self._latest_control_record(db, run.run_id)):
             return None

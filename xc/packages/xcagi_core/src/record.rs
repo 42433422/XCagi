@@ -366,6 +366,52 @@ mod python {
             })
         }
 
+        /// Match the same declared projection as dump, including child order and
+        /// the absent sequence of legacy events. Mod types own their projection.
+        pub(crate) fn matches(&self, left: &Obj<'_>, right: &Obj<'_>) -> PyResult<bool> {
+            let py = left.py();
+            let model = self.model.bind(py);
+            if !model.is_none() && (!left.get_type().is(model) || !right.get_type().is(model)) {
+                let dump = intern!(py, "to_dict");
+                return left.call_method0(dump)?.eq(right.call_method0(dump)?);
+            }
+            for (name, field) in &self.projection {
+                if !matches!(
+                    field,
+                    Field::Plain | Field::Sequence | Field::Children(Some(_), false)
+                ) {
+                    return self.dump(left)?.eq(self.dump(right)?);
+                }
+                let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
+                if let Field::Children(Some(layout), false) = field {
+                    let (Ok(xs), Ok(ys)) = (a.cast_exact::<PyList>(), b.cast_exact::<PyList>())
+                    else {
+                        return self.dump(left)?.eq(self.dump(right)?);
+                    };
+                    if xs.len() != ys.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in xs.iter().zip(ys.iter()) {
+                        if !layout.get().matches(&x, &y)? {
+                            return Ok(false);
+                        }
+                    }
+                } else if !a.is(&b) {
+                    if matches!(field, Field::Sequence) {
+                        match (a.is_truthy()?, b.is_truthy()?) {
+                            (false, false) => continue,
+                            (true, true) => (),
+                            _ => return Ok(false),
+                        }
+                    }
+                    if !a.eq(b)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+
         fn dump<'py>(&self, record: &Obj<'py>) -> PyResult<Bound<'py, PyDict>> {
             use pyo3::types::PyFloat;
             let py = record.py();
@@ -582,29 +628,6 @@ mod python {
             |a, b| digest.call1((a,))?.ne(digest.call1((b,))?),
         )?
         .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    impl RecordLayout {
-        /// Compare the declared RunEvent projection without allocating two dictionaries.
-        /// Legacy events omit a false sequence. Custom event types own their projection.
-        pub(crate) fn same_event(&self, left: &Obj<'_>, right: &Obj<'_>) -> PyResult<bool> {
-            let py = left.py();
-            let model = self.model.bind(py);
-            if !left.get_type().is(model) || !right.get_type().is(model) {
-                let dump = intern!(py, "to_dict");
-                return left.call_method0(dump)?.eq(right.call_method0(dump)?);
-            }
-            for (name, field) in &self.projection {
-                let (a, b) = (left.getattr(name.bind(py))?, right.getattr(name.bind(py))?);
-                if !a.is(&b)
-                    && (!matches!(field, Field::Sequence) || a.is_truthy()? || b.is_truthy()?)
-                    && !a.eq(b)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
     }
 
     /// Preserve the caller's live action objects. A delayed writer can contribute

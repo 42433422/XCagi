@@ -13,6 +13,7 @@ from typing import Any
 
 from xcagi_core import (
     REVERIFICATION_STATES,
+    checkpoint_readback_facts,
     clone_contract,
     execution_outcome,
     original_receipts_match,
@@ -120,7 +121,7 @@ def public_verification_report(run: AgentRun) -> dict[str, Any]:
             or run_outcome_uncertain(run) or model_unsettled(runtime)
         ):
             return unknown
-        if not verified_goal_checkpoint(run, runtime, report, result.get("goal_response")):
+        if not verified_goal_checkpoint(run, runtime, report, result["goal_response"]):
             return unknown
         phases = run_state_dimensions(run)
     except (KeyError, TypeError, ValueError):
@@ -552,7 +553,6 @@ def checkpoint_readback_source(run: AgentRun) -> str:
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
-    from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS
 
     plan = plan_from_dict(run.metadata.get("plan"))
     if plan is None or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
@@ -565,56 +565,7 @@ def checkpoint_readback_source(run: AgentRun) -> str:
     checks = (plan, _checkpoint_allowed, get_tool_action_spec, bound)
     if not original_receipts_match(run, _clean_return, checks):
         return ""
-    # Observation metadata can advance; original receipts, plan, scope and all
-    # original budget ceilings cannot. This is a fence over SQL, not another store.
-    return canonical_hash(
-        {
-            "run_id": run.run_id,
-            "user_id": run.user_id,
-            "created_at": run.created_at,
-            "message": run.message,
-            "plan_id": run.plan_id,
-            "metadata": {
-                key: run.metadata.get(key)
-                for key in (
-                    "plan",
-                    "checkpoint",
-                    "runtime_context",
-                    "task_context",
-                    "task_request",
-                    "execution_authorization_scope",
-                    "control",
-                    "react_progress",
-                    "cost_units_total",
-                    "ai_cost_units_total",
-                    "ai_cost_budget_invalid_fields",
-                    *AI_COST_BUDGET_KEYS,
-                )
-            },
-            "steps": [
-                {key: value for key, value in step.to_dict().items() if key != "observations"}
-                for step in run.steps
-            ],
-            "calls": [
-                {
-                    **call.to_dict(),
-                    "metadata": {
-                        key: call.metadata.get(key)
-                        for key in (
-                            "verification_contract",
-                            "verification_output_sha256",
-                            "attempt_count",
-                            "idempotency_key",
-                            "billing_status",
-                            "authorization_permission",
-                        )
-                    },
-                }
-                for call in run.tool_calls
-            ],
-            "llm_calls": [call.to_dict() for call in run.llm_calls],
-        }
-    )
+    return canonical_hash(checkpoint_readback_facts(run))
 
 
 def verification_can_resume_checkpoint(run: AgentRun) -> bool:
@@ -672,14 +623,15 @@ def recover_stopped_verification(
         result = {"status": "pending", "reason_code": "verification_authorization_unavailable"}
         if validate_actor_context(run.metadata.get("runtime_context") or {}) is None:
             try:
-                run = reverify_run(
+                observed = reverify_run(
                     repository,
                     run_id,
                     require_stopped_queue=True,
                     expected_execution=proof[1],
                 )
-                if run is None:
+                if observed is None:
                     return None
+                run = observed
                 report = verification_report(run)
                 if _observed(report):
                     result = {"status": "observed", "reason_code": "original_receipts_observed"}

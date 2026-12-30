@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from app.application.agent_orchestrator.run_models import same_run_snapshot
+
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
@@ -75,7 +77,7 @@ def queued_chat_source_guard(
         begin_reply_write(source, sweep=sweep)
         row = source.query(AgentRunRecord).filter_by(run_id=run.run_id).with_for_update().first()
         current = repository._record_to_run(row) if row is not None else None
-        matches = current is not None and current.to_dict() == run.to_dict()
+        matches = current is not None and same_run_snapshot(current, run)
         if matches and not shared:
             begin_reply_write(db, sweep=sweep)
         yield matches

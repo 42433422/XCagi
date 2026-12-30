@@ -13,6 +13,7 @@ from app.application.agent_orchestrator.run_events import notify_control
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
+    same_run_snapshot,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_sql_repository import (
@@ -205,7 +206,7 @@ class InMemoryAgentRunRepository(_RunOperations):
 
         with queue._lock if queue is not None else nullcontext(), self._lock:
             current = self._runs.get(previous.run_id)
-            if current is None or current.to_dict() != previous.to_dict():
+            if current is None or not same_run_snapshot(current, previous):
                 return False
             validate_safe_retry_update(run, current)
             if queue is None:
@@ -273,7 +274,7 @@ class InMemoryAgentRunRepository(_RunOperations):
             if (
                 run.run_id != previous.run_id
                 or current is None
-                or current.to_dict() != previous.to_dict()
+                or not same_run_snapshot(current, previous)
             ):
                 return False
             if require_uncontrolled and control_stops_execution(self.latest_task_control(run.run_id)):
@@ -327,7 +328,7 @@ class InMemoryAgentRunRepository(_RunOperations):
                 pairs.insert(0, (parent, parent_previous))
             for candidate, original in pairs:
                 current = self._runs.get(original.run_id)
-                if current is None or current.to_dict() != original.to_dict():
+                if current is None or not same_run_snapshot(current, original):
                     return False
             identities = {original.run_id for _, original in pairs}
             if any(

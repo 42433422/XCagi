@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib
-import logging
 import math
 from contextlib import nullcontext
 from datetime import datetime
@@ -13,13 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.application.agent_orchestrator.business_write_guard import worker_write_guard
+from app.domain.shared_services.inventory_warehouses import _facade
 from app.utils.operational_errors import RECOVERABLE_ERRORS
-
-logger = logging.getLogger("app.domain.shared_services.inventory_service")
-
-
-def _facade():
-    return importlib.import_module("app.domain.shared_services.inventory_service")
 
 
 def _active_location(db, warehouse_id, location_id):
@@ -44,7 +37,7 @@ def _posted_stock_out(db, model, product_id, reference_type, reference_id):
     return query.first()
 
 
-def _post_movement(db, transaction, ledger, quantity, *, commit):
+def _post_movement(db, transaction, ledger, quantity, *, commit) -> dict[str, Any]:
     """Read the assigned posting identity and physical lot in the original transaction."""
     db.add(transaction)
     db.flush()
@@ -63,7 +56,7 @@ def _post_movement(db, transaction, ledger, quantity, *, commit):
     return {"success": True, "message": "入库成功" if inbound else "出库成功", "data": data}
 
 
-def _replayed_out(posted, quantity, warehouse_id, batch_no, location_id, conflict):
+def _replayed_out(posted, quantity, warehouse_id, batch_no, location_id, conflict) -> dict[str, Any]:
     if (
         Decimal(str(-posted.quantity)) != Decimal(str(quantity))
         or posted.warehouse_id != warehouse_id
@@ -123,6 +116,22 @@ def _move_available(
         db, physical, available, reserved, delta, physical + delta, available + delta
     ):
         return False
+    return _commit_stock_change(
+        db, model, ledger, physical, available, reserved,
+        {
+            model.quantity: (physical + delta).quantize(Decimal("0.0001")),
+            model.available_quantity: (available + delta).quantize(Decimal("0.0001")),
+            model.updated_at: now,
+        },
+        require_active_warehouse=require_active_warehouse,
+    )
+
+
+def _commit_stock_change(
+    db: Any, model: Any, ledger: Any, physical: Decimal, available: Decimal, reserved: Decimal,
+    changes: dict[Any, Any], *, require_active_warehouse: bool = False,
+) -> bool:
+    """Publish only if the original tenant, row and three observed balances still match."""
     query = db.query(model).filter(
         model.id == ledger.id,
         model.tenant_id == ledger.tenant_id,
@@ -141,15 +150,7 @@ def _move_available(
             )
             .exists()
         )
-    changed = query.update(
-        {
-            model.quantity: (physical + delta).quantize(Decimal("0.0001")),
-            model.available_quantity: (available + delta).quantize(Decimal("0.0001")),
-            model.updated_at: now,
-        },
-        synchronize_session=False,
-    )
-    if changed != 1:
+    if query.update(changes, synchronize_session=False) != 1:
         return False
     db.refresh(ledger)
     return True

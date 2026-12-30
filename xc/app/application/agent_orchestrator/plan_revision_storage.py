@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from xcagi_core import (
     clone_contract,
+    latest_by_step,
     revision_calls,
     revision_fence,
     revision_proposal,
@@ -305,7 +306,7 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     nodes = {node["node_id"]: node for node in actual.get("nodes") or []}
     steps = {step.node_id: step for step in active_plan_steps(previous)}
     updated = {step.node_id: step for step in active_plan_steps(run)}
-    latest = {call.step_id: call for call in previous.tool_calls}
+    latest = latest_by_step(previous.tool_calls)
     outputs = {
         step.node_id: _verified_output_for_call(previous, step, call)
         for step in steps.values()
@@ -439,7 +440,7 @@ def preserve_revision_evidence(
         run.metadata["plan_sha256"] = canonical_digest(run.metadata["plan"])
     run.metadata["plan_revision"] = state
     superseded = set(old_state.get("superseded_step_ids") or [])
-    previous_steps = {step.step_id: step for step in previous.steps}
+    previous_steps = latest_by_step(previous.steps)
     for step in run.steps:
         if step.step_id in superseded:
             step.__dict__.update(clone_contract(previous_steps[step.step_id].__dict__))

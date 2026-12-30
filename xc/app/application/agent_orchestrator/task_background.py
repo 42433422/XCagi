@@ -5,20 +5,20 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING, Any, cast
 
-from app.application.agent_orchestrator.artifact_attachment import (
-    ArtifactAttachmentMixin,
-)
+from xcagi_core import queue_recovery, queue_unsubmitted
+
+from app.application.agent_orchestrator.artifact_attachment import ArtifactAttachmentMixin
 from app.application.agent_orchestrator.run_lifecycle import (
     RunLifecycleMixin,
-    can_replay_interrupted_read,
     requires_retry_reconciliation,
 )
-from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot, utc_now_iso
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 from app.domain.task_lifecycle.action_feedback import failure_classification
 from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 
+_DISPATCHABLE = frozenset({"queued", "running", "retrying"})
 _WORKER_EXECUTION_FAILED = "worker_execution_failed"
 _WORKER_LEASE_EXPIRED = "worker_lease_expired"
 _NON_IDEMPOTENT_RECOVERY_BLOCKED = "non_idempotent_recovery_blocked"
@@ -54,6 +54,13 @@ def task_execution_context(run: AgentRun, step: Any) -> dict[str, Any]:
     }
 
 
+def _stage_dispatch(run: AgentRun, step_id: str, **actor: str) -> None:
+    run.status = "queued"
+    run.metadata["dispatch"] = {
+        "state": "queued", "approved_step_id": step_id, **actor, "queued_at": utc_now_iso(),
+    }
+
+
 def apply_approved_step(
     run: AgentRun,
     step: Any,
@@ -77,24 +84,20 @@ def apply_approved_step(
     run.metadata["runtime_context"] = context
     receipt = run.metadata.get("approval_receipt")
     receipt = dict(receipt) if isinstance(receipt, dict) and receipt.get("step_id") == step.step_id else {}
+    actor = str(approved_by or "")
     receipt.update(
         step_id=step.step_id,
         tool_id=step.tool_id,
         action=step.action,
-        approved_by=str(approved_by or ""),
+        approved_by=actor,
         **approval_receipt_claims(run, step, claims=approval_claims),
     )
     run.metadata["approval_receipt"] = receipt
     apply_ai_budget_metadata(run, context)
     step.status = "pending"
-    run.status = "queued"
+    _stage_dispatch(run, step.step_id, approved_by=actor)
     run.error = ""
-    run.metadata["dispatch"] = {
-        "state": "queued",
-        "approved_step_id": step.step_id,
-        "approved_by": str(approved_by or ""),
-        "queued_at": utc_now_iso(),
-    }
+    identity = {"step_id": step.step_id, "node_id": step.node_id}
     run.add_event(
         "step.approved",
         f"步骤 {step.node_id} 已确认继续",
@@ -102,22 +105,13 @@ def apply_approved_step(
             "task_id": str((run.metadata.get("task_context") or {}).get("task_id") or run.run_id),
             "params_sha256": _params_hash(step),
             "plan_sha256": str(run.metadata.get("plan_sha256") or ""),
-            "step_id": step.step_id,
-            "node_id": step.node_id,
+            **identity,
             "tool_id": step.tool_id,
             "action": step.action,
-            "approved_by": str(approved_by or ""),
+            "approved_by": actor,
         },
     )
-    run.add_event(
-        "task.queued",
-        "任务已进入后台执行队列",
-        {
-            "step_id": step.step_id,
-            "node_id": step.node_id,
-            "approved_by": str(approved_by or ""),
-        },
-    )
+    run.add_event("task.queued", "任务已进入后台执行队列", {**identity, "approved_by": actor})
 
 
 class BackgroundTaskExecutionMixin:
@@ -146,7 +140,7 @@ class BackgroundTaskExecutionMixin:
         )
 
         run = self._repo.get(run_id)
-        if run is None or (expected_run is not None and run.to_dict() != expected_run.to_dict()):
+        if run is None or (expected_run is not None and not same_run_snapshot(run, expected_run)):
             return None
         if str(requested_by or "") != run.user_id:
             return None
@@ -166,13 +160,7 @@ class BackgroundTaskExecutionMixin:
         run.metadata.pop("kellai_owner_reply_cursor", None)
         if owner_reply_evidence is not None:
             run.add_event("step.owner_reply_verified", "已核实主人对原提问的回复", owner_reply_evidence)
-        run.status = "queued"
-        run.metadata["dispatch"] = {
-            "state": "queued",
-            "approved_step_id": "",
-            "requested_by": str(requested_by),
-            "queued_at": utc_now_iso(),
-        }
+        _stage_dispatch(run, "", requested_by=str(requested_by))
         run.add_event("task.queued", "已补充信息，任务等待继续执行")
         if queue is not None:
             from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
@@ -229,8 +217,7 @@ class BackgroundTaskExecutionMixin:
                 ):
                     return None
                 queue.enqueue_in_session(db, run, requested_by=requested_by)
-            return cast("AgentRun", self._repo.get(run_id))
-        if not self._repo.save_if_unchanged(run, previous, require_uncontrolled=external_answer):
+        elif not self._repo.save_if_unchanged(run, previous, require_uncontrolled=external_answer):
             return None
         return cast("AgentRun", self._repo.get(run_id))
 
@@ -290,7 +277,7 @@ class BackgroundTaskExecutionMixin:
             if (
                 recovered
                 and verification_blocked(run)
-                and run.status in {"queued", "running", "retrying"}
+                and run.status in _DISPATCHABLE
             ):
                 run.status, run.error = "blocked", "原执行回执已保存，等待独立结果核验"
                 run.metadata["execution"] = {
@@ -302,7 +289,7 @@ class BackgroundTaskExecutionMixin:
                 self._repo.save_if_unchanged(run, previous, require_uncontrolled=True)
                 return cast("AgentRun | None", self._repo.get(run_id))
             return cast("AgentRun | None", run)
-        if run.status not in {"queued", "running", "retrying"}:
+        if run.status not in _DISPATCHABLE:
             return cast("AgentRun | None", run)
         dispatch = run.metadata.get("dispatch")
         dispatch = dict(dispatch) if isinstance(dispatch, dict) else {}
@@ -374,21 +361,10 @@ class BackgroundTaskExecutionMixin:
         self, run_id: str, *, open_effects: bool = True, failure_kind: str = ""
     ) -> AgentRun | None:
         run = self._repo.get(run_id)
-        if run is None or run.status not in {"queued", "running", "retrying"}:
+        if run is None or run.status not in _DISPATCHABLE:
             return cast("AgentRun | None", run)
         previous = copy.deepcopy(run)
-        # A persisted tool-start marker always precedes dispatch. Once present,
-        # an exception cannot prove whether the operation took effect.
-        unsubmitted = (
-            bool(run.steps)
-            and not (open_effects or run.tool_calls or run.artifacts or run.final_output)
-            and not requires_retry_reconciliation(run)
-            and all(
-                step.status == "pending"
-                and not (step.started_at or step.attempt_count or step.output)
-                for step in run.steps
-            )
-        )
+        unsubmitted = queue_unsubmitted(run, open_effects, requires_retry_reconciliation)
         run.status = "failed" if unsubmitted else "blocked"
         run.error = _WORKER_EXECUTION_FAILED
         if isinstance(dispatch := run.metadata.get("dispatch"), dict):
@@ -419,63 +395,38 @@ class BackgroundTaskExecutionMixin:
     def _prepare_expired_execution_recovery(self, run: AgentRun) -> bool:
         if requires_retry_reconciliation(run):
             return False
-        from app.application.agent_orchestrator.elt_checkpoint_recovery import (
-            checkpoint_step,
-        )
+        from app.application.agent_orchestrator.elt_checkpoint_recovery import checkpoint_step
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
-        running_steps = [step for step in run.steps if step.status == "running"]
-        if not running_steps:
+        steps, expired, approved_elt = queue_recovery(run, checkpoint_step, get_tool_action_spec)
+        if not steps:
             run.add_event("task.worker_recovered", "任务执行租约已恢复", {})
             return True
-        approved_elt = checkpoint_step(run)
-        other_steps = [step for step in running_steps if step is not approved_elt]
-        # Startup and lease takeover must apply the same registry fence. Do
-        # not rewrite the historical step's idempotency or risk as evidence.
-        if any(
-            not can_replay_interrupted_read(step, get_tool_action_spec(step.tool_id, step.action))
-            for step in other_steps
-        ):
-            run.status = "blocked"
-            run.error = _NON_IDEMPOTENT_RECOVERY_BLOCKED
+        ids = [step.step_id for step in steps]
+        if expired is None:
+            run.status, run.error = "blocked", _NON_IDEMPOTENT_RECOVERY_BLOCKED
             run.metadata["non_retryable"] = True
             run.metadata["recovery"] = {
-                "state": "manual_reconciliation_required",
-                "error_code": _NON_IDEMPOTENT_RECOVERY_BLOCKED,
-                "step_ids": [step.step_id for step in running_steps],
+                "state": "manual_reconciliation_required", "error_code": run.error, "step_ids": ids,
             }
             run.add_event(
                 "task.recovery_blocked",
                 "原步骤不满足当前低风险只读幂等恢复条件，已阻止自动重放",
-                {
-                    "error_code": _NON_IDEMPOTENT_RECOVERY_BLOCKED,
-                    "step_ids": [step.step_id for step in running_steps],
-                },
+                {"error_code": run.error, "step_ids": ids.copy()},
             )
             return False
-        for step in running_steps:
-            step.status = "pending"
-            step.error = ""
-            for call in run.tool_calls:
-                if call.step_id != step.step_id or call.status != "running":
-                    continue
-                call.status = "failed"
-                call.error = _WORKER_LEASE_EXPIRED
+        for step in steps:
+            step.status, step.error = "pending", ""
+        for call in expired:
+            if call.status == "running":  # Shared references close only once.
+                call.status, call.error = "failed", _WORKER_LEASE_EXPIRED
                 call.finished_at = utc_now_iso()
                 call.output = {"success": False, "error_code": _WORKER_LEASE_EXPIRED}
-        run.status = "queued"
-        run.error = ""
+        run.status, run.error = "queued", ""
         run.add_event(
             "task.worker_recovered",
-            (
-                "已重新领取原导入任务，核对文件回执"
-                if approved_elt
-                else "幂等任务从过期执行租约恢复"
-            ),
-            {
-                "error_code": _WORKER_LEASE_EXPIRED,
-                "step_ids": [step.step_id for step in running_steps],
-            },
+            "已重新领取原导入任务，核对文件回执" if approved_elt else "幂等任务从过期执行租约恢复",
+            {"error_code": _WORKER_LEASE_EXPIRED, "step_ids": ids},
         )
         return True
 

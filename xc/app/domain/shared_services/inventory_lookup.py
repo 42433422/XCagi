@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import importlib
-import logging
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import contains_eager, joinedload
 
-logger = logging.getLogger("app.domain.shared_services.inventory_service")
+from app.domain.shared_services.inventory_warehouses import _facade
+
 INVENTORY_EXPORT_ROW_LIMIT = 50_000
-
-
-def _facade():
-    return importlib.import_module("app.domain.shared_services.inventory_service")
 
 
 class InventoryLookupMixin:

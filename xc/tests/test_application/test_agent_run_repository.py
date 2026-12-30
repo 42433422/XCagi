@@ -20,7 +20,7 @@ from app.application.agent_orchestrator import (
     SQLAlchemyAgentRunRepository,
     ToolCall,
 )
-from app.application.agent_orchestrator.run_models import RunContextScope
+from app.application.agent_orchestrator.run_models import RunContextScope, same_run_snapshot
 from app.application.agent_orchestrator.run_sql_repository import preserve_run_evidence
 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from tests.fixtures.task_admission import admission_sessions as admission_sessions
@@ -38,6 +38,20 @@ def test_restored_event_order_is_checked_past_cursor_and_legacy_rows_stay_unsequ
     with pytest.raises(EventCursorExpired) as caught:
         events_after("run", run.events, "first")
     assert caught.value.reason == "event_history_gap"
+
+
+def test_snapshot_checks_order_and_nested_facts_but_not_transient_fields():
+    run = AgentRun(user_id="1", message="test")
+    for key in ("a", "b"):
+        run.add_event(key, data={"rows": [{"qty": 1}]})
+    expected = copy.deepcopy(run)
+    expected.__dict__["local_only"] = True
+    assert same_run_snapshot(run, expected)
+    expected.events.reverse()
+    assert not same_run_snapshot(run, expected)
+    expected.events.reverse()
+    expected.events[1].data["rows"][0]["qty"] = 2
+    assert not same_run_snapshot(run, expected)
 
 
 def test_retry_reuses_saved_chat_plan_without_another_model_request(monkeypatch):

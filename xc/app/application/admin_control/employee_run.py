@@ -11,7 +11,13 @@ from typing import Any
 from app.application.admin_control.protocols import JsonObject
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    AgentStep,
+    ToolCall,
+    same_run_snapshot,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 from app.application.agent_orchestrator.trace_payloads import _payload_status
@@ -397,7 +403,7 @@ def _save_child_receipt(service: AgentOrchestrator, run: AgentRun, previous: Age
         body = SessionBook(db).get("agent", tenant_id_of_run(previous), previous.run_id)
         if (
             current is None
-            or current.to_dict() != previous.to_dict()
+            or not same_run_snapshot(current, previous)
             or body.get("effects")
             or body.get("approval_requested_at")
             # This wrapper never dispatches itself. Any queue row is independent authority.

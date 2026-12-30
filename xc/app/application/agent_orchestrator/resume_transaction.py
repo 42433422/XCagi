@@ -19,7 +19,12 @@ from app.application.agent_orchestrator.run_lifecycle import (
     requires_retry_reconciliation,
     resumed_run_status,
 )
-from app.application.agent_orchestrator.run_models import AgentRun, agent_run_from_dict, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    agent_run_from_dict,
+    same_run_snapshot,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.session_renewal import renew_approval_session
@@ -243,7 +248,7 @@ def reconcile_xiaox_receipts(
             if record is None:
                 return None
             current = run_repository._record_to_run(record)
-            if current is None or current.to_dict() != child.to_dict():
+            if current is None or not same_run_snapshot(current, child):
                 return None
             if not _compare_status(db, child_id, record.payload_json, record.status):
                 return None

@@ -13,6 +13,7 @@ from typing import Any
 
 from xcagi_core import (
     clone_contract,
+    latest_by_step,
     missing_observations,
     observation_authority,
     observation_count,
@@ -315,7 +316,7 @@ def missing_tool_observations(run: AgentRun) -> list[str]:
 def recover_tool_observations(run: AgentRun) -> int:
     """Read-only receipt reconstruction; no tool dispatch or business transition."""
     missing = set(missing_tool_observations(run))
-    steps = {step.step_id: step for step in run.steps}
+    steps = latest_by_step(run.steps)
     count = 0
     for call in run.tool_calls:
         step = steps.get(call.step_id)

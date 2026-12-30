@@ -11,7 +11,7 @@ import xcagi_core as core
 from sqlalchemy.exc import IntegrityError
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, same_run_snapshot
 from app.application.agent_orchestrator.run_repository import (
     AgentRunRepository,
     SQLAlchemyAgentRunRepository,
@@ -403,7 +403,7 @@ def _read_handoff(
         original = repository.get(child.run_id)
         if (
             original is None
-            or original.to_dict() != child.to_dict()
+            or not same_run_snapshot(original, child)
             or not _independently_verified_child(original, repository.get, contracted=False)
         ):
             return _unknown_handoff(task_id, parent.run_id, child.run_id)
