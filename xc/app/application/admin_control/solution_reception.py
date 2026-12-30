@@ -55,9 +55,19 @@ def selected_task(state: dict) -> dict:
                       **({"customer_answers": state["brief_answers"]} if state.get("brief_answers") else {})}}
 
 
-def checked_output(params, output):
-    employee, payload = params["employee_id"], params["input"]
-    if not reception_action(employee, payload) or not isinstance(output, dict):
+def cooperation_action(employee, payload):
+    """Exact existing deterministic management proposal action, not financial authority."""
+    return bool(employee == PARTNER and isinstance(payload, dict)
+                and payload.get("action") == "prepare_cooperation_proposal"
+                and isinstance(payload.get("partner_profile"), dict)
+                and payload["partner_profile"].get("model") in (
+                    "referral", "reseller", "joint_solution", "service", "asset_acquisition", "equity_investment"
+                ) and "management_skill_id" not in payload)
+
+
+def _direct_readonly_fact(params, output):
+    employee = params["employee_id"]
+    if not isinstance(output, dict):
         return None
     data = output.get("data") or {}
     if not isinstance(data, dict):
@@ -75,6 +85,36 @@ def checked_output(params, output):
     fact = items[0].get("output")
     if not (isinstance(fact, dict) and fact.get("ok") is True
             and fact.get("read_only") is True and fact.get("side_effects") == []):
+        return None
+    return fact
+
+
+def checked_cooperation_output(params, output):
+    """Project the already executed original receipt, not a second evaluation."""
+    payload = params["input"]
+    if not cooperation_action(params["employee_id"], payload):
+        return None
+    fact = _direct_readonly_fact(params, output)
+    meta = fact.get("meta") if fact else None
+    if not (fact and isinstance(meta, dict) and fact.get("status") == "draft_needs_review"
+            and fact.get("model") == payload["partner_profile"]["model"]
+            and fact.get("ready_for_onboarding") is False and meta.get("sent") is False
+            and meta.get("employee_id") == PARTNER):
+        return None
+    if fact["model"] in ("asset_acquisition", "equity_investment"):
+        if meta.get("binding_offer") is not False or "owner_review_required" not in fact.get("issues", []):
+            return None
+    elif fact.get("company_authority_verified") is not False or fact.get("may_make_binding_offer") is not False:
+        return None
+    return fact
+
+
+def checked_output(params, output):
+    employee, payload = params["employee_id"], params["input"]
+    if not reception_action(employee, payload):
+        return None
+    fact = _direct_readonly_fact(params, output)
+    if fact is None:
         return None
     source = payload["solution_source"]
     ticket = payload.get("ticket")

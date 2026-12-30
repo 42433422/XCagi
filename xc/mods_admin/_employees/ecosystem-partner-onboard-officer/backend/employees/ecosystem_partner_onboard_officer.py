@@ -153,6 +153,9 @@ def _cooperation_proposal(data: dict[str, Any]) -> dict[str, Any]:
         "service": "服务合作：明确服务内容、质量标准、交付责任和结算节点。",
     }
     name, goal, model = (profile.get(k) for k in ("partner_name", "goal", "model"))
+    if model in ("asset_acquisition", "equity_investment"):
+        return _transaction_draft(profile)
+
     if not all(isinstance(x, str) and 0 < len(x.strip()) <= 500 for x in (name, goal)) or not isinstance(model, str) or model not in models:
         return _failure("缺少拟合作方、目标或有效合作模式", "invalid_cooperation")
     terms = profile.get("terms", {})
@@ -208,11 +211,103 @@ def _cooperation_proposal(data: dict[str, Any]) -> dict[str, Any]:
                         "partner_payout": money(payout), "company_net": money(net),
                         "basis": "假设收入×分成比例，四舍五入至分；净额=收入-分成-交付成本，未含其他税费"},
         "ready_for_internal_review": not missing and not issues,
+        "company_authority_verified": False,
+        "terms_basis": "caller_scenario_only",
+        "company_growth_context": _growth_context(),
+        "may_make_binding_offer": False,
+        "negotiation_position": "只据输入假设核算合作可行性；公司授权价、分成边界或成本证据未核，不将合作方给出的底价当公司权限。",
         "ready_for_onboarding": False,
         "objection_responses": [objections[x] for x in dict.fromkeys(raised)],
         "external_draft": "感谢您提出合作意向。我们可以先核对合作范围、双方职责、验收方式和结算条件；具体报价和协议需要双方正式确认。",
         "handoff": ["授权业务负责人确认合作范围、报价及接触渠道", "交付团队核实能力及验收", "财务核实税费、归因及结算", "客服处理购买、订单及售后"],
         "evidence": [f"input.partner_profile.terms.{k}" for k in fields if values[k] is not None],
         "read_only": True, "side_effects": [],
-        "meta": {"employee_id": EMPLOYEE_ID, "contract_version": "1.2", "sent": False},
+        "meta": {"employee_id": EMPLOYEE_ID, "contract_version": "1.3", "sent": False},
     }
+
+
+def _transaction_draft(profile: dict[str, Any]) -> dict[str, Any]:
+    """Internal scenario ledger only. No valuation, authorization, offer or legal conclusion."""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    name, goal, model = (profile.get(k) for k in ("partner_name", "goal", "model"))
+    if not all(isinstance(x, str) and 0 < len(x.strip()) <= 500 for x in (name, goal)):
+        return _failure("缺少拟合作方或交易目标", "invalid_cooperation")
+    if set(profile) - {"partner_name", "goal", "model", "terms"}:
+        return _failure("交易草拟不接受未声明字段", "invalid_terms")
+    terms = profile.get("terms", {})
+    if not isinstance(terms, dict):
+        return _failure("交易条款字段无效", "invalid_terms")
+    acquisition = model == "asset_acquisition"
+    amounts = ("proposed_price",) if acquisition else ("investment_amount", "equity_percent")
+    text_fields = ("asset_scope", "exclusive_scope", "retained_rights", "ip_ownership_evidence") if acquisition else ("resource_offer", "investment_structure", "governance_rights", "financial_evidence")
+    if set(terms) - set(amounts + text_fields):
+        return _failure("交易草拟不接受未声明金额或条件", "invalid_terms")
+    values = {}
+    for field in amounts:
+        raw = terms.get(field)
+        if raw is None:
+            values[field] = None
+        elif type(raw) not in (str, int) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,2})?", str(raw)):
+            return _failure("金额或股权比例须为非负十进制字符串/整数，最多两位小数", "invalid_terms")
+        else:
+            values[field] = Decimal(str(raw))
+    if not acquisition and values["equity_percent"] is not None and not 0 < values["equity_percent"] <= 100:
+        return _failure("模拟持股比例须大于0且不超过100%", "invalid_terms")
+    for field in text_fields:
+        val = terms.get(field)
+        if val is not None and (not isinstance(val, str) or not val.strip() or len(val) > 500):
+            return _failure("交易条款文本无效", "invalid_terms")
+    calculation = {"currency": "CNY", "basis": "仅使用输入假设，不是公司估值、底价或承诺"}
+    def money(v):
+        return None if v is None else format(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), ".2f")
+    if acquisition:
+        calculation.update(proposed_price=money(values["proposed_price"]))
+        handoff = ["技术与法务核实可转让权属、第三方许可证、独占范围、保留使用权及排除客户数据", "财务按合法已授权事实核算并提出内部参考", "公司Owner审批后方可对外报价或签约"]
+    else:
+        amount, share = (values[k] for k in amounts)
+        post = amount * 100 / share if amount is not None and share is not None else None
+        calculation.update(investment_amount=money(amount), equity_percent=money(share), hypothetical_post_money=money(post), hypothetical_pre_money=money(post - amount if post is not None else None))
+        handoff = ["财务核实经营与投融资数据，法务核实股权、治理、权利义务及交易安排", "核实资源投入、用途、里程碑与退出机制", "公司Owner审批，未经正式授权不得承诺股权、报价或资金"]
+        calculation["basis"] += "；若输入为纯新增股本，投后=金额/持股比例，投前=投后-金额，其它结构不适用"
+        if terms.get("investment_structure") != "new_equity":
+            calculation["hypothetical_post_money"] = calculation["hypothetical_pre_money"] = None
+    missing = [k for k in amounts + text_fields if terms.get(k) is None]
+    return {"ok": True, "status": "draft_needs_review", "summary": "仅形成内部交易讨论资料，未确认价格、估值、权利或交易。", "model": model, "partner_name": name.strip(), "goal": goal.strip(), "calculation": calculation, "missing_fields": missing, "issues": ["owner_review_required", "valuation_not_verified"], "company_growth_context": _growth_context(), "ready_for_internal_review": not missing, "ready_for_onboarding": False, "external_draft": "感谢提出合作意向。请先明确资产或投资范围、合作资源和交易结构；须由负责人审核后另行确认。", "handoff": handoff, "evidence": [f"input.partner_profile.terms.{k}" for k in amounts + text_fields if terms.get(k) is not None], "read_only": True, "side_effects": [], "meta": {"employee_id": EMPLOYEE_ID, "contract_version": "1.3", "sent": False, "binding_offer": False}}
+
+def _growth_context() -> dict[str, Any]:
+    """Use the existing public release projection; never infer delivered capability from notes."""
+    from collections import Counter
+    from datetime import UTC, date, datetime
+    from pathlib import Path
+
+    try:
+        from scripts.release.public_release_notes import public_history
+        path = Path(__file__).resolve().parents[5] / "config" / "download_release.json"
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 2_000_000:
+            raise ValueError("release catalog unavailable")
+        raw = path.read_bytes()
+        catalog = json.loads(raw)
+        rows = public_history(catalog["release_history"])
+        if len(rows) > 1000:
+            raise ValueError("release history too large")
+        dates = []
+        counts, note_counts = Counter(), Counter()
+        for row in rows:
+            try:
+                dates.append(date.fromisoformat(row["date"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+            state = row["publication_state"]
+            counts[state] += 1
+            note_counts[state] += len(row.get("notes") or [])
+        return {"source": "local_public_release_catalog", "source_sha256": hashlib.sha256(raw).hexdigest(), "read_at_utc": datetime.now(UTC).isoformat(),
+                "release_records_by_declared_state": dict(counts), "note_entries_by_declared_state": dict(note_counts),
+                "first_recorded_date": min(dates).isoformat() if dates else None,
+                "latest_recorded_date": max(dates).isoformat() if dates else None,
+                "catalog_marketing_version": catalog.get("marketing_version"),
+                "catalog_download_version": catalog.get("download_version"),
+                "live_public_installation_verified": False,
+                "basis": "此为本机既有公开发布目录的时间序列，不代表实际在线下载版本、独立能力验收或未来收入；候选、声明已发布、未知分别统计。"}
+    except (OSError, ValueError, ImportError, KeyError, TypeError, IndexError):
+        return {"source": "local_public_release_catalog", "status": "unavailable", "live_public_installation_verified": False}

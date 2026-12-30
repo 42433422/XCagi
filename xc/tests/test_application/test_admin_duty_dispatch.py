@@ -939,3 +939,54 @@ def test_marketing_cron_uses_original_verified_slot_only():
     assert original_cron_order(detail, 77) is None
     legacy = original_cron_order(_deferred_slot(), 77)
     assert legacy and "action" not in legacy["params"]["input"]
+
+
+@pytest.mark.parametrize("sku", ["personal", "enterprise"])
+@pytest.mark.parametrize("model,terms", [("joint_solution", {"gross_revenue":"100.05","delivery_cost":"20","partner_share_percent":"12.50","minimum_company_net":"60", "partner_budget":"120", "customer_total":"100.05"}), ("asset_acquisition", {"proposed_price":"500000","asset_scope":"合成软件资产", "exclusive_scope":"独家", "retained_rights":"待议", "ip_ownership_evidence":"待法务核验"}), ("equity_investment", {"investment_amount":"800000", "equity_percent":"20", "investment_structure":"new_equity"})])
+def test_partner_manager_original_management_dispatch(dynamic_chat_runtime, monkeypatch, model, terms, sku):
+    from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+
+    state = dynamic_chat_runtime
+    _set_host(monkeypatch, sku)
+    context = _platform_account(state)
+    params = {"employee_id":"ecosystem-partner-onboard-officer", "task":"内部合成合作讨论草拟", "input":{"action":"prepare_cooperation_proposal", "partner_profile":{"partner_name":"合成伙伴", "goal":"内部模拟，不外发", "model":model,"terms":terms}}}
+    body = {"task_id":"partner-"+model, "tool_id":"employee", "action":"execute", "params":params, "runtime_context":{"source":"admin_employee_workspace"}}
+    state.actions = [{"tool_id":"employee", "action":"execute", "call_id":"partner-draft", "params":{"employee_call":"original"}}]
+    state.review = lambda prompt: fixture_goal_review(prompt, kind="read")
+    response = state.client.post("/api/agent/tasks", json=body)
+    assert response.status_code == 202, response.text
+    parent_id = response.json()["data"]["run_id"]
+    parent = state.repository.get(parent_id)
+    assert parent.metadata["management_dispatch_sha256"]
+    state.drain(parent_id)
+    assert state.receipts
+    pending = state.receipts[0]
+    assert pending.get("pending_approval"), pending
+    child = state.repository.get(pending["run_id"])
+    assert child.metadata["runtime_context"]["parent_run_id"] == parent_id
+    token = issue_approval_grant(child, principal_id=context["user_id"])["grant"]
+    approve_and_enqueue(state.repository, state.queue, run_id=child.run_id, token=token, principal_id=context["user_id"], runtime_context=context, authenticated_actor_binding=context["_actor_authorization"])
+    observed = state.drain(child.run_id)
+    assert observed.tool_calls
+    output = observed.tool_calls[0].output
+    def result(obj):
+        if isinstance(obj,dict):
+            if obj.get("model") == model and obj.get("status") == "draft_needs_review": return obj
+            return next((value for child in obj.values() if (value := result(child))), None)
+        if isinstance(obj,list): return next((value for child in obj if (value := result(child))),None)
+    draft = result(output)
+    assert draft and draft["read_only"] is True and draft["side_effects"] == [], output
+    assert draft["meta"]["sent"] is False
+    assert observed.status == "completed", (observed.status, observed.error, observed.tool_calls[0].metadata.get("verification"))
+    call, step = observed.tool_calls[0], observed.steps[0]
+    proof = call.metadata["verification"]
+    assert proof["status"] == "verified" and proof["code"] == "cooperation_employee_receipt", proof
+    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.verification_readback import verify_independent_result
+    read_scope = {**observed.metadata["runtime_context"], **task_execution_context(observed, step), "run_id":observed.run_id, "step_id":step.step_id, "idempotency_key":call.metadata.get("idempotency_key")}
+    for key in ("user_id", "parent_run_id", "task_id", "workspace_id", "mod_id"):
+        assert verify_independent_result(run=observed, step=step, call=call, output=output, context={**read_scope,key:"foreign"})["status"] == "failed"
+    assert verify_independent_result(run=observed, step=step, call=call, output={**output,"message":"altered"}, context=read_scope)["status"] == "failed"
+    parent = drain_original(state, parent_id, monkeypatch)
+    assert parent.status == "completed", (parent.status, parent.error)
