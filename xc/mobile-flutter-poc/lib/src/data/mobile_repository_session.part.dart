@@ -138,6 +138,27 @@ abstract class _RepoSessionBase extends _RepoRootBase {
     ]);
   }
 
+  /// The server checks the current account and signed Mod installation.
+  /// Never restore optional executable contacts from a stale offline cache.
+  Future<Set<String>> loadVisibleSuperEmployeeIds() async {
+    final generation = _client.authGeneration;
+    final scope = await _offlineScope();
+    try {
+      final response = await _client.fixedContacts();
+      await _requireDisplayScope(scope);
+      if (generation != _client.authGeneration || !response.success) return {};
+      final values = response.data?['super_employee_ids'];
+      if (values is! List) return {};
+      return values.whereType<String>().toSet();
+    } on MobileApiException catch (error) {
+      if (error.statusCode == 401 || error.statusCode == 403 || error.statusCode == 409) rethrow;
+      return {};
+    } catch (_) {
+      await _requireDisplayScope(scope);
+      return {};
+    }
+  }
+
   Future<List<ConversationItem>> loadConversations({
     bool adminMode = true,
     bool enterpriseMode = true,
@@ -151,6 +172,7 @@ abstract class _RepoSessionBase extends _RepoRootBase {
       adminMode: adminMode,
       showCustomerService: enterpriseMode && !adminMode,
       states: previews,
+      superEmployeeIds: adminMode ? await loadVisibleSuperEmployeeIds() : const {},
     );
     if (adminMode || enterpriseMode) {
       items.addAll(_employeeConversationItems(

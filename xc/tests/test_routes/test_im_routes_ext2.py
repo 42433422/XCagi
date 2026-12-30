@@ -18,6 +18,9 @@ from tests.fixtures.employee_test_identity import admin_employee_client as admin
 from tests.fixtures.employee_test_identity import (
     assert_admin_employee_call as _assert_admin_employee_call,
 )
+from tests.fixtures.employee_test_identity import (
+    installed_super_employee_gate as installed_super_employee_gate,
+)
 
 # ---------------------------------------------------------------------------
 # _uid
@@ -359,7 +362,7 @@ class TestImRoutes:
             )
         assert resp.status_code == 403
 
-    def test_codex_super_employee_invokes_service_for_admin(self, admin_employee_client):
+    def test_codex_super_employee_invokes_service_for_admin(self, admin_employee_client, installed_super_employee_gate):
         service_result = {
             "employee": {"id": "codex-super-employee", "name": "超级员工-Codex"},
             "dispatch": {"request_id": "req-1", "status": "queued", "queued": True},
@@ -379,6 +382,48 @@ class TestImRoutes:
         assert data["success"] is True
         assert data["dispatch"]["status"] == "queued"
         _assert_admin_employee_call(mock_svc, "修复登录问题")
+
+    @pytest.mark.parametrize(
+        ("tool", "service"),
+        (
+            ("codex", "CodexSuperEmployeeService"),
+            ("claude", "ClaudeSuperEmployeeService"),
+            ("cursor", "CursorSuperEmployeeService"),
+            ("trae", "TraeSuperEmployeeService"),
+        ),
+    )
+    def test_market_only_legacy_super_post_uses_live_install_gate(
+        self, admin_employee_client, monkeypatch, tool, service
+    ):
+        from fastapi import HTTPException
+
+        monkeypatch.setenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", "1")
+        installed = set()
+
+        def original_install_gate(request, mod_id):
+            assert mod_id == f"xcagi-super-{tool}"
+            if mod_id not in installed:
+                raise HTTPException(403, "fixture: not installed or revoked")
+
+        monkeypatch.setattr(
+            "app.mod_sdk.runtime_frontend.authorized_runtime", original_install_gate
+        )
+        endpoint = f"/api/admin/{tool}-super-employee/messages"
+        with patch(f"app.fastapi_routes.im_routes.{service}") as service_cls:
+            service_cls.return_value.invoke.return_value = {"dispatch": {"status": "queued"}}
+            service_cls.return_value.list_messages.return_value = [
+                {"role": "assistant", "body": "historical reply"}
+            ]
+            assert admin_employee_client.post(endpoint, json={"message": "work"}).status_code == 403
+            service_cls.return_value.invoke.assert_not_called()
+            installed.add(f"xcagi-super-{tool}")
+            assert admin_employee_client.post(endpoint, json={"message": "work"}).status_code == 200
+            installed.clear()
+            assert admin_employee_client.post(endpoint, json={"message": "work"}).status_code == 403
+            assert service_cls.return_value.invoke.call_count == 1
+            history = admin_employee_client.get(endpoint)
+            assert history.status_code == 200
+            assert history.json()["messages"][0]["body"] == "historical reply"
 
     def test_codex_super_employee_lists_messages_for_admin(self, client):
         with (
@@ -401,7 +446,7 @@ class TestImRoutes:
         mock_svc.list_messages.assert_called_once_with(user_id=1, limit=80)
 
     def test_trae_super_employee_invokes_with_factory_context(
-        self, admin_employee_client, monkeypatch
+        self, admin_employee_client, monkeypatch, installed_super_employee_gate
     ):
         monkeypatch.setenv("XCMAX_FACTORY_CAPABILITY_TOKEN", "factory-token")
         with patch("app.fastapi_routes.im_routes.TraeSuperEmployeeService") as service:

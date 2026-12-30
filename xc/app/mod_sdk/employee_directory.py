@@ -256,9 +256,15 @@ def visible_employee_directory(request: Any, *, include_admin: bool) -> list[dic
 
 def employee_ssot_for_request(request: Any, *, include_admin: bool) -> dict[str, Any]:
     from app.mod_sdk.employee_ssot import derive_employee_ssot
+    from app.mod_sdk.super_employee_market import market_only_enabled, visible_super_employee_ids
 
     employees = visible_employee_directory(request, include_admin=include_admin)
-    payload = derive_employee_ssot(installed_ids={row["pack_id"] for row in employees})
+    super_ids = visible_super_employee_ids(request) if include_admin else frozenset()
+    payload = derive_employee_ssot(
+        installed_ids={row["pack_id"] for row in employees}, super_ids=super_ids
+    )
+    payload["super_employee_market_only"] = market_only_enabled()
+    payload["super_employee_ids"] = sorted(super_ids)
     return scope_employee_ssot(payload, employees, include_admin=include_admin)
 
 
@@ -270,9 +276,15 @@ def scope_employee_ssot(
         SUPER_EMPLOYEE_CONTACT_ORDER,
         _employee_contact_record,
     )
+    from app.mod_sdk.super_employee_market import market_only_enabled
 
+    super_ids = set(SUPER_EMPLOYEE_CONTACT_ORDER)
+    if market_only_enabled():
+        verified_super = super_ids.intersection(payload.get("super_employee_ids") or ()) if include_admin else set()
+        employees = [row for row in employees if row["pack_id"] not in super_ids]
+        super_ids = verified_super
     allowed = {row["pack_id"] for row in employees}
-    contact_ids = allowed | (set(SUPER_EMPLOYEE_CONTACT_ORDER) if include_admin else set())
+    contact_ids = allowed | (super_ids if include_admin else set())
     payload["scope"] = "platform" if include_admin else "tenant"
     if not include_admin:
         payload["admin"] = {

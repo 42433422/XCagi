@@ -266,14 +266,19 @@ class TestSuperEmployeeContacts:
             "trae-super-employee": {"display_name": "Trae 超级员工", "summary": "Trae 派工"},
         }
 
+    def test_uninstalled_default_is_empty(self, monkeypatch):
+        _patch_super_registry(monkeypatch, self._registry())
+        monkeypatch.delenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", raising=False)
+        assert esc._super_employee_contacts() == []
+
     def test_all_four_in_order(self, monkeypatch):
         _patch_super_registry(monkeypatch, self._registry())
-        rows = esc._super_employee_contacts()
+        rows = esc._super_employee_contacts(frozenset(esc.SUPER_EMPLOYEE_CONTACT_ORDER))
         assert [r["employee_id"] for r in rows] == list(esc.SUPER_EMPLOYEE_CONTACT_ORDER)
 
     def test_codex_source_and_pinned(self, monkeypatch):
         _patch_super_registry(monkeypatch, self._registry())
-        rows = {r["employee_id"]: r for r in esc._super_employee_contacts()}
+        rows = {r["employee_id"]: r for r in esc._super_employee_contacts(frozenset(esc.SUPER_EMPLOYEE_CONTACT_ORDER))}
         codex = rows["codex-super-employee"]
         assert codex["source"] == "codex" and codex["pinned"] is True
         assert codex["department"] == "super" and codex["installed"] is True
@@ -284,7 +289,7 @@ class TestSuperEmployeeContacts:
 
     def test_summary_fallback_uses_display_tool(self, monkeypatch):
         _patch_super_registry(monkeypatch, self._registry())
-        rows = {r["employee_id"]: r for r in esc._super_employee_contacts()}
+        rows = {r["employee_id"]: r for r in esc._super_employee_contacts(frozenset(esc.SUPER_EMPLOYEE_CONTACT_ORDER))}
         assert "Cursor" in rows["cursor-super-employee"]["description"]
         assert "超级员工" in rows["cursor-super-employee"]["description"]
 
@@ -292,7 +297,7 @@ class TestSuperEmployeeContacts:
         _patch_super_registry(
             monkeypatch, self._registry(), factory_ids=frozenset({"trae-super-employee"})
         )
-        ids = [r["employee_id"] for r in esc._super_employee_contacts()]
+        ids = [r["employee_id"] for r in esc._super_employee_contacts(frozenset(esc.SUPER_EMPLOYEE_CONTACT_ORDER))]
         assert "trae-super-employee" not in ids
         assert len(ids) == 3
 
@@ -300,7 +305,7 @@ class TestSuperEmployeeContacts:
         registry = self._registry()
         del registry["claude-super-employee"]
         _patch_super_registry(monkeypatch, registry)
-        ids = [r["employee_id"] for r in esc._super_employee_contacts()]
+        ids = [r["employee_id"] for r in esc._super_employee_contacts(frozenset(esc.SUPER_EMPLOYEE_CONTACT_ORDER))]
         assert "claude-super-employee" not in ids
 
 
@@ -389,10 +394,14 @@ class TestDeriveEmployeeContacts:
             departments=departments,
             on_duty={"codex-super-employee"},
         )
-        rows = esc.derive_employee_contacts()
+        rows = esc.derive_employee_contacts(super_ids=frozenset({"codex-super-employee"}))
         codex_rows = [r for r in rows if r["employee_id"] == "codex-super-employee"]
         assert len(codex_rows) == 1
         assert codex_rows[0]["source"] == "codex"  # 超管版本优先，admin 重复被去重
+
+        assert not any(
+            r["employee_id"] == "codex-super-employee" for r in esc.derive_employee_contacts()
+        )
 
     def test_enterprise_listed_included_unlisted_skipped(self, monkeypatch):
         enterprise = {
@@ -494,7 +503,7 @@ class TestDeriveEmployeeContacts:
         monkeypatch.setattr(
             esc,
             "_super_employee_contacts",
-            lambda: [
+            lambda _super_ids=None: [
                 {"employee_id": "  "},
                 {"employee_id": "emp-dup", "department": "super"},
                 {"employee_id": "emp-dup", "department": "super"},

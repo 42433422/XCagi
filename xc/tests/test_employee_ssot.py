@@ -162,7 +162,7 @@ def test_platform_shell_employee_ssot_endpoint(monkeypatch):
         lambda request: SimpleNamespace(id=1, tier="admin", role="admin", tenant_id=None),
     )
     resp = asyncio.run(
-        platform_shell_employee_ssot(Request({"type": "http", "headers": []}), Response())
+        platform_shell_employee_ssot(Request({"type": "http", "path": "/api/platform-shell/employee-ssot", "headers": []}), Response())
     )
     assert resp["success"] is True
     assert len(resp["data"]["admin"]["departments"]) == 6
@@ -181,7 +181,7 @@ def test_mobile_employee_ssot_payload_matches_kotlin_dto():
     from app.fastapi_routes.mobile_api_extensions import _employee_ssot_payload
 
     principal = SimpleNamespace(id=1, tier="admin", role="admin", tenant_id=None)
-    payload = _employee_ssot_payload(Request({"type": "http", "headers": []}), principal)
+    payload = _employee_ssot_payload(Request({"type": "http", "path": "/api/mobile/v1/employee-ssot", "headers": []}), principal)
     assert {"schema_version", "admin", "enterprise", "contacts"} <= set(payload)
     assert len(payload["admin"]["departments"]) == 6
     assert len(payload["enterprise"]["layers"]) == 4
@@ -207,7 +207,11 @@ def test_employee_contacts_installed_planned_and_super():
 
     planned = all_planned_duty_employee_ids()
     sample_installed = set(list(planned)[:2])
-    contacts = derive_employee_contacts(installed_ids=sample_installed)
+    default_contacts = derive_employee_contacts(installed_ids=sample_installed)
+    assert not any(row["employee_id"].endswith("-super-employee") for row in default_contacts)
+    contacts = derive_employee_contacts(
+        installed_ids=sample_installed, super_ids=frozenset({"codex-super-employee"})
+    )
     by_id = {row["employee_id"]: row for row in contacts}
 
     assert by_id["codex-super-employee"]["pinned"] is True

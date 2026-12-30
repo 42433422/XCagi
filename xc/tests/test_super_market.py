@@ -19,12 +19,7 @@ from scripts.dev.publish_modstore import public_manifest_allowed
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-@pytest.mark.parametrize("tenant", [71, None])
-@pytest.mark.parametrize(
-    ("slug", "tool"),
-    [("codex", "codex"), ("cursor", "cursor_agent"), ("trae", "trae"), ("claude", "claude_code")],
-)
-def test_signed_super_module(tmp_path, monkeypatch, trusted_actor, slug, tool, tenant):
+def assert_signed_super_module_lifecycle(tmp_path, monkeypatch, trusted_actor, slug, tool, tenant):
     root = tmp_path / "mods"
     root.mkdir()
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
@@ -57,6 +52,23 @@ def test_signed_super_module(tmp_path, monkeypatch, trusted_actor, slug, tool, t
         "app.application.agent_orchestrator.run_repository._agent_run_repository", repo
     )
     host = FastAPI()
+    from fastapi import Request
+
+    from app.mod_sdk.super_employee_market import require_super_install, visible_super_employee_ids
+    from app.security.mobile_jwt import _issue_token
+
+    monkeypatch.delenv("XCAGI_SUPER_EMPLOYEE_MARKET_ONLY", raising=False)
+    token = _issue_token(
+        user_id=owner.user_id, session_id=owner.session_id, account_kind="admin",
+        username="synthetic-admin", ttl_hours=1, token_type="access",
+    )
+    mobile_request = Request({
+        "type": "http", "method": "GET", "path": "/api/mobile/v1/contacts/fixed",
+        "headers": [(b"authorization", f"Bearer {token}".encode()),
+                    (b"x-session-id", b"untrusted-conflicting-session")],
+    })
+    assert visible_super_employee_ids(owner.request) == set()
+    assert visible_super_employee_ids(mobile_request) == set()
     source = Path(__file__).resolve().parents[1] / "mods" / "tools" / mid
     assert public_manifest_allowed(json.loads((source / "manifest.json").read_text()))
     with request_entitlement_scope():
@@ -71,6 +83,9 @@ def test_signed_super_module(tmp_path, monkeypatch, trusted_actor, slug, tool, t
         )
         assert ok, detail
         assert mod_manager._register_single_mod_http_routes(host, manager, mid)
+    assert visible_super_employee_ids(owner.request) == {f"{slug}-super-employee"}
+    assert visible_super_employee_ids(mobile_request) == {f"{slug}-super-employee"}
+    require_super_install(mobile_request, slug)
     client = TestClient(host, headers=owner.headers)
     path = f"/api/mod/{mid}/messages"
     task = {"message": "test", "request_id": "unique"}
@@ -103,3 +118,23 @@ def test_signed_super_module(tmp_path, monkeypatch, trusted_actor, slug, tool, t
         db.get(LoginSession, owner.session_row_id).entitled_mod_ids_json = "[]"
     assert client.get(path).status_code == 403
     assert client.post(path, json=task).status_code == 403
+    assert visible_super_employee_ids(owner.request) == set()
+    assert visible_super_employee_ids(mobile_request) == set()
+    # Regrant only this test owner's original entitlement; actual uninstall then
+    # removes availability without removing the already persisted task receipt.
+    with owner.factory.begin() as db:
+        db.get(LoginSession, owner.session_row_id).entitled_mod_ids_json = json.dumps([mid])
+    assert visible_super_employee_ids(owner.request) == {f"{slug}-super-employee"}
+    removed, detail = manager.uninstall_mod(mid)
+    assert removed, detail
+    assert visible_super_employee_ids(owner.request) == set()
+    assert repo.get(receipt["run_id"]) is not None
+
+
+@pytest.mark.parametrize("tenant", [71, None])
+@pytest.mark.parametrize(
+    ("slug", "tool"),
+    [("codex", "codex"), ("cursor", "cursor_agent"), ("trae", "trae"), ("claude", "claude_code")],
+)
+def test_signed_super_module(tmp_path, monkeypatch, trusted_actor, slug, tool, tenant):
+    assert_signed_super_module_lifecycle(tmp_path, monkeypatch, trusted_actor, slug, tool, tenant)

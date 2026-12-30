@@ -427,7 +427,7 @@ class TestMobileAiGroupRemoveMember:
 @pytest.mark.usefixtures("offline_circle_reports")
 class TestMobileAiGroupCandidates:
     @pytest.mark.asyncio
-    async def test_returns_super_employee_candidates(self, mobile_api):
+    async def test_returns_super_employee_candidates(self, mobile_api, monkeypatch):
         request = admin_request()
         candidates = [
             {
@@ -446,9 +446,20 @@ class TestMobileAiGroupCandidates:
             patch.object(mobile_api, "_mobile_group_mode", return_value="admin"),
             patch.object(mobile_api, "AiGroupChatService", return_value=svc),
         ):
+            from fastapi import HTTPException
+
+            uninstalled = await mobile_api.mobile_ai_group_candidates(request=request, user=mobile_user())
+            assert uninstalled["data"]["candidates"] == []
+
+            def install(_request, mod_id):
+                if mod_id != "xcagi-super-codex":
+                    raise HTTPException(403, "fixture not installed")
+
+            monkeypatch.setattr("app.mod_sdk.runtime_frontend.authorized_runtime", install)
             result = await mobile_api.mobile_ai_group_candidates(request=request, user=mobile_user())
 
+        expected = [{**candidates[0], "mod_id": "xcagi-super-codex"}]
         assert result["success"] is True
-        assert result["data"]["candidates"] == candidates
-        assert result["data"]["items"] == candidates
+        assert result["data"]["candidates"] == expected
+        assert result["data"]["items"] == expected
         assert result["data"]["count"] == 1

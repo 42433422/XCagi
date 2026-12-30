@@ -32,15 +32,16 @@ List<ConversationItem> _fixedConversationItems({
   required bool adminMode,
   required bool showCustomerService,
   required Map<String, _ConversationListState> states,
+  Set<String> superEmployeeIds = const {},
 }) {
   final shortcuts = [
     (PinnedIds.assistant, ConversationType.pinnedAssistant,
         MobileConversationRuntimePolicy.assistantDisplayName(adminMode)),
     if (adminMode) ...[
-      (PinnedIds.codex, ConversationType.pinnedCodex, '超级员工-Codex'),
-      (PinnedIds.cursor, ConversationType.pinnedCursor, '超级员工-Cursor'),
-      (PinnedIds.claude, ConversationType.pinnedClaude, '超级员工-Claude'),
-      (PinnedIds.trae, ConversationType.pinnedTrae, '超级员工-Trae'),
+      if (superEmployeeIds.contains(AiGroupMemberIds.codexSuperEmployee)) (PinnedIds.codex, ConversationType.pinnedCodex, '超级员工-Codex'),
+      if (superEmployeeIds.contains(AiGroupMemberIds.cursorSuperEmployee)) (PinnedIds.cursor, ConversationType.pinnedCursor, '超级员工-Cursor'),
+      if (superEmployeeIds.contains(AiGroupMemberIds.claudeSuperEmployee)) (PinnedIds.claude, ConversationType.pinnedClaude, '超级员工-Claude'),
+      if (superEmployeeIds.contains(AiGroupMemberIds.traeSuperEmployee)) (PinnedIds.trae, ConversationType.pinnedTrae, '超级员工-Trae'),
     ],
     if (showCustomerService) (PinnedIds.cs, ConversationType.pinnedCs, '专属客服'),
   ];

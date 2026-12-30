@@ -31,7 +31,7 @@ def test_mobile_admin_has_no_dedicated_cs():
         "assistant_chat",
         "assistant",
     )
-    assert _kinds(r["bottom"]) == ["super", "super"]
+    assert _kinds(r["bottom"]) == []  # New admin with no verified installations.
     all_kinds = _kinds(r["top"]) + _kinds(r["bottom"])
     assert "dedicated_cs" not in all_kinds
 
@@ -50,8 +50,13 @@ def test_xiaoc_not_conflated_with_dedicated_cs():
 def test_super_employees_admin_only():
     # 超级员工仅管理端开放：admin 端有,enterprise 端无。
     admin = surface_contacts.mobile_fixed_contacts("admin")
-    admin_super = {e["id"] for e in admin["bottom"] if e["kind"] == "super"}
-    assert admin_super == {"claude-super-employee", "codex-super-employee"}
+    assert {e["id"] for e in admin["bottom"] if e["kind"] == "super"} == set()
+    installed = surface_contacts.mobile_fixed_contacts(
+        "admin", super_ids=frozenset({"cursor-super-employee"})
+    )
+    assert {e["id"] for e in installed["bottom"] if e["kind"] == "super"} == {
+        "cursor-super-employee"
+    }
 
     ent = surface_contacts.mobile_fixed_contacts("enterprise")
     ent_super = {e["id"] for e in ent["bottom"] if e["kind"] == "super"}

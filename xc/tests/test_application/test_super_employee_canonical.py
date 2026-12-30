@@ -18,6 +18,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from tests.fixtures.employee_test_identity import installed_super_employee_gate as installed_super_employee_gate
+
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import consume_approval_grant
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -716,7 +718,9 @@ def test_approved_envelope_round_trips_through_original_desktop_queue(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_stream", [False, True], ids=["json-first", "sse-first"])
-async def test_mobile_explicit_host_replays_same_run_without_para(core, monkeypatch, first_stream):
+async def test_mobile_explicit_host_replays_same_run_without_para(
+    core, monkeypatch, first_stream, installed_super_employee_gate
+):
     from app.fastapi_routes import mobile_api_extensions as routes
     from app.fastapi_routes.mobile_extensions.models import CodexSuperEmployeeMobileMessageBody
 
@@ -750,3 +754,16 @@ async def test_mobile_explicit_host_replays_same_run_without_para(core, monkeypa
     assert run.steps[0].params["transport"] == ("cli_stream" if first_stream else "host_cli")
     assert len(core.repo.list_recent()) == 1
     assert run.steps[0].attempt_count == 0 and not run.tool_calls
+
+
+@pytest.mark.parametrize("tenant", [71, None])
+@pytest.mark.parametrize(
+    ("slug", "tool"),
+    [("codex", "codex"), ("cursor", "cursor_agent"), ("trae", "trae"), ("claude", "claude_code")],
+)
+def test_signed_market_super_employee_install_and_revocation_preserve_sql_receipt(
+    tmp_path, monkeypatch, trusted_actor, slug, tool, tenant
+):
+    from tests.test_super_market import assert_signed_super_module_lifecycle
+
+    assert_signed_super_module_lifecycle(tmp_path, monkeypatch, trusted_actor, slug, tool, tenant)

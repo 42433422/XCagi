@@ -111,12 +111,17 @@ def _employee_contact_record(
     }
 
 
-def _super_employee_contacts() -> list[dict[str, Any]]:
+def _super_employee_contacts(super_ids: frozenset[str] | None = None) -> list[dict[str, Any]]:
     from app.mod_sdk import assistant_ssot
+    from app.mod_sdk.super_employee_market import market_only_enabled
 
+    if super_ids is None:
+        super_ids = frozenset() if market_only_enabled() else frozenset(SUPER_EMPLOYEE_CONTACT_ORDER)
     registry = assistant_ssot.super_employees()
     out: list[dict[str, Any]] = []
     for emp_id in SUPER_EMPLOYEE_CONTACT_ORDER:
+        if emp_id not in super_ids:
+            continue
         meta = registry.get(emp_id)
         if not isinstance(meta, dict):
             continue
@@ -148,6 +153,7 @@ def derive_employee_contacts(
     *,
     include_super: bool = True,
     include_enterprise_listed: bool = True,
+    super_ids: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """三端统一的员工联系人列表（Web IM / 手机消息 / AI 员工页共用）。"""
     from app.mod_sdk.employee_ssot import (
@@ -155,7 +161,9 @@ def derive_employee_contacts(
         derive_admin_duty_roster,
         load_enterprise_employees,
     )
+    from app.mod_sdk.super_employee_market import market_only_enabled
 
+    reserved_super_ids = frozenset(SUPER_EMPLOYEE_CONTACT_ORDER) if market_only_enabled() else frozenset()
     installed = frozenset(str(x).strip() for x in (installed_ids or ()) if str(x).strip())
     manifest_meta = load_employee_manifest_meta()
     admin = derive_admin_duty_roster(installed_ids=installed)
@@ -164,7 +172,7 @@ def derive_employee_contacts(
     contacts: list[dict[str, Any]] = []
 
     if include_super:
-        for row in _super_employee_contacts():
+        for row in _super_employee_contacts(super_ids):
             eid = str(row.get("employee_id") or "").strip()
             if not eid or eid in seen:
                 continue
@@ -179,7 +187,7 @@ def derive_employee_contacts(
             if not isinstance(emp, dict):
                 continue
             eid = str(emp.get("id") or "").strip()
-            if not eid or eid in seen:
+            if not eid or eid in seen or eid in reserved_super_ids:
                 continue
             seen.add(eid)
             meta = manifest_meta.get(eid) or {}
@@ -203,7 +211,7 @@ def derive_employee_contacts(
             if meta.get("listing") != LISTING_LISTED:
                 continue
             eid = str(meta.get("id") or "").strip()
-            if not eid or eid in seen:
+            if not eid or eid in seen or eid in reserved_super_ids:
                 continue
             seen.add(eid)
             display = str(

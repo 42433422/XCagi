@@ -380,6 +380,11 @@ abstract class _ApiWorkBase extends _ApiPairingBase {
     return MobileEnvelope.fromJson(json, _asObjectMap);
   }
 
+  Future<MobileEnvelope<Map<String, Object?>>> fixedContacts() async {
+    final json = await getJson(XcagiMobileEndpoints.fixedContacts);
+    return MobileEnvelope.fromJson(json, _asObjectMap);
+  }
+
   /// 统一员工目录：与桌面端员工工作台、信息页同源。
   Future<MobileEnvelope<List<Map<String, Object?>>>> employeeDirectory() async {
     final json = await getJson(XcagiMobileEndpoints.employeeDirectory);

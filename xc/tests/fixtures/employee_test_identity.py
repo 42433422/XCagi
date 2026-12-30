@@ -73,3 +73,15 @@ def assert_admin_employee_call(service, message, **expected_context):
     assert context["_actor_authorization"]["user_id"] == "1"
     for key, value in expected_context.items():
         assert context[key] == value
+
+
+@pytest.fixture
+def installed_super_employee_gate(monkeypatch):
+    """Business route tests isolate a synthetic verified-install gate; real signing has its own suite."""
+    from app.mod_sdk.super_employee_market import SUPER_MOD_TO_TOOL
+
+    def verified_install(_request, mod_id):
+        assert mod_id in SUPER_MOD_TO_TOOL
+        return {}, {}, "session:1"
+
+    monkeypatch.setattr("app.mod_sdk.runtime_frontend.authorized_runtime", verified_install)

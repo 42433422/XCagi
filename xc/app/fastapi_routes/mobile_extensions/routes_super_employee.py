@@ -309,6 +309,9 @@ class SuperEmployeeRoutes:
             _, err = ports.require_mobile_admin(request, user)
             if err is not None:
                 return err
+            from app.mod_sdk.super_employee_market import require_super_install
+
+            require_super_install(request, tool)
             require_execution_host(request)
             uid = ports.mobile_request_user_id(request, user)
             if uid <= 0:
@@ -625,6 +628,9 @@ class SuperEmployeeRoutes:
         _, error = self.ports.require_mobile_admin(request, user)
         if error is not None:
             return error
+        from app.mod_sdk.super_employee_market import require_super_install
+
+        require_super_install(request, tool)
         require_execution_host(request)
         uid = self.ports.mobile_request_user_id(request, user)
         if uid <= 0:

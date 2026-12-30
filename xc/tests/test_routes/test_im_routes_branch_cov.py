@@ -41,6 +41,9 @@ from tests.fixtures.employee_test_identity import admin_employee_client as admin
 from tests.fixtures.employee_test_identity import (
     assert_admin_employee_call as _assert_admin_employee_call,
 )
+from tests.fixtures.employee_test_identity import (
+    installed_super_employee_gate as installed_super_employee_gate,
+)
 
 
 @pytest.mark.parametrize("employee", ["claude", "cursor", "codex"])
@@ -56,7 +59,7 @@ def test_employee_invoke_requires_admin_session(admin_employee_client, trusted_a
 
 
 @pytest.mark.parametrize("employee", ["claude", "cursor", "codex"])
-def test_employee_invoke_persists_pending_approval(admin_employee_client, monkeypatch, employee):
+def test_employee_invoke_persists_pending_approval(admin_employee_client, monkeypatch, employee, installed_super_employee_gate):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.super_employee_service import SuperEmployeeService
 
@@ -1005,6 +1008,7 @@ class TestListConversationsErrors:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestClaudeSuperEmployeeRoutes:
     def test_list_messages_admin(self, client: TestClient) -> None:
         with (
@@ -1097,6 +1101,7 @@ class TestClaudeSuperEmployeeRoutes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestCursorSuperEmployeeRoutes:
     def test_list_messages_admin(self, client: TestClient) -> None:
         with (
@@ -1163,6 +1168,7 @@ class TestCursorSuperEmployeeRoutes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("installed_super_employee_gate")
 class TestCodexSuperEmployeeAdditional:
     def test_invoke_with_body_field(self, admin_employee_client: TestClient) -> None:
         with patch("app.fastapi_routes.im_routes.CodexSuperEmployeeService") as mock_svc_cls:

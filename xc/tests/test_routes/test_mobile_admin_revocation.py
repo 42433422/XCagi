@@ -155,6 +155,14 @@ def mobile_client(admin_session, monkeypatch):
     service = Mock()
     service.invoke.return_value = {"accepted": True}
     monkeypatch.setattr(extension, "CodexSuperEmployeeService", lambda: service)
+
+    def installed_codex(request, mod_id):
+        from app.infrastructure.auth.dependencies import session_id_from_request
+        assert mod_id == "xcagi-super-codex"
+        assert session_id_from_request(request) == "synthetic-admin-session"
+        return {}, {}, "session:1"
+
+    monkeypatch.setattr("app.mod_sdk.runtime_frontend.authorized_runtime", installed_codex)
     # Business-only fake: no factory credential or external worker is created.
     monkeypatch.setattr(extension, "factory_context", lambda **kw: kw["base"])
     app = FastAPI()
