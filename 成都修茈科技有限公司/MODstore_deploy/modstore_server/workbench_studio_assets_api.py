@@ -494,7 +494,6 @@ async def upload_custom_delivery_recording(
     digest = hashlib.sha256(payload).hexdigest()
     from modstore_server.customer_service_delivery_models import custom_delivery_evidence
 
-
     with sf() as session:
         ticket = _recording_ticket(session, owner, ticket_id)
         if ticket.status not in {"open", "pending", "queued", "processing", "awaiting_customer"}:
@@ -659,25 +658,16 @@ def _recording_images(path, record):
     if hashlib.sha256(data).hexdigest() != record["sha256"]:
         raise HTTPException(409, "原件已变更")
     parts = []
-    with av.open(
-        io.BytesIO(data), format="mov", options={"protocol_whitelist": "pipe"}
-    ) as video:
+    with av.open(io.BytesIO(data), format="mov", options={"protocol_whitelist": "pipe"}) as video:
         stream = video.streams.video[0]
         stream.thread_count = 2
         duration = record["duration_ms"]
         count = min(16, max(1, (duration + 999) // 1000))
         for n in range(count):
-            target = int(
-                (stream.start_time or 0)
-                + duration * n / count / 1000 / stream.time_base
-            )
+            target = int((stream.start_time or 0) + duration * n / count / 1000 / stream.time_base)
             video.seek(target, stream=stream)
             frame = next(
-                (
-                    f
-                    for f in video.decode(stream)
-                    if f.pts is not None and f.pts >= target
-                ),
+                (f for f in video.decode(stream) if f.pts is not None and f.pts >= target),
                 None,
             )
             if frame is None:
@@ -770,13 +760,7 @@ async def analyze_recording(
     with get_session_factory()() as db:
         result = await llm_api_merged.llm_chat(request, body, db, user)
     try:
-        content = (
-            result["content"]
-            .strip()
-            .removeprefix("```json")
-            .removesuffix("```")
-            .strip()
-        )
+        content = result["content"].strip().removeprefix("```json").removesuffix("```").strip()
         if not result["ok"] or len(content) > 12000:
             raise ValueError
         brief = RecordingBrief.model_validate_json(content).model_dump()
@@ -796,7 +780,5 @@ async def analyze_recording(
             analyzed_at=datetime.now(UTC).isoformat(),
             model_request_id=result.get("request_id"),
         )
-        _save_recordings(
-            session, ticket, owner, ticket_id, revision, previous, evidence
-        )
+        _save_recordings(session, ticket, owner, ticket_id, revision, previous, evidence)
     return row

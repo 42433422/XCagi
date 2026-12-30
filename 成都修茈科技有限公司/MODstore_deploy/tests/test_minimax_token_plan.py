@@ -231,3 +231,20 @@ async def test_admin_control_plane_exposes_quota_and_autopilot_status(monkeypatc
     assert quota["actor"] == "admin:7"
     assert autopilot["enabled"] is False
     assert autopilot["scope"] == "platform_ai_employees"
+
+
+@pytest.mark.asyncio
+async def test_admin_read_keeps_mimo_and_kimi_code_separate(monkeypatch):
+    async def snapshot(*, live_probe):
+        return {"ok": True, "live_probe": live_probe, "providers": [{"provider": "xiaomi"}]}
+
+    async def subscription():
+        return {"provider": "kimi_code"}
+
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", snapshot)
+    monkeypatch.setattr(llm_quota_monitor, "kimi_code_subscription", subscription)
+    result = await llm_api.get_platform_runtime_route_quota(
+        live_probe=0, admin=SimpleNamespace(id=7)
+    )
+    assert result["actor"] == "admin:7" and result["live_probe"] is False
+    assert [row["provider"] for row in result["providers"]] == ["xiaomi", "kimi_code"]

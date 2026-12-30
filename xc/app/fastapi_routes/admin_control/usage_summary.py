@@ -188,10 +188,12 @@ def project_model_resources(local: JsonObject, snapshot: JsonObject | None = Non
                     )
             except (OSError, ValueError):
                 status = "unknown"
-        if provider == "MiMo" and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+        if provider in {"Kimi","MiMo"} and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+            from app.application.quota_window_projection import kimi_code_windows
+            source, project = ("kimi_code", kimi_code_windows) if provider == "Kimi" else ("xiaomi", xiaomi_credit_windows)
             for row in snapshot.get("providers") or []:
-                if isinstance(row, dict) and row.get("provider") == "xiaomi" and row.get("configured") is True:
-                    status, windows = xiaomi_credit_windows(row, checked_at=snapshot.get("checked_at"))
+                if isinstance(row, dict) and row.get("provider") == source and row.get("configured") is True:
+                    status, windows = project(row, checked_at=snapshot.get("checked_at"))
                     break
         providers.append({
             "provider": provider,

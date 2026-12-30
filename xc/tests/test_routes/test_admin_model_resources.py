@@ -178,3 +178,19 @@ def test_bound_codex_snapshot(tmp_path, monkeypatch):
     assert "owner" not in str(read())
     monkeypatch.setenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", "other")
     assert read()["quota_windows"] == []
+
+
+def test_kimi_subscription_is_not_moonshot_cash():
+    row = {"provider":"kimi_code","configured":True,"source":"kimi_code_usages","visibility":"exact",
+           "resources":[{"resource":name,"used_ratio":0.0759,"reset_time":"2099-01-01T00:00:00Z"}
+                        for name in ("limit_5h","limit_month_total","limit_month_code")]}
+    snap = {"scope":"platform_ai_employees","ok":True,"checked_at":datetime.now(UTC).isoformat(),
+            "live_probe":False,"providers":[row]}
+    def windows():
+        return project_model_resources({},snap)["providers"][0]["quota_windows"]
+    assert [w["remaining"] for w in windows()] == [92.41]*3
+    row["source"]="moonshot_cn_open_api_prepaid_balance"
+    assert not windows()
+    row["source"]="kimi_code_usages"
+    snap["checked_at"]="2020-01-01T00:00:00Z"
+    assert not windows()

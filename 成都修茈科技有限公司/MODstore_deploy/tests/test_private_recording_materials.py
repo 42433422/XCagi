@@ -142,27 +142,16 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
     monkeypatch.setattr(llm_api_merged, "llm_chat", vision)
     analysis = f"{url}/{v['asset_id']}/analyze"
     review = {"owner_reviewed": "true", "sha256": v["sha256"]}
-    assert (
-        client.post(analysis, headers=h1, data={"sha256": v["sha256"]}).status_code
-        == 400
-    )
+    assert client.post(analysis, headers=h1, data={"sha256": v["sha256"]}).status_code == 400
     assert client.post(analysis, headers=h2, data=review).status_code == 404
-    assert (
-        client.post(
-            analysis, headers=h1, data={**review, "sha256": "wrong"}
-        ).status_code
-        == 404
-    )
+    assert client.post(analysis, headers=h1, data={**review, "sha256": "wrong"}).status_code == 404
     assert not calls
     for _ in range(2):
         got = client.post(analysis, headers=h1, data=review)
         assert got.status_code == 200, got.text
         assert got.json()["brief"]["acceptance"] == ["确认蓝色"]
     assert len(calls) == 1
-    assert (
-        client.get(url, headers=h1).json()["recordings"][0]["brief"]
-        == got.json()["brief"]
-    )
+    assert client.get(url, headers=h1).json()["recordings"][0]["brief"] == got.json()["brief"]
     assert post(h1).status_code == 409
     assert post(h1, segment_index="2", source_start_ms="3000").status_code == 409
     ok2 = post(h1, segment_index="2", source_start_ms="4000")
