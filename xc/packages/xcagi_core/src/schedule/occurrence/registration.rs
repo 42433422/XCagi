@@ -3,7 +3,7 @@
 #[cfg(feature = "python")]
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyInt, PyList},
+    types::{PyDict, PyInt, PyList, PyString},
 };
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -67,8 +67,49 @@ fn employee_calendar_matches(
             || record.contains(format!("{prefix}monthly_rule"))?))
 }
 
+// A changed scope, calendar or window starts a new generation. Never carry
+// a notice grant across generations, even if its channel was enabled before.
 #[cfg(feature = "python")]
-native_functions!(pub(super) register; employee_calendar_matches, employee_registration_window);
+#[pyfunction]
+fn employee_cron_renewal<'p>(
+    old: &Bound<'p, PyDict>,
+    calendar: &Bound<'p, PyDict>,
+    bounds: &Bound<'p, PyDict>,
+    scope: &str,
+    enabled: bool,
+    notices: (Option<bool>, Option<bool>),
+    issue: &Bound<'p, PyAny>,
+) -> PyResult<(bool, Bound<'p, PyDict>)> {
+    use crate::context::View;
+    let renew = enabled
+        && dict_field!(old, "enabled").is_true()
+        && dict_field!(old, "scope_hash").eq(scope)?
+        && dict_field!(old, "effective_start").eq(dict_field!(bounds, "effective_start"))?
+        && dict_field!(old, "effective_end").eq(dict_field!(bounds, "effective_end"))?
+        && dict_field!(old, "registered_at").is_instance_of::<PyString>()
+        && employee_calendar_matches(old, calendar, "")?;
+    let grants = PyDict::new(old.py());
+    grants.set_item("generation", issue.call1((renew,))?)?;
+    for (key, choice) in [
+        ("failure_notice_grant", notices.0),
+        ("result_notice_grant", notices.1),
+    ] {
+        if !enabled || choice == Some(false) {
+            continue;
+        }
+        match old.get_item(key)? {
+            Some(prior) if renew && prior.is_instance_of::<PyString>() && prior.is_truthy()? => {
+                grants.set_item(key, prior)?;
+            }
+            _ if choice == Some(true) => grants.set_item(key, issue.call1((false,))?)?,
+            _ => (),
+        }
+    }
+    Ok((renew, grants))
+}
+
+#[cfg(feature = "python")]
+native_functions!(pub(super) register; employee_calendar_matches, employee_registration_window, employee_cron_renewal);
 #[test]
 fn admitted_receipt_survives_expiry_but_new_work_does_not() {
     use employee_registration_window as check;

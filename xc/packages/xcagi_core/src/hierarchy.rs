@@ -456,8 +456,110 @@ impl GoalTree {
 }
 
 #[cfg(feature = "python")]
+fn consistent(aliases: &Row<'_>, call: &Bound<'_, PyAny>) -> PyResult<bool> {
+    use crate::context::{Meter, View};
+    let mut receipt = call.field("receipt")?;
+    if aliases.len() == 1 && receipt.is_exact_instance_of::<PyDict>() {
+        return Ok(call.field("hierarchy_plan_version")?.integer());
+    }
+    if !receipt.is_truthy()? {
+        receipt = PyDict::new(call.py()).into_any();
+    }
+    for (_, item) in aliases {
+        let evidence = item.field("receipt")?;
+        if !evidence.eq(&receipt)? {
+            return Ok(false);
+        }
+        for field in [
+            "state",
+            "child_run_id",
+            "tool_id",
+            "action",
+            "hierarchy_plan_version",
+        ] {
+            if !item.field(field)?.eq(call.field(field)?)? {
+                return Ok(false);
+            }
+        }
+        if !item.field("hierarchy_plan_version")?.integer() {
+            return Ok(false);
+        }
+        // Equality would allow True to stand in for version 1 and vice versa.
+        for field in ["success", "verified"] {
+            if !evidence
+                .call_method1("get", (field,))?
+                .is(&receipt.call_method1("get", (field,))?)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl GoalSchedule {
+    // Like Codex notify_parent_of_terminal_turn, bind the child to its original
+    // parent. A terminal event alone cannot release dependent business actions.
+    fn evaluate_calls(
+        &self,
+        tree: &GoalTree,
+        plan: &Row<'_>,
+        by_goal: &Row<'_>,
+        preview: bool,
+    ) -> PyResult<(Vec<String>, States, Paths)> {
+        use crate::context::View;
+        let mut tasks = Paths::new();
+        let mut facts = Vec::new();
+        if preview || !by_goal.is_empty() {
+            let nodes = plan.as_any().get_item("nodes")?.cast_into::<PyDict>()?;
+            facts.reserve(nodes.len());
+            for (key, node) in nodes {
+                let id = key.extract::<String>()?;
+                let cap = node.get_item("capability")?;
+                let blocked = node.get_item("blocked_on")?.is_truthy()?;
+                let composite = node.get_item("kind")?.eq("composite")?;
+                let mut fact = (blocked, composite, cap.is_truthy()?, None, true, false);
+                if let Some(group) = by_goal.get_item(&key)? {
+                    let aliases = group.cast::<PyDict>()?;
+                    let distinct = PyDict::new(key.py());
+                    for (_, item) in aliases {
+                        distinct.set_item(
+                            (item.field("child_task_id")?, item.field("fingerprint")?),
+                            item,
+                        )?;
+                    }
+                    if preview {
+                        let ids = tasks.entry(id.clone()).or_default();
+                        for (identity, _) in &distinct {
+                            ids.push(identity.get_item(0)?.str()?.extract()?);
+                        }
+                    }
+                    if let Some((_, call)) = distinct.iter().next().filter(|_| !blocked && fact.2) {
+                        fact.4 = consistent(aliases, &call)?;
+                        fact.5 = distinct.len() == 1
+                            && fact.4
+                            && crate::subtasks::hierarchy_bound_receipt(
+                                &call,
+                                &cap,
+                                plan.as_any().get_item("version")?,
+                                false,
+                            )?;
+                        let value = call.field("state")?;
+                        fact.3 = Some(if value.is_string() {
+                            value.extract()?
+                        } else {
+                            String::new()
+                        });
+                    }
+                }
+                facts.push((id, fact));
+            }
+        }
+        let (eligible, states) = self.evaluate(tree, facts)?;
+        Ok((eligible, states, tasks))
+    }
     #[pyo3(name = "evaluate")]
     fn py_evaluate(
         &self,

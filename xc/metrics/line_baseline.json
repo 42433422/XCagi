@@ -1,5 +1,5 @@
 {
-  "lines": 3172623,
+  "lines": 3172608,
   "updated": "2026-12-31",
-  "note": "Reuse the original native request encoding, structured sampling events and employee role grant checks"
+  "note": "Unify bounded tool loop detection, schedule grants, hierarchical receipt facts and workflow routing"
 }

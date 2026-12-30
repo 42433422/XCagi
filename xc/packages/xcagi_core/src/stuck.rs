@@ -2,13 +2,17 @@
 //! Each ledger row pairs an action and outcome, so the 20-event window is 10 rows.
 use std::collections::HashSet;
 
+const WINDOW: usize = 10;
+#[cfg(feature = "python")]
+pub(crate) mod ledger;
+
 /// Equality keys for action and outcome, response group, invalid action, error.
 /// The detector does not need to copy a user's tool arguments or business data.
 pub type Observation = (usize, usize, String, bool, bool);
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn detect_tool_loop(history: Vec<Observation>) -> Option<&'static str> {
-    let rows = &history[history.len().saturating_sub(10)..];
+    let rows = &history[history.len().saturating_sub(WINDOW)..];
     let repeats = |count: usize, period: usize| {
         let Some(start) = rows.len().checked_sub(count) else {
             return false;

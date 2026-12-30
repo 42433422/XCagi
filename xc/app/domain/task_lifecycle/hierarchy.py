@@ -412,46 +412,16 @@ def _hierarchy_states(plan, calls, tree: GoalTree, *, preview: bool = False):
     for node_id in by_goal:
         if node_id not in nodes or nodes[node_id]["kind"] != "atomic":
             _reject("hierarchy_evidence_mismatch", "业务回执关联的原子目标不存在")
-    facts, rows = [], {}
-    # Dispatch without any bound calls has no receipt that can verify a prerequisite.
-    for key, node in nodes.items() if preview or by_goal else ():
-        aliases = by_goal.get(key, {})
-        associated = {
-            (call.get("child_task_id"), call.get("fingerprint")): call
-            for call in aliases.values()
+    eligible, states, tasks = schedule.evaluate_calls(tree, plan, by_goal, preview)
+    if not preview:
+        return eligible, {}
+    return eligible, {
+        key: {
+            "state": state, "child_node_ids": children[key],
+            "call_ids": sorted(by_goal.get(key, ())), "task_ids": sorted(tasks.get(key, ())),
         }
-        state, consistent, valid = None, True, False
-        if associated and not node["blocked_on"] and node["capability"]:
-            call = next(iter(associated.values()))
-            receipt = call.get("receipt") or {}
-            fields = ("state", "child_run_id", "tool_id", "action", "hierarchy_plan_version")
-            if len(aliases) == 1 and type(call.get("receipt")) is dict:
-                consistent = type(call.get("hierarchy_plan_version")) is int
-            else:
-                consistent = all(
-                    item.get("receipt") == receipt
-                    and all(item.get(k) == call.get(k) for k in fields)
-                    and type(item.get("hierarchy_plan_version")) is int
-                    and all(
-                        (item.get("receipt") or {}).get(k) is receipt.get(k) for k in ("success", "verified")
-                    )
-                    for item in aliases.values()
-                )
-            valid = (
-                len(associated) == 1
-                and consistent
-                and hierarchy_bound_receipt(call, node["capability"], plan["version"], False)
-            )
-            state = call.get("state") if isinstance(call.get("state"), str) else ""
-        shape = bool(node["blocked_on"]), node["kind"] == "composite", bool(node["capability"])
-        facts.append((key, (*shape, state, consistent, valid)))
-        if preview:
-            rows[key] = {
-                "child_node_ids": children[key], "call_ids": sorted(aliases),
-                "task_ids": sorted(str(identity[0]) for identity in associated),
-            }
-    eligible, states = schedule.evaluate(tree, facts)
-    return eligible, {k: {"state": v, **rows[k]} for k, v in states} if preview else {}
+        for key, state in states
+    }
 
 
 def hierarchy_snapshot(

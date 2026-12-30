@@ -411,7 +411,7 @@ fn xcagi_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<TurnItems>()?;
     m.add_class::<TurnMessages>()?;
-    native_functions!(m; stuck::detect_tool_loop)?;
+    native_functions!(m; stuck::detect_tool_loop, stuck::ledger::commit_tool_observation)?;
     admission::register(m)?;
     agent_thread::register(m)?;
     employee::register(m)?;

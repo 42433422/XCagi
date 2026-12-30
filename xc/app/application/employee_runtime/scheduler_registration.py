@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from xcagi_core import clone_contract, employee_cron_renewal
+
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.domain.employee.registration_window import enrollment_matches, window_fields
+from app.domain.employee.registration_window import window_fields
 
 if TYPE_CHECKING:
     from app.application.employee_runtime.scheduler import EmployeeCronJob
@@ -36,7 +37,6 @@ def set_registration(
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.employee_runtime import scheduler_canonical as cron
     from app.db.models import UserPreference
-    from app.domain.employee.cron_failure_notice import registration_notice_grant
     from app.domain.shared_services.user_preference_service import _lock_preference_write
 
     cron._assert_context(context)
@@ -57,7 +57,7 @@ def set_registration(
         request = {"employee_id": job.employee_id, "task": job.task, "input": {}}
         if actor_tool_denial("employee", "execute", context, request) is not None:
             raise cron.UnifiedTaskConflictError("当前账号未获定时员工执行权限")
-    safe = {key: copy.deepcopy(context[key]) for key in _ENROLLMENT_FIELDS if key in context}
+    safe = {key: clone_contract(context[key]) for key in _ENROLLMENT_FIELDS if key in context}
     scope_hash = authorization_scope_hash(context)
     if enabled and authorization_scope_hash(safe) != scope_hash:
         raise cron.UnifiedTaskConflictError("当前授权包含不可持续的单次任务凭据")
@@ -71,27 +71,15 @@ def set_registration(
             if enabled
             else {k: old.get(k) for k in ("effective_start", "effective_end")}
         )
-        # Renewing the same enrollment must not erase an already due occurrence.
-        unchanged = (
-            enabled
-            and old.get("scope_hash") == scope_hash
-            and all(old.get(key) == value for key, value in bounds.items())
-            and enrollment_matches(old, job)
-            and isinstance(old.get("registered_at"), str)
-        )
-        generation = cron._registration_generation(old) if unchanged else uuid.uuid4().hex
-        grants = {}
-        for key, selection, label in (
-            ("failure_notice_grant", notify_on_execution_failure, "失败"),
-            ("result_notice_grant", notify_on_result_ready, "结果"),
-        ):
+        choices = (notify_on_execution_failure, notify_on_result_ready)
+        for selection, label in zip(choices, ("失败", "结果"), strict=True):
             if selection is not None and type(selection) is not bool:
                 raise cron.UnifiedTaskConflictError(f"{label}提醒需要登记负责人明确选择")
-            grant = registration_notice_grant(
-                enabled=enabled, same_enrollment=unchanged, previous=old.get(key), requested=selection
-            )
-            if grant:
-                grants[key] = grant
+        calendar = job.calendar_fields()
+        unchanged, grants = employee_cron_renewal(
+            old, calendar, bounds, scope_hash, enabled, choices,
+            lambda renew: cron._registration_generation(old) if renew else uuid.uuid4().hex,
+        )
         if row is None:
             row = UserPreference(user_id=owner, preference_key=cron._REGISTRATION_KEY)
             db.add(row)
@@ -102,8 +90,7 @@ def set_registration(
                 "employee_id": job.employee_id,
                 "registered_at": old["registered_at"] if unchanged else cron.datetime.now(cron.UTC).isoformat(),
                 "scope_hash": scope_hash,
-                "generation": generation,
-                **job.calendar_fields(),
+                **calendar,
                 "context": safe if enabled else {},
                 **bounds,
                 **grants,

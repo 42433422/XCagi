@@ -20,6 +20,7 @@ from typing import Any, cast
 
 from xcagi_core import (
     ReadWindow,
+    commit_tool_observation,
     model_routes_match,
     model_unsettled,
     runtime_binding_supported,
@@ -47,22 +48,10 @@ from app.application.agent_runtime.verification_budget import (
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
 from app.infrastructure.xiaox import lifecycle
-from app.infrastructure.xiaox.stuck_detection import (
-    build_observation_record,
-    loop_pattern,
-    record_loop_stop,
-)
 
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
 _MAX_TOOL_INVOCATIONS = 128
-# Distinct search results or varied execution errors are not business progress.
-_MAX_NO_BUSINESS_PROGRESS = 6
-# 10 条观测 = 20 个事件，与上游 StuckDetector 的扫描窗口一致。
-_TOOL_OBSERVATION_WINDOW = 10
-# 参数在变、结果却没有新业务事实时，连续这么多次即判定原地打转。
-_TOOL_NO_PROGRESS_REPETITIONS = 6
-_TOOL_OBSERVATION_SEEN = 64
 _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
@@ -633,112 +622,23 @@ class XiaoxBindingStore:
 
         screen = desktop_progress(result) if name in {"execute_action", "execute_read"} else ""
         outcome = canonical_digest(["screen", screen] if screen else [name, observation])
-        # Goal routing is checked by claim_call; changing it is not business progress.
-        record = build_observation_record(
-            name,
-            {key: value for key, value in arguments.items() if key != "goal_node_id"},
-            result,
-            observation,
-        )
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
-            answers = canonical_digest(goal_answers(run))
-            history = list(metadata.get("tool_observation_history") or [])
-            stalled = int(metadata.get("tool_observation_stalled") or 0)
-            no_business_progress = int(metadata.get("tool_no_business_progress") or 0)
-            if metadata.get("tool_observation_answers", answers) != answers:
-                history = []
-                metadata["tool_observation_seen"] = []
-                stalled = 0
-                no_business_progress = 0
+            receipt = None
             if polling:
-                # New async work or a changed receipt is progress; identical polls are not.
                 call = (metadata.get("calls") or {}).get(arguments.get("call_id")) or {}
                 key = str(call.get("child_task_id") or result.get("task_id") or "")
-                observations = metadata.setdefault("tool_receipt_observations", {})
-                receipt_digest = canonical_digest(_tool_observation("execute_action", result))
-                if key and observations.get(key) != receipt_digest:
-                    observations[key] = receipt_digest
-                    history = []
-                    metadata["tool_observation_seen"] = []
-                    stalled = 0
-                    if result.get("verified") is True and result.get("status") == "completed":
-                        no_business_progress = 0
-                metadata.update(
-                    tool_no_business_progress=no_business_progress,
-                    tool_observation_history=history,
-                    tool_observation_answers=answers,
-                    tool_observation_stalled=stalled,
-                )
-                return
-            history = (history + [record])[-_TOOL_OBSERVATION_WINDOW:]
-            stop_msg = _TOOL_STOP_MESSAGES["tool_loop_detected"]
-            if pattern := loop_pattern(history):
-                record_loop_stop(run, metadata, history, {"signal": pattern}, stop_msg)
-                return
-            seen = list(metadata.get("tool_observation_seen") or [])
-            stalled = stalled + 1 if outcome in seen else 0
-            execution = name in {"execute_action", "execute_read"}
-            verified = (
-                execution
-                and result.get("success") is True
-                and (result.get("verified") is True or result.get("contract_checked") is True)
-                and result.get("status") == "completed"
+                receipt = key, canonical_digest(_tool_observation("execute_action", result))
+            event = commit_tool_observation(
+                metadata, (name, arguments, result, observation),
+                (canonical_digest(goal_answers(run)), outcome, bool(screen),
+                 run.metadata.get(INTERACTIVE_BUDGET_KEY) is not None),
+                receipt,
             )
-            if (verified or screen) and outcome not in seen:
-                no_business_progress = 0
-            elif execution or name in {"capability_search", "capability_describe"}:
-                # A matching describe + verified replay is one stalled attempt.
-                # Both calls still count against the budget and loop detector.
-                prior = history[-2] if len(history) > 1 and isinstance(history[-2], dict) else {}
-                observation = prior.get("observation")
-                described = observation.get("capability") if isinstance(observation, dict) else None
-                if not (
-                    verified and isinstance(described, dict)
-                    and (prior.get("action") or {}).get("tool") == "capability_describe"
-                    and described.get("schema_digest")
-                    and all(
-                        described.get(k) == arguments.get(k) for k in ("tool_id", "action", "schema_digest")
-                    )
-                ):
-                    no_business_progress += 1
-            if outcome not in seen:
-                seen.append(outcome)
-            metadata.update(
-                tool_observation_history=history,
-                tool_observation_answers=answers,
-                tool_observation_seen=seen[-_TOOL_OBSERVATION_SEEN:],
-                tool_no_business_progress=no_business_progress,
-                tool_observation_stalled=stalled,
-            )
-            # Three unrelated lookups can discover separate contracts for one
-            # report. New contracts are useful for planning, never business progress.
-            def contracts(entry):
-                return {
-                    spec["schema_digest"] for spec in entry["observation"].get("capabilities", [])
-                    if isinstance(spec, dict) and isinstance(spec.get("schema_digest"), str)
-                    and spec["schema_digest"]
-                }
-
-            search_stalled = (
-                run.metadata.get(INTERACTIVE_BUDGET_KEY) is not None and len(history) >= 3
-                and all(isinstance(h, dict) and h.get("action", {}).get("tool") == "capability_search"
-                        for h in history[-3:])
-                and not contracts(record).difference(contracts(history[-2]), contracts(history[-3]))
-            )
-            if search_stalled or no_business_progress >= _MAX_NO_BUSINESS_PROGRESS:
-                record_loop_stop(
-                    run, metadata, history,
-                    {
-                        "signal": "no_progress",
-                        "consecutive_without_business_progress": no_business_progress,
-                    },
-                    stop_msg,
-                )
-            elif stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
-                record_loop_stop(run, metadata, history, {"signal": "no_progress"}, stop_msg)
+            if event:
+                run.add_event("runtime.tool.stopped", _TOOL_STOP_MESSAGES[event["reason"]], event)
 
         # Unchanged polls keep admission accounting and the generation fence.
         self.update(

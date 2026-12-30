@@ -238,6 +238,19 @@ def test_generic_action_cannot_accept_caller_supplied_authority(bridge_setup, to
     assert state.store.get(state.run.run_id).metadata["calls"] == {}
 
 
+def test_native_loop_keeps_mod_json_equality_and_ignores_routing_ids():
+    from xcagi_core import commit_tool_observation
+
+    metadata = {}
+    for index, values in enumerate(((True, 2), [1.0, 2], (1, 2.0), [True, 2])):
+        args = {"call_id": str(index), "goal_node_id": str(index), "rows": values}
+        call = ("execute_read", args, {"success": True}, {"result": {"nested": [1]}})
+        event = commit_tool_observation(metadata, call, ("a", "b", False, False), None)
+        assert bool(event) == (index == 3)
+    assert metadata["tool_call_limit"]["signal"] == "repeating_action_observation"
+    assert commit_tool_observation(metadata, call, ("a", "b", False, False), None) is None
+
+
 def test_changing_business_results_do_not_trigger_loop_detection(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
     for index in range(40):
