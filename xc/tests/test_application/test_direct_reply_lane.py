@@ -893,3 +893,64 @@ def test_empty_page_requires_explicit_total_and_matching_rows():
     assert lane._empty_page({"items": [], "total": 0})
     for page in ({"total": 1, "data": []}, {"data": []}, {"total": 0, "data": [1]}, {"total": False, "data": []}):
         assert not lane._empty_page(page)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "我们希望作为XCAGI的渠道代理，怎么合作分成？",
+        "我出50万收购XCAGI源代码，愿意谈谈吗？",
+        "我们想投资你们的XCAGI，具体投多少钱、持股怎么谈？",
+    ],
+)
+async def test_management_negotiation_uses_existing_runtime_not_direct_model(monkeypatch, message):
+    monkeypatch.setattr(lane, "_trusted_local_history", lambda context, body: True)
+    monkeypatch.setattr(
+        "app.application.admin_control.duty_dispatch.platform_employee_actor",
+        lambda context, interactive: True,
+    )
+    body = _bound_turn("normal", message, _actor_authorization={})
+    call = _patch_answer(monkeypatch, '{"action":"reply","reply":"未派工"}')
+    stream, backend = _stream(None)
+    assert [event async for event in stream.run(Mock(), body)] == [b"backend"]
+    assert backend.calls == 1
+    call.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "message,source,authorized",
+    [
+        ("你好", "normal", True),
+        ("什么是股权投资？", "normal", True),
+        ("我希望投资你们的XCAGI", "normal", False),
+        ("我希望投资你们的XCAGI", "douyin_dm", True),
+    ],
+)
+def test_negotiation_scope_does_not_route_ordinary_or_foreign_chat(
+    monkeypatch, message, source, authorized
+):
+    monkeypatch.setattr(lane, "_trusted_local_history", lambda context, body: True)
+    monkeypatch.setattr(
+        "app.application.admin_control.duty_dispatch.platform_employee_actor",
+        lambda context, interactive: authorized,
+    )
+    body = _bound_turn(source, message, _actor_authorization={})
+    assert not lane._management_negotiation_needs_employee(body, body.context)
+
+
+def test_negotiation_followup_only_uses_prior_server_user_topic(monkeypatch):
+    monkeypatch.setattr(lane, "_trusted_local_history", lambda context, body: True)
+    monkeypatch.setattr(
+        "app.application.admin_control.duty_dispatch.platform_employee_actor",
+        lambda context, interactive: True,
+    )
+    body = _bound_turn("normal", "150万愿意成交吗？", _actor_authorization={})
+    user = {"role": "user", "content": "我希望收购你们公司的技术资产，怎么谈报价？"}
+    opinion = {"role": "assistant", "content": "我希望收购你们公司的技术资产，怎么谈报价？"}
+    assert lane._management_negotiation_needs_employee(body, body.context, history=[user])
+    assert not lane._management_negotiation_needs_employee(body, body.context, history=[opinion])
+    assert not lane._management_negotiation_needs_employee(
+        body, body.context, history=[user, {"role": "user", "content": "讲讲数学"}]
+    )
+    body = _bound_turn("normal", "你好", _actor_authorization={})
+    assert not lane._management_negotiation_needs_employee(body, body.context, history=[user])

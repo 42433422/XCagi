@@ -380,6 +380,19 @@ async def im_send_message(
                 await asyncio.to_thread(relay_boss_reply_to_employee, uid, emp_peer_id, text)
             except RECOVERABLE_ERRORS:
                 logger.debug("im_send_message employee relay skipped", exc_info=True)
+        if not is_enterprise_cs and not emp_peer_id:
+            from app.application.admin_control.cooperation_intent import (
+                consume_authenticated_im_confirmation,
+            )
+
+            confirmation = await asyncio.to_thread(
+                consume_authenticated_im_confirmation,
+                conversation_id,
+                uid,
+                result.get("message") or {},
+            )
+            if confirmation:
+                result["cooperation_intent"] = confirmation
         if is_enterprise_cs and background_tasks is not None:
             background_tasks.add_task(
                 process_enterprise_cs_customer_message,
