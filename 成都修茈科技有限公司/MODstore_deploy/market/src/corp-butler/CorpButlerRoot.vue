@@ -33,7 +33,7 @@
     </div>
   </Teleport>
   <Teleport v-if="isAdvisorPage" to="#xc-career-advisor">
-    <section v-show="activeRole === 'x' || !hasMarketToken" class="career-advisor-chat" v-bind="{ 'data-pane': advisorPane }" aria-label="咨询与客服工作台">
+    <section v-show="activeRole === 'x' || !hasMarketToken" class="career-advisor-chat" v-bind="{ 'data-pane': advisorPane }" aria-label="咨询与客服工作台" @click="openAdvisorCatalog">
       <div class="career-advisor-pane-switch" role="group" aria-label="咨询工作台视图">
         <button type="button" :aria-pressed="advisorPane === 'chat'" @click="advisorPane = 'chat'">{{ publicRole === 'x' ? '在线咨询' : '客服咨询' }}</button>
         <button type="button" :aria-pressed="advisorPane === 'plan'" @click="advisorPane = 'plan'">{{ publicRole === 'x' ? '企业解决方案' : '我的工单' }}</button>
@@ -161,7 +161,7 @@
       </aside>
     </section>
     <dialog v-if="activeRole === 'x' && publicRole === 'x' && configurationMessage" ref="configurationDialog" class="career-configuration-dialog"
-      aria-labelledby="career-configuration-title" @close="configurationMessage = null">
+      aria-labelledby="career-configuration-title" @close="configurationMessage = null" @click="openAdvisorCatalog">
       <header class="career-configuration-header">
         <h2 id="career-configuration-title">企业系统配置方案</h2>
         <button type="button" aria-label="关闭系统配置" @click="closeSystemConfiguration">关闭</button>
@@ -178,6 +178,7 @@
         <button type="button" class="career-advisor-send" @click="reviewConfigurationQuote">查看方案与报价</button>
       </footer>
     </dialog>
+    <AdvisorCatalogDialog v-if="advisorCatalogId !== null" :id="advisorCatalogId" @close="advisorCatalogId = null" />
     <CustomerServiceWorkspace v-if="supportOpened && hasMarketToken" v-show="activeRole === 'c'" embedded :login-href="loginHref">
       <template #role-switch>
         <button type="button" class="career-role-switch" v-bind="roleSwitchMarker"
@@ -207,6 +208,7 @@ import { assistantAvatarUrl } from './assistantAvatar'
 import SolutionIntakeFollowup from '../components/SolutionIntakeFollowup.vue'
 import QuoteImage from '../components/QuoteImage.vue'
 import AdvisorSolutionCards from './AdvisorSolutionCards.vue'
+import AdvisorCatalogDialog from './AdvisorCatalogDialog.vue'
 import { isCorpMobileViewport } from './corpViewport'
 import { useCorpAgentEngine } from '../composables/agent/useCorpAgentEngine'
 import { useSpeechRecognition } from '../composables/useSpeechRecognition'
@@ -275,6 +277,7 @@ function selectRole(next: ConsultationRole) {
   advisorVoiceMessage.value = ''
   liveAdvisorEpoch += 1
   const nextPublicRole = next === 'c' && !hasMarketToken.value ? 'c' : 'x'
+  advisorCatalogId.value = null
   closeSystemConfiguration()
   if (nextPublicRole !== publicRole.value) {
     publicHistories[publicRole.value] = agentStore.messages.slice()
@@ -309,6 +312,7 @@ function invalidateSupportOwner() {
   // Never keep authenticated work orders mounted across identity replacement.
   supportOpened.value = false
   hasMarketToken.value = false
+  advisorCatalogId.value = null
   closeSystemConfiguration()
   publicHistories.x = null
   publicHistories.c = null
@@ -421,6 +425,21 @@ const advisorStatus = computed(() => agentStore.isLoading ? '正在回复' : age
 
 // Only the structured proposal reply has a terminal appendix. Ordinary Markdown
 // (including the same heading in an ordinary answer) is displayed as received.
+const advisorCatalogId = ref<number | null>(null)
+
+function openAdvisorCatalog(event: MouseEvent) {
+  if (publicRole.value !== 'x' || activeRole.value !== 'x' || event.defaultPrevented || event.button !== 0) return
+  const anchor = event.target instanceof Element ? event.target.closest('a') : null
+  if (!anchor) return
+  const url = new URL(anchor.href, location.href)
+  const match = url.origin === location.origin && !url.search && !url.hash
+    ? url.pathname.match(/^\/market\/catalog\/([1-9]\d*)\/?$/) : null
+  const id = match ? Number(match[1]) : 0
+  if (!Number.isSafeInteger(id) || id <= 0) return
+  event.preventDefault()
+  advisorCatalogId.value = id
+}
+
 const configurationMessage = ref<AgentMessage | null>(null)
 const configurationDialog = ref<HTMLDialogElement | null>(null)
 const CONFIGURATION_MARKER = '\n## 系统配置清单\n'
@@ -603,6 +622,7 @@ function clearAdvisor() {
   advisorVoiceMessage.value = ''
   receiptId.value = 0
   liveAdvisorEpoch += 1
+  advisorCatalogId.value = null
   closeSystemConfiguration()
   agentStore.clearMessages()
   editingFailureId.value = ''
