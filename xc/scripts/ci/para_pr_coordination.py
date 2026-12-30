@@ -274,6 +274,24 @@ def _source(snapshot: dict, source_head: str, source_pr: int | None) -> dict | N
     return identity
 
 
+def _merged_scope_released(state: dict, lease: dict) -> bool:
+    return any(
+        isinstance(event, dict)
+        and event.get("kind") == "MERGED_SCOPE_RELEASED"
+        and event.get("task_id") == lease["task_id"]
+        and event.get("generation") == lease["generation"]
+        for event in state["events"]
+    )
+
+
+def _scope_reserved(state: dict, lease: dict, now: datetime) -> bool:
+    return (
+        lease["status"] in {"ACTIVE", "REVOKED"}
+        and _time(lease["expires_at"], "lease expires_at") > _now(now)
+        and not _merged_scope_released(state, lease)
+    )
+
+
 def validate_state(state: dict, *, _check_size: bool = True) -> None:
     _validate_state(state, repository=REPOSITORY, _check_size=_check_size)
 
@@ -374,7 +392,7 @@ def _validate_state(state: dict, *, repository: str, _check_size: bool = True) -
             key in lease for key in ("revoked_at", "revocation_reason", "revoked_snapshot_id")
         ):
             raise CoordinationBlocked("revoked lease cannot become active again")
-        if lease["status"] in {"ACTIVE", "REVOKED"} and expiry > updated_at:
+        if _scope_reserved(state, lease, updated_at):
             for other in active:
                 if any(
                     scopes_overlap(left, right)
@@ -387,9 +405,53 @@ def _validate_state(state: dict, *, repository: str, _check_size: bool = True) -
                 ):
                     raise LeaseConflict("source PR has multiple current owners")
             active.append(lease)
+    merged_releases: set[tuple[str, int]] = set()
+    revoked_fences: dict[tuple[str, int], dict] = {}
     for event in state["events"]:
+        if isinstance(event, dict) and event.get("kind") == "MERGED_SCOPE_RELEASED":
+            task = event.get("task_id")
+            generation = event.get("generation")
+            _identifier(task, "released scope task")
+            if (
+                set(event) != {"kind", "at", "task_id", "generation", "source_pr",
+                               "source_head", "merge_sha", "main_sha", "snapshot_id", "merged_at"}
+                or type(generation) is not int
+                or not 1 <= generation <= state["epoch"]
+                or type(event.get("source_pr")) is not int
+                or event["source_pr"] < 1
+                or (task, generation) in merged_releases
+                or not isinstance(event.get("snapshot_id"), str)
+                or not _DIGEST.fullmatch(event["snapshot_id"])
+            ):
+                raise CoordinationBlocked("invalid merged scope release evidence")
+            for field in ("source_head", "merge_sha", "main_sha"):
+                _sha(event[field], f"merged scope release {field}")
+            released_at = _time(event["at"], "merged scope released at")
+            merged_at = _time(event["merged_at"], "merged scope merged at")
+            fence = revoked_fences.get((task, generation))
+            if (
+                not fence
+                or fence.get("reason") != "SOURCE_CHANGED"
+                or not created_at <= merged_at <= _time(fence["at"], "revoked at")
+                <= released_at <= updated_at
+            ):
+                raise CoordinationBlocked("merged scope release lacks its original revocation fence")
+            lease = state["claims"].get(task)
+            if lease and lease["generation"] == generation and (
+                lease["status"] != "REVOKED"
+                or lease.get("revocation_reason") != "SOURCE_CHANGED"
+                or lease["source_pr"] != event["source_pr"]
+                or lease["source_head"] != event["source_head"]
+                or not _time(lease["renewed_at"], "lease renewed at")
+                <= merged_at <= _time(lease["revoked_at"], "lease revoked at")
+                <= released_at < _time(lease["expires_at"], "lease expires at")
+            ):
+                raise CoordinationBlocked("merged scope release cannot restore or alter its generation")
+            merged_releases.add((task, generation))
         if isinstance(event, dict) and event.get("kind") == "LEASE_REVOKED":
             lease = state["claims"].get(event.get("task_id"))
+            if isinstance(event.get("task_id"), str) and type(event.get("generation")) is int:
+                revoked_fences[(event["task_id"], event["generation"])] = event
             if (
                 lease
                 and lease["generation"] == event.get("generation")
@@ -583,9 +645,7 @@ def claim(
     for existing in result["claims"].values():
         if existing["token"] == token:
             raise CoordinationBlocked("claim token has already been used")
-        if existing["status"] not in {"ACTIVE", "REVOKED"} or _time(
-            existing["expires_at"], "expires_at"
-        ) <= _now(now):
+        if not _scope_reserved(result, existing, now):
             continue
         if _time(existing["renewed_at"], "renewed_at") > _now(now):
             raise CoordinationBlocked("existing lease timestamp is from the future")
@@ -745,6 +805,62 @@ def renew(
     return result
 
 
+def _release_merged_scope(
+    state: dict, *, task_id: str, owner: str, session: str, token: str,
+    generation: int, snapshot_id: str, now: datetime,
+) -> dict:
+    """End only the reservation of a permanently revoked, actually merged generation."""
+    snapshot = _live_snapshot(state, snapshot_id, now)
+    lease = state["claims"].get(task_id)
+    if not lease or lease["status"] != "REVOKED" or lease.get("revocation_reason") != "SOURCE_CHANGED":
+        raise CoordinationBlocked("merged scope release requires a source-changed revoked lease")
+    if type(generation) is not int or any(
+        lease[key] != value for key, value in (
+            ("owner", owner), ("session", session), ("token", token), ("generation", generation)
+        )
+    ):
+        raise CoordinationBlocked("lease fencing token or current owner changed")
+    if _merged_scope_released(state, lease):
+        raise CoordinationBlocked("main or source changed; lease revoked; merged scope was already released")
+    if not _time(lease["revoked_at"], "lease revoked at") <= _now(now) < _time(
+        lease["expires_at"], "lease expires at"
+    ):
+        raise CoordinationBlocked("lease expired or has a future revocation")
+    matches = [row for row in snapshot["pulls"] if row["number"] == lease["source_pr"]]
+    if len(matches) != 1:
+        raise CoordinationBlocked("main or source changed; lease revoked; merged PR evidence is unavailable")
+    pull = matches[0]
+    identity = _source_identity(pull)
+    if (
+        identity != lease.get("source_identity")
+        or identity["base_ref"] != "main"
+        or identity["head_repository"] != REPOSITORY
+        or identity["base_repository"] != REPOSITORY
+        or identity["head_repository_id"] != REPOSITORY_ID
+        or identity["base_repository_id"] != REPOSITORY_ID
+        or pull.get("github_state") != "closed"
+        or pull.get("github_merged") is not True
+        or pull.get("engineering_observation") != "MERGED"
+        or pull.get("main_inclusion") is not True
+        or pull.get("main_sha") != snapshot["main_sha"]
+    ):
+        raise CoordinationBlocked("main or source changed; lease revoked; original PR merge is not verified in main")
+    merge_sha = _sha(pull.get("merge_sha"), "merged PR commit")
+    merged_at = _time(pull.get("merged_at"), "merged PR timestamp")
+    if not _time(lease["renewed_at"], "lease renewed at") <= merged_at <= _time(
+        lease["revoked_at"], "lease revoked at"
+    ) or merged_at > _time(snapshot["observed_at"], "snapshot observed at"):
+        raise CoordinationBlocked("main or source changed; lease revoked; merge did not precede the original lease revocation")
+    result = copy.deepcopy(state)
+    _event(
+        result, "MERGED_SCOPE_RELEASED", now,
+        task_id=task_id, generation=generation, source_pr=lease["source_pr"],
+        source_head=lease["source_head"], merge_sha=merge_sha, main_sha=snapshot["main_sha"],
+        snapshot_id=snapshot_id, merged_at=pull["merged_at"],
+    )
+    return result
+
+
 def release(
     state: dict,
     *,
@@ -756,6 +872,12 @@ def release(
     snapshot_id: str,
     now: datetime,
 ) -> dict:
+    lease = state["claims"].get(task_id)
+    if lease and lease["status"] == "REVOKED" and lease.get("revocation_reason") == "SOURCE_CHANGED":
+        return _release_merged_scope(
+            state, task_id=task_id, owner=owner, session=session, token=token,
+            generation=generation, snapshot_id=snapshot_id, now=now,
+        )
     check_claim(
         state,
         task_id=task_id,
@@ -792,6 +914,25 @@ def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
         < _time(previous["snapshot"]["observed_at"], "observed_at")
     ):
         raise CoordinationBlocked("persisted state epoch or time regressed")
+    merged_releases = [
+        event for event in state["events"][count:]
+        if isinstance(event, dict) and event.get("kind") == "MERGED_SCOPE_RELEASED"
+    ]
+    if merged_releases:
+        if len(merged_releases) != 1:
+            raise CoordinationBlocked("merged scope release must be a single fenced operation")
+        event = merged_releases[0]
+        original = previous["claims"].get(event["task_id"])
+        if not original:
+            raise CoordinationBlocked("merged scope release has no persisted generation")
+        expected = _release_merged_scope(
+            previous, task_id=original["task_id"], owner=original["owner"],
+            session=original["session"], token=original["token"], generation=original["generation"],
+            snapshot_id=previous["snapshot"]["snapshot_id"], now=_time(event["at"], "release at"),
+        )
+        if expected != state:
+            raise CoordinationBlocked("merged scope release cannot change other persisted facts")
+
     mutable = {
         "expires_at",
         "renewed_at",
@@ -808,10 +949,7 @@ def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
             raise CoordinationBlocked("persisted lease cannot be removed or restored")
         if (
             current["generation"] != old["generation"]
-            and old["status"] in {"ACTIVE", "REVOKED"}
-            and (
-                _time(old["expires_at"], "expires_at") > _time(current["claimed_at"], "claimed_at")
-            )
+            and _scope_reserved(previous, old, _time(current["claimed_at"], "claimed_at"))
             and (
                 current["owner"] != old["owner"]
                 or (old["status"] == "ACTIVE" and _current_binding(old, state["snapshot"]))
@@ -846,7 +984,7 @@ def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
     fences = [
         event
         for event in previous["events"]
-        if isinstance(event, dict) and event.get("kind") == "LEASE_REVOKED"
+        if isinstance(event, dict) and event.get("kind") in {"LEASE_REVOKED", "MERGED_SCOPE_RELEASED"}
     ]
     archived = count - len(fences)
     if not archived:

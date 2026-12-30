@@ -794,3 +794,81 @@ def test_direct_managed_branch_update_requires_same_live_lease(monkeypatch):
     monkeypatch.setattr(client, "branch_update_client", http)
     assert client.update_pr_branch(2, SHA) == (False, "integration_lease_required")
     http.put.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["pass", "ancestry_lost", "cas_lost"])
+def test_original_release_command_after_verified_merge_reuses_git_ancestry(
+    git_scope_repo, outcome
+):
+    worktree, baseline, git = git_scope_repo
+    # Real local ancestry fixture, no GitHub writes and no provider/model calls.
+    git("checkout", "-b", "feature")
+    (worktree / "allowed.py").write_text("feature\n")
+    git("add", "allowed.py")
+    git("commit", "-m", "feature receipt")
+    git("checkout", "main")
+    git("merge", "--no-ff", "feature", "-m", "verified merge")
+    merge_sha = git("rev-parse", "HEAD")
+    (worktree / "outside.py").write_text("later main\n")
+    git("add", "outside.py")
+    git("commit", "-m", "later main")
+    main_sha = git("rev-parse", "HEAD")
+    assert git("merge-base", merge_sha, main_sha) == merge_sha
+    assert baseline != merge_sha != main_sha
+
+    facts = LeaseFacts()
+    store = MemoryStateStore(facts.snapshot(), ready=False)
+    store.state = coordination.claim(
+        store.state, task_id="work", owner="owner", session="session",
+        scopes=["xc/app/runtime.py"], source_head=SHA, source_pr=2,
+        snapshot_id=store.state["snapshot"]["snapshot_id"], token="e" * 32, now=NOW,
+    )
+    later = NOW + timedelta(seconds=10)
+    facts.pull.update(
+        state="closed", merged=True, merge_commit_sha=merge_sha,
+        merged_at=(NOW + timedelta(seconds=5)).isoformat(), closed_at=later.isoformat(),
+    )
+    facts.branch["commit"]["sha"] = main_sha
+    live_ancestry = True
+
+    def read(path):
+        if path.startswith("pulls?state=open"):
+            return []
+        if path.startswith("pulls?state=closed"):
+            return [copy.deepcopy(facts.pull)]
+        if path == f"compare/{merge_sha}...{main_sha}?per_page=1":
+            actual = git("merge-base", merge_sha, main_sha)
+            if live_ancestry:
+                return {"base_commit": {"sha": merge_sha}, "status": "ahead",
+                        "behind_by": 0, "merge_base_commit": {"sha": actual}}
+            return {"base_commit": {"sha": merge_sha}, "status": "diverged",
+                    "behind_by": 1, "merge_base_commit": {"sha": baseline}}
+        return facts.read(path)
+
+    fresh = engineering_state.collect_snapshot(read, facts.read_threads, now=later)
+    store.state = coordination.refresh_snapshot(store.state, fresh, now=later)
+    assert fresh["pulls"][0]["main_inclusion"] is True
+    assert store.state["claims"]["work"]["status"] == "REVOKED"
+    if outcome == "ancestry_lost":
+        live_ancestry = False
+    if outcome == "cas_lost":
+        store.conflict = True
+    args = SimpleNamespace(
+        action="release", task="work", owner="owner", session="session",
+        token="e" * 32, generation=store.state["claims"]["work"]["generation"], path=[],
+    )
+    if outcome == "pass":
+        result = integration.engineering_command(
+            args, store=store, read=read, read_threads=facts.read_threads, clock=lambda: later
+        )
+        assert result["status"] == "PASS"
+        assert store.state["events"][-1]["kind"] == "MERGED_SCOPE_RELEASED"
+        assert store.state["claims"]["work"]["status"] == "REVOKED"
+        assert len(store.writes) == 1
+    else:
+        with pytest.raises(coordination.CoordinationBlocked):
+            integration.engineering_command(
+                args, store=store, read=read, read_threads=facts.read_threads, clock=lambda: later
+            )
+        assert not store.writes
+        assert store.state["events"][-1]["kind"] != "MERGED_SCOPE_RELEASED"

@@ -699,6 +699,39 @@ def changed_worktree_paths(worktree: Path, source_head: str) -> list[str]:
     return sorted(paths)
 
 
+def _verify_merged_scope_ancestry(state, read):
+    """Re-read the actual GitHub merge and ancestry rather than trust release input."""
+    from scripts.ci.para_pr_state import included, pull_identity
+
+    event = state["events"][-1]
+    snapshot = state["snapshot"]
+    if event.get("kind") != "MERGED_SCOPE_RELEASED":
+        raise CoordinationBlocked("missing merged scope release evidence")
+    number = event["source_pr"]
+    pull = next(row for row in snapshot["pulls"] if row["number"] == number)
+
+    def verify_pr():
+        live = read(f"pulls/{number}")
+        if (
+            pull_identity(live) != pull["_identity"]
+            or live.get("merged") is not True
+            or live.get("state") != "closed"
+            or live.get("merge_commit_sha") != event["merge_sha"]
+            or live["head"]["sha"] != event["source_head"]
+            or live["base"]["ref"] != "main"
+            or (live["base"].get("repo") or {}).get("id") != REPOSITORY_ID
+            or (live["head"].get("repo") or {}).get("id") != REPOSITORY_ID
+        ):
+            raise CoordinationBlocked("original GitHub merge evidence changed before scope release")
+
+    verify_pr()
+    if not included(read, event["merge_sha"], snapshot["main_sha"]):
+        raise CoordinationBlocked("merged commit is no longer verified in current main")
+    verify_pr()
+    if read("branches/main")["commit"]["sha"] != snapshot["main_sha"]:
+        raise CoordinationBlocked("main changed during merged scope release")
+
+
 def engineering_command(
     args, *, read=github, read_threads=github_review_threads, store=None, clock=None
 ):
@@ -795,6 +828,11 @@ def engineering_command(
             )
     state, now = original, clock()
     validate_snapshot(snapshot, now=now, require_complete=True)
+    merged_release = (
+        args.action == "release"
+        and original["claims"].get(args.task, {}).get("status") == "REVOKED"
+        and original["claims"][args.task].get("revocation_reason") == "SOURCE_CHANGED"
+    )
     if args.action == "refresh":
         state = refresh_snapshot(state, snapshot, now=now)
     elif args.action == "claim":
@@ -823,8 +861,14 @@ def engineering_command(
         }
         if args.action == "renew":
             state = renew(state, **credentials, ttl_seconds=args.ttl)
-        check_claim(state, **credentials, paths=paths)
-        if args.action == "release":
+        if merged_release:
+            if paths:
+                raise CoordinationBlocked("merged scope release acts on the entire original reservation")
+            state = release(state, **credentials)
+            _verify_merged_scope_ancestry(state, read)
+        else:
+            check_claim(state, **credentials, paths=paths)
+        if args.action == "release" and not merged_release:
             state = release(state, **credentials)
         elif args.action == "transition":
             number = state["claims"][args.task]["source_pr"]
@@ -870,7 +914,11 @@ def engineering_command(
                 raise CoordinationBlocked("coordination changed before state publication")
             validate_snapshot(snapshot, now=clock(), require_complete=True)
             if args.action != "refresh":
-                if args.action == "renew":
+                if merged_release:
+                    release(original, **{**credentials, "now": clock()})
+                    _verify_merged_scope_ancestry(state, read)
+                    release(original, **{**credentials, "now": clock()})
+                elif args.action == "renew":
                     # Renewal may bind a refreshed snapshot, but only its persisted
                     # original holder and still-live TTL can authorize that change.
                     renew(original, **binding, now=clock(), ttl_seconds=args.ttl)

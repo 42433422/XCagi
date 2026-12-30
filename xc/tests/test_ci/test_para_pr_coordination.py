@@ -526,3 +526,114 @@ def test_temporary_source_drift_does_not_unlock_a_live_scope(changed_source):
     coordination.check_claim(renewed, **credentials(renewed, now=restored_at))
     assert set(renewed["claims"]) == {"runtime"}
     assert renewed["claims"]["runtime"]["generation"] > original["claims"]["runtime"]["generation"]
+
+
+def _merged_snapshot(*, now, **overrides):
+    merged = "e" * 40
+    value = snapshot(now=now, main=merged)
+    value["pulls"][0].update(
+        base_sha=MAIN,
+        github_state="closed",
+        github_merged=True,
+        engineering_observation="MERGED",
+        main_inclusion=True,
+        merge_sha=merged,
+        main_sha=merged,
+        merged_at=(NOW + timedelta(seconds=5)).isoformat(),
+    )
+    value["pulls"][0].update(overrides)
+    value["snapshot_id"] = coordination.snapshot_digest(value)
+    return value
+
+
+def test_verified_merged_revoked_lease_can_release_its_scope_without_revival():
+    original = claimed()
+    later = NOW + timedelta(seconds=10)
+    revoked = coordination.refresh_snapshot(original, _merged_snapshot(now=later), now=later)
+    assert revoked["claims"]["runtime"]["status"] == "REVOKED"
+    with pytest.raises(coordination.LeaseConflict, match="scope"):
+        claimed(
+            revoked, task_id="successor", owner="agent-b", session="session-b",
+            source_head="e" * 40, source_pr=None, token="d" * 32, now=later,
+        )
+
+    released = coordination.release(revoked, **credentials(revoked, now=later))
+    assert released["claims"]["runtime"] == revoked["claims"]["runtime"]
+    assert released["events"][-1]["kind"] == "MERGED_SCOPE_RELEASED"
+    _guards_blocked(released, credentials(released, now=later), "main or source")
+    successor = claimed(
+        released, task_id="successor", owner="agent-b", session="session-b",
+        source_head="e" * 40, source_pr=None, token="d" * 32, now=later,
+    )
+    coordination.validate_state(successor)
+    assert successor["claims"]["runtime"]["expires_at"] == original["claims"]["runtime"]["expires_at"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"github_state": "closed", "github_merged": False},
+        {"github_state": "open"},
+        {"main_inclusion": False},
+        {"engineering_observation": "UNKNOWN"},
+        {"merge_sha": None},
+        {"main_sha": "f" * 40},
+        {"head_sha": "f" * 40},
+        {"head_repository_id": 99},
+        {"base_repository_id": 99},
+        {"base_ref": "another"},
+        {"base_sha": "f" * 40},
+        {"merged_at": (NOW - timedelta(seconds=1)).isoformat()},
+        {"merged_at": (NOW + timedelta(seconds=11)).isoformat()},
+    ],
+)
+def test_invalid_merge_facts_never_end_revoked_scope_reservation(change):
+    later = NOW + timedelta(seconds=10)
+    revoked = coordination.refresh_snapshot(claimed(), _merged_snapshot(now=later, **change), now=later)
+    with pytest.raises(coordination.CoordinationBlocked):
+        coordination.release(revoked, **credentials(revoked, now=later))
+    assert not any(e["kind"] == "MERGED_SCOPE_RELEASED" for e in revoked["events"])
+    with pytest.raises(coordination.LeaseConflict, match="scope"):
+        claimed(revoked, task_id="successor", source_head=revoked["snapshot"]["main_sha"],
+                source_pr=None, token="d" * 32, now=later)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"owner": "other"}, {"session": "other"}, {"token": "d" * 32},
+        {"generation": 9}, {"snapshot_id": "f" * 64},
+        {"now": NOW + timedelta(seconds=601)},
+    ],
+)
+def test_merged_release_still_requires_original_live_fence(override):
+    later = NOW + timedelta(seconds=10)
+    revoked = coordination.refresh_snapshot(claimed(), _merged_snapshot(now=later), now=later)
+    args = credentials(revoked, now=later)
+    args.update(override)
+    with pytest.raises(coordination.CoordinationBlocked):
+        coordination.release(revoked, **args)
+
+
+def test_merged_release_cas_preserves_permanent_revocation_and_ref_fences():
+    api = FakeGitHub()
+    store = coordination.GitHubStateStore(api)
+    revision = store.initialize(snapshot(), now=NOW)
+    revision = store.write(revision, claimed())
+    later = NOW + timedelta(seconds=10)
+    revoked = coordination.refresh_snapshot(store.read()[1], _merged_snapshot(now=later), now=later)
+    revision = store.write(revision, revoked)
+    released = coordination.release(revoked, **credentials(revoked, now=later))
+    forged = copy.deepcopy(released)
+    forged["events"][-1]["merge_sha"] = "f" * 40
+    with pytest.raises(coordination.CoordinationBlocked):
+        store.write(revision, forged)
+    assert store.read()[0] == revision
+    revision2 = store.write(revision, released)
+    assert store.read()[1] == released
+    with pytest.raises(coordination.CompareAndSwapConflict):
+        store.write(revision, released)
+    successor = claimed(released, task_id="successor", owner="agent-b", session="session-b",
+                        source_head="e" * 40, source_pr=None, token="d" * 32, now=later)
+    store.write(revision2, successor)
+    _guards_blocked(store.read()[1], credentials(released, now=later), "main or source")
