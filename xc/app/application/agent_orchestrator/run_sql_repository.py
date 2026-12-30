@@ -18,7 +18,9 @@ from sqlalchemy.orm import Session
 from xcagi_core import (
     check_complexity_commit,
     child_receipt_updates,
-    event_delta,
+    clone_contract,
+    complexity_changes,
+    hierarchy_change,
     merge_actions,
     merge_run_events,
     planning_replacement,
@@ -241,88 +243,16 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
     from app.domain.task_lifecycle.replanning import preserve_replanning_evidence
 
     preserve_replanning_evidence(run, previous, cas=cas)
-    key, event_type = "runtime_hierarchy", "runtime.hierarchy.revised"
-    prior = previous.metadata.get(key) if previous else None
-    current = run.metadata.get(key)
-    owner_key, owner_event = "runtime_hierarchy_owner_run_id", "runtime.hierarchy.owner"
-    old_owner = previous.metadata.get(owner_key) if previous else None
-    if not cas:
-        if old_owner is None:
-            run.metadata.pop(owner_key, None)
-        else:
-            run.metadata[owner_key] = old_owner
-        if prior is None:
-            run.metadata.pop(key, None)
-        else:
-            run.metadata[key] = copy.deepcopy(prior)
-        if previous is not None and (prior is not None or old_owner is not None):
-            # All hierarchy actions publish through the binding CAS; ordinary
-            # stale saves cannot erase their calls or free their reservations.
-            previous_runtime = previous.metadata.get("xiaox_runtime") or {}
-            runtime = run.metadata.setdefault("xiaox_runtime", {})
-            runtime["calls"] = copy.deepcopy(previous_runtime.get("calls") or {})
-            run.metadata["reserved_cost_units"] = previous.metadata.get("reserved_cost_units", 0)
-        protected = (event_type, owner_event)
-        original = {
-            (row.event_type, row.event_id)
-            for row in (previous.events if previous else ())
-            if row.event_type in protected
-        }
-        run.events = [
-            row for row in run.events
-            if row.event_type not in protected or (row.event_type, row.event_id) in original
-        ]
+    event = hierarchy_change(run, previous, cas, _RUNEVENT)
+    if event is None:
         return
-    new_owner = run.metadata.get(owner_key)
-    new_owner_events = event_delta(
-        previous, run, owner_event, layout=_RUNEVENT, changed="persisted hierarchy owner event cannot change"
-    )
-    if old_owner is not None and new_owner != old_owner:
-        raise ValueError("original hierarchy owner cannot change")
-    if new_owner != old_owner:
-        if len(new_owner_events) != 1 or any(
-            new_owner_events[0].data.get(field) != expected
-            for field, expected in (("root_run_id", run.run_id), ("owner_run_id", new_owner))
-        ):
-            raise ValueError("hierarchy owner requires original root SQL event")
-    elif new_owner_events:
-        raise ValueError("duplicate hierarchy owner event")
-    new_events = event_delta(
-        previous, run, event_type, layout=_RUNEVENT, changed="persisted hierarchy revision cannot change"
-    )
-    if previous and prior:
-        calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
-        for call_id, original in (
-            (previous.metadata.get("xiaox_runtime") or {}).get("calls", {}).items()
-        ):
-            if original.get("goal_node_id") and any(
-                calls.get(call_id, {}).get(field) != original.get(field)
-                for field in (
-                    "goal_node_id",
-                    "hierarchy_plan_version",
-                    "hierarchy_parent_node_id",
-                    "narrowed_allowed_actions",
-                    "context_keys",
-                    "repair_source_node_ids",
-                    "fingerprint",
-                    "child_task_id",
-                )
-            ):
-                raise ValueError("issued hierarchy action identity cannot change")
-    if current == prior:
-        if new_events:
-            raise ValueError("hierarchy revision event requires a committed plan change")
-        return
-    if previous is None or current is None or len(new_events) != 1:
-        raise ValueError("hierarchy revision requires the original snapshot CAS and event")
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        canonical_digest,
-        validate_runtime_goal,
-    )
+    assert previous is not None
+    prior = previous.metadata.get("runtime_hierarchy")
+    current = run.metadata.get("runtime_hierarchy")
+    from app.domain.task_lifecycle import agent_runtime_contract as contract
     from app.domain.task_lifecycle.hierarchy import derive_run_hierarchy
 
-    validate_runtime_goal(previous)
-    event = new_events[0]
+    contract.validate_runtime_goal(previous)
     runtime = previous.metadata.get("xiaox_runtime") or {}
     proposal = event.data.get("proposal")
     if not isinstance(proposal, dict):
@@ -332,40 +262,22 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
         expected != current
         or event.run_id != run.run_id
         or event.data.get("version") != expected["version"]
-        or event.data.get("previous_digest") != canonical_digest(prior)
-        or event.data.get("plan_digest") != canonical_digest(expected)
+        or event.data.get("previous_digest") != contract.canonical_digest(prior)
+        or event.data.get("plan_digest") != contract.canonical_digest(expected)
     ):
         raise ValueError("hierarchy plan must derive from its original revision and goal")
 
 
 def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -> None:
     """Keep classification history on the original run; only its CAS advances it."""
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        canonical_digest,
-        validate_runtime_goal,
-    )
+    added = complexity_changes(run, previous, cas, _RUNEVENT)
+    if added is None:
+        return
+    from app.domain.task_lifecycle import agent_runtime_contract as contract
     from app.domain.task_lifecycle.task_complexity import TASK_COMPLEXITY_PROTOCOL
 
-    keys = (
-        "task_complexity",
-        "task_complexity_config",
-        "task_complexity_feedback",
-        "task_complexity_reassessment",
-    )
-    added = event_delta(
-        previous, run, "runtime.complexity.", prefix=True, layout=_RUNEVENT, changed="task complexity history cannot change"
-    )
-    if not cas:
-        if added:
-            raise ValueError("task complexity observations require the original run CAS")
-        for key in keys:
-            if key in previous.metadata:
-                run.metadata[key] = copy.deepcopy(previous.metadata[key])
-            else:
-                run.metadata.pop(key, None)
-        return
     check_complexity_commit(
-        run, previous, added, TASK_COMPLEXITY_PROTOCOL, validate_runtime_goal, canonical_digest
+        run, previous, added, TASK_COMPLEXITY_PROTOCOL, contract.validate_runtime_goal, contract.canonical_digest
     )
 
 
@@ -431,16 +343,12 @@ def preserve_run_evidence(
         == "continuation_pending"
         and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
     )
-    projected_xiaox = False
     if allow_verified_xiaox_recovery:
         from app.infrastructure.xiaox.receipt_projection import valid_receipt_projection_update
 
         # The paired SQL boundary has fenced the original queue and child rows.
         # Recompute its precise projection before any receipt merge changes it.
-        projected_xiaox = valid_receipt_projection_update(
-            run, previous, verified_child_recovery=settled_xiaox
-        )
-        if not projected_xiaox:
+        if not valid_receipt_projection_update(run, previous, verified_child_recovery=settled_xiaox):
             raise LegacyTransitionError(
                 "Xiaox recovery requires the verified original receipt projection"
             )
@@ -451,13 +359,11 @@ def preserve_run_evidence(
     )
 
     preserve_verification_receipts(run, previous, submitted_approval=submitted_approval)
-    if (run.run_id, run.user_id, run.created_at, tenant_id_of_run(run), mod_id_of_run(run)) != (
-        previous.run_id,
-        previous.user_id,
-        previous.created_at,
-        tenant_id_of_run(previous),
-        mod_id_of_run(previous),
-    ):
+
+    def identity(item):
+        return item.run_id, item.user_id, item.created_at, tenant_id_of_run(item), mod_id_of_run(item)
+
+    if identity(run) != identity(previous):
         raise ValueError("run identity cannot change")
     if (task_id := _explicit_task_id(previous)) and _explicit_task_id(run) != task_id:
         raise LegacyTransitionError("run task identity cannot change")
@@ -485,36 +391,30 @@ def preserve_run_evidence(
 
     settled_para = allow_planning_replacement and can_settle(run, previous)
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    if old.get("non_retryable") and not (
-        settled_pending or settled_para or settled_xiaox or allow_plan_revision
-    ):
+    resolved = settled_para or settled_xiaox
+    retain = not (resolved or settled_pending)
+    if retain and not allow_plan_revision and old.get("non_retryable"):
         run.metadata["non_retryable"] = True
-    recovery = {
-        **(
-            {}
-            if settled_pending or settled_para or settled_xiaox
-            else copy.deepcopy(old.get("recovery") or {})
-        ),
-        **(run.metadata.get("recovery") or {}),
-    }
-    if (old.get("recovery") or {}).get("state") == "manual_reconciliation_required" and not (
-        settled_para or settled_xiaox
-    ):
+    original = old.get("recovery") or {}
+    manual = original.get("state") == "manual_reconciliation_required"
+    retained = clone_contract(original) if retain else {}
+    recovery = {**retained, **(run.metadata.get("recovery") or {})}
+    if manual and not resolved:
         recovery["state"] = "manual_reconciliation_required"
     if recovery:
         run.metadata["recovery"] = recovery
     interruption = old.get("stream_interruption")
     if interruption:
         incoming = run.metadata.get("stream_interruption") or interruption
-        state = copy.deepcopy(interruption if not interruption.get("worker_pending") else incoming)
+        state = clone_contract(interruption if not interruption.get("worker_pending") else incoming)
         state.update(business_outcome="unknown", replay_allowed=False)
         run.metadata["stream_interruption"] = state
         run.metadata["non_retryable"] = True
         run.metadata.setdefault("recovery", {}).update(
-            state="manual_reconciliation_required", stream_interruption=copy.deepcopy(state)
+            state="manual_reconciliation_required", stream_interruption=clone_contract(state)
         )
-        run.final_output["stream_interruption"] = copy.deepcopy(state)
-    audit = {item["sequence"]: copy.deepcopy(item) for item in old.get("stream_tool_audit", [])}
+        run.final_output["stream_interruption"] = clone_contract(state)
+    audit = {item["sequence"]: clone_contract(item) for item in old.get("stream_tool_audit", [])}
     for item in run.metadata.get("stream_tool_audit", []):
         if item["sequence"] in audit and audit[item["sequence"]] != item:
             raise ValueError("stream tool receipt sequence already has different evidence")
@@ -522,7 +422,7 @@ def preserve_run_evidence(
     if audit:
         run.metadata["stream_tool_audit"] = [audit[key] for key in sorted(audit)]
     if "receipt" in previous.final_output:
-        run.final_output.setdefault("receipt", copy.deepcopy(previous.final_output["receipt"]))
+        run.final_output.setdefault("receipt", clone_contract(previous.final_output["receipt"]))
     originals = old.get("child_results") or {}
     incoming = run.metadata.get("child_results")
     children = child_receipt_updates(
@@ -537,11 +437,11 @@ def preserve_run_evidence(
                 merged[key] = copy.deepcopy(value, memo)
         children = merged
     if originals or children:
-        run.metadata["child_results"] = children or copy.deepcopy(originals)
+        run.metadata["child_results"] = children or clone_contract(originals)
     if not allow_safe_retry and previous.status in AGENT_TERMINAL_STATES and "control" in old:
         # A delayed whole-run save may contribute receipts, but it cannot erase
         # or replace the command that permanently stopped the original run.
-        run.metadata["control"] = copy.deepcopy(old["control"])
+        run.metadata["control"] = clone_contract(old["control"])
     from app.application.agent_orchestrator.result_verification import (
         preview_continuation_params,
     )
@@ -561,21 +461,14 @@ def preserve_run_evidence(
     merge_actions(run=run, previous=previous, latest=latest, revising=allow_plan_revision,
                   settled=settled_para, preview=preview_continuation_params, restore=restore)
     run.events = merge_run_events(previous.events, run.events, None if private_snapshot else copy.deepcopy)
+    final = previous.status in AGENT_TERMINAL_STATES or previous.status == "unknown"
+    reopening = previous.status in {"paused", "blocked"} and run.status in {"queued", "planning", "running", "retrying"}
     if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
-        (previous.status in AGENT_TERMINAL_STATES and run.status != previous.status)
-        or (previous.status == "unknown" and run.status != previous.status)
-        or (
-            previous.status in {"paused", "blocked"}
-            and run.status in {"queued", "planning", "running", "retrying"}
-            and (
-                old.get("stream_interruption")
-                or old.get("non_retryable")
-                or (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-            )
-        )
+        (final and run.status != previous.status)
+        or (reopening and (interruption or old.get("non_retryable") or manual))
     ):
         run.status, run.error = previous.status, previous.error
-        run.final_output = {**run.final_output, **copy.deepcopy(previous.final_output)}
+        run.final_output = {**run.final_output, **clone_contract(previous.final_output)}
     if run.status == "cancelled" and (
         run.metadata.get("non_retryable")
         or recovery.get("state") == "manual_reconciliation_required"
@@ -591,7 +484,7 @@ def preserve_run_evidence(
         if canonicalize("agent", previous.status) != "running" or run.status != "queued":
             raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
     elif not (
-        projected_xiaox
+        allow_verified_xiaox_recovery
         or (
             settled_pending
             and previous.status == "blocked"

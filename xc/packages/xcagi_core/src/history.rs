@@ -390,6 +390,247 @@ mod python {
         }
     }
 
+    // Codex guards updates by thread and expected goal. XCAGI also binds the
+    // first owner event and every action issued under the previous hierarchy.
+    #[pyfunction]
+    fn hierarchy_change<'py>(
+        run: &Item<'py>,
+        previous: Option<&Item<'py>>,
+        cas: bool,
+        layout: &crate::record::RecordLayout,
+    ) -> PyResult<Option<Item<'py>>> {
+        use crate::context::View;
+        use crate::runtime_receipts::attr;
+        let py = run.py();
+        let meta = attr!(run, "metadata").cast_into::<PyDict>()?;
+        let old = match previous {
+            Some(item) => attr!(item, "metadata").cast_into::<PyDict>()?,
+            None => PyDict::new(py),
+        };
+        let prior = dict_field!(&old, "runtime_hierarchy");
+        let owner = dict_field!(&old, "runtime_hierarchy_owner_run_id");
+        let revised = intern!(py, "runtime.hierarchy.revised");
+        let assigned = intern!(py, "runtime.hierarchy.owner");
+        let calls = |data: &Bound<'py, PyDict>| -> PyResult<Item<'py>> {
+            let runtime = dict_field!(data, "xiaox_runtime");
+            if !runtime.is_truthy()? {
+                return Ok(PyDict::new(py).into_any());
+            }
+            runtime.call_method1(intern!(py, "get"), (intern!(py, "calls"), PyDict::new(py)))
+        };
+        if !cas {
+            restore(
+                &meta,
+                &old,
+                &["runtime_hierarchy_owner_run_id", "runtime_hierarchy"],
+            )?;
+            if !prior.is_none() || !owner.is_none() {
+                let runtime =
+                    meta.call_method1("setdefault", ("xiaox_runtime", PyDict::new(py)))?;
+                let saved = calls(&old)?;
+                let frozen = if saved.is_truthy()? {
+                    crate::schema::clone_contract(&saved)?
+                } else {
+                    PyDict::new(py).into_any()
+                };
+                runtime.set_item("calls", frozen)?;
+                meta.set_item(
+                    "reserved_cost_units",
+                    old.call_method1("get", ("reserved_cost_units", 0))?,
+                )?;
+            }
+            // A matching id in the other family never confers authority.
+            let events = previous
+                .map(|v| {
+                    v.getattr("events")?
+                        .cast_into::<PyList>()
+                        .map_err(PyErr::from)
+                })
+                .transpose()?;
+            let retained = Protection {
+                changed: true,
+                retain: true,
+                ..Default::default()
+            }
+            .select(
+                (PyDict::new(py), PyDict::new(py)),
+                events.iter().flat_map(|v| v.iter()),
+                attr!(run, "events").cast::<PyList>()?.iter(),
+                |e| {
+                    Ok((attr!(e, "event_type"), attr!(e, "event_id"))
+                        .into_pyobject(py)?
+                        .into_any())
+                },
+                |e| {
+                    let tag = attr!(e, "event_type");
+                    Ok(tag.eq(assigned)? || tag.eq(revised)?)
+                },
+                |_, _| Ok::<_, PyErr>(false),
+            )?;
+            if let Delta::Rows(rows) = retained {
+                run.setattr("events", PyList::new(py, rows)?)?;
+            }
+            return Ok(None);
+        }
+        let delta = |tag, reason: &'static str| {
+            event_delta(
+                previous,
+                run,
+                tag,
+                Some(reason),
+                None,
+                false,
+                None,
+                Some(layout),
+                false,
+            )?
+            .ok_or_else(|| PyValueError::new_err(reason))
+        };
+        let owners = delta(assigned, "persisted hierarchy owner event cannot change")?;
+        let new_owner = dict_field!(&meta, "runtime_hierarchy_owner_run_id");
+        if new_owner.ne(&owner)? {
+            if !owner.is_none() {
+                return Err(PyValueError::new_err(
+                    "original hierarchy owner cannot change",
+                ));
+            }
+            let reason = "hierarchy owner requires original root SQL event";
+            if owners.len() != 1 {
+                return Err(PyValueError::new_err(reason));
+            }
+            let data = owners.get_item(0)?.getattr("data")?;
+            if data
+                .call_method1("get", ("root_run_id",))?
+                .ne(attr!(run, "run_id"))?
+                || data
+                    .call_method1("get", ("owner_run_id",))?
+                    .ne(&new_owner)?
+            {
+                return Err(PyValueError::new_err(reason));
+            }
+        } else if !owners.is_empty() {
+            return Err(PyValueError::new_err("duplicate hierarchy owner event"));
+        }
+        let changes = delta(revised, "persisted hierarchy revision cannot change")?;
+        if prior.is_truthy()? {
+            let current = calls(&meta)?;
+            let current = if current.is_truthy()? {
+                current
+            } else {
+                PyDict::new(py).into_any()
+            };
+            let originals = calls(&old)?;
+            for pair in originals.call_method0(intern!(py, "items"))?.try_iter()? {
+                let (id, before): (Item<'py>, Item<'py>) = pair?.extract()?;
+                if !before
+                    .call_method1(intern!(py, "get"), (intern!(py, "goal_node_id"),))?
+                    .is_truthy()?
+                {
+                    continue;
+                }
+                let after = current.call_method1(intern!(py, "get"), (id, PyDict::new(py)))?;
+                for key in [
+                    "goal_node_id",
+                    "hierarchy_plan_version",
+                    "hierarchy_parent_node_id",
+                    "narrowed_allowed_actions",
+                    "context_keys",
+                    "repair_source_node_ids",
+                    "fingerprint",
+                    "child_task_id",
+                ] {
+                    let differs = if after.is_exact_instance_of::<PyDict>()
+                        && before.is_exact_instance_of::<PyDict>()
+                    {
+                        after.field(key)?.ne(before.field(key)?)?
+                    } else {
+                        after
+                            .call_method1("get", (key,))?
+                            .ne(before.call_method1("get", (key,))?)?
+                    };
+                    if differs {
+                        return Err(PyValueError::new_err(
+                            "issued hierarchy action identity cannot change",
+                        ));
+                    }
+                }
+            }
+        }
+        let current = dict_field!(&meta, "runtime_hierarchy");
+        if current.eq(&prior)? {
+            if !changes.is_empty() {
+                return Err(PyValueError::new_err(
+                    "hierarchy revision event requires a committed plan change",
+                ));
+            }
+            return Ok(None);
+        }
+        if previous.is_none() || current.is_none() || changes.len() != 1 {
+            return Err(PyValueError::new_err(
+                "hierarchy revision requires the original snapshot CAS and event",
+            ));
+        }
+        changes.get_item(0).map(Some)
+    }
+
+    fn restore(meta: &Bound<'_, PyDict>, old: &Bound<'_, PyDict>, keys: &[&str]) -> PyResult<()> {
+        for &key in keys {
+            match old.get_item(key)? {
+                Some(v) if key == "runtime_hierarchy_owner_run_id" && !v.is_none() => {
+                    meta.set_item(key, v)?
+                }
+                Some(v)
+                    if !matches!(key, "runtime_hierarchy" | "runtime_hierarchy_owner_run_id")
+                        || !v.is_none() =>
+                {
+                    meta.set_item(key, crate::schema::clone_contract(&v)?)?
+                }
+                _ if meta.contains(key)? => meta.del_item(key)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
+    fn complexity_changes<'py>(
+        run: &Item<'py>,
+        previous: &Item<'py>,
+        cas: bool,
+        layout: &crate::record::RecordLayout,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        let rows = event_delta(
+            Some(previous),
+            run,
+            intern!(run.py(), "runtime.complexity."),
+            Some("task complexity history cannot change"),
+            None,
+            true,
+            None,
+            Some(layout),
+            false,
+        )?;
+        if cas {
+            return Ok(rows);
+        }
+        if rows.is_some_and(|v| !v.is_empty()) {
+            return Err(PyValueError::new_err(
+                "task complexity observations require the original run CAS",
+            ));
+        }
+        restore(
+            run.getattr("metadata")?.cast()?,
+            previous.getattr("metadata")?.cast()?,
+            &[
+                "task_complexity",
+                "task_complexity_config",
+                "task_complexity_feedback",
+                "task_complexity_reassessment",
+            ],
+        )?;
+        Ok(None)
+    }
+
     /// Discard provisional ordinals on newly seen rows only. A failed write
     /// may already have numbered a different suffix in the caller's snapshot.
     #[pyfunction]
@@ -460,6 +701,7 @@ mod python {
         m.add("OBSERVATION_ENVELOPE", commit::python::KEY)?;
         native_functions!(m;
             check_plan, check_history, check_results, event_delta, merge_run_events, commit::python::stamp_event, commit::python::commit_history,
+            hierarchy_change, complexity_changes,
         )
     }
 }

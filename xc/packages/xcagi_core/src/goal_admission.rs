@@ -419,6 +419,7 @@ pub fn checkpoint<V: Receipt>(
 pub(crate) use python::{register, settled_review_available};
 #[cfg(feature = "python")]
 mod python {
+    use crate::runtime_receipts::attr;
     use crate::verification::{child, flag, text, Row};
     use pyo3::{
         prelude::*,
@@ -548,6 +549,83 @@ mod python {
                 .map(|key| key.clone_ref(py))
                 .collect()
         }
+    }
+
+    /// The read-only reviewer must account for each original exactly once.
+    #[pyfunction]
+    fn inventory_review_valid(
+        obligations: &Bound<'_, PyList>,
+        review: &Value<'_>,
+    ) -> PyResult<bool> {
+        use pyo3::intern;
+        let py = review.py();
+        if attr!(review, "omissions").is_truthy()? || attr!(review, "unresolved").is_truthy()? {
+            return Ok(false);
+        }
+        let pending = PySet::empty(py)?;
+        let id = intern!(py, "goal_id");
+        for row in obligations {
+            pending.add(row.get_item(id)?)?;
+        }
+        for row in attr!(review, "obligations").cast::<PyList>()? {
+            if !attr!(row, "verdict").eq("supported")? || !pending.discard(row.getattr(id)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(pending.is_empty())
+    }
+
+    /// Bind only a unique matching freeze. Later execution must not affect its proof.
+    #[pyfunction]
+    fn inventory_freeze_error(
+        events: &Bound<'_, PyList>,
+        frozen: &Row<'_>,
+        ids: &Bound<'_, PySet>,
+        allowed: &Bound<'_, PySet>,
+    ) -> PyResult<&'static str> {
+        use pyo3::intern;
+        let py = events.py();
+        let kind = intern!(py, "event_type");
+        let data = intern!(py, "data");
+        let mut position = None;
+        'events: for (i, event) in events.iter().enumerate() {
+            if !event.getattr(kind)?.eq("runtime.goal.inventory.frozen")? {
+                continue;
+            }
+            let row = event.getattr(data)?.cast_into::<PyDict>()?;
+            for (key, value) in frozen {
+                let seen = row
+                    .get_item(key)?
+                    .unwrap_or_else(|| py.None().into_bound(py));
+                if !seen.eq(value)? {
+                    continue 'events;
+                }
+            }
+            if position.replace(i).is_some() {
+                return Ok("identity");
+            }
+        }
+        let Some(end) = position else {
+            return Ok("identity");
+        };
+        let completed = PySet::empty(py)?;
+        for event in events.iter().take(end) {
+            let request = || -> PyResult<_> {
+                Ok(dict_field!(
+                    attr!(event, "data").cast_into::<PyDict>()?,
+                    "request_id"
+                ))
+            };
+            match event.getattr(kind)?.extract::<&str>() {
+                Ok("runtime.model.completed") => completed.add(request()?)?,
+                Ok("runtime.model.started") if !allowed.contains(request()?)? => {
+                    return Ok("order")
+                }
+                Ok("runtime.xiaox.turn.started") => return Ok("order"),
+                _ => {}
+            }
+        }
+        Ok(if completed.eq(ids)? { "" } else { "order" })
     }
 
     #[pyfunction]
@@ -911,7 +989,7 @@ mod python {
             segment_proof_error, replay_review_call, unique_unknown_request,
         )?;
         m.add_class::<InventoryLedger>()?;
-        native_functions!(m; inventory_request_allowed)
+        native_functions!(m; inventory_request_allowed, inventory_freeze_error, inventory_review_valid)
     }
 }
 #[test]

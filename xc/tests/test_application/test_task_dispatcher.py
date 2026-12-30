@@ -245,19 +245,21 @@ def _block_diagnostic_import(monkeypatch, entered, release, imports):
     monkeypatch.setattr(builtins, "__import__", blocked_import)
 
 
-@pytest.mark.parametrize("operation", ["claim", "heartbeat"])
+@pytest.mark.parametrize("operation", ["claim", "heartbeat", "restart"])
 def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, operation):
     from app.application.agent_orchestrator import run_diagnostics
 
     dispatcher = _memory_dispatcher(max_workers=1, poll_seconds=0.02, heartbeat_seconds=0.5)
-    queue = dispatcher._execution_repo
-    run = dispatcher._run_repo.save(AgentRun("u", "ordinary queued work"))
-    queue.enqueue(run)
-    entered, import_release = threading.Event(), threading.Event()
+    entered, import_release, worker_release = (threading.Event() for _ in range(3))
+    imports, scans = [], []
     monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **_: None)
-    worker_started, worker_release, renewed = _watch_renewal(monkeypatch, dispatcher)
-    imports = []
+    monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **kw: scans.append(kw))
+    if operation != "restart":
+        queue = dispatcher._execution_repo
+        run = dispatcher._run_repo.save(AgentRun("u", "ordinary queued work"))
+        queue.enqueue(run)
+        worker_started, worker_release, renewed = _watch_renewal(monkeypatch, dispatcher)
+
     with _drain_on_exit(dispatcher, import_release, worker_release):
         if operation == "heartbeat":
             # Establish the original live worker before blocking the next scan.
@@ -271,43 +273,27 @@ def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, oper
         if operation == "claim":
             assert worker_started.wait(timeout=2), "diagnostic import blocked the original claim"
             assert queue.get(run.run_id).state == "running"
-        else:
+        elif operation == "heartbeat":
             before = queue.get(run.run_id).heartbeat_at
             renewed.clear()
             with dispatcher._active_lock:
                 dispatcher._active[run.run_id].next_heartbeat_at -= 10
             assert renewed.wait(timeout=2), "diagnostic import blocked the original heartbeat"
             assert queue.get(run.run_id).heartbeat_at != before
-        assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
-        assert dispatcher._diagnostic_worker.is_alive()
-
-
-def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
-    from app.application.agent_orchestrator import run_diagnostics
-
-    entered, release = threading.Event(), threading.Event()
-    scans, imports = [], []
-    dispatcher = _memory_dispatcher(poll_seconds=0.02)
-    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
-    monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **kw: scans.append(kw))
-
-    _block_diagnostic_import(monkeypatch, entered, release, imports)
-    with _drain_on_exit(dispatcher, release):
-        dispatcher.start()
-        assert entered.wait(timeout=2)
         stopped, worker = dispatcher._stop, dispatcher._diagnostic_worker
         assert worker is not None and worker.is_alive()
-        dispatcher.stop(timeout=0.05)
-        assert stopped.is_set()
-        dispatcher.start()
-        assert dispatcher._stop is not stopped
-        assert dispatcher._diagnostic_worker is worker
-        release.set()
-        worker.join(timeout=2)
-        assert not worker.is_alive()
+        if operation == "restart":
+            dispatcher.stop(timeout=0.05)
+            assert stopped.is_set()
+            dispatcher.start()
+            assert dispatcher._stop is not stopped
+            assert dispatcher._diagnostic_worker is worker
+            import_release.set()
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+            assert dispatcher._diagnostic_continue is False
         assert scans == []
         assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
-        assert dispatcher._diagnostic_continue is False
 
 
 def _stub_recovery_scans(monkeypatch, first, *, real_feedback=False):
@@ -352,19 +338,24 @@ def _blocked_recovery(monkeypatch, captured=None):
     return entered, release, delivered, counts
 
 
-def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
+@pytest.mark.parametrize("timeout", [30.0, 0.03], ids=["live", "overdue"])
+def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch, timeout):
     entered, release, delivered, counts = _blocked_recovery(monkeypatch)
-    dispatcher = _memory_dispatcher()
+    dispatcher = _memory_dispatcher(recovery_timeout_seconds=timeout)
     with _drain_on_exit(dispatcher, release):
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2)
         assert delivered.wait(timeout=2), "one stalled observer starved independent recovery"
         assert "cancel_propagation" in dispatcher.snapshot()["recovery_observers"]
+        if timeout < 1:
+            assert scenarios._wait_until(
+                lambda: dispatcher.snapshot()["recovery_observers"]["goal_verification"]["deadline_exceeded"]
+            )
         for _ in range(5):
             dispatcher._recover_outcomes()
-        assert counts == dict.fromkeys(counts, 1), (
-            "a live observer must not be replaced or duplicated"
-        )
+        assert counts == dict.fromkeys(counts, 1), "live scans retain their slot even after their deadline"
+        assert dispatcher.snapshot()["recovery_observers"]["goal_verification"]["running"] is True
+        assert dispatcher._stop.is_set() is False
         before = time.monotonic()
         dispatcher.stop(timeout=0.05)
         assert time.monotonic() - before < 0.5
@@ -392,41 +383,12 @@ def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_pee
         assert counts == dict.fromkeys(counts, 1)
 
 
-def test_uncancellable_scan_keeps_its_bounded_slot_after_deadline(monkeypatch):
-    entered, release, delivered, counts = _blocked_recovery(monkeypatch)
-    dispatcher = _memory_dispatcher(recovery_timeout_seconds=0.03)
-    with _drain_on_exit(dispatcher, release):
-        dispatcher._recover_outcomes()
-        assert entered.wait(timeout=2) and delivered.wait(timeout=2)
-        assert scenarios._wait_until(
-            lambda: dispatcher.snapshot()["recovery_observers"]["goal_verification"][
-                "deadline_exceeded"
-            ]
-        )
-        for _ in range(5):
-            dispatcher._recover_outcomes()
-        assert counts == dict.fromkeys(counts, 1), "timed-out live scans must retain their slot"
-        health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
-        assert health["running"] is True
-        assert dispatcher._stop.is_set() is False
-
-
-def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch):
+@pytest.mark.parametrize("fault", ["start", "callback"])
+def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch, fault):
     def defect(**_kwargs):
         raise TypeError("private upstream detail")
 
     delivered, counts = _stub_recovery_scans(monkeypatch, defect)
-    dispatcher = _memory_dispatcher()
-    with _drain_on_exit(dispatcher):
-        dispatcher._recover_outcomes()
-        assert delivered.wait(timeout=2), "a faulty observer killed other recovery paths"
-        for _ in range(5):
-            dispatcher._recover_outcomes()
-        assert counts == dict.fromkeys(counts, 1)
-
-
-def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
-    delivered, counts = _stub_recovery_scans(monkeypatch, lambda **_: None)
     original_start = threading.Thread.start
 
     def start(thread):
@@ -434,16 +396,21 @@ def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
             raise RuntimeError("thread capacity unavailable")
         return original_start(thread)
 
-    monkeypatch.setattr(threading.Thread, "start", start)
+    if fault == "start":
+        monkeypatch.setattr(threading.Thread, "start", start)
     dispatcher = _memory_dispatcher()
     with _drain_on_exit(dispatcher):
         dispatcher._recover_outcomes()
-        assert delivered.wait(timeout=2)
-        dispatcher._recover_outcomes()
-        assert counts["goal"] == 0
-        assert all(counts[key] == 1 for key in counts if key != "goal")
+        assert delivered.wait(timeout=2), "a faulty observer killed other recovery paths"
+        failed = dispatcher._outcome_workers["goal_verification"].thread
+        if failed is not None:
+            failed.join(timeout=2)
+        for _ in range(5):
+            dispatcher._recover_outcomes()
+        assert counts == {**dict.fromkeys(counts, 1), "goal": int(fault == "callback")}
         health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
-        assert health["running"] is False and health["error_type"] == "RuntimeError"
+        assert health["running"] is False
+        assert health["error_type"] == ("RuntimeError" if fault == "start" else "TypeError")
 
 
 def test_restart_does_not_revive_or_replace_stopped_inflight_observer(monkeypatch):

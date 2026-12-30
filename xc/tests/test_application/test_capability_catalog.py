@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 from fastapi import FastAPI
 
 from app.application.agent_orchestrator import tool_spec
 from app.application.capability_catalog import (
+    capability_contract,
     capability_entries,
     discover_capabilities,
     workflow_registry,
@@ -27,6 +29,20 @@ def test_projection_preserves_execution_schema_and_cannot_mutate_authority():
     ids = [entry["capability_id"] for entry in capability_entries()]
     assert len(ids) == len(set(ids))
     assert ids.count("catalog_products_v1.append_price") == 1
+
+
+def test_host_fields_are_bound_but_not_exposed_by_the_native_projection():
+    spec = tool_spec.ToolActionSpecV2("example", "read", policy={"approval": {"level": 1}},
+                                      read_only_if_unset=["destination"], contract_samples=[{}])
+    wire = spec.to_dict()
+    assert wire["contract_samples"] is wire["test_fixtures"]
+    wire["approval"]["level"] = 2
+    wire["read_only_if_unset"].clear()
+    assert spec.policy["approval"]["level"] == 1 and spec.read_only_if_unset == ["destination"]
+    public = capability_contract(spec=spec)
+    assert not {"approval", "policy", "contract_samples", "test_fixtures", "permission"} & public.keys()
+    assert public["schema_digest"] == replace(spec, description="published", contract_samples=[]).schema_digest
+    assert public["schema_digest"] != replace(spec, policy={"approval": wire["approval"]}).schema_digest
 
 
 def test_execution_projection_includes_only_supported_screen_actions():
@@ -209,16 +225,17 @@ def test_expired_session_does_not_reuse_catalog(trusted_actor):
     assert not result["capabilities"]
 
 
-def test_employee_and_tenant_constraints_share_execution_gate(trusted_actor, monkeypatch):
+def test_employee_and_tenant_constraints_share_execution_gate(trusted_actor, monkeypatch, tmp_path):
     from app.application.agent_orchestrator import tool_permission
     from app.application.employee_runtime import loader
 
     actor = trusted_actor(permissions=["customer.view", "employee.list", "employee.execute"])
     monkeypatch.setattr(tool_permission, "_TENANT_TOOLS", {"tasks": {"88"}})
-    monkeypatch.setattr(loader, "resolve_pack_dir", lambda pack_id: pack_id)
+    monkeypatch.setattr(loader, "resolve_pack_dir", lambda pack_id: tmp_path / pack_id)
     monkeypatch.setattr(loader, "pack_has_direct_python_runtime", lambda _: True)
+    monkeypatch.setattr(loader, "load_employee_pack_from_disk", lambda _: {"manifest": {}})
     monkeypatch.setattr(
-        loader, "verify_direct_python_pack_trust", lambda path: (path != "untrusted", "test")
+        loader, "verify_direct_python_pack_trust", lambda path, *, context: (context is None and path.name != "untrusted", "test")
     )
     monkeypatch.setattr(
         "app.mod_sdk.employee_directory.build_employee_directory",

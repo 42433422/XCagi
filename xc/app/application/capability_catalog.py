@@ -13,16 +13,18 @@ from dataclasses import replace
 from functools import cache
 from typing import Any
 
-from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
-from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
-from app.utils.operational_errors import RECOVERABLE_ERRORS
 from xcagi_core import (
     CapabilityLexicon,
+    RecordLayout,
     clone_contract,
     descriptor_matches,
     discovery_order,
     merge_recall,
 )
+
+from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
+from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _EMPLOYEE_OBSERVATION_LIMIT = 100
 
@@ -673,7 +675,7 @@ def rank_available_employees(query: str, employees: list[dict[str, Any]]) -> lis
     return _ranked(employees, "employee_id", scores, rate)
 
 
-def _ranked(rows, field, scores, rate):
+def _ranked(rows, field, scores, rate) -> list[dict[str, Any]]:
     keys = [(str(row[field]), "") for row in rows]
     history = {identity: rate(row) for (identity, _), row in zip(keys, rows)}
     return [rows[i] for i in discovery_order(keys, scores, history, set()) if scores[keys[i][0]] > 0]
@@ -727,7 +729,7 @@ def discover_capabilities(
 
 
 @cache
-def _lexicon():
+def _lexicon() -> CapabilityLexicon:
     return CapabilityLexicon()
 
 
@@ -796,13 +798,15 @@ def capability_search_scores(
     return lexical
 
 
+# Only these fields cross the model boundary, even if the host adds policy keys.
+_publish: Callable[[ToolActionSpecV2], dict[str, Any]] = RecordLayout.public([
+    (key, "", None) for key in (
+        "tool_id", "action", "description", "input_schema", "output_schema",
+        "schema_digest", "read_only", "read_only_if_unset", "risk", "idempotent",
+        "required_params", "timeout_seconds", "approval_required",
+    )
+]).dump
+
+
 def capability_contract(spec: ToolActionSpecV2) -> dict[str, Any]:
-    """Project only the published fields of an already-authorized contract."""
-    return {
-        key: getattr(spec, key)
-        for key in (
-            "tool_id", "action", "description", "input_schema", "output_schema",
-            "schema_digest", "read_only", "read_only_if_unset", "risk", "idempotent",
-            "required_params", "timeout_seconds", "approval_required",
-        )
-    }
+    return _publish(spec)

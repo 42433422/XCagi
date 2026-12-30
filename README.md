@@ -264,6 +264,7 @@
 
 沿用上文固定版本的 Codex，参考 tools/registry.rs 的工具绑定、mcp_tool_approval_templates.rs 的参数遍历和 AdditionalContextStore 的增量合并。XCAGI 按节点复用原生工具契约，外部 MCP 和 Mod 在校验时重新解析。Rust 处理引用位置与工作流状态，宿主保留动态格式检查、员工权限和原计划审计。
 
+同版 Codex 的 state/runtime/goals、ext/goal/accounting、ModelsRefreshWorker 和 tools/registry 提供目标身份检查、预算归属、取消复查和工具契约投影的参考。XCAGI 用既有 Rust 事件索引和 RecordLayout 保留原派工、已冻结的目标义务与公开字段，员工权限和 SQL 提交仍在原宿主核验。
 沿用 Codex 0.171.0（Apache-2.0）的 codex-client/retry、tools/context 与 executed_tool_calls 的重试分层、输出筛选和调用关联方式。XCAGI 在 Rust 内核检查剩余时间，按步骤索引全部尝试。宿主保留授权路由、扣费结算和补偿凭证，结果不明时禁止重发。
 同版 Codex 的 tools/sandboxing.rs 区分拒绝、需审批和放行，agent/control 按任务身份处理中断、汇集状态，compact.rs 保留原始历史位置。XCAGI 在 Rust 中复用上述判定顺序，按派工步骤索引最新回执，沿用 OpenHands 的工具配对边界切分摘要。宿主负责岗位与 Mod 核验、审批登记和数据库事务。
 同版 Codex 的 thread_status、thread_history_projection 与 agent/control/resume 分别用于任务提醒、进度和原员工续办。XCAGI 依照原授权、工具验签、文件检查点及写入回执判断任务结果。Rust 内核的 Python 函数按模块声明，沿用 [PyO3 0.27.2](https://github.com/PyO3/pyo3/tree/v0.27.2)（MIT 或 Apache-2.0）注册和公开签名。

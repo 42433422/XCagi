@@ -11,6 +11,7 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_runtime.goal_admission import (
+    INVENTORY_HEADER,
     INVENTORY_KEY,
     advance_goal_inventory,
     inventory_recovery_ready,
@@ -51,9 +52,27 @@ def inventory_run():
         runtime_context={"user_id": "71", "tenant_id": "7"},
         xiaox_runtime={"generation": 1, "deadline_at": time.time() + 60},
     )
+    _bind_contract(run)
+    return run
+
+
+def _bind_contract(run):
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    return run
+    return contract["digest"]
+
+
+def _prepare(run, metadata):
+    run.add_event("runtime.goal.bound", data={"goal_digest": run.metadata["runtime_goal_contract"]["digest"]})
+    return prepare_goal_inventory(run, metadata)
+
+
+def _read(source, acceptance):
+    return {"source_id": "request", "source": source, "kind": "read", "acceptance": acceptance}
+
+
+def _draft(*items, unresolved=()):
+    return {"obligations": list(items), "unresolved": list(unresolved)}
 
 
 def _freeze(run):
@@ -88,16 +107,11 @@ def test_final_review_cannot_choose_its_own_denominator(inventory_run, verifier,
     verifier.run = inventory_run
     verifier.rows = [receipt("first")] + ([receipt("second")] if complete else [])
     verifier.output = "已查询first。" if not complete else "已查询first和second。"
-    verifier.replies = [
-        response(
-            review(
-                *[
-                    _assessment(item, ["child-first" if index == 0 else "child-second"])
-                    for index, item in enumerate(inventory["goals"][: 2 if complete else 1])
-                ]
-            )
-        )
+    assessments = [
+        _assessment(item, [row["child_run_id"]])
+        for item, row in zip(inventory["goals"], verifier.rows, strict=False)
     ]
+    verifier.replies = [response(review(*assessments))]
     report = verifier.verify()
     coverage = goal_report_coverage(
         inventory_run.metadata["runtime_goal_contract"],
@@ -142,7 +156,8 @@ def test_old_execution_cannot_be_backfilled_or_replayed(inventory_run, verifier)
 
 
 @pytest.mark.parametrize(
-    "mutation", ["drop_goal", "source_response", "settlement", "model_identity", "sql", "scope"]
+    "mutation", ["drop_goal", "source_response", "settlement", "model_identity", "sql", "scope",
+                 "duplicate_freeze", "turn_before_freeze", "completion_after_freeze"]
 )
 def test_rehashed_metadata_cannot_replace_original_model_proof(inventory_run, mutation):
     run = inventory_run
@@ -151,12 +166,8 @@ def test_rehashed_metadata_cannot_replace_original_model_proof(inventory_run, mu
     source = run.metadata["xiaox_runtime"]["model_requests"]["fixture_inventory_extract"]
     if mutation == "drop_goal":
         contract["obligations"]["goals"].pop()
-        contract["obligations"]["digest"] = canonical_digest(
-            {key: value for key, value in contract["obligations"].items() if key != "digest"}
-        )
-        contract["digest"] = canonical_digest(
-            {key: value for key, value in contract.items() if key != "digest"}
-        )
+        for record in (contract["obligations"], contract):
+            record["digest"] = canonical_digest({k: v for k, v in record.items() if k != "digest"})
         run.metadata[INVENTORY_KEY]["inventory_digest"] = contract["obligations"]["digest"]
     elif mutation == "source_response":
         source["inventory_response"]["output"][0]["content"][0]["text"] = "{}"
@@ -167,6 +178,13 @@ def test_rehashed_metadata_cannot_replace_original_model_proof(inventory_run, mu
         source["model_identity_verified"] = False
     elif mutation == "sql":
         run.llm_calls.pop(0)
+    elif mutation == "duplicate_freeze":
+        run.events.append(copy.deepcopy(run.events[-1]))
+    elif mutation == "turn_before_freeze":
+        run.add_event("runtime.xiaox.turn.started", data={"turn_id": "premature"})
+        run.events[-1], run.events[-2] = run.events[-2], run.events[-1]
+    elif mutation == "completion_after_freeze":
+        run.events[-1], run.events[-2] = run.events[-2], run.events[-1]
     else:
         run.metadata["runtime_context"]["tenant_id"] = "other"
     with pytest.raises(AgentRuntimeContractError):
@@ -206,24 +224,8 @@ def test_later_host_answer_adds_constraint_without_replacing_original_ids(invent
 def test_settled_response_is_consumed_once_without_another_model_request(inventory_run):
     run = inventory_run
     metadata = run.metadata["xiaox_runtime"]
-    run.add_event(
-        "runtime.goal.bound", data={"goal_digest": run.metadata["runtime_goal_contract"]["digest"]}
-    )
-    job = prepare_goal_inventory(run, metadata)
-    settle_inventory_response(
-        run,
-        {
-            "obligations": [
-                {
-                    "source_id": "request",
-                    "source": run.message,
-                    "kind": "read",
-                    "acceptance": "Both original entities",
-                }
-            ],
-            "unresolved": [],
-        },
-    )
+    job = _prepare(run, metadata)
+    settle_inventory_response(run, _draft(_read(run.message, "Both original entities")))
     with pytest.raises(AgentRuntimeContractError) as error:
         inventory_request_context(run, metadata, job["request"], job["job_id"])
     assert error.value.code == "goal_inventory_response_available"
@@ -244,10 +246,7 @@ def test_settled_response_is_consumed_once_without_another_model_request(invento
 def test_unfrozen_responses_semantics_cannot_change_inventory_rules(inventory_run, field, value):
     run = inventory_run
     metadata = run.metadata["xiaox_runtime"]
-    run.add_event(
-        "runtime.goal.bound", data={"goal_digest": run.metadata["runtime_goal_contract"]["digest"]}
-    )
-    job = prepare_goal_inventory(run, metadata)
+    job = _prepare(run, metadata)
     with pytest.raises(AgentRuntimeContractError):
         inventory_request_context(run, metadata, {**job["request"], field: value}, job["job_id"])
 
@@ -271,11 +270,7 @@ def test_recovery_uses_original_evidence_and_three_attempt_ceiling(inventory_run
         if case == "sdk":
             run.add_event("runtime.xiaox.turn.started", data={"turn_id": "sdk-turn"})
     else:
-        run.add_event(
-            "runtime.goal.bound",
-            data={"goal_digest": run.metadata["runtime_goal_contract"]["digest"]},
-        )
-        prepare_goal_inventory(run, metadata)
+        _prepare(run, metadata)
         if case == "unknown":
             metadata["model_requests"] = {
                 "lost": {
@@ -285,20 +280,7 @@ def test_recovery_uses_original_evidence_and_three_attempt_ceiling(inventory_run
                 }
             }
         elif case == "semantic_gap":
-            settle_inventory_response(
-                run,
-                {
-                    "obligations": [
-                        {
-                            "source_id": "request",
-                            "source": "查询first",
-                            "kind": "read",
-                            "acceptance": "first",
-                        }
-                    ],
-                    "unresolved": ["second is unresolved"],
-                },
-            )
+            settle_inventory_response(run, _draft(_read("查询first", "first"), unresolved=["second is unresolved"]))
         elif case == "limit":
             run.metadata[INVENTORY_KEY]["recovery_count"] = 3
     before = copy.deepcopy(run.to_dict())
@@ -326,10 +308,7 @@ def test_recovery_does_not_queue_a_known_unfunded_new_phase(inventory_run, exhau
 
     run = inventory_run
     metadata = run.metadata["xiaox_runtime"]
-    run.add_event(
-        "runtime.goal.bound", data={"goal_digest": run.metadata["runtime_goal_contract"]["digest"]}
-    )
-    job = prepare_goal_inventory(run, metadata)
+    job = _prepare(run, metadata)
     metadata["runtime_config"] = {
         "max_model_calls": 24,
         "context_window": 32000,
@@ -342,20 +321,7 @@ def test_recovery_does_not_queue_a_known_unfunded_new_phase(inventory_run, exhau
         "per_call_cost_units": per_call,
         "seconds": 30,
     }
-    settle_inventory_response(
-        run,
-        {
-            "obligations": [
-                {
-                    "source_id": "request",
-                    "source": run.message,
-                    "kind": "read",
-                    "acceptance": "Both",
-                }
-            ],
-            "unresolved": [],
-        },
-    )
+    settle_inventory_response(run, _draft(_read(run.message, "Both")))
     if exhausted == "calls":
         metadata["runtime_config"]["max_model_calls"] = 2
     elif exhausted == "cost":
@@ -376,34 +342,19 @@ def test_recovery_does_not_queue_a_known_unfunded_new_phase(inventory_run, exhau
 
 
 def _inventory_phase(store):
-    from app.application.agent_runtime.goal_admission import prepare_goal_inventory
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
-
     store.run.message = "查询first，再查询second"
-    contract = build_goal_contract(store.run)
-    store.run.metadata.update(
-        runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
-    )
+    _bind_contract(store.run)
     metadata = store.binding.metadata
     metadata.update(generation=1, execution_deadline_at=time.time() + 60, active_phase="execution")
-    store.run.add_event("runtime.goal.bound", data={"goal_digest": contract["digest"]})
-    return prepare_goal_inventory(store.run, metadata)
+    return _prepare(store.run, metadata)
 
 
 def test_inventory_freezes_from_metered_gateway_responses_and_never_spends_review_reserve(gateway):
-    from app.application.agent_runtime.goal_admission import (
-        INVENTORY_HEADER,
-        advance_goal_inventory,
-        require_goal_inventory,
-    )
     from app.application.agent_runtime.verification_budget import (
         initialize_verification_budget,
         verification_reserve,
     )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-    from tests.fixtures.xiaox_goal_review import response as model_response
-
-    client, store, calls, response, app = gateway
+    client, store, calls, original, app = gateway
     job = _inventory_phase(store)
     initialize_verification_budget(
         store.run,
@@ -419,18 +370,7 @@ def test_inventory_freezes_from_metered_gateway_responses_and_never_spends_revie
         calls.append(request)
         payload = json.loads(json.loads(request.content)["input"][1]["content"])
         if payload["task"] == "extract_original_goal_obligations":
-            data = {
-                "obligations": [
-                    {
-                        "source_id": "request",
-                        "source": f"查询{name}",
-                        "kind": "read",
-                        "acceptance": f"取得{name}的已核验查询结果",
-                    }
-                    for name in ("first", "second")
-                ],
-                "unresolved": [],
-            }
+            data = _draft(*(_read(f"查询{name}", f"取得{name}的已核验查询结果") for name in ("first", "second")))
         else:
             data = {
                 "obligations": [
@@ -440,7 +380,7 @@ def test_inventory_freezes_from_metered_gateway_responses_and_never_spends_revie
                 "omissions": [],
                 "unresolved": [],
             }
-        return httpx.Response(200, json={**response, "output": model_response(data)["output"]})
+        return httpx.Response(200, json={**original, "output": response(data)["output"]})
 
     app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
         transport=httpx.MockTransport(provider), **kwargs
@@ -474,8 +414,6 @@ def test_inventory_freezes_from_metered_gateway_responses_and_never_spends_revie
     ["header_missing", "header_wrong", "input", "stream", "instructions", "prompt", "text"],
 )
 def test_inventory_phase_rejects_unbound_or_executing_requests_before_provider(gateway, change):
-    from app.application.agent_runtime.goal_admission import INVENTORY_HEADER
-
     client, store, calls, _, _ = gateway
     job = _inventory_phase(store)
     body = {"model": "local-agent", **job["request"]}
@@ -515,19 +453,9 @@ def test_queued_runtime_recovers_inventory_only_checkpoint(trusted_actor, monkey
 
     def stage(original, metadata):
         original.intent = "xiaox.runtime"
-        contract = build_goal_contract(original)
-        original.metadata.update(
-            runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
-        )
-        metadata["goal_digest"] = contract["digest"]
-        original.metadata["runtime_requests"] = {
-            key: {"state": "admitted", "turn_id": turn},
-        }
-        original.add_event(
-            "runtime.goal.bound",
-            data={"goal_digest": original.metadata["runtime_goal_contract"]["digest"]},
-        )
-        prepare_goal_inventory(original, metadata)
+        metadata["goal_digest"] = _bind_contract(original)
+        original.metadata["runtime_requests"] = {key: {"state": "admitted", "turn_id": turn}}
+        _prepare(original, metadata)
         metadata["expires_at"] = time.time() - 1
 
     before = store.update(run.run_id, stage).run

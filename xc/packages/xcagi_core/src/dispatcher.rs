@@ -10,6 +10,7 @@ use pyo3::{
     prelude::*,
     types::{PyInt, PyList},
 };
+use std::sync::LazyLock;
 
 #[cfg(feature = "python")]
 type Value<'py> = Bound<'py, PyAny>;
@@ -233,10 +234,12 @@ type Name = &'static str;
 type Scan = (Name, Option<Name>, Name, Name);
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
-    let rows: Vec<(Name, Name, Option<Name>, Name, Name)> =
-        serde_json::from_str(include_str!("dispatcher/observers.json")).expect("observer catalog");
+    type Observer = (Name, Name, Option<Name>, Name, Name);
+    static ROWS: LazyLock<Vec<Observer>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("dispatcher/observers.json")).expect("observer catalog")
+    });
     let (mut scans, mut consumers) = (Vec::new(), Vec::new());
-    for (scope, kind, module, callback, mode) in rows {
+    for &(scope, kind, module, callback, mode) in ROWS.iter() {
         let row = (kind, module, callback, mode);
         match scope {
             "sql" if !durable => continue,
@@ -249,8 +252,66 @@ pub fn recovery_plan(durable: bool, pending: bool) -> (Vec<Scan>, Vec<Scan>) {
     (scans, consumers)
 }
 
-// Codex ModelsRefreshWorker rechecks its original cancellation token. Imports
-// may block: never start an observer after the dispatcher has been replaced.
+#[cfg(feature = "python")]
+static PLAN: LazyLock<(Vec<Scan>, Vec<Scan>)> = LazyLock::new(|| recovery_plan(true, true));
+
+// Codex ModelsRefreshWorker keeps its original cancellation token. Recheck
+// after a blocking import, before handing the host any SQL or cursor work.
+#[cfg(feature = "python")]
+fn invoke_observer<'py>(
+    (_, module, function, mode): Scan,
+    load: &Value<'py>,
+    stopped: &Value<'py>,
+    repository: &Value<'py>,
+    extra: Option<(&Value<'py>, &Value<'py>)>,
+) -> PyResult<Option<Value<'py>>> {
+    let callback = load.call1((module, function))?;
+    if stopped.call0()?.is_truthy()? {
+        return Ok(None);
+    }
+    if matches!(mode, "standalone" | "snapshot" | "checkpoint") {
+        return callback.call0().map(Some);
+    }
+    let py = stopped.py();
+    let kw = pyo3::types::PyDict::new(py);
+    // Preserve keyword order for instrumented feedback and recovery callbacks.
+    if mode == "repository" {
+        kw.set_item(intern!(py, "repository"), repository)?;
+    }
+    kw.set_item(intern!(py, "stopped"), stopped)?;
+    if !matches!(mode, "stopped" | "repository") {
+        kw.set_item(intern!(py, "repository"), repository)?;
+    }
+    match (mode, extra) {
+        ("cursor", Some((cursor, _))) => kw.set_item(intern!(py, "cursor"), cursor)?,
+        ("submit", Some((_, submit))) => kw.set_item(intern!(py, "submit"), submit)?,
+        ("repository" | "handoff" | "stopped", _) => (),
+        _ => return Err(pyo3::exceptions::PyValueError::new_err(mode)),
+    }
+    callback.call((), Some(&kw)).map(Some)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn run_recovery_scan<'py>(
+    kind: &str,
+    load: &Value<'py>,
+    stopped: &Value<'py>,
+    repository: &Value<'py>,
+    cursor: &Value<'py>,
+    submit: &Value<'py>,
+) -> PyResult<bool> {
+    if stopped.call0()?.is_truthy()? {
+        return Ok(false);
+    }
+    let &scan = PLAN
+        .0
+        .iter()
+        .find(|row| row.0 == kind)
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(kind.to_owned()))?;
+    Ok(invoke_observer(scan, load, stopped, repository, Some((cursor, submit)))?.is_some())
+}
+
 #[cfg(feature = "python")]
 #[pyfunction]
 fn feedback_cycle<'py>(
@@ -262,28 +323,17 @@ fn feedback_cycle<'py>(
     snapshot: &Value<'py>,
 ) -> PyResult<(bool, Option<Row<'py>>)> {
     use pyo3::types::{IntoPyDict, PyDict};
-    use std::sync::LazyLock;
-    static CONSUMERS: LazyLock<Vec<Scan>> = LazyLock::new(|| recovery_plan(false, false).1);
     let py = stopped.py();
     let status = PyDict::new(py);
     let cancelled = || stopped.call0()?.is_truthy();
-    for &(name, module, function, mode) in CONSUMERS.iter() {
-        let consume = || -> PyResult<_> {
-            let callback = load.call1((module, function))?;
-            if cancelled()? {
-                return Ok(None);
-            }
-            let value = match mode {
-                "repository" => {
-                    let kw = [("repository", repository), ("stopped", stopped)].into_py_dict(py)?;
-                    callback.call((), Some(&kw))?
-                }
-                "snapshot" => snapshot.call1((callback.call0()?,))?,
-                _ => callback.call0()?,
-            };
-            Ok(Some(value))
-        };
-        match consume() {
+    for &scan in &PLAN.1 {
+        let (name, _, _, mode) = scan;
+        let consume =
+            invoke_observer(scan, load, stopped, repository, None).and_then(|row| match row {
+                Some(value) if mode == "snapshot" => snapshot.call1((value,)).map(Some),
+                other => Ok(other),
+            });
+        match consume {
             Ok(Some(row)) => status.set_item(name, row)?,
             Ok(None) => return Ok((false, (mode == "checkpoint").then_some(status))),
             Err(exc) if exc.is_instance(py, recoverable) => {
@@ -308,7 +358,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<workers::DeferredHandoffs>()?;
     native_functions!(m;
         worker_receipt, renewal_delay, valid_claim, owns_lease, dispatch_candidates,
-        dispatch_intervals, worker_outcome, feedback_cycle,
+        dispatch_intervals, worker_outcome, feedback_cycle, run_recovery_scan,
     )
 }
 

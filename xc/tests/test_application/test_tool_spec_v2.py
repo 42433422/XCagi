@@ -457,11 +457,6 @@ def test_build_tool_specs_v2_exposes_aiopen_mcp_contracts() -> None:
     )
     assert valid_ui_type.ok is True
 
-    invalid_ui_type = validate_tool_call("aiopen", "ui_type", {"selector": "#message"})
-    assert invalid_ui_type.ok is False
-    assert invalid_ui_type.error_code == "schema_validation_failed"
-    assert "text" in invalid_ui_type.message
-
     upload = specs[("aiopen", "ui_upload")].contract_samples[0]["input"]
     assert upload["files"][0] == {
         "name": "sample.txt",
@@ -469,11 +464,6 @@ def test_build_tool_specs_v2_exposes_aiopen_mcp_contracts() -> None:
         "type": "text/plain",
     }
     assert validate_tool_call("aiopen", "ui_upload", upload).ok
-    invalid_upload = validate_tool_call(
-        "aiopen", "ui_upload", {"session_id": "screen-session-1", "files": [{"text": "sample"}]}
-    )
-    assert not invalid_upload.ok
-    assert "name" in invalid_upload.message
 
 
 def test_build_tool_specs_v2_provides_fixture_for_every_registry_action() -> None:
@@ -484,65 +474,38 @@ def test_build_tool_specs_v2_provides_fixture_for_every_registry_action() -> Non
     assert specs[("customers", "query")].test_fixtures[0]["input"] == {}
 
 
-def test_validate_tool_call_rejects_missing_params_and_raw_sql() -> None:
-    missing = validate_tool_call("business_db", "read", {})
-    assert missing.ok is False
-    assert missing.error_code == "schema_validation_failed"
-    assert "entity" in missing.message
-
-    raw_sql = validate_tool_call("business_db", "read", {"entity": "products", "sql": "select 1"})
-    assert raw_sql.ok is False
-    assert raw_sql.error_code == "unsafe_raw_sql"
-
-    valid = validate_tool_call("business_db", "read", {"entity": "products", "keyword": "5003"})
-    assert valid.ok is True
-    assert valid.spec is not None
+@pytest.mark.parametrize("tool,action,params,field", [
+    ("business_db", "read", {}, "entity"),
+    ("business_db", "write", {"entity": "customers", "operation": "create", "payload": "not dict"}, "payload"),
+    ("generate_office_document", "execute", {"user_request": "生成合同", "output_format": "pdf"}, "output_format"),
+    ("aiopen", "ui_type", {"selector": "#message"}, "text"),
+    ("aiopen", "ui_upload", {"session_id": "screen-session-1", "files": [{"text": "sample"}]}, "name"),
+])
+def test_required_contract_fields_survive_projection(tool, action, params, field):
+    invalid = validate_tool_call(tool, action, params)
+    assert invalid.ok is False and invalid.error_code == "schema_validation_failed"
+    assert field in invalid.message
 
 
-def test_validate_tool_call_checks_schema_types() -> None:
-    invalid = validate_tool_call(
-        "business_db",
-        "write",
-        {"entity": "customers", "operation": "create", "payload": "not dict"},
-    )
-
-    assert invalid.ok is False
-    assert invalid.error_code == "schema_validation_failed"
-    assert "payload" in invalid.message
-
-
-def test_validate_tool_call_rejects_invalid_document_format() -> None:
-    invalid = validate_tool_call(
-        "generate_office_document",
-        "execute",
-        {"user_request": "生成合同", "output_format": "pdf"},
-    )
-
-    assert invalid.ok is False
-    assert invalid.error_code == "schema_validation_failed"
-    assert "output_format" in invalid.message
+@pytest.mark.parametrize("key", ["sql", "raw_sql", "query_sql"])
+def test_read_contract_never_accepts_raw_sql(key):
+    params = {"entity": "products", "keyword": "5003"}
+    valid = validate_tool_call("business_db", "read", params)
+    assert valid.ok is True and valid.spec is not None
+    denied = validate_tool_call("business_db", "read", {"entity": "products", key: "select 1"})
+    assert denied.ok is False and denied.error_code == "unsafe_raw_sql"
 
 
 def test_validate_tool_result_checks_output_schema() -> None:
-    valid = validate_tool_result(
-        "generate_office_document",
-        "execute",
-        {
-            "success": True,
-            "file_name": "contract.docx",
-            "download_url": "/api/ai/kitten/document/pickup/token",
-            "artifacts": [{"artifact_type": "office_document"}],
-        },
-    )
-    assert valid.ok is True
+    def check(**fields):
+        return validate_tool_result("generate_office_document", "execute", {
+            "success": True, "file_name": "contract.docx", **fields,
+        })
 
-    invalid = validate_tool_result(
-        "generate_office_document",
-        "execute",
-        {"success": True, "file_name": "contract.docx"},
-    )
-    assert invalid.ok is False
-    assert invalid.error_code == "output_schema_validation_failed"
+    assert check(download_url="/api/ai/kitten/document/pickup/token",
+                 artifacts=[{"artifact_type": "office_document"}]).ok is True
+    invalid = check()
+    assert invalid.ok is False and invalid.error_code == "output_schema_validation_failed"
     assert "download_url" in invalid.message
 
 
@@ -984,18 +947,6 @@ def test_business_db_read_materials_accepts_material_view(trusted_actor, monkeyp
     assert denied is not None and denied["error_code"] == "tool_permission_denied"
 
 
-def test_shipment_order_generate_keeps_owned_tenant_authority(trusted_actor, monkeypatch):
-    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    spec = get_tool_action_spec("shipment_orders", "generate")
-    assert spec.permission == "shipment.create"
-    assert spec.policy.get("data_scope") != "legacy_global"
-    actor = trusted_actor(permissions=["shipment.create"])
-    assert actor_tool_denial("shipment_orders", "generate", actor.context, {}) is None
-    viewer = trusted_actor(permissions=["shipment.view"], role="viewer")
-    denied = actor_tool_denial("shipment_orders", "generate", viewer.context, {})
-    assert denied is not None and denied["reason"] == "permission_denied"
-
-
 @pytest.mark.parametrize(
     "tool_id,action,permission",
     [
@@ -1020,7 +971,10 @@ def test_shipment_action_permissions_use_the_live_seeded_business_grant(
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     assert permission in {row["code"] for row in DEFAULT_PERMISSIONS}
     assert get_workflow_tool_registry()[tool_id]["actions"][action]["permission"] == permission
-    assert get_tool_action_spec(tool_id, action).permission == permission
+    spec = get_tool_action_spec(tool_id, action)
+    assert spec.permission == permission
+    if (tool_id, action) == ("shipment_orders", "generate"):
+        assert spec.policy.get("data_scope") != "legacy_global"
     editor = trusted_actor(permissions=[permission])
     viewer = trusted_actor(role="viewer", permissions=["shipment.view"])
     assert actor_tool_denial(tool_id, action, editor.context, {}) is None

@@ -542,9 +542,9 @@ def _exercise_startup_handoff(
             monkeypatch.setattr(dispatcher, "_diagnose_runs", lambda: None)
             observe = dispatcher._recover_outcome
 
-            def observe_handoff(kind, module, function, cursor, observer, stopped):
+            def observe_handoff(kind, observer, stopped):
                 if kind == "handoff":
-                    return observe(kind, module, function, cursor, observer, stopped)
+                    return observe(kind, observer, stopped)
                 observer.finished_at = time.monotonic()
 
             monkeypatch.setattr(dispatcher, "_recover_outcome", observe_handoff)

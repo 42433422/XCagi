@@ -65,9 +65,8 @@ def note_open_effect(run_id: str, effect_id: str) -> None:
     """Record a side effect only while a worker is inside a real tool call."""
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
 
-    worker = capture_worker_claim()
     claim = _open_effect.get()
-    if claim is None and worker is not None:
+    if claim is None and (worker := capture_worker_claim()) is not None:
         from app.application.agent_orchestrator.task_execution_sql_repository import (
             SQLAlchemyTaskExecutionRepository,
         )
@@ -389,7 +388,7 @@ class AgentTaskDispatcher:
         durable = self._durable_repository is not None
         with self._active_lock:
             scans, _ = _recovery_plan(durable, bool(self._deferred_handoffs))
-            for kind, module, function, mode in scans:
+            for kind, _, _, mode in scans:
                 observer = self._outcome_workers[kind]
                 if not observer.begin(
                     time.monotonic(), self._stop.is_set(), _live(observer.thread),
@@ -397,7 +396,7 @@ class AgentTaskDispatcher:
                 ):
                     continue
                 observer.thread = self._thread(
-                    f"recover-{kind}", self._recover_outcome, kind, module, function, mode, observer, self._stop
+                    f"recover-{kind}", self._recover_outcome, kind, observer, self._stop
                 )
                 try:
                     observer.thread.start()
@@ -446,38 +445,21 @@ class AgentTaskDispatcher:
                 if not stopped() and not pending:
                     deferred.settle(*claim)
 
-    def _recover_outcome(
-        self,
-        kind: str,
-        module: str | None,
-        function: str,
-        mode: str,
-        observer: _RecoveryObserver,
-        stopped: threading.Event,
-    ) -> None:
+    def _recover_outcome(self, kind: str, observer: _RecoveryObserver, stopped: threading.Event) -> None:
         completed, error_type = False, None
         deadline = observer.started_at + self._recovery_timeout_seconds
 
         def cancelled() -> bool:
             return stopped.is_set() or time.monotonic() >= deadline
 
+        def load(module, function):
+            return getattr(self if module is None else importlib.import_module(module), function)
+
         try:
-            if cancelled():
-                return
-            callback = getattr(self if module is None else importlib.import_module(module), function)
-            if cancelled():
-                return
-            kwargs: dict[str, object] = {} if mode == "standalone" else {"stopped": cancelled}
-            if mode not in {"standalone", "stopped"}:
-                kwargs["repository"] = self._run_repo
-            if mode == "cursor":
-                kwargs["cursor"] = observer.cursor
-            if mode == "submit":
-                kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
-                    kind, run_id, operation, stopped
-                )
-            callback(**kwargs)
-            completed = not stopped.is_set()
+            completed = core.run_recovery_scan(
+                kind, load, cancelled, self._run_repo, observer.cursor,
+                lambda run_id, operation: self._submit_recovery_read(kind, run_id, operation, stopped),
+            ) and not stopped.is_set()
         except BOUNDARY_ERRORS as exc:
             # Observer failure must never retry work or change business state.
             error_type = type(exc).__name__
