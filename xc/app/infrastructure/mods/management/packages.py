@@ -10,7 +10,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 from ..artifact_constants import ARTIFACT_BUNDLE, ARTIFACT_EMPLOYEE_PACK, normalize_artifact
 from ..manifest import ModMetadata, is_host_dependency, validate_dependencies
@@ -135,33 +135,100 @@ class ModPackages:
                     metadata = self._ports.parse(extract_path)
                     return (True, f"MOD {mod_id} 新版本已安装，重启后生效", metadata)
                 if activate:
-                    if self._ports.load(mod_id):
+                    loaded = False
+                    reason = ""
+                    stage = "install_load"
+                    try:
+                        loaded = self._ports.load(mod_id)
+                    except BOUNDARY_ERRORS as exc:
+                        reason = str(exc)
+                        self._ports.logger.error(
+                            "MOD %s load raised during install", mod_id, exc_info=True
+                        )
+                    if loaded:
                         metadata = self._ports.parse(target_path)
                         if metadata and (metadata.backend_entry or "").strip():
                             try:
                                 self._ports.register_http(mod_id)
-                            except RECOVERABLE_ERRORS:
-                                self._ports.logger.warning(
-                                    "MOD %s HTTP routes registration after install failed",
-                                    mod_id,
-                                    exc_info=True,
-                                )
-                        if verify_signature and normalize_artifact(manifest) != ARTIFACT_BUNDLE:
+                            except BOUNDARY_ERRORS as exc:
+                                stage, reason = "http_routes", str(exc)
+                                loaded = False
+                        if loaded and verify_signature and normalize_artifact(manifest) != ARTIFACT_BUNDLE:
                             from app.application.tools.mod_tool_registry import (
                                 mount_installed_tools,
                             )
 
-                            if not mount_installed_tools(metadata):
-                                return False, "模块已安装，但声明的工具未完整挂载", metadata
-                        return (True, f"MOD {mod_id} 安装成功", metadata)
-                    else:
-                        return (False, f"MOD {mod_id} 安装成功但加载失败", None)
+                            try:
+                                tools_ok = bool(mount_installed_tools(metadata))
+                            except BOUNDARY_ERRORS as exc:
+                                tools_ok, reason = False, str(exc)
+                            if not tools_ok:
+                                stage = "tools"
+                                reason = reason or "声明的工具未完整挂载"
+                                loaded = False
+                        if loaded:
+                            return (True, f"MOD {mod_id} 安装成功", metadata)
+                    if not reason:
+                        reason = self._load_error_reason(mod_id) or "扩展加载/健康检查未通过"
+                    recovered = self._rollback_failed_install(
+                        mod_id, stage=stage, reason=reason
+                    )
+                    if recovered:
+                        return recovered
+                    return False, f"MOD {mod_id} 安装成功但加载失败（{stage}，无可回滚旧版本）：{reason[:200]}", None
                 else:
                     metadata = self._ports.parse(target_path)
                     return (True, f"MOD {mod_id} 安装成功（未激活）", metadata)
         except _PACKAGE_ERRORS as e:
             self._ports.logger.exception("MOD installation failed")
             return (False, f"安装失败：{e}", None)
+
+    def _load_error_reason(self, mod_id: str) -> str:
+        recent = [
+            str(item.get("message") or "")
+            for item in getattr(self._state, "_recent_load_failures", [])
+            if item.get("mod_id") == mod_id and item.get("message")
+        ]
+        return recent[-1] if recent else ""
+
+    def _rollback_failed_install(
+        self, mod_id: str, *, stage: str, reason: str
+    ) -> tuple[bool, str, ModMetadata | None] | None:
+        from app.infrastructure.mods.install_receipts import (
+            read_verified_install,
+            rollback_failed_install,
+        )
+
+        from .backend import release_backend
+
+        rolled, detail = rollback_failed_install(
+            mod_id, mods_root=self._state.mods_root, stage=stage, error=reason
+        )
+        if not rolled:
+            return None
+        self._state._backend_entry_modules.pop(mod_id, None)
+        release_backend(os.path.join(self._state.mods_root, mod_id), mod_id)
+        self._ports.invalidate()
+        restored = False
+        try:
+            restored = bool(self._ports.load(mod_id))
+        except BOUNDARY_ERRORS:
+            self._ports.logger.error("MOD %s reload after rollback raised", mod_id, exc_info=True)
+        if restored:
+            metadata = self._ports.parse(os.path.join(self._state.mods_root, mod_id))
+            try:
+                if metadata and (metadata.backend_entry or "").strip():
+                    self._ports.register_http(mod_id)
+                if metadata and metadata.ai_tools:
+                    from app.application.tools.mod_tool_registry import mount_installed_tools
+
+                    mount_installed_tools(metadata)
+            except BOUNDARY_ERRORS:
+                self._ports.logger.error("MOD %s route/tool restore raised", mod_id, exc_info=True)
+        row = read_verified_install(mod_id, mods_root=self._state.mods_root)
+        version = str((row or {}).get("package_version") or "")
+        suffix = "，旧版本已恢复运行" if restored else f"，但旧版本重载未成功（{detail}）"
+        return False, f"MOD {mod_id} 更新失败已自动回滚到 {version}{suffix}；失败原因：{reason[:200]}", None
 
     def update(
         self, mod_id: str, package_path: str, verify_signature: bool = True
