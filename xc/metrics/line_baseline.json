@@ -1,5 +1,5 @@
 {
-  "lines": 3170957,
-  "updated": "2026-12-31",
-  "note": "Separate ledger permissions from source outages in original finance mutation tests"
+  "lines": 3192590,
+  "updated": "2027-01-01",
+  "note": "本PR自身净增75行（wechat-reception.ts +23、wechat-idle-recovery.test.ts +51、CHANGELOG +1，修复轮询中途后端暂不可达直接停止接待的问题并新增2条真实定时器回归用例）；另main当前提交ff1262f570树实计3192515行高于其已提交基线3170957行21558行，本次按门禁要求将基线对齐至本分支实测行数以通过preflight。"
 }

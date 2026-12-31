@@ -481,6 +481,32 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       verifiedSid = auth.sid
       return auth
     } catch (err) {
+      // Business polls can hit a transient backend outage via sessionAuth(idleSameSession=false)
+      // before checkIdleIdentity pauses; enter the same bounded pause if the session cookie is
+      // unchanged. 401/403, owner change and cookie change still stop below.
+      const active = running && activation === token && receptionLease.owns(token)
+      const pauseErr = err instanceof ReceptionBackendUnavailable ||
+        (err instanceof Error && err.message === '微信接待正在暂停核实身份')
+      if (active && pauseErr) {
+        let sameCookie = false
+        try {
+          const source = session ?? admin.session
+          const cookie = receptionCookie(shell, await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` }))
+          sameCookie = Boolean(verifiedSid) && cookie.sid === verifiedSid
+        } catch { sameCookie = false }
+        const withinWindow = idlePausedSince === undefined || idleRecoveryTimeValid(Date.now(), idlePausedSince)
+        if (sameCookie && withinWindow) {
+          if (idlePausedSince === undefined) {
+            idlePausedSince = Date.now()
+            setStatus('微信接待已暂停 · 正在核实原会话连接')
+            if (recover && !idleProbeStarted) {
+              idleProbeStarted = true
+              void recover().catch(() => { /* live() and the bounded identity gate remain authoritative */ })
+            }
+          }
+          throw err
+        }
+      }
       if (!(idleSameSession && idleReceptionRecoveryAllowed(err, Date.now(), idlePausedSince, true,
         running && activation === token && receptionLease.owns(token)))) {
         if (activation === token && receptionLease.owns(token)) stop('接待所属账号已退出或无法核实，请重新开启')
