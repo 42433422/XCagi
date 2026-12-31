@@ -295,6 +295,7 @@
           </div>
         </section>
         <AdminPrivateDeliveryPanel :user-id="selectedUserId" :username="selectedUser?.username || ''" />
+        <AdminSupportGroupPanel v-if="selectedUser.is_enterprise" :key="selectedUser.id" :market-user-id="selectedUser.id" />
         <div class="admin-mod-panel">
           <h4>已绑定客户 Mod</h4>
           <div v-if="userModIds.length" class="admin-mod-chips">
@@ -329,6 +330,7 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from 'vue'
 import AdminPrivateDeliveryPanel from '@/components/privateMod/AdminPrivateDeliveryPanel.vue'
+import AdminSupportGroupPanel from '@/components/admin/AdminSupportGroupPanel.vue'
 import { isCompanyIndustryChoice, listOnboardingIndustryOptions } from '@/constants/onboardingIndustryCatalog'
 import {
   ACCOUNT_TIER_OPTIONS,

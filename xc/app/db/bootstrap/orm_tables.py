@@ -172,6 +172,7 @@ def table_group(name: GroupName, orm_table: Callable[[type[Base]], Table]) -> Ta
             m.EnterpriseEventCursor,
             m.EnterpriseGoalBinding,
             m.SupportGroupBinding,
+            m.SupportGroupNameBinding,
         ),
     }
     operation_names: dict[GroupName, str] = {
