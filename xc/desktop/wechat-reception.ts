@@ -327,6 +327,19 @@ class AgentClient {
   }
 }
 
+// Only explicitly classified transport failures are transient.  Never infer
+// authentication status from an error string or relax the identity checks.
+export class ReceptionBackendUnavailable extends Error {}
+const IDLE_RECOVERY_LIMIT_MS = 60_000
+function idleRecoveryTimeValid(now: number, since: number | undefined): boolean {
+  return since === undefined || (now >= since && now - since < IDLE_RECOVERY_LIMIT_MS)
+}
+export function idleReceptionRecoveryAllowed(error: unknown, now: number, since: number | undefined,
+  sameSession: boolean, active: boolean): boolean {
+  return active && sameSession && error instanceof ReceptionBackendUnavailable &&
+    idleRecoveryTimeValid(now, since)
+}
+
 function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: string, csrf: string, activeModId: string, timeoutMs: number, shell: ReceptionShell): Promise<Data> {
   return new Promise((resolve, reject) => {
     const payload = method === 'POST' ? Buffer.from(JSON.stringify(body)) : undefined
@@ -347,13 +360,18 @@ function callBackend(method: 'GET' | 'POST', path: string, body: Data, cookie: s
       res.on('data', c => chunks.push(c))
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8')
+        if ([502, 503, 504].includes(res.statusCode || 0)) return reject(new ReceptionBackendUnavailable('本机后端暂不可达'))
         if ((res.statusCode || 500) >= 400) return reject(new Error(`后端接口返回 ${res.statusCode}：${text.slice(0, 80)}`))
         try { resolve(JSON.parse(text) as Data) }
         catch { reject(new Error('后端接口响应格式异常')) }
       })
     })
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('小X后端接口超时')))
-    req.on('error', reject)
+    req.setTimeout(timeoutMs, () => req.destroy(new ReceptionBackendUnavailable('小X后端接口超时')))
+    req.on('error', (error: NodeJS.ErrnoException) => {
+      if (['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH'].includes(error.code || '')) {
+        reject(new ReceptionBackendUnavailable('本机后端暂不可达'))
+      } else reject(error)
+    })
     if (payload) req.end(payload)
     else req.end()
   })
@@ -415,6 +433,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
   // Do not read historical or other-channel auth caches; their owner is not established.
   let boundOwner: ReturnType<typeof receptionOwner> | undefined
   let lastIdentityCheck = 0
+  let idlePausedSince: number | undefined
+  let idleProbeStarted = false
   let ownerLink: { title: string; peer: string; since: number } | undefined
   let verifiedSid = ''
 
@@ -430,6 +450,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     boundOwner = undefined
     verifiedSid = ''
     lastIdentityCheck = 0
+    idlePausedSince = undefined
+    idleProbeStarted = false
   }
 
   async function verifiedSession() {
@@ -440,16 +462,18 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     return { cookie, csrf: current.csrf, sid: current.sid, identity: receptionOwner(shell, result) }
   }
 
-  async function sessionAuth(allowDrainingAck = false) {
+  async function sessionAuth(allowDrainingAck = false, idleSameSession = false) {
     const token = activation
     const expected = boundOwner
     try {
+      if (idlePausedSince !== undefined && !idleSameSession) throw new Error('微信接待正在暂停核实身份')
       if (!receptionLease.owns(token) || !expected || (!running && !allowDrainingAck)) {
         throw new Error('微信接待已经停止')
       }
       const auth = await verifiedSession()
       if (activation !== token || !receptionLease.owns(token) ||
-          (!running && !allowDrainingAck) || !sameReceptionOwner(expected, auth.identity)) {
+          (!running && !allowDrainingAck) || !sameReceptionOwner(expected, auth.identity) ||
+          (idlePausedSince !== undefined && (auth.sid !== verifiedSid || !idleRecoveryTimeValid(Date.now(), idlePausedSince)))) {
         throw new Error('微信接待账号已变化，请在正确工作台重新开启接待')
       }
       lastIdentityCheck = Date.now()
@@ -457,7 +481,10 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       verifiedSid = auth.sid
       return auth
     } catch (err) {
-      if (activation === token && receptionLease.owns(token)) stop('接待所属账号已退出或无法核实，请重新开启')
+      if (!(idleSameSession && idleReceptionRecoveryAllowed(err, Date.now(), idlePausedSince, true,
+        running && activation === token && receptionLease.owns(token)))) {
+        if (activation === token && receptionLease.owns(token)) stop('接待所属账号已退出或无法核实，请重新开启')
+      }
       throw err
     }
   }
@@ -470,9 +497,48 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       const source = session ?? admin.session
       const cookie = receptionCookie(shell, await source.cookies.get({ url: `http://127.0.0.1:${DEFAULT_PORT}/` }))
       assertActive()
-      if (cookie.sid !== verifiedSid || Date.now() - lastIdentityCheck > 5000) await sessionAuth()
+      // While paused a different session must be explicitly enabled again,
+      // even if it happens to belong to the previous account.
+      if (idlePausedSince !== undefined && (cookie.sid !== verifiedSid || !idleRecoveryTimeValid(Date.now(), idlePausedSince))) {
+        throw new Error('原接待会话已变化或恢复超时')
+      }
+      const sameSession = cookie.sid === verifiedSid
+      try {
+        const wasDisconnected = !live()
+        if (wasDisconnected) {
+          // The existing caller's recovery is a verified backend ping, not a
+          // process restart.  Invoke it once per bounded pause and do not wait
+          // for it here: a delayed result must not extend the pause deadline
+          // or independently resume any stopped reception.
+          if (!sameSession) throw new Error('原接待会话已变化')
+          idlePausedSince ??= Date.now()
+          setStatus('微信接待已暂停 · 正在核实原会话连接')
+          if (recover && !idleProbeStarted) {
+            idleProbeStarted = true
+            void recover().catch(() => { /* live() and the bounded identity gate remain authoritative */ })
+          }
+          throw new ReceptionBackendUnavailable('本机后端暂不可达')
+        }
+        if (idlePausedSince !== undefined || !sameSession || Date.now() - lastIdentityCheck > 5000) {
+          await sessionAuth(false, sameSession)
+        }
+      } catch (err) {
+        if (idleReceptionRecoveryAllowed(err, Date.now(), idlePausedSince, sameSession, running && receptionLease.owns(activation))) {
+          idlePausedSince ??= Date.now()
+          setStatus('微信接待已暂停 · 正在核实原会话连接')
+        }
+        throw err
+      }
+      if (idlePausedSince !== undefined) {
+        idlePausedSince = undefined
+        idleProbeStarted = false
+        setStatus('原接待身份已重新核实 · 恢复监听')
+      }
     } catch (err) {
-      if (running) stop('接待所属账号已退出或无法核实，请重新开启')
+      if (running && idlePausedSince === undefined) stop('接待所属账号已退出或无法核实，请重新开启')
+      else if (running && !idleReceptionRecoveryAllowed(err, Date.now(), idlePausedSince, true, receptionLease.owns(activation))) {
+        stop('原接待身份已变化或连接恢复超时，请重新开启')
+      }
       throw err
     }
   }
@@ -1048,9 +1114,6 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (!allow.length && !hasCsScope) {
       return '微信在线 · 请先添加接待名单（好友昵称或群名）'
     }
-    if (!live()) { if (recover) await recover() }
-    if (!live()) throw new Error('本机后端连接已断开')
-
     await checkIdleIdentity()
     let quick: Watch = { ok: false } as Watch
     if (!ownerLink?.peer && !LOCAL_DB_ONLY && Date.now() >= screenFallbackUntil) {
@@ -1154,8 +1217,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       if (running) setStatus(status)
     } catch (error) {
       const msg = error instanceof Error ? error.message.slice(0, 160) : '微信自动回复异常'
-      if (running) setStatus(`微信监听异常：${msg}`, `异常：${msg}`)
-      wait = 1200
+      if (running && idlePausedSince === undefined) setStatus(`微信监听异常：${msg}`, `异常：${msg}`)
+      wait = idlePausedSince !== undefined ? 2000 : 1200
     } finally {
       busy = false
       releaseIfDrained()

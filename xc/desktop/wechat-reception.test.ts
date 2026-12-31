@@ -107,3 +107,19 @@ describe('用户客服员工接线目标与群聊判定', () => {
     expect(isGroupChatTitle({ ok: true, width: 1307, height: 625, items: [{ t: '张玉龙', x: 450, y: 20, w: 50, h: 16 }] }, 433, '张玉龙', cfg)).toBe(false)
   })
 })
+
+describe('bounded idle identity recovery', () => {
+  it('pauses only classified transport errors within the same active session', async () => {
+    const { idleReceptionRecoveryAllowed: allowed, ReceptionBackendUnavailable } = await import('./wechat-reception')
+    const transient = new ReceptionBackendUnavailable('temporary')
+    expect(allowed(transient, 100, undefined, true, true)).toBe(true)
+    expect(allowed(transient, 60_099, 100, true, true)).toBe(true)
+    expect(allowed(transient, 60_100, 100, true, true)).toBe(false)
+    expect(allowed(transient, 99, 100, true, true)).toBe(false)
+    expect(allowed(transient, 100, undefined, false, true)).toBe(false)
+    expect(allowed(transient, 100, undefined, true, false)).toBe(false)
+    for (const message of ['401', '403', 'invalid identity', '503']) {
+      expect(allowed(new Error(message), 100, undefined, true, true)).toBe(false)
+    }
+  })
+})
