@@ -1,6 +1,7 @@
 """Observe the existing SQL ledger and open deduplicated support candidates.
 
 This reader never takes a lease, settles a receipt or retries a business action.
+It may request the existing original-parent receipt continuation for an independently settled employee failure.
 The work-order SSOT owns incident persistence; the cursor is only a bounded scan
 hint. Losing it may repeat observations, never create another execution owner.
 """
@@ -291,6 +292,17 @@ def scan_agent_diagnostics(
                     failed = True
                 elif receipt.get("created"):
                     observe_diagnostic_fault(layer=finding["layer"], kind=finding["kind"])
+                    # Only on a newly persisted diagnostic candidate. The
+                    # original continuation observer still handles every
+                    # verified receipt and any missed/failed wake attempt.
+                    from app.application.agent_orchestrator.supervisor_resume import (
+                        recover_stalled_employee_parent,
+                    )
+
+                    recover_stalled_employee_parent(
+                        repository, run, execution, now=current,
+                        stale_after_seconds=stale_after_seconds, stopped=stopped,
+                    )
             except BOUNDARY_ERRORS:
                 # Plugin/SSOT boundary: a broken diagnostic must not interfere
                 # with lease renewal, receipt recovery or business retries.

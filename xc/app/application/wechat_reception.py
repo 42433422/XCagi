@@ -695,7 +695,7 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
 
     if user_cs_im_bridge.is_explicit_wechat_contact(contact):
         cs_first = await user_cs_im_bridge.reply_wechat(
-            request, context, contact=contact, message=message, history=history, is_group=bool(body.get("is_group"))
+            request, context, contact=contact, message=message, history=history, is_group=bool(body.get("is_group")), received_event=str(body.get("event") or "")
         )
         if cs_first is not None:
             return cs_first
@@ -744,7 +744,7 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
 
     is_group = bool(body.get("is_group")) or user_cs_im_bridge.looks_like_group(contact)
     cs_out = await user_cs_im_bridge.reply_wechat(
-        request, context, contact=contact, message=message, history=history, is_group=is_group
+        request, context, contact=contact, message=message, history=history, is_group=is_group, received_event=str(body.get("event") or "")
     )
     if cs_out is not None:
         return cs_out

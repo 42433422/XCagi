@@ -941,7 +941,11 @@ class XiaoxToolBridge:
             return {
                 "success": True,
                 "capabilities": capabilities,
-                "next_step": next_step,
+                "evidence_scope": "current_authorized_capability_catalog",
+                "next_step": next_step + (
+                    " 此次检索只反映当前授权目录与本页匹配结果，不查询历史任务或通道回执；"
+                    "空页不能证明先前未执行。历史状态不明时核对原任务回执，不盲目重放。"
+                ),
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
                 "employees": employee_rows,

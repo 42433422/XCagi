@@ -1016,7 +1016,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    operation = {
+    operation = scenario.get("operation") or {
         "tool_id": "customers",
         "action": "create",
         "params": {"unit_name": "receipt-only"},

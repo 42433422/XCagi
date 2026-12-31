@@ -117,6 +117,10 @@ def execute_registered_workflow_tool(
 
     params = dict(params or {})
     runtime_context = dict(params.pop("_runtime_context", None) or {})
+    if (tool_id, action) == ("support_public", "guide"):
+        from app.application.support_public_guide import query_public_guide
+
+        return query_public_guide(params)
     if (tool_id, action) == ("dataset_rag", "review_local_file"):
         from app.application.employee_runtime.file_review import review_local_file
 

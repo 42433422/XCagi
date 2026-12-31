@@ -679,3 +679,65 @@ def test_synchronous_handoff_rejects_unrepresentable_time_without_replaying(rece
         assert error.value.code == "runtime_budget_exhausted"
     assert state.queue.get(state.parent_id) is None
     _assert_execution_counts(state)
+
+
+@pytest.mark.parametrize("unbound_marker", [False, True])
+@pytest.mark.parametrize("receipt_task", [{"operation": {"tool_id": "employee", "action": "execute",
+    "params": {"employee_id": "synthetic-worker", "task": "Synthetic task"}}}], indirect=True)
+def test_diagnostic_scan_wakes_actual_no_effect_employee(receipt_task, monkeypatch, tmp_path, unbound_marker):
+    from time import time
+
+    from app.application.agent_orchestrator import tool_executor
+    from app.application.agent_orchestrator.run_diagnostics import scan_agent_diagnostics
+    from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
+    from app.domain.shared_services import ssot
+    from app.infrastructure.xiaox.receipts import failed_execution_receipt
+
+    state = receipt_task
+    order_dir = tmp_path / "diagnostics"
+    monkeypatch.setattr(ssot, "_STORE_DIR", order_dir)
+    monkeypatch.setattr(ssot, "_EVENTS_FILE", order_dir / "work_orders.jsonl")
+    monkeypatch.setattr(ssot, "_remote_enabled", lambda: False)
+    monkeypatch.setattr(ssot, "_publish_bus_event", lambda *args: None)
+    guard = tool_executor._validate_local_mutation_input
+
+    def reject(tool, action, params):
+        if (tool, action) == ("employee", "execute"):
+            if unbound_marker:
+                from app.application.agent_orchestrator.task_dispatcher import note_open_effect
+                note_open_effect(state.child_id, "unbound-synthetic-effect")
+            return {"success": False, "error_code": "tool_unavailable", "message": "Synthetic preflight rejection"}
+        return guard(tool, action, params)
+
+    with monkeypatch.context() as injection:
+        injection.setattr(tool_executor, "_validate_local_mutation_input", reject)
+        state.complete_child()
+    child = state.repository.get(state.child_id)
+    assert child.status == "failed"
+    assert failed_execution_receipt(child)
+    assert not requires_retry_reconciliation(child)
+    assert state.queue.get(state.parent_id).state == "waiting_approval"
+    now = time() + 900
+    assert state.queue.get(state.child_id).state == "unknown"
+    assert state.queue.get(state.child_id).last_error_code == "needs_verification"
+    assert scan_agent_diagnostics(repository=state.repository, cursor={}, now=now)
+    assert (order_dir / "work_orders.jsonl").is_file()
+    if unbound_marker:
+        assert state.queue.get(state.parent_id).state == "waiting_approval"
+        assert not state.repository.get(state.parent_id).metadata["runtime_requests"]
+        assert state.queue.get(state.child_id).state == "unknown"
+        scan_agent_diagnostics(repository=state.repository, cursor={}, now=now)
+        assert state.queue.get(state.parent_id).state == "waiting_approval"
+        assert state.effect_count() == 0
+        return
+    assert state.queue.get(state.parent_id).state == "queued"
+    assert state.queue.get(state.child_id).state == "failed"
+    assert state.queue.get(state.child_id).last_error_code == "original_not_executed"
+    parent = state.repository.get(state.parent_id)
+    assert len(parent.metadata["runtime_requests"]) == 1
+    execution_count = state.queue.get(state.parent_id).execution_count
+    assert state.effect_count() == 0
+    scan_agent_diagnostics(repository=state.repository, cursor={}, now=now)
+    assert state.queue.get(state.parent_id).execution_count == execution_count
+    assert len(state.repository.get(state.parent_id).metadata["runtime_requests"]) == 1
+    assert state.effect_count() == 0

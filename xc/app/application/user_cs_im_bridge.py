@@ -122,6 +122,7 @@ async def reply_wechat(
     message: str,
     history: list[str],
     is_group: bool,
+    received_event: str = "",
 ) -> dict[str, Any] | None:
     """用户客服员工接管匹配到的微信私聊/指定群聊；未接管返回 None 交由原路由处理。"""
     is_grp = bool(is_group)
@@ -129,7 +130,175 @@ async def reply_wechat(
         return None
     label = clean_contact(contact) or ("群聊" if is_grp else "对方")
     uid = int(context.get("user_id") or 0)
+    help_state = ""
+    help_reason = ""
+    reviewed_reuse = False
+    from app.application.support_employee_origin import (
+        PUBLIC_SUPPORT_QUERIES,
+        admit_support_employee_origin,
+        bind_current_support_query,
+        settle_support_employee_origin,
+    )
+
+    origin = admit_support_employee_origin(request, context, received_event=received_event, message=message)
+    if origin.state in {"duplicate", "conflict"}:
+        return {"action": "skip", "reason": "原客服接待事件已受理或身份冲突，避免重复回复"}
     try:
+        normal_llm = _wechat_llm_caller(request)
+
+        async def employee_llm(system: str, prompt: str) -> str:
+            nonlocal help_state, help_reason, reviewed_reuse, origin
+            raw = await normal_llm(
+                system + "\n本轮仅可选择状态 reply_mode=chat|public_guide|business_inquiry|needs_help|wait_customer|refused。需要资料或缺能力就 handoff=true；"
+                "真实客服业务咨询（consult/support/demand）若无来源或执行回执必须由小X协助，不得假称已发包/将代发。"
+                "缺什么可说明 need=public_guide|account|delivery|technical|price|purchase|cooperation|business|none；若需要澄清，next_question=os|chip|stage|package_type|employee_visibility|error|none，"
+                "known_system=windows_x64|mac_arm64|mac_x64|unknown；public_topic=download|download_mac|employee_install|employee_visibility|first_use|installation_error|account_login|general。"
+                "只有确实询问公开安装、下载、登录、使用等问题，才选择 public_guide 或 needs_help+need=public_guide。其他报价、购买、合作、企业需求选择 business_inquiry/needs_help，business_question=price|purchase|cooperation|requirements|product|timeline|none，不可套安装指引。公开资料协助只传选定的公共主题，不传客户原文或身份。日常闲聊 chat_kind=greeting|thanks|acknowledge，不能用闲聊承诺业务操作。"
+                "已经明确等待客户/拒绝时使用 wait_customer/refused，不催促、不重发。",
+                prompt,
+            )
+            # Use structured employee intent as a request, never as authentication
+            # or proof of completed work. The vendor package keeps original dedupe,
+            # interval and final response transaction around this callback.
+            visible = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or "")).strip()
+            visible = re.sub(r"^```(?:json)?\s*|\s*```$", "", visible, flags=re.I).strip()
+            try:
+                obj = json.loads(visible)
+            except ValueError:
+                obj = None
+            if not isinstance(obj, dict) or (is_grp and type(obj.get("should_reply")) is not bool):
+                help_state = "decision_unverified"
+                return json.dumps({"should_reply": False, "reply": ""})
+            if obj.get("should_reply") is False or str(obj.get("should_reply")).lower() == "false":
+                return json.dumps({"should_reply": False, "reply": ""})
+            intent = str(obj.get("intent") or "")
+            mode = obj.get("reply_mode")
+            if mode in {"wait_customer", "refused"}:
+                help_state = str(mode)
+                return json.dumps({"should_reply": True, "reply": "好的，按您安排。有需要再告诉我。", "intent": "chat", "handoff": False}, ensure_ascii=False)
+            if intent not in {"consult", "support", "demand"}:
+                if obj.get("handoff") is True or intent in {"ticket", "complaint"} or mode == "needs_help":
+                    help_state = "customer_scope_required"
+                    return json.dumps({"should_reply": True, "reply": "这项需要在正式售后核对原企业账号和工单或交付回执，目前不能确认已处理。", "intent": "support", "handoff": True}, ensure_ascii=False)
+                if intent == "chat" and mode == "chat":
+                    # A model's chat label is NOT business evidence. The only
+                    # releasable chat output is a host-owned non-action message.
+                    # A misclassified delivery confirmation must not become a
+                    # false claim of completed work or an outbound promise.
+                    chat = {"greeting": "您好，有什么需要我帮您？", "thanks": "不客气。",
+                            "acknowledge": "好的，有需要再告诉我。"}
+                    reply = chat.get(obj.get("chat_kind"))
+                    if reply is None:
+                        help_state = "decision_unverified"
+                        reply = "目前没有核实到相关业务回执。您具体想确认哪一步？"
+                    return json.dumps({"should_reply": True, "reply": reply, "intent": "chat", "handoff": False}, ensure_ascii=False)
+                return json.dumps({"should_reply": False, "reply": ""})
+            if obj.get("need") in {"account", "delivery", "technical"} and obj.get("public_topic") not in {"installation_error", "account_login"}:
+                help_state = "customer_scope_required"
+                return json.dumps({"should_reply": True, "reply": "这项需要在正式售后核对企业账号、交付记录或故障回执，目前不能确认处理完成。", "intent": "support", "handoff": True}, ensure_ascii=False)
+            # The public guide is an optional business capability, not the
+            # universal owner of all customer questions. Do not manufacture a
+            # verified installation outcome for pricing, purchasing, partnership
+            # or an unclear business request. The original role keeps a pending
+            # request and can ask one appropriate non-action clarifying question.
+            need = obj.get("need")
+            public_requested = mode == "public_guide" or (mode == "needs_help" and need == "public_guide")
+            if not public_requested or need in {"price", "purchase", "cooperation", "business"}:
+                help_state = "business_scope_required"
+                kind = obj.get("business_question")
+                if need in {"price", "purchase", "cooperation"}:
+                    kind = need
+                choices = {
+                    "price": "您想了解主程序、试用方案，还是定制员工的价格？实际报价需要按对应方案核实。",
+                    "purchase": "您准备购买哪种方案或员工？我需要核实对应的正式购买入口和权益。",
+                    "cooperation": "您希望哪种业务或生态合作？方便说明合作目标和已有资源吗？",
+                    "requirements": "您希望先解决哪一项业务问题？",
+                    "product": "您想了解哪个产品或员工的能力？",
+                    "timeline": "您希望什么时候开始、需要完成什么工作？",
+                }
+                reply = choices.get(kind) if isinstance(kind, str) else None
+                return json.dumps({"should_reply": True,
+                    "reply": reply or "您具体想确认哪项业务或服务？这项还需要核实。",
+                    "intent": intent, "handoff": True}, ensure_ascii=False)
+            from app.application.support_runtime_help import request_public_support_help
+            # Public handoff passes only a fixed host-owned topic; the original
+            # model's message stays within its existing reception path.
+            topic = obj.get("public_topic")
+            if not isinstance(topic, str) or topic not in PUBLIC_SUPPORT_QUERIES:
+                topic = "general"
+            if topic in {"download", "download_mac"}:
+                topic = {"windows_x64":"download_windows", "mac_arm64":"download_mac_arm64",
+                         "mac_x64":"download_mac_x64"}.get(obj.get("known_system"), topic)
+            query = PUBLIC_SUPPORT_QUERIES[topic]
+            try:
+                projected = bind_current_support_query(origin, context, query)
+                if projected is None:
+                    help_result = {"state": "pending", "reason": "original_public_topic_unbound"}
+                else:
+                    origin = projected
+                    help_result = await request_public_support_help(context, received_event=received_event, message=query,
+                        intent=intent, handoff=True, needs_evidence=True,
+                        origin_run_id=origin.run_id, origin_correlation_id=origin.correlation_id)
+            except Exception:  # noqa: BLE001 - uncertain original read is not a new request
+                logger.warning("原客服公开资料协助执行未核验")
+                help_result = {"state": "pending", "reason": "original_execution_not_verified"}
+            help_state = help_result.get("state") or "pending"
+            help_reason = str(help_result.get("reason") or "")
+            reviewed_reuse = help_result.get("reviewed_reuse") is True
+            questions = {"os": "您的电脑是 Windows 还是 Mac？", "chip": "您的 Mac 是 Apple 芯片还是 Intel？",
+                         "stage": "您安装到哪一步了？", "package_type": "您要装主程序还是员工包？",
+                         "employee_visibility": "您在员工目录能看到对应员工吗？", "error": "请发报错原文，隐藏敏感信息。"}
+            question_kind = obj.get("next_question")
+            if obj.get("known_system") in {"windows_x64", "mac_arm64", "mac_x64"} and question_kind in {"os", "chip"}:
+                question_kind = "none"
+            question = questions.get(question_kind, "")
+            reply = "目前未核实到正式下载或交付回执，请以官方下载 https://xiu-ci.com/download 为准。" + question
+            if help_state == "guide_verified":
+                receipt = help_result["receipt"]
+                row = receipt["data"]["sources"][0]
+                release = receipt["data"].get("public_release") or {}
+                link = row["source_url"]
+                limit = 105 if is_grp else 135
+                # For the typed public question, select complete facts from the
+                # exact verified source (never truncate a step or claim a send).
+                public_steps = {
+                    "employee_install": ("先登录购买时的企业账号。", "将已收到的正式签名.xcemp拖入XCAGI窗口，确认安装。", "安装后在员工目录核对版本并打开员工。"),
+                    "employee_visibility": ("确认同一台电脑和企业账号，刷新员工目录，核对姓名和版本。", "不重复购买或重装。"),
+                    "first_use": ("在员工目录核对版本并打开员工。", "首次用样例预演并核对草稿，不确认写入真实账目。"),
+                    "installation_error": ("安装报错时请提供设备和错误原文，隐藏敏感信息。",),
+                    "account_login": ("启动后用购买时的企业账号登录。",),
+                }.get(topic)
+                if public_steps and all(step in row["text"] for step in public_steps):
+                    # Non-platform guide steps don't ask a known-irrelevant OS.
+                    if question_kind in {"os", "chip"}:
+                        question = ""
+                    lead = "".join(public_steps)
+                    suffix = f" {link}。"
+                    reply = lead + suffix if len(lead + suffix) <= limit else lead
+                    if question and len(reply + question) <= limit:
+                        reply += question
+                    return json.dumps({"should_reply": True, "reply": reply, "intent": "support",
+                                       "handoff": not reviewed_reuse}, ensure_ascii=False)
+                # A platform hint selects only an actually verified public installer.
+                installer = (release.get("installers") or {}).get(obj.get("known_system")) if row["source_url"].endswith("/download") else None
+                if installer and release.get("status") == "verified_public_download_manifest":
+                    direct = f"官网{release['version']}安装包：{installer['url']}"
+                    if len(direct) <= limit:
+                        reply = direct + (question if len(direct + question) <= limit else "")
+                    else:
+                        reply = f"官网当前{release['version']}：{link}。" + question
+                else:
+                    suffix = f" {link}。" + question
+                    # Include only complete sentences that fit, no broken URL or invented version.
+                    parts = re.split(r"(?<=[。！？])", str(row["text"]))
+                    lead = ""
+                    for part in parts:
+                        if len(lead + part + suffix) > limit:
+                            break
+                        lead += part
+                    reply = (lead or "已核实官方公开说明。") + suffix
+            return json.dumps({"should_reply": True, "reply": reply, "intent": "support", "handoff": not reviewed_reuse}, ensure_ascii=False)
+
         out = await _cs_module().handle_im_turn(
             uid,
             "wechat",
@@ -137,17 +306,24 @@ async def reply_wechat(
             label,
             message,
             list(history or []),
-            _wechat_llm_caller(request),
+            employee_llm,
             thread_key=label,
             max_chars=105 if is_grp else 135,
         )
-    except Exception as exc:  # noqa: BLE001 - 私聊可回退原链路，群聊不冒险兜底乱发
-        logger.warning("用户客服微信处理异常 contact=%s error=%s", label[:30], str(exc)[:80])
-        if is_grp:
-            return {"action": "skip", "reason": "客服处理异常，本轮不在群内回复"}
-        return None
+        settle_support_employee_origin(origin, context, out)
+    except Exception:  # noqa: BLE001 - 已接管但结果不明，不回退到另一个执行链
+        settle_support_employee_origin(origin, context, None)
+        logger.warning("用户客服微信原接待处理未核验")
+        return {"action": "skip", "reason": "客服处理异常，本轮不发送未核验回复"}
     if out.get("action") == "reply" and str(out.get("reply") or "").strip():
-        return {"action": "reply", "reply": str(out["reply"]).strip(), "cs_employee": True}
+        result = {"action": "reply", "reply": str(out["reply"]).strip(), "cs_employee": True}
+        if help_state:
+            result["support_help_state"] = help_state
+        if reviewed_reuse:
+            result["support_reviewed_reuse"] = True
+        if help_reason:
+            result["support_help_reason"] = help_reason
+        return result
     return {"action": "skip", "reason": str(out.get("reason") or "用户客服判断本轮无需回复")}
 
 

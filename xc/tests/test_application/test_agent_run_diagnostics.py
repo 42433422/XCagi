@@ -765,3 +765,75 @@ def test_observer_no_progress_falls_back_to_idle_interval(ledger, monkeypatch):
     dispatcher._diagnostic_worker.join(timeout=2)
     assert invocations == [101.0, 132.0]
     dispatcher.stop(timeout=0)
+
+
+def test_stale_employee_scope_passes_only_bound_no_effect_child_to_original_continuation(ledger, monkeypatch):
+    from copy import deepcopy
+
+    from app.application.agent_orchestrator import run_lifecycle, supervisor_resume
+    from app.infrastructure.xiaox import policy, receipts
+
+    repository, _, factory, _, _ = ledger
+    now = time.time()
+    parent_id, child_id, task = "run_" + "a" * 32, "run_" + "b" * 32, "child-task"
+    ctx = {"tenant_id": "synthetic-tenant", "_actor_authorization": {"fixture": True}}
+    child = AgentRun("synthetic-user", "synthetic worker", run_id=child_id, status="failed", metadata={
+        "runtime_context": {**ctx, "parent_run_id": parent_id},
+        "task_context": {"task_id": task},
+    })
+    parent = AgentRun("synthetic-user", "synthetic parent", run_id=parent_id, status="waiting_user",
+        intent="xiaox.runtime", metadata={"runtime_context": ctx,
+            "xiaox_runtime": {"calls": {"c": {"child_run_id": child_id, "child_task_id": task,
+                                             "tool_id": "employee", "action": "execute"}}}})
+    _insert_raw_child(factory, parent)
+    _insert_raw_child(factory, child)
+    from app.db.models.agent import AgentRunRecord
+    with factory.begin() as db:
+        row = db.get(AgentRunRecord, child_id)
+        raw = json.loads(row.payload_json)
+        raw["updated_at"] = row.updated_at = _at(now - 900)
+        row.payload_json = json.dumps(raw)
+    observed = repository.get(child_id)
+    queue = AgentTaskExecution(child_id, task, "synthetic-user", tenant_id="synthetic-tenant", state="failed")
+    # This fixture replaces only the independent receipt verifier and the
+    # original continuation boundary, not the SQL identity or diagnostic logic.
+    # The real continuation separately enforces its original receipt/CAS gates.
+    seen = []
+    monkeypatch.setattr(receipts, "failed_execution_receipt", lambda _: {"outcome": "not_executed", "committed": False})
+    monkeypatch.setattr(run_lifecycle, "requires_retry_reconciliation", lambda _: False)
+    monkeypatch.setattr(policy, "resume_ready_xiaox_runs", lambda **kw: seen.append(kw["settled_child"].run_id) or 1)
+
+    def recover(run=observed, execution=queue):
+        return supervisor_resume.recover_stalled_employee_parent(
+            repository, run, execution, now=now, stale_after_seconds=300)
+    assert recover() == 1
+    assert seen == [child_id]
+    fresh = deepcopy(observed)
+    fresh.updated_at = _at(now)
+    assert recover(fresh) == 0
+    for state in ("running", "waiting_input", "waiting_auth", "rejected", "unknown"):
+        damaged = deepcopy(observed)
+        damaged.status = state
+        assert recover(damaged) == 0
+    wrong = deepcopy(queue)
+    wrong.tenant_id = "foreign"
+    assert recover(execution=wrong) == 0
+    live = deepcopy(queue)
+    live.lease_owner = "active"
+    assert recover(execution=live) == 0
+    monkeypatch.setattr(receipts, "failed_execution_receipt", lambda _: None)
+    assert recover() == 0
+    assert seen == [child_id]
+
+
+def test_diagnostic_new_candidate_only_attempts_existing_supervisor_wake_once(ledger, monkeypatch):
+    from app.application.agent_orchestrator import supervisor_resume
+
+    repository, _, factory, _, _ = ledger
+    _persist(repository, factory, status="failed")
+    observed = []
+    monkeypatch.setattr(supervisor_resume, "recover_stalled_employee_parent",
+                        lambda *args, **kw: observed.append(args[1].run_id) or 0)
+    scan_agent_diagnostics(repository=repository, cursor={})
+    scan_agent_diagnostics(repository=repository, cursor={})
+    assert len(observed) == 1

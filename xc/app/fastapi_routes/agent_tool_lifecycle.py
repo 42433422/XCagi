@@ -148,6 +148,66 @@ def publish_tool(
     return _run(lambda: _ok(service.publish_tool(actor_from_request(request), tool_id, body)))
 
 
+@router.post("/{tool_id}/reviewed-public-guide/approve")
+def approve_reviewed_public_guide(request: Request, tool_id: str, body: dict = Body(default_factory=dict)) -> JSONResponse:
+    """Explicit existing tool-registry admin confirmation, not publish/grant by itself."""
+    def action() -> JSONResponse:
+        import json
+        import uuid
+
+        from app.application.agent_orchestrator.result_verification import _accepted_report_valid
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+        from app.application.agent_orchestrator.run_sql_repository import (
+            SQLAlchemyAgentRunRepository,
+        )
+        from app.application.agent_orchestrator.runtime_context import request_runtime_context
+        from app.application.employee_runtime.reviewed_public_guide import (
+            approve_public_guide_for_original_employee,
+        )
+        from app.application.support_public_guide import valid_public_guide
+        from app.application.tools.registered_capabilities import execute_registered_capability
+
+        actor = actor_from_request(request)
+        fields = {"version_id", "parent_run_id", "source_run_id", "source_call_id"}
+        if actor.role != "admin" or set(body) != fields or any(not isinstance(body.get(k), str) or not body[k] or len(body[k]) > 160 for k in fields):
+            raise ToolLifecycleError("reviewed_guide_approval_required", "仅管理员可确认原已核实助手工具版本", 403)
+        context = request_runtime_context(request)
+        if context.get("_local_admin_request") is not True or not context.get("_actor_authorization"):
+            raise ToolLifecycleError("reviewed_guide_host_required", "需要已认证本机管理端确认", 403)
+
+        def readback(params: dict) -> dict:
+            # Fixed existing registered capability only; original source params
+            # are reread from SQL by the reviewed binding helper, not request JSON.
+            recheck = {**context, "turn_id": "reviewed-guide-recheck-" + uuid.uuid4().hex}
+            raw = execute_registered_capability({"tool_id": "support_public", "action": "guide", "params": params}, runtime_context=recheck)
+            result = json.loads(raw)
+            if result.get("success") is not True or result.get("execution_state") != "completed":
+                return {}
+            repository = get_agent_run_repository()
+            if not isinstance(repository, SQLAlchemyAgentRunRepository):
+                return {}
+            run = repository.get(str(result.get("run_id") or ""))
+            if run is None or run.status != "completed" or str(run.user_id) != str(actor.actor_id):
+                return {}
+            candidates = [call for call in run.tool_calls if call.tool_id == "support_public" and call.action == "guide" and call.status == "completed" and call.params == params]
+            if len(candidates) != 1:
+                return {}
+            call = candidates[0]
+            step = next((step for step in run.steps if step.step_id == call.step_id), None)
+            if step is None or not _accepted_report_valid(run, step, call) or not valid_public_guide(params, call.output.get("data") or {}):
+                return {}
+            return call.output
+
+        binding = approve_public_guide_for_original_employee(context, actor=actor, tool_id=tool_id,
+            version_id=body["version_id"], parent_run_id=body["parent_run_id"], source_run_id=body["source_run_id"],
+            source_call_id=body["source_call_id"], requery_public_guide=readback)
+        if binding is None:
+            raise ToolLifecycleError("reviewed_guide_evidence_unverified", "原员工、同事件真实公开资料回执或该授权版本未核实", 409)
+        return _ok(binding)
+
+    return _run(action)
+
+
 @router.post("/{tool_id}/unpublish")
 def unpublish_tool(request: Request, tool_id: str) -> JSONResponse:
     return _run(lambda: _ok(service.unpublish_tool(actor_from_request(request), tool_id)))

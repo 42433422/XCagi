@@ -557,7 +557,7 @@ def _run_receipt_task(setup_runtime, store, events=None, *, receipt_after=None, 
 
 @pytest.mark.parametrize("text", ["", "   \n", None, "查询到 3 条销售记录。"])
 def test_read_completion_needs_a_deliverable_reply(setup_runtime, text):
-    store = _receipt_basis_store("请查询销售记录并告诉我共有多少条")
+    store = _receipt_basis_store("请查询销售记录并告诉我共有多少条", kind="read")
     store.rows = [receipt()]
     events = completed(text or "")
     if text is None:
@@ -569,6 +569,65 @@ def test_read_completion_needs_a_deliverable_reply(setup_runtime, text):
     assert result["goal_coverage"]["completed"] is delivered
     assert store.run.final_output["xiaox_result"]["ok"] is delivered
     assert result["output"] == text if delivered else result["exit_status"] == "empty_reply"
+
+
+def _synthetic_read_row(tool, *, action="query", row_count=3, index=0):
+    row = receipt(child_run_id=f"run-read-{index}", child_task_id=f"task-read-{index}")
+    operation = {"tool_id": tool, "action": action, "params": {}}
+    row.update(**operation, call_id=f"model-read-{index}", fingerprint=canonical_digest(operation))
+    row["receipt"]["tool_calls"][0].update(**operation, output={"success": True, "row_count": row_count})
+    return row
+
+
+@pytest.mark.parametrize("tools", [("products",), ("document_template", "dataset_rag", "products")])
+def test_unrelated_successful_reads_cannot_complete_original_goal(setup_runtime, tools):
+    store = _receipt_basis_store("请查明官网下载的正式版本与对应下载地址", kind="read")
+    store.rows = [_synthetic_read_row(tool, index=index) for index, tool in enumerate(tools)]
+    # The independent verifier sees verified tool responses but finds no evidence
+    # for either original release requirement. Its judgment is controlled here.
+    store.review_missing = True
+    reply = "已查到商品数据，但官网下载正式版本与地址均未确认。"
+    result, transport = _run_receipt_task(setup_runtime, store, completed(reply))
+    assert len(transport.inputs) == 1  # no repeated business action on a review gap
+    assert result["ok"] is False and result["business_completed"] is False
+    assert result["goal_coverage"]["completed"] is False
+    assert len(result["tool_calls"]) == len(tools)
+    assert store.run.status != "completed"
+    assert result["verified_operations"] is True
+
+
+def test_authoritative_zero_read_still_delivers_original_goal(setup_runtime):
+    store = _receipt_basis_store("查询当前库存是否有商品；为零请明确报告0", kind="read")
+    store.rows = [_synthetic_read_row("inventory", row_count=0)]
+    result, transport = _run_receipt_task(setup_runtime, store, completed("当前库存查询返回0条。"))
+    assert len(transport.inputs) == 1
+    assert result["ok"] is True and result["business_completed"] is True
+    assert result["goal_coverage"]["completed"] is True
+    assert result["output"] == "当前库存查询返回0条。"
+
+
+def test_ordinary_explanation_with_verified_read_remains_reply_not_business(setup_runtime):
+    store = _receipt_basis_store("解释什么是库存管理", kind="reply")
+    store.rows = [_synthetic_read_row("document_template", action="list")]
+    result, transport = _run_receipt_task(setup_runtime, store, completed("库存管理用于保持库存准确并支持出入库。"))
+    assert len(transport.inputs) == 1
+    assert result["ok"] is True and result["reply_completed"] is True
+    assert result["business_completed"] is False
+    assert result["exit_status"] == "reply_completed"
+
+
+def test_replayed_direct_receipt_cannot_skip_original_read_goal_review():
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_report_coverage
+    from app.domain.task_lifecycle.runtime_receipts import completion_receipt
+
+    store = _receipt_basis_store("确认官网下载正式版本和链接", kind="read")
+    contract = store.run.metadata["runtime_goal_contract"]
+    rows = [_synthetic_read_row("products")]
+    output = "无法确认版本及下载链接。"
+    projection = completion_receipt({"goal_contract": contract, "goal_answers": []}, rows, output)
+    assert projection["status"] == "not_required"
+    coverage = goal_report_coverage(contract, rows, output, [], projection)
+    assert coverage["completed"] is False and coverage["basis"] == "goal_review"
 
 
 @pytest.mark.parametrize("names,missing,ok", [
@@ -676,12 +735,14 @@ def test_ordered_read_answer_uses_original_pairs_without_replaying(
 @pytest.mark.parametrize("task", [_CUSTOMER_COUNT, *_LONG_RECEIPT_TASKS])
 def test_receipt_basis_task_stops_nudging_on_receipt(setup_runtime, receipt_after, task):
     store = _receipt_basis_store(task)
+    # A sales receipt cannot establish the requested enterprise customer count.
+    store.review_missing = True
     result, transport = _run_receipt_task(setup_runtime, store, receipt_after=receipt_after)
     assert len(transport.inputs) == receipt_after + 1
     assert all("tool_evidence_missing" in text for text in transport.inputs[1:])
     assert "没有调用任何平台工具" in transport.inputs[1]
-    assert result["ok"] is True and result["business_completed"] is True
-    assert result["output"] == "企业客户总数：42。文件部分未执行，未创建文件。"
+    assert result["ok"] is False and result["business_completed"] is False
+    assert "企业客户总数：42" not in result["output"]
     assert [call["tool"] for call in result["tool_calls"]] == ["sales.query"]
     metadata = store.run.metadata["xiaox_runtime"]
     assert metadata["tool_evidence_retry_used"] is True
