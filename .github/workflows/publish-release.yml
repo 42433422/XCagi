@@ -23,6 +23,39 @@ on:
         description: "已验收原构建的 attempt"
         required: true
         type: string
+      recover_failed_pending:
+        description: "仅恢复已核实失败的服务器候选，不重复网站发布"
+        required: false
+        type: boolean
+        default: false
+      expected_active_sha:
+        description: "核验当前已激活源码 SHA"
+        required: false
+        type: string
+      expected_active_artifact_sha256:
+        description: "核验当前已激活归档 SHA256"
+        required: false
+        type: string
+      expected_pending_sha:
+        description: "需撤回的失败候选源码 SHA"
+        required: false
+        type: string
+      expected_pending_artifact_sha256:
+        description: "失败候选归档 SHA256"
+        required: false
+        type: string
+      expected_pending_manifest_sha256:
+        description: "失败候选完整指针 SHA256"
+        required: false
+        type: string
+      failed_deploy_id:
+        description: "已核实失败部署回执编号"
+        required: false
+        type: string
+      expected_new_sha:
+        description: "新同源兼容制品的冻结源码 SHA"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -33,7 +66,7 @@ jobs:
     if: >-
       github.repository == '42433422/XCagi' && github.repository_id == '1484367460' &&
       github.ref == 'refs/heads/main' && (
-        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_dispatch' && !inputs.recover_failed_pending) ||
         github.event_name == 'push' ||
         github.event_name == 'schedule' ||
         (github.event_name == 'workflow_run' &&
@@ -652,12 +685,14 @@ jobs:
       group: publish-release-server
       cancel-in-progress: false
     if: >-
-      github.event_name == 'workflow_run' &&
-      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.event == 'workflow_dispatch' &&
-      github.event.workflow_run.conclusion == 'success'
+      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.event == 'workflow_dispatch' &&
+         github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recover_failed_pending)
+      )
     runs-on: ubuntu-latest
     environment: production
     # Leave time for activation and exact identity probes after a slow upload.
@@ -667,9 +702,10 @@ jobs:
         working-directory: xc
     env:
       GH_TOKEN: ${{ github.token }}
-      BUILD_RUN_ID: ${{ github.event.workflow_run.id }}
-      BUILD_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-      RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      BUILD_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.run_attempt }}
+      EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+      EXPECTED_NEW_SHA: ${{ inputs.expected_new_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -683,53 +719,129 @@ jobs:
         id: source
         run: |
           set -euo pipefail
-          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ && "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
-          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")
-          jq -e --arg sha "$RELEASE_SHA" --arg repo "$GITHUB_REPOSITORY" --arg id "$BUILD_RUN_ID" --arg attempt "$BUILD_ATTEMPT" '
-            .path == ".github/workflows/build-all-packages.yml" and .head_repository.full_name == $repo and
+          RELEASE_SHA=$(jq -er '.head_sha' <<< "$run")
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            test "$RELEASE_SHA" = "$EVENT_RELEASE_SHA"
+            build_path=".github/workflows/build-all-packages.yml"
+            admin_name="xcagi-admin-console"
+          else
+            # Manual server-only recovery accepts only the formal four-job
+            # server candidate for the exact same newly reviewed source SHA.
+            build_path=".github/workflows/linux-amd64-build-only.yml"
+            admin_name="build-only-xcagi-admin-console"
+            [[ "$EXPECTED_NEW_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$RELEASE_SHA" = "$EXPECTED_NEW_SHA"
+            test "$RELEASE_SHA" = "$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+            jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/attempts/$BUILD_ATTEMPT/jobs?per_page=100" | jq -s '[.[].jobs[]]')
+            jq -e --arg sha "$RELEASE_SHA" --arg attempt "$BUILD_ATTEMPT" '
+              length == 4 and
+              ([.[].name] | sort) == (["Verify source candidate version", "共享前端", "管理端", "Linux amd64 production server"] | sort) and
+              all(.[]; .head_sha == $sha and (.run_attempt|tostring) == $attempt and .status == "completed" and .conclusion == "success")
+            ' <<< "$jobs" >/dev/null
+            # Exact same source is also bound to the current protected manual workflow.
+            current=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+            jq -e --arg sha "$RELEASE_SHA" --arg repo "$GITHUB_REPOSITORY" --arg id "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" '
+              .path == ".github/workflows/publish-release.yml" and .head_repository.full_name == $repo and
+              .head_branch == "main" and .event == "workflow_dispatch" and .head_sha == $sha and
+              .status == "in_progress" and (.id|tostring) == $id and (.run_attempt|tostring) == $attempt
+            ' <<< "$current" >/dev/null
+          fi
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          jq -e --arg path "$build_path" --arg sha "$RELEASE_SHA" --arg repo "$GITHUB_REPOSITORY" --arg id "$BUILD_RUN_ID" --arg attempt "$BUILD_ATTEMPT" '
+            .path == $path and .head_repository.full_name == $repo and .head_repository.id == 1484367460 and .repository.id == 1484367460 and
             .head_branch == "main" and .event == "workflow_dispatch" and .head_sha == $sha and
             .status == "completed" and .conclusion == "success" and (.id|tostring) == $id and (.run_attempt|tostring) == $attempt
           ' <<< "$run" >/dev/null
-          artifact=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" \
-            | jq -s -er --argjson run "$run" '[.[].artifacts[] | select(.name == "xcagi-admin-console" and .expired == false and .workflow_run.head_sha == $run.head_sha and .created_at >= $run.created_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0]')
+          artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID/artifacts?per_page=100" | jq -s '[.[].artifacts[]]')
+          artifact=$(jq -er --argjson run "$run" --arg name "$admin_name" '[.[] | select(.name == $name and .expired == false and .workflow_run.head_sha == $run.head_sha and .created_at >= $run.created_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0]' <<< "$artifacts")
           id=$(jq -er '.id' <<< "$artifact")
           digest=$(jq -er '.digest' <<< "$artifact")
           [[ "$id" =~ ^[1-9][0-9]*$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "id=$id" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            receipt=$(jq -er --argjson run "$run" '[.[] | select(.name == "build-only-xcagi-server-linux-amd64-receipt" and .expired == false and .workflow_run.head_sha == $run.head_sha and .created_at >= $run.created_at and .created_at <= $run.updated_at)] | select(length == 1) | .[0]' <<< "$artifacts")
+            receipt_id=$(jq -er '.id' <<< "$receipt")
+            receipt_digest=$(jq -er '.digest' <<< "$receipt")
+            [[ "$receipt_id" =~ ^[1-9][0-9]*$ && "$receipt_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "receipt_id=$receipt_id" >> "$GITHUB_OUTPUT"
+            echo "receipt_digest=$receipt_digest" >> "$GITHUB_OUTPUT"
+          fi
           build_epoch=$(jq -er '.updated_at | fromdateiso8601' <<< "$run")
           echo "build_epoch=$build_epoch" >> "$GITHUB_OUTPUT"
+          echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_SHA=$RELEASE_SHA" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ steps.source.outputs.release_sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci --prefix frontend --no-audit --no-fund
+      - name: Verify explicit administrator recovery before building
+        if: github.event_name == 'workflow_dispatch' && inputs.recover_failed_pending
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          # Validate, but do not print the recovery envelope; push independently rechecks it.
+          approval=$(python3 scripts/deploy/lib/failed_release_recovery.py "$RELEASE_SHA")
+          test -n "$approval"
+      - name: Install original frontend build dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: npm ci --prefix frontend --no-audit --no-fund
       - name: Reuse exact management build in the established FHD release package
         env:
           ADMIN_ID: ${{ steps.source.outputs.id }}
           ADMIN_DIGEST: ${{ steps.source.outputs.digest }}
+          RECEIPT_ID: ${{ steps.source.outputs.receipt_id }}
+          RECEIPT_DIGEST: ${{ steps.source.outputs.receipt_digest }}
           FHD_RELEASE_OUT_DIR: ${{ runner.temp }}/fhd-server-release
           FHD_RELEASE_CHANNEL: stable
-          FHD_RELEASE_GIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          FHD_RELEASE_GIT_SHA: ${{ steps.source.outputs.release_sha }}
           FHD_SKIP_ADMIN_BUILD: '1'
           FHD_RELEASE_BUILD_EPOCH: ${{ steps.source.outputs.build_epoch }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          # No pre-fix checkout may produce an incompatible stable server bundle.
+          test -f scripts/deploy/lib/build_fhd_native_wheel.sh
+          test -f scripts/deploy/lib/verify_fhd_native.py
+          test -f scripts/deploy/lib/failed_release_recovery.py
+          root=templates/admin-vue-dist
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ADMIN_ID/zip" > "$RUNNER_TEMP/fhd-admin.zip"
           actual=$(sha256sum "$RUNNER_TEMP/fhd-admin.zip" | cut -d ' ' -f1)
           test "$actual" = "${ADMIN_DIGEST#sha256:}"
-          root=templates/admin-vue-dist
           rm -rf -- "$root"
           mkdir -p "$root"
           unzip -q "$RUNNER_TEMP/fhd-admin.zip" -d "$root"
-          python3 scripts/deploy/lib/verify_admin_console.py --root "$root" --expected-git-sha "$RELEASE_SHA"
-          : "${FHD_RELEASE_BUILD_EPOCH:?missing original build epoch}"
+          admin_tree=$(python3 scripts/deploy/lib/verify_admin_console.py --root "$root" --expected-git-sha "$RELEASE_SHA" | jq -er '.sha256')
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Verify immutable Linux candidate receipt and its exact same-run admin artifact.
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RECEIPT_ID/zip" > "$RUNNER_TEMP/fhd-server-receipt.zip"
+            actual=$(sha256sum "$RUNNER_TEMP/fhd-server-receipt.zip" | cut -d ' ' -f1)
+            test "$actual" = "${RECEIPT_DIGEST#sha256:}"
+            unzip -p "$RUNNER_TEMP/fhd-server-receipt.zip" build-info.json > "$RUNNER_TEMP/fhd-server-build-info.json"
+            . scripts/deploy/lib/version.sh
+            version=$(product_version)
+            admin_index=$(sha256sum "$root/index.html" | cut -d ' ' -f1)
+            jq -e --arg sha "$RELEASE_SHA" --arg version "$version" --arg id "$BUILD_RUN_ID" --arg attempt "$BUILD_ATTEMPT" \
+              --arg admin_id "$ADMIN_ID" --arg admin_digest "${ADMIN_DIGEST#sha256:}" --arg admin_tree "$admin_tree" --arg admin_index "$admin_index" '
+              .source_sha == $sha and .version == $version and .platform == "linux/amd64" and
+              .run_id == $id and .run_attempt == $attempt and .size > 0 and
+              (.image_id | test("^sha256:[0-9a-f]{64}$")) and (.frontend_index_sha256 | test("^[0-9a-f]{64}$")) and
+              .admin_console.artifact_id == $admin_id and .admin_console.archive_sha256 == $admin_digest and
+              .admin_console.tree_sha256 == $admin_tree and .admin_console.index_sha256 == $admin_index
+            ' "$RUNNER_TEMP/fhd-server-build-info.json" >/dev/null
+            # Keep the original reviewed local contract gate; no unrelated client signing is needed.
+            python3 scripts/dev/modstore_contract.py --verify-repo "$GITHUB_WORKSPACE"
+          fi
+          : "${FHD_RELEASE_BUILD_EPOCH:?missing exact frozen build epoch}"
           bash scripts/deploy/fhd-pack-release.sh
       - name: Hand off to existing stable updater
         env:

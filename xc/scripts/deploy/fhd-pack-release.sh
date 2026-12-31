@@ -38,6 +38,17 @@ deploy_emit verify ok
 VERSION="$(product_version)"
 
 GIT_SHA="$(release_checkout_sha "$FHD_ROOT" "${FHD_RELEASE_GIT_SHA:-}")"
+TOOL_SHA="$GIT_SHA"
+if [[ "$CHANNEL" == stable ]]; then
+  [[ "$TOOL_SHA" =~ ^[0-9a-f]{40}$ ]]
+  for tool in fhd-pack-release.sh lib/build_fhd_native_wheel.sh lib/verify_fhd_native.py; do
+    # Verify deployment controls against the same exact frozen source.
+    cmp -s "$SCRIPT_DIR/$tool" <(git -C "$REPO_ROOT" show "$TOOL_SHA:xc/scripts/deploy/$tool") || {
+      echo "[err] release tooling differs from its trusted commit" >&2
+      exit 1
+    }
+  done
+fi
 
 ADMIN_DIST="$FHD_ROOT/templates/admin-vue-dist"
 ADMIN_VERIFY="$SCRIPT_DIR/lib/verify_admin_console.py"
@@ -187,10 +198,26 @@ else
   MEMORY_PYTHON="$STAGING/.memory-build-venv/bin/python"
   "$MEMORY_PYTHON" -m pip install -r "$STAGING/requirements-memory-runtime.txt"
 fi
-# Build the native extension on the release worker, including for skip-pip updates.
-"$MEMORY_PYTHON" -m pip wheel --no-deps --wheel-dir "$STAGING/.memory-build-venv" "$FHD_ROOT/packages/xcagi_core"
-"$MEMORY_PYTHON" -m pip install --no-deps --no-index --no-compile --target "$STAGING/packages" \
-  --find-links "$STAGING/.memory-build-venv" xcagi-core
+# A stable host release must never link against the Ubuntu runner glibc.
+if [[ "$CHANNEL" == stable ]]; then
+  native_dir="$STAGING/.memory-build-venv/native-wheel"
+  bash "$SCRIPT_DIR/lib/build_fhd_native_wheel.sh" "$FHD_ROOT/packages/xcagi_core" "$native_dir" "$GIT_SHA" "$TOOL_SHA"
+  shopt -s nullglob
+  native_wheels=("$native_dir"/*.whl)
+  [[ ${#native_wheels[@]} == 1 ]]
+  "$MEMORY_PYTHON" -m pip install --no-deps --no-index --no-compile --target "$STAGING/packages" "${native_wheels[0]}"
+  native_tree="$(git -C "$REPO_ROOT" rev-parse "$GIT_SHA:xc/packages/xcagi_core")"
+  native_image='quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a'
+  python3 "$SCRIPT_DIR/lib/verify_fhd_native.py" --verify-existing \
+    --wheel "${native_wheels[0]}" --elf "$STAGING/packages/xcagi_core/xcagi_core.abi3.so" \
+    --receipt "$native_dir/native-build-receipt.json" --source-sha "$GIT_SHA" \
+    --tool-sha "$TOOL_SHA" --source-tree "$native_tree" --image "$native_image"
+  cp "$native_dir/native-build-receipt.json" "$STAGING/native-build-receipt.json"
+else
+  "$MEMORY_PYTHON" -m pip wheel --no-deps --wheel-dir "$STAGING/.memory-build-venv" "$FHD_ROOT/packages/xcagi_core"
+  "$MEMORY_PYTHON" -m pip install --no-deps --no-index --no-compile --target "$STAGING/packages" \
+    --find-links "$STAGING/.memory-build-venv" xcagi-core
+fi
 # Keep the module beside xcagi_common even with an older or absent LangGraph .pth.
 mv "$STAGING/packages/xcagi_core" "$STAGING/"
 "$MEMORY_PYTHON" "$STAGING/scripts/dev/provision_memory_model.py" \
@@ -227,6 +254,7 @@ cp "$SCRIPT_DIR/lib/deploy_emit.sh" \
   "$FHD_ROOT/scripts/deploy/lib/mod_tree_guard.py" \
   "$SCRIPT_DIR/lib/verify_admin_console.py" \
   "$SCRIPT_DIR/lib/verify_release_archive.py" \
+  "$SCRIPT_DIR/lib/failed_release_recovery.py" \
   "$SCRIPT_DIR/lib/verify_release_identity.sh" \
   "$SCRIPT_DIR/lib/staging_environment.py" \
   "$STAGING/scripts/deploy/lib/"

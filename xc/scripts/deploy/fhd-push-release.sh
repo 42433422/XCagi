@@ -195,6 +195,46 @@ case "${FHD_PUSH_REQUIRE_FORWARD:-0}" in
   *) echo "invalid automatic release policy flag" >&2; exit 64 ;;
 esac
 
+# A failed-pending recovery must originate from an explicit administrator
+# dispatch. Ordinary automatic releases and manual invocations cannot claim it.
+RECOVERY_APPROVAL_B64=""
+RECOVERY_HELPER_B64=""
+if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]; then
+  RECOVERY_REQUESTED="$(python3 - "${GITHUB_EVENT_PATH:?missing dispatch event}" <<'PY_RECOVERY_EVENT'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    requested = json.load(stream).get("inputs", {}).get("recover_failed_pending") in (True, "true")
+print("yes" if requested else "no")
+PY_RECOVERY_EVENT
+)"
+  if [[ "$RECOVERY_REQUESTED" == yes ]]; then
+    [[ "${FHD_PUSH_REQUIRE_FORWARD:-0}" == 1 && "${FHD_PUSH_OFFICIAL_MAIN_RELEASE:-0}" == 1 && "$CHANNEL" == stable ]] || {
+      echo "[err] recovery requires the original authenticated forward release" >&2
+      exit 1
+    }
+    RECOVERY_HELPER="$SCRIPT_DIR/lib/failed_release_recovery.py"
+    RECOVERY_HELPER_B64="$(python3 - "$FHD_ROOT" "$GIT_SHA" "$RECOVERY_HELPER" <<'PY_RECOVERY_SOURCE'
+import base64, pathlib, subprocess, sys
+root, sha, local = sys.argv[1:]
+source = subprocess.check_output(["git", "-C", root, "show", f"{sha}:xc/scripts/deploy/lib/failed_release_recovery.py"])
+if pathlib.Path(local).read_bytes() != source:
+    raise SystemExit("recovery helper differs from the exact integrated source")
+print(base64.b64encode(source).decode())
+PY_RECOVERY_SOURCE
+)"
+    RECOVERY_APPROVAL_B64="$(python3 "$RECOVERY_HELPER" "$GIT_SHA")"
+    [[ -n "$RECOVERY_APPROVAL_B64" ]] || { echo "[err] explicit approved recovery envelope missing" >&2; exit 1; }
+    RECOVERY_APPROVAL_B64="$(RECOVERY_APPROVAL_B64="$RECOVERY_APPROVAL_B64" python3 - "$FHD_ROOT" "$GIT_SHA" "$RECOVERY_HELPER" <<'PY_RECOVERY_ANCESTRY'
+import base64, json, os, runpy, sys
+root, sha, helper = sys.argv[1:]
+approval = json.loads(base64.b64decode(os.environ["RECOVERY_APPROVAL_B64"], validate=True))
+approval.update(runpy.run_path(helper)["verify_pending_ancestry"](root, approval, sha))
+print(base64.b64encode(json.dumps(approval, sort_keys=True).encode()).decode())
+PY_RECOVERY_ANCESTRY
+)"
+  fi
+fi
+
 deploy_emit push started "artifact=$ARTIFACT version=$VERSION sha=$GIT_SHA immutable_dir=$IMMUTABLE_REMOTE_DIR"
 
 "${SSH[@]}" "$REMOTE" "mkdir -p '$REMOTE_DIR' '$IMMUTABLE_REMOTE_DIR'"
@@ -362,7 +402,7 @@ fi
   "$IMMUTABLE_REMOTE_DIR" "$REMOTE_DIR" "$ARTIFACT" "$IMMUTABLE_MANIFEST_NAME" "$PUSH_IMAGE_TAR" \
   "$CHANNEL" "${FHD_PUSH_REMOTE_DEPLOY_ROOT:-/opt/fhd-full}" "$GIT_SHA" "$SHA256" \
   "$CONTROLLER_HASHES_B64" "${FHD_PUSH_APPLY_LOCK_WAIT_SECONDS:-360}" \
-  "$ARCHIVE_VERIFY_SOURCE_B64" "$FORWARD_BASE" <<'REMOTE_PROMOTE'
+  "$ARCHIVE_VERIFY_SOURCE_B64" "$FORWARD_BASE" "$RECOVERY_APPROVAL_B64" "$RECOVERY_HELPER_B64" <<'REMOTE_PROMOTE'
 set -euo pipefail
 python3 - "$@" <<'PY_BOOTSTRAP'
 import base64
@@ -426,7 +466,12 @@ def wait_legacy_exit(controller, deadline):
 
 
 def bootstrap_promote(args):
-    immutable, channel_dir, artifact, manifest_name, image, channel, root, sha, digest, encoded, wait, verifier_b64, forward_base = args
+    immutable, channel_dir, artifact, manifest_name, image, channel, root, sha, digest, encoded, wait, verifier_b64, forward_base, *recovery_args = args
+    recovery_approval, recovery_source = recovery_args or ("", "")
+    if bool(recovery_approval) != bool(recovery_source):
+        raise RuntimeError("incomplete failed-release recovery proof")
+    recovery_required = False
+    recovery_receipt = None
     immutable, channel_dir, root = Path(immutable), Path(channel_dir), Path(root)
     if not all(path.is_absolute() for path in (immutable, channel_dir, root)):
         raise RuntimeError("release paths must be absolute")
@@ -482,7 +527,13 @@ def bootstrap_promote(args):
                 raise RuntimeError("deployment changed during upload; manifest stays unchanged")
             # An interrupted handoff can already have published these exact bytes.
             if pointer != manifest_bytes and json.loads(pointer).get("git_sha") != live:
-                raise RuntimeError("another release is pending; manifest stays unchanged")
+                if not recovery_approval:
+                    raise RuntimeError("another release is pending; manifest stays unchanged")
+                recovery_required = True
+            elif recovery_approval and pointer != manifest_bytes:
+                raise RuntimeError("approved failed candidate is no longer pending")
+        elif recovery_approval:
+            raise RuntimeError("failed-release recovery cannot use the manual forward bypass")
         with (immutable / artifact).open("rb") as stream:
             h = hashlib.sha256()
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -506,6 +557,54 @@ def bootstrap_promote(args):
                 verifier_member = archive.extractfile(bundled[0])
                 if verifier_member is None or verifier_member.read() != verifier_source:
                     raise RuntimeError("bundled archive verifier differs from exact release Git source")
+            if recovery_required:
+                stream.seek(0)
+                helper_source = base64.b64decode(recovery_source, validate=True)
+                with tarfile.open(fileobj=stream, mode="r:*") as archive:
+                    helpers = [member for member in archive.getmembers()
+                               if member.name.removeprefix("./") == "scripts/deploy/lib/failed_release_recovery.py"]
+                    if len(helpers) != 1 or not helpers[0].isfile() or helpers[0].size > 1024 * 1024:
+                        raise RuntimeError("missing exact recovery helper in verified archive")
+                    reader = archive.extractfile(helpers[0])
+                    if reader is None or reader.read() != helper_source:
+                        raise RuntimeError("recovery helper differs from verified archive")
+                scope = {"__name__": "verified_release_recovery"}
+                exec(compile(helper_source, "failed_release_recovery.py", "exec"), scope)
+                approval = json.loads(base64.b64decode(recovery_approval, validate=True))
+                if os.geteuid() != 0 or approval.get("expected_active_sha") != forward_base:
+                    raise RuntimeError("recovery lacks the verified root and active identity")
+                wait_legacy_exit(root / "scripts/deploy/fhd-auto-update.sh", time.monotonic() + int(wait))
+                recovery_receipt = scope["verify_pending_failure"](
+                    approval, pointer_path=channel_dir / "fhd-manifest.json", root=root,
+                    builds_root=channel_dir.parent.parent / "builds",
+                    ledger_path=Path("/var/lib/xcagi/autonomy/dora-deploy-events.jsonl"),
+                    updater_log=Path("/var/log/fhd-auto-update.log"), new_sha=sha,
+                )
+                scope["verify_recovery_versions"](approval, recovery_receipt["old_manifest"], json.loads(manifest_bytes))
+                recovery_receipt["active_admin_sha256"] = scope["verify_active_health"](root, approval)
+                recovery_receipt["abi"] = scope["verify_native_abi"](immutable / artifact)
+                recovery_receipt.update(new_git_sha=sha, new_artifact_sha256=digest,
+                                        new_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest())
+            recovery_evidence = None
+            if recovery_receipt is not None:
+                approval = recovery_receipt["approval"]
+                recovery_evidence = channel_dir / "failed-release-recoveries"
+                require_real_parents(recovery_evidence)
+                recovery_evidence.mkdir(mode=0o700, exist_ok=True)
+                if recovery_evidence.stat().st_uid != 0 or recovery_evidence.stat().st_mode & 0o077:
+                    raise RuntimeError("untrusted recovery evidence directory")
+                recovery_id = f"{approval['run_id']}-{approval['run_attempt']}-{approval['expected_pending_manifest_sha256'][:12]}"
+                recovery_evidence /= recovery_id
+                def preserve_recovery(state):
+                    path = Path(f"{recovery_evidence}.{state}.json")
+                    require_real_parents(path)
+                    data = json.dumps({**recovery_receipt, "state": state}, sort_keys=True).encode()
+                    if path.exists():
+                        if path.read_bytes() != data:
+                            raise RuntimeError("recovery receipt identity already used")
+                    else:
+                        atomic_bytes(path, data, 0o600)
+                preserve_recovery("verified_intent")
             if channel == "stable":
                 stream.seek(0)
                 with tarfile.open(fileobj=stream, mode="r:*") as archive:
@@ -584,7 +683,16 @@ def bootstrap_promote(args):
         for name in names:
             target = channel_dir / name
             if name == "fhd-manifest.json":
+                if recovery_receipt is not None:
+                    old_bytes = target.read_bytes()
+                    if hashlib.sha256(old_bytes).hexdigest() != recovery_receipt["old_manifest_sha256"]:
+                        raise RuntimeError("failed candidate pointer changed before promotion")
                 atomic_bytes(target, manifest_bytes, 0o644)
+                if recovery_receipt is not None:
+                    promoted = target.read_bytes()
+                    if promoted != manifest_bytes or hashlib.sha256(promoted).hexdigest() != recovery_receipt["new_manifest_sha256"]:
+                        raise RuntimeError("recovery pointer promotion readback failed")
+                    preserve_recovery("pointer_promoted")
                 continue
             fd, tmp = tempfile.mkstemp(prefix=".promote-", dir=channel_dir)
             try:
