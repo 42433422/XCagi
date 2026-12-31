@@ -680,6 +680,7 @@ def handle_customer_message(
     target_ticket_id: int | None = None,
     intake_confirmation: NegativeIntakeConfirmation | None = None,
     status_number: str | None = None,
+    allow_employee_order: bool = False,
     accepted_support_offer: bool = False,
     support_receipt_number: str | None = None,
     support_offer_renewal: SupportOfferRenewal | None = None,
@@ -748,6 +749,24 @@ def handle_customer_message(
     db.flush()
     if _facade()._looks_like_forbidden_privilege_request(text):
         return _record_privilege_refusal(db, user, session, text, {"text": text[:500]})
+    if (
+        allow_employee_order
+        and intake_review
+        and intake_review.intent == "custom_employee"
+        and intake_review.disposition == "actionable"
+        and reviewed_report == text
+        and 8 <= len(text) <= 12000
+        and len(intake_review.evidence_excerpt.strip()) >= 4
+        and open_ticket is None
+        and not image_data_url
+        and status_number is None
+        and not accepted_support_offer
+        and not intake_confirmation
+    ):
+        return {
+            "_employee_source": user_msg,
+            "session": _facade().session_payload(session),
+        }
     if status_number is not None:
         from modstore_server.customer_service_employee import status_for_owner
 

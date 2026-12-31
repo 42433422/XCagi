@@ -239,12 +239,62 @@ async def _process_customer_turn(
             target_ticket_id=target_ticket_id,
             intake_confirmation=body.intake_confirmation,
             status_number=status_number,
+            allow_employee_order=True,
             accepted_support_offer=bool(accepted_report),
             support_receipt_number=receipt_number,
             support_offer_renewal=renewal,
         )
     except InactiveTicketConversation as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if (source := result.pop("_employee_source", None)) is not None and review:
+        from modstore_server.customer_service_chat_reply import record_chat_only_reply
+        from modstore_server.customer_service_delivery_create_api import (
+            create_delivery_order,
+        )
+        from modstore_server.customer_service_delivery_models import (
+            CustomDeliveryCreateBody,
+        )
+
+        try:
+            delivery = await create_delivery_order(
+                CustomDeliveryCreateBody(
+                    source_message_id=source.id,
+                    kind="employee",
+                    title=message[:80],
+                    requirements=message,
+                    acceptance_criteria=review.evidence_excerpt.strip(),
+                ),
+                db,
+                user,
+                effort=review.effort,
+            )
+        except HTTPException as exc:
+            if exc.status_code not in (403, 409):
+                raise
+            delivery = None
+            reply = str(exc.detail)
+        else:
+            quote = delivery["custom_delivery"]["crm"]["quote"]
+            price = (
+                f"本次开发费 ¥{quote['amount']:.2f}。"
+                if quote["status"] == "sent"
+                else "报价待核实。"
+            )
+            reply = f"已登记定制员工需求，单号 {delivery['ticket_no']}。{price}请在定制交付中核对需求和报价，确认并付款后开始研发。"
+        result = record_chat_only_reply(
+            db,
+            original=source,
+            user=user,
+            session=result["session"],
+            default_reply=reply,
+            intent="custom_delivery",
+            classified={"intent": "custom_delivery", "need_ticket": bool(delivery)},
+            extracted={},
+            reviewed_report=report,
+            intake_review=review,
+            may_offer_confirmation=False,
+        )
+        result.update(ticket=delivery, _skip_issue_dispatch=True)
     t = result.get("ticket") if isinstance(result.get("ticket"), dict) else {}
     skip_dispatch = result.pop("_skip_issue_dispatch", False)
     dispatch_event = ""

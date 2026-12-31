@@ -638,9 +638,18 @@ async def get_platform_runtime_route_quota(
     admin: _facade().User = _facade().Depends(_facade()._require_admin),
 ):
     """Secret-safe provider quota and usage status for the admin control plane."""
-    from modstore_server.llm_quota_monitor import platform_quota_snapshot
+    import asyncio
 
-    result = await platform_quota_snapshot(live_probe=bool(live_probe))
+    from modstore_server.llm_quota_monitor import kimi_code_subscription, platform_quota_snapshot
+
+    if live_probe:
+        result = await platform_quota_snapshot(live_probe=True)
+    else:
+        result, kimi = await asyncio.gather(
+            platform_quota_snapshot(live_probe=False), kimi_code_subscription()
+        )
+        if result.get("ok") is True:
+            result = {**result, "providers": [*result.get("providers", []), kimi]}
     result["scope"] = "platform_ai_employees"
     result["actor"] = f"admin:{admin.id}"
     return result

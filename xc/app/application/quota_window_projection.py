@@ -116,3 +116,26 @@ def codex_subscription_windows(
             "refresh_window": f"{minutes} 分钟（供应商记录）",
         })
     return ("verified", windows, admission) if windows else ("unknown", [], None)
+
+def kimi_code_windows(quota: dict[str, Any], *, checked_at: Any) -> tuple[str, list[dict[str, Any]]]:
+    sample = _date(quota.get("checked_at", checked_at))
+    if quota.get("source") != "kimi_code_usages" or quota.get("visibility") != "exact" or not sample:
+        return "unknown", []
+    now = datetime.now(UTC)
+    if not 0 <= (now - sample).total_seconds() <= 300:
+        return "stale", []
+    labels = {"limit_5h":"5 小时", "limit_7d":"7 天", "limit_month_total":"月总量", "limit_month_code":"月代码"}
+    windows = []
+    rows = quota.get("resources")
+    for row in rows if isinstance(rows,list) else []:
+        if not isinstance(row,dict):
+            continue
+        label = labels.get(str(row.get("resource")))
+        ratio, end = row.get("used_ratio"), _date(row.get("reset_time"))
+        if not label or type(ratio) not in (float,int) or not 0 <= ratio <= 1 or not end or end <= now:
+            continue
+        used = round(ratio * 100, 6)
+        windows.append({"label": f"Kimi Code · {label}", "unit":"%", "used":used, "limit":100,
+                        "remaining":round(100-used,6), "verified":True, "refresh_window":label,
+                        "sampled_at":sample.isoformat(), "resets_at":end.isoformat()})
+    return ("verified", windows) if windows else ("unknown", [])

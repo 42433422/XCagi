@@ -39,6 +39,9 @@ def test_original_desktop_proxy_preserves_owner_and_ticket(monkeypatch):
     def transport(req):
         assert req.headers["Authorization"] == "Bearer fixture-owner-only"
         origins.append((req.method, req.url.path))
+        if req.url.path.endswith("/8/analyze"):
+            assert req.method == "POST" and record["sha256"].encode() in req.content
+            return httpx.Response(200, json={**record, "brief": {"steps": ["test"]}})
         if req.method == "POST":
             assert (
                 b"owner_confirmed" in req.content
@@ -61,6 +64,12 @@ def test_original_desktop_proxy_preserves_owner_and_ticket(monkeypatch):
     app.include_router(route.router)
     client = TestClient(app)
     path = "/private-delivery/requests/7/recordings"
+    analyze = path + "/8/analyze"
+    consent = {"sha256": record["sha256"], "owner_reviewed": "true"}
+    assert client.post(analyze, data={"sha256": record["sha256"]}).status_code == 400
+    assert not origins
+    assert client.post(analyze, data=consent).json()["brief"]["steps"] == ["test"]
+    assert client.post(analyze, data={**consent, "sha256": "bad"}).status_code == 422
     assert client.get(path).status_code == 200
     assert client.get(path + "/9/file").status_code == 404
     assert not any(p.endswith("/9/file") for _, p in origins)

@@ -3,7 +3,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import api from '@/api/core'
 import ModelResourcesView from '../../../../mods/tools/xcagi-ai-quota-manager/frontend/views/ModelResourcesView.vue'
 import '../../../../mods/tools/xcagi-ai-quota-manager/frontend/views/model-resources.css'
@@ -19,6 +19,7 @@ const data = ref<Resources | null>(null)
 const error = ref('')
 const loading = ref(false)
 async function refresh() {
+  if (loading.value) return
   loading.value = true
   data.value = null
   error.value = ''
@@ -32,5 +33,10 @@ async function refresh() {
     loading.value = false
   }
 }
-onMounted(refresh)
+let timer: ReturnType<typeof setInterval>
+onMounted(() => {
+  void refresh()
+  timer = setInterval(() => { if (!document.hidden) void refresh() }, 120000)
+})
+onUnmounted(() => clearInterval(timer))
 </script>

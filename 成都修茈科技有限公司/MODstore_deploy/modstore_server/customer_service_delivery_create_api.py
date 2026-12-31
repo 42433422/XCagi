@@ -23,6 +23,7 @@ from modstore_server.customer_delivery_failure import start_failure_message
 from modstore_server.customer_delivery_quote_policy import (
     GOVERNED_QUOTE_SCHEMA,
     company_quote_policy_configured,
+    governed_quote,
 )
 from modstore_server.customer_service_api_helpers import (
     _schedule_customer_ticket_incident,
@@ -119,6 +120,12 @@ async def create_custom_delivery(
     body: CustomDeliveryCreateBody,
     db: Session = Depends(get_db),
     user: User = Depends(_get_current_user),
+):
+    return await create_delivery_order(body, db, user)
+
+
+async def create_delivery_order(
+    body: CustomDeliveryCreateBody, db: Session, user: User, *, effort=None
 ):
     purchase = _active_permanent_purchase(db, int(user.id))
     if purchase is None:
@@ -476,6 +483,32 @@ async def create_custom_delivery(
             payload_json=json_dumps({"acceptance_criteria": body.acceptance_criteria.strip()}),
         )
     )
+    if source_link and effort and pricing_mode == "post_delivery_addon":
+        try:
+            offer = governed_quote(
+                db,
+                ticket,
+                evidence,
+                actor_market_user_id=None,
+                revision=1,
+                requested_amount=None,
+                now=datetime.now(UTC),
+                **effort.model_dump(),
+            )
+        except ValueError as exc:
+            detail = {"blocked": str(exc)}
+        else:
+            crm["quote"] = offer
+            ticket.evidence_json = json_dumps(evidence)
+            detail = {"terms_sha256": offer["terms_sha256"], "effort": effort.model_dump()}
+        audit(
+            db,
+            event_type="custom_delivery_auto_quote",
+            session_id=int(session.id),
+            ticket_id=int(ticket.id),
+            actor_type="system",
+            detail=detail,
+        )
     audit(
         db,
         event_type="custom_delivery_created",

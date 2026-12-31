@@ -10,6 +10,12 @@ from fastapi.testclient import TestClient
 from app.fastapi_routes.admin_control.usage_summary import UsageSummary, project_model_resources
 
 
+@pytest.fixture(autouse=True)
+def isolate_platform_account(monkeypatch):
+    monkeypatch.setenv("XCAGI_CODEX_QUOTA_FILE", "")
+    monkeypatch.delenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", raising=False)
+
+
 @pytest.fixture
 def resource_api(monkeypatch):
     sample = {
@@ -150,3 +156,41 @@ def test_existing_mimo_quota_projection_uses_only_exact_current_window():
     row.update(remaining_percent=0, resources=[{"resource": "general", "total_credits": 100,
         "used_credits": 105, "interval_reset_at_ms": future}])
     assert project_model_resources({}, snapshot)["providers"][1]["quota_windows"][0]["remaining"] == 0
+
+
+def test_bound_codex_snapshot(tmp_path, monkeypatch):
+    import json
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("XCAGI_CODEX_QUOTA_FILE", str(path))
+    monkeypatch.setenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", "owner")
+    now = datetime.now(UTC)
+    data = {"accountId": "owner", "checked_at": now.isoformat(), "rateLimits": {
+        "limitId": "codex", "primary": {"usedPercent": 93, "windowDurationMins": 10080,
+                                       "resetsAt": int(now.timestamp()) + 600}}}
+
+    def read():
+        return next(p for p in project_model_resources({})["providers"] if p["provider"] == "Codex")
+
+    assert read()["quota_status"] == "unknown"
+    path.write_text(json.dumps(data))
+    assert read()["quota_windows"][0]["remaining"] == 7
+    assert "owner" not in str(read())
+    monkeypatch.setenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID", "other")
+    assert read()["quota_windows"] == []
+
+
+def test_kimi_subscription_is_not_moonshot_cash():
+    row = {"provider":"kimi_code","configured":True,"source":"kimi_code_usages","visibility":"exact",
+           "resources":[{"resource":name,"used_ratio":0.0759,"reset_time":"2099-01-01T00:00:00Z"}
+                        for name in ("limit_5h","limit_month_total","limit_month_code")]}
+    snap = {"scope":"platform_ai_employees","ok":True,"checked_at":datetime.now(UTC).isoformat(),
+            "live_probe":False,"providers":[row]}
+    def windows():
+        return project_model_resources({},snap)["providers"][0]["quota_windows"]
+    assert [w["remaining"] for w in windows()] == [92.41]*3
+    row["source"]="moonshot_cn_open_api_prepaid_balance"
+    assert not windows()
+    row["source"]="kimi_code_usages"
+    snap["checked_at"]="2020-01-01T00:00:00Z"
+    assert not windows()
