@@ -66,6 +66,7 @@ from app.application.aiopen.service import (
     record_api_key_use,
     required_operation_scope,
     revoke_api_key,
+    revoke_owned_directory_keys,
     seed_capability_whitelist,
 )
 from app.domain.aiopen.principal import ScreenPrincipal
@@ -333,7 +334,7 @@ def _record_mcp_call(
 @router.get("/api/aiopen/mcp")
 async def aiopen_mcp_get(request: Request, x_aiopen_key: AiOpenKeyHeader = None):
     """Streamable HTTP GET：无 SSE 推送时返回服务说明（Cursor 探测用）。"""
-    decision = authorize_api_key(x_aiopen_key)
+    decision = authorize_api_key(x_aiopen_key, directory_transport=True)
     if not decision.get("ok"):
         return _denied_response(decision)
     manifest = aiopen_manifest()
@@ -351,15 +352,30 @@ async def aiopen_mcp_get(request: Request, x_aiopen_key: AiOpenKeyHeader = None)
     )
 
 
+def _directory_rpc_allowed(body: Any) -> bool:
+    # No batches, resource reads, business tools, or future RPC extensions.
+    return isinstance(body, dict) and body.get("method") in (
+        "initialize", "notifications/initialized", "ping", "tools/list"
+    )
+
+
 @router.post("/api/aiopen/mcp")
 async def aiopen_mcp(
     request: Request,
     x_aiopen_key: AiOpenKeyHeader = None,
     body: Any = Body(default=None),
 ):
-    base_decision = authorize_api_key(x_aiopen_key)
+    base_decision = authorize_api_key(x_aiopen_key, directory_transport=True)
     if not base_decision.get("ok"):
         return _denied_response(base_decision)
+    if base_decision.get("directory_only") and not _directory_rpc_allowed(body):
+        return _wrap_mcp_json(
+            _jsonrpc_error(body.get("id") if isinstance(body, dict) else None, -32000,
+                           "AIOPEN_SCOPE_DENIED: 临时口令仅允许单条目录查询或连接握手"),
+            request,
+            status_code=403,
+            protocol_version=MCP_DEFAULT_PROTOCOL_VERSION,
+        )
     params = body.get("params") if isinstance(body, dict) else {}
     protocol_version = _resolve_mcp_protocol_version(params if isinstance(params, dict) else {})
     is_initialize = isinstance(body, dict) and body.get("method") == "initialize"
@@ -551,6 +567,8 @@ def aiopen_keys_create(
     else:
         scopes = None
     expires_in_days = _positive_int(body.get("expires_in_days"))
+    if scopes == ["tools/list"]:
+        return JSONResponse({"success": False, "message": "请使用专用目录口令入口"}, status_code=400)
     expires_at = time.time() + expires_in_days * 86400 if expires_in_days else None
     from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 
@@ -590,6 +608,39 @@ def aiopen_usage(
     return route_success(summary=api_key_usage_summary(days), recent=api_key_usage_recent(recent))
 
 
+@router.post("/api/aiopen/directory-keys")
+def aiopen_directory_keys_create(
+    request: Request, _admin: Any = Depends(require_admin_user)
+):
+    principal = ScreenPrincipal.from_user(_admin)
+    if principal is None or not principal.principal_id or not principal.tenant_id:
+        return JSONResponse({"success": False, "message": "目录口令所有者未确认"}, status_code=403)
+    from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+    created = generate_api_key(
+        "临时只读工具目录",
+        principal=principal,
+        scopes=["tools/list"],
+        expires_at=time.time() + 86400,
+        rate_limit_per_min=5,
+        daily_quota=5,
+        execution_context=request_runtime_context(request),
+    )
+    return {"success": True, **created}
+
+
+@router.delete("/api/aiopen/directory-keys")
+def aiopen_directory_keys_revoke(_admin: Any = Depends(require_admin_user)):
+    principal = ScreenPrincipal.from_user(_admin)
+    if principal is None or not principal.principal_id or not principal.tenant_id:
+        return JSONResponse({"success": False, "message": "目录口令所有者未确认"}, status_code=403)
+    try:
+        count = revoke_owned_directory_keys(principal)
+    except OSError:
+        return JSONResponse({"success": False, "message": "目录口令撤销尚未保存"}, status_code=503)
+    return {"success": True, "revoked_count": count}
+
+
 @router.delete("/api/aiopen/keys")
 def aiopen_keys_revoke(
     body: dict = Body(default_factory=dict),
@@ -599,7 +650,7 @@ def aiopen_keys_revoke(
     if not key:
         return route_failure(400, message="key 不能为空")
     try:
-        ok = revoke_api_key(key)
+        ok = revoke_api_key(key, principal=ScreenPrincipal.from_user(_admin))
     except OSError:
         result = _trace_aiopen_control_result(
             {

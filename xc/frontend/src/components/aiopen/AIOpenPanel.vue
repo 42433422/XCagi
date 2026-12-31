@@ -120,6 +120,17 @@
               </button>
               <p v-if="clientMode && hasActiveClientKey && !activeKey" class="aiopen-offline-hint">重新生成会撤销旧口令，已配置的客户端需要更新。</p>
             </div>
+            <div v-if="panelAvailable && !clientMode" class="aiopen-client-section">
+              <p class="aiopen-client-title">外部 MCP 工具目录只读验收</p>
+              <p>仅 tools/list，不允许调用业务工具、微信数据或远程控制。口令 24 小时有效，每分钟及每日最多 5 次请求（含握手）；验收后请撤销。切换账号前请撤销。</p>
+              <p v-if="directoryKeyNotice" role="status">{{ directoryKeyNotice }}</p>
+              <button v-if="!directoryKeyAvailable" class="btn btn-secondary btn-sm" type="button" :disabled="keyRunning" @click="createDirectoryKey">申请临时只读目录口令</button>
+              <template v-else>
+                <button class="btn btn-secondary btn-sm" type="button" :disabled="keyRunning" @click="copyDirectoryKey">复制临时只读口令</button>
+                <button class="btn btn-secondary btn-sm" type="button" :disabled="keyRunning" @click="revokeDirectoryKey">撤销临时只读口令</button>
+              </template>
+              <button class="btn btn-secondary btn-sm" type="button" :disabled="keyRunning" @click="revokeOwnedDirectoryKeys">撤销本账号全部临时目录口令</button>
+            </div>
             <pre class="aiopen-pre">{{ selectedClientConfigSnippet }}</pre>
             <div v-if="usage" class="aiopen-usage">
               <p class="aiopen-usage-title">
@@ -264,6 +275,12 @@ const {
   loadPanel,
   copyOneLiner,
   createKey,
+  directoryKeyAvailable,
+  directoryKeyNotice,
+  createDirectoryKey,
+  copyDirectoryKey,
+  revokeDirectoryKey,
+  revokeOwnedDirectoryKeys,
   revokeClientKey,
   handlePrimaryAction,
   toggleWhitelist,

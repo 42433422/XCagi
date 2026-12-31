@@ -242,6 +242,7 @@ class ApiKeyRegistry:
         entry = entries.get(_storage_key(got))
         return (
             entry is not None
+            and entry.get("scopes") != ["tools/list"]
             and not got.startswith(_CLIENT_PREFIX)
             and (
                 entry.get("expires_at") is None or not self._key_expired(entry, self._clock())
@@ -264,6 +265,8 @@ class ApiKeyRegistry:
     ) -> dict[str, Any]:
         if client_key and (principal is None or not scopes or "*" in scopes or expires_at is None):
             raise ValueError("client keys require an owner, restricted scopes and expiration")
+        if scopes == ["tools/list"] and principal is None:
+            raise ValueError("directory keys require an owner")
         key = (_CLIENT_PREFIX if client_key else "aiopen_") + self._token(24)
         now = self._clock()
         entry: dict[str, Any] = {
@@ -352,13 +355,16 @@ class ApiKeyRegistry:
         return ScreenPrincipal.from_ids(entry.get("principal_id"), entry.get("tenant_id"))
 
     @_shared_keys
-    def revoke(self, key: str | None) -> bool:
+    def revoke(self, key: str | None, *, principal: ScreenPrincipal | None = None) -> bool:
         with self._lock:
             stored = _storage_key((key or "").strip())
             entries = self._entries()
-            removed = entries.pop(stored, None)
+            removed = entries.get(stored)
             if removed is None:
                 return False
+            if removed.get("scopes") == ["tools/list"] and (principal is None or not principal.owns(removed)):
+                return False
+            del entries[stored]
             if not self._persist():
                 entries[stored] = removed
                 raise OSError("could not persist API key revocation")
@@ -378,6 +384,25 @@ class ApiKeyRegistry:
             for key in removed:
                 self._rpm.pop(key, None)
             return bool(removed)
+
+    @_shared_keys
+    def revoke_owned_directory_keys(self, principal: ScreenPrincipal) -> int:
+        """Revoke every directory grant for this exact owner and tenant, without the secret."""
+        if not principal.principal_id or not principal.tenant_id:
+            raise ValueError("directory key owner is required")
+        entries = self._entries()
+        removed = {
+            key: meta for key, meta in entries.items()
+            if meta.get("scopes") == ["tools/list"] and principal.owns(meta)
+        }
+        for key in removed:
+            del entries[key]
+        if removed and not self._persist():
+            entries.update(removed)
+            raise OSError("could not persist directory key revocation")
+        for key in removed:
+            self._rpm.pop(key, None)
+        return len(removed)
 
     @_shared_keys
     def has_active_client_key(self, principal: ScreenPrincipal) -> bool:
@@ -545,7 +570,8 @@ class ApiKeyRegistry:
 
     @_shared_keys
     def authorize(
-        self, provided: str | None, tool: str = "", *, now: float | None = None
+        self, provided: str | None, tool: str = "", *, now: float | None = None,
+        directory_transport: bool = False,
     ) -> dict[str, Any]:
         """返回 ``{ok, code, message, key_preview}``；通过时附带 ``env`` 标记。"""
         got = (provided or "").strip()
@@ -574,6 +600,22 @@ class ApiKeyRegistry:
         if entry.get("expires_at") is not None and self._key_expired(entry, current):
             return self._deny(_KEY_EXPIRED, "Key 已过期", preview)
         scopes = entry.get("scopes")
+        directory_only = scopes == ["tools/list"]
+        if directory_only:
+            # A directory key is NOT a generic service credential, even for APIs
+            # that normally authorize without a tool name.
+            if not directory_transport or tool:
+                return self._deny(_SCOPE_DENIED, "临时口令仅允许 MCP 工具目录", preview)
+            try:
+                valid_directory_limits = (
+                    0 < float(entry["expires_at"]) - float(entry["created_at"]) <= 86460
+                    and 0 < self._int(entry.get("rate_limit_per_min")) <= 5
+                    and 0 < self._int(entry.get("daily_quota")) <= 5
+                )
+            except (KeyError, TypeError, ValueError):
+                valid_directory_limits = False
+            if not valid_directory_limits:
+                return self._deny(_KEY_INVALID, "临时目录口令缺少有效期或配额", preview)
         if tool and isinstance(scopes, list) and scopes and "*" not in scopes:
             if tool not in scopes:
                 return self._deny(_SCOPE_DENIED, f"Key 未授权工具：{tool}", preview)
@@ -590,7 +632,22 @@ class ApiKeyRegistry:
             self._roll_day(entry, current)
             if int((entry.get("usage") or {}).get("count") or 0) >= quota:
                 return self._deny(_QUOTA_EXCEEDED, f"已达每日 {quota} 次调用配额", preview)
-        return {"ok": True, "code": "", "message": "", "key_preview": preview, "env": False}
+        if directory_only:
+            # Reserve one request while the registry lock is held. Every MCP
+            # request consumes the allowance, including handshake and denied RPC.
+            before = deepcopy(entry)
+            self._roll_day(entry, current)
+            usage = entry["usage"]
+            usage["count"] = int(usage.get("count") or 0) + 1
+            entry["total_calls"] = int(entry.get("total_calls") or 0) + 1
+            entry["last_used_at"] = current
+            if not self._persist():
+                entries[stored] = before
+                return self._deny(_KEY_INVALID, "临时目录口令计量暂不可用", preview)
+        result = {"ok": True, "code": "", "message": "", "key_preview": preview, "env": False}
+        if directory_only:
+            result["directory_only"] = True
+        return result
 
     @_shared_keys
     def record_use(
