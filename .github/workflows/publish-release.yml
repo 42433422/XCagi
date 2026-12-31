@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "Build All Packages 的 run id"
+        description: "Build All Packages 的 run id；正常仅服务器发布使用 server:<Linux Build Only run id>"
         required: true
         type: string
       run_attempt:
@@ -66,7 +66,7 @@ jobs:
     if: >-
       github.repository == '42433422/XCagi' && github.repository_id == '1484367460' &&
       github.ref == 'refs/heads/main' && (
-        (github.event_name == 'workflow_dispatch' && !inputs.recover_failed_pending) ||
+        (github.event_name == 'workflow_dispatch' && !inputs.recover_failed_pending && !startsWith(inputs.run_id, 'server:')) ||
         github.event_name == 'push' ||
         github.event_name == 'schedule' ||
         (github.event_name == 'workflow_run' &&
@@ -691,7 +691,7 @@ jobs:
          github.event.workflow_run.head_branch == 'main' &&
          github.event.workflow_run.event == 'workflow_dispatch' &&
          github.event.workflow_run.conclusion == 'success') ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recover_failed_pending)
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.recover_failed_pending || startsWith(inputs.run_id, 'server:')))
       )
     runs-on: ubuntu-latest
     environment: production
@@ -706,6 +706,7 @@ jobs:
       BUILD_ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.run_attempt }}
       EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
       EXPECTED_NEW_SHA: ${{ inputs.expected_new_sha }}
+      RECOVER_FAILED_PENDING: ${{ inputs.recover_failed_pending }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -719,6 +720,11 @@ jobs:
         id: source
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$BUILD_RUN_ID" == server:* ]]; then
+            test "$RECOVER_FAILED_PENDING" != true
+            BUILD_RUN_ID="${BUILD_RUN_ID#server:}"
+            echo "BUILD_RUN_ID=$BUILD_RUN_ID" >> "$GITHUB_ENV"
+          fi
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ && "$BUILD_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")
           RELEASE_SHA=$(jq -er '.head_sha' <<< "$run")
@@ -791,11 +797,48 @@ jobs:
           # Validate, but do not print the recovery envelope; push independently rechecks it.
           approval=$(python3 scripts/deploy/lib/failed_release_recovery.py "$RELEASE_SHA")
           test -n "$approval"
+      - name: Verify explicit normal server-only administrator release before building
+        if: github.event_name == 'workflow_dispatch' && !inputs.recover_failed_pending && startsWith(inputs.run_id, 'server:')
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          approval=$(python3 scripts/deploy/lib/failed_release_recovery.py "$RELEASE_SHA" --server-only)
+          test -n "$approval"
+      - name: Restore exact prior same-run server pack receipt
+        id: resume
+        env:
+          FHD_PUSH_HOST: ${{ vars.FHD_PUSH_HOST || '119.27.178.147' }}
+          FHD_PUSH_USER: ${{ secrets.FHD_PUSH_USER || 'root' }}
+          FHD_PUSH_SSH_KEY_RAW: ${{ secrets.FHD_PUSH_SSH_KEY || secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fhd-server-release"
+          available=$(python3 scripts/deploy/lib/server_pack_resume.py restore "$out")
+          [[ "$available" == true || "$available" == false ]]
+          if [[ "$available" == true ]]; then
+            : "${FHD_PUSH_SSH_KEY_RAW:?missing existing server deployment credential}"
+            key=$(mktemp "$RUNNER_TEMP/fhd-resume-probe.XXXXXXXX")
+            trap 'rm -f -- "$key"' EXIT
+            chmod 600 "$key"
+            printf '%s\n' "$FHD_PUSH_SSH_KEY_RAW" > "$key"
+            unset FHD_PUSH_SSH_KEY_RAW
+            status=$(FHD_PUSH_SSH_KEY="$key" python3 scripts/deploy/lib/server_pack_resume.py probe "$out")
+            if [[ "$status" == missing ]]; then
+              echo "Same-run receipt is valid, but immutable upload is incomplete; use the original fresh pack path."
+              rm -- "$out/fhd-manifest.json" "$out/resume-pack-receipt.json"
+              available=false
+            else
+              test "$status" = complete
+            fi
+          fi
+          echo "available=$available" >> "$GITHUB_OUTPUT"
       - name: Install original frontend build dependencies
+        if: steps.resume.outputs.available != 'true'
         env:
           ONNXRUNTIME_NODE_INSTALL: skip
         run: npm ci --prefix frontend --no-audit --no-fund
       - name: Reuse exact management build in the established FHD release package
+        if: steps.resume.outputs.available != 'true'
         env:
           ADMIN_ID: ${{ steps.source.outputs.id }}
           ADMIN_DIGEST: ${{ steps.source.outputs.digest }}
@@ -843,8 +886,20 @@ jobs:
           fi
           : "${FHD_RELEASE_BUILD_EPOCH:?missing exact frozen build epoch}"
           bash scripts/deploy/fhd-pack-release.sh
+      - name: Write exact server package receipt (metadata only)
+        if: steps.resume.outputs.available != 'true'
+        run: python3 scripts/deploy/lib/server_pack_resume.py write "$RUNNER_TEMP/fhd-server-release"
+      - name: Preserve verified server pack receipt for same-run resume
+        if: steps.resume.outputs.available != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fhd-server-pack-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fhd-server-release/server-pack-receipt.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Hand off to existing stable updater
         env:
+          FHD_RESUME_PACK_RECEIPT: ${{ steps.resume.outputs.available }}
           FHD_PUSH_HOST: ${{ vars.FHD_PUSH_HOST || '119.27.178.147' }}
           FHD_PUSH_USER: ${{ secrets.FHD_PUSH_USER || 'root' }}
           FHD_PUSH_SSH_KEY_RAW: ${{ secrets.FHD_PUSH_SSH_KEY || secrets.SERVER_SSH_KEY }}

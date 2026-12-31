@@ -38,12 +38,32 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def dispatch_approval(inputs, run, actor_permission, triggering_permission, new_sha):
+def dispatch_approval(
+    inputs, run, actor_permission, triggering_permission, new_sha, *, server_only=False
+):
     """Bind an explicit official administrator dispatch to exact identities."""
-    require(
-        inputs.get("recover_failed_pending") in (True, "true"),
-        "no explicit recovery approval",
-    )
+    if server_only:
+        require(
+            inputs.get("recover_failed_pending") not in (True, "true")
+            and isinstance(inputs.get("run_id"), str)
+            and re.fullmatch(r"server:[1-9][0-9]*", inputs["run_id"])
+            and isinstance(inputs.get("run_attempt"), str)
+            and re.fullmatch(r"[1-9][0-9]*", inputs["run_attempt"]),
+            "no explicit normal server-only approval",
+        )
+        require(
+            all(not inputs.get(name) for name in FIELDS if name != "expected_new_sha"),
+            "normal server-only release must not provide recovery identities",
+        )
+        require(
+            HEX40.fullmatch(new_sha) and inputs.get("expected_new_sha") == new_sha,
+            "normal server-only release source differs",
+        )
+    else:
+        require(
+            inputs.get("recover_failed_pending") in (True, "true"),
+            "no explicit recovery approval",
+        )
     require(
         run.get("event") == "workflow_dispatch"
         and run.get("path") == ".github/workflows/publish-release.yml"
@@ -74,6 +94,24 @@ def dispatch_approval(inputs, run, actor_permission, triggering_permission, new_
             and permission.get("permission") == "admin"
             and permission.get("user", {}).get("login") == name,
             "recovery requires authenticated repository administrator",
+        )
+    require(
+        type(run.get("id")) is int
+        and type(run.get("run_attempt")) is int
+        and run["id"] > 0
+        and run["run_attempt"] > 0,
+        "invalid workflow approval identity",
+    )
+    if server_only:
+        return dict(
+            approval_source="official_admin_server_only_dispatch",
+            actor=actor,
+            triggering_actor=triggering,
+            run_id=run["id"],
+            run_attempt=run["run_attempt"],
+            expected_new_sha=new_sha,
+            candidate_run_id=inputs["run_id"].removeprefix("server:"),
+            candidate_run_attempt=inputs["run_attempt"],
         )
     ids = {name: inputs.get(name) for name in FIELDS}
     require(
@@ -121,6 +159,57 @@ def verify_forward_versions(pending_version, new_version):
     )
 
 
+def frozen_source_version(repo_root, sha):
+    source = subprocess.check_output(
+        ["git", "-C", str(repo_root), "show", f"{sha}:xc/VERSION.md"], text=True
+    )
+    # Original verify_version_anchors.canonical_version's SSOT row.
+    rows = [line for line in source.splitlines() if "**XCAGI 稳定产品版本**" in line]
+    require(len(rows) == 1, "ambiguous frozen product version")
+    match = re.search(r"`([0-9]+(?:\.[0-9]+){3})`", rows[0])
+    require(match is not None, "invalid frozen product version")
+    return match.group(1)
+
+
+def verify_normal_server_forward(repo_root, active_sha, new_sha):
+    require(
+        all(
+            isinstance(sha, str) and HEX40.fullmatch(sha)
+            for sha in (active_sha, new_sha)
+        )
+        and active_sha != new_sha,
+        "invalid or repeated normal server forward identity",
+    )
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "merge-base",
+            "--is-ancestor",
+            active_sha,
+            new_sha,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    require(
+        result.returncode == 0,
+        "normal server-only release is not a proven forward source",
+    )
+    # Skipping all client packages is only for an update within the current product version.
+    # The original remote pointer/active SHA is independently re-read under lock.
+    active_version, new_version = (
+        frozen_source_version(repo_root, active_sha),
+        frozen_source_version(repo_root, new_sha),
+    )
+    verify_forward_versions(active_version, new_version)
+    require(
+        active_version == new_version,
+        "normal server-only release must retain the active product version",
+    )
+
+
 def verify_pending_ancestry(repo_root, approval, new_sha):
     pending, active = (
         approval.get("expected_pending_sha"),
@@ -158,23 +247,10 @@ def verify_pending_ancestry(repo_root, approval, new_sha):
             "failed pending or active release is not a proven ancestor of the new source",
         )
 
-    def source_version(sha):
-        source = subprocess.check_output(
-            ["git", "-C", str(repo_root), "show", f"{sha}:xc/VERSION.md"], text=True
-        )
-        # Original verify_version_anchors.canonical_version's SSOT row.
-        rows = [
-            line for line in source.splitlines() if "**XCAGI 稳定产品版本**" in line
-        ]
-        require(len(rows) == 1, "ambiguous frozen product version")
-        match = re.search(r"`([0-9]+(?:\.[0-9]+){3})`", rows[0])
-        require(match is not None, "invalid frozen product version")
-        return match.group(1)
-
     versions = dict(
-        expected_active_version=source_version(active),
-        expected_pending_version=source_version(pending),
-        expected_new_version=source_version(new_sha),
+        expected_active_version=frozen_source_version(repo_root, active),
+        expected_pending_version=frozen_source_version(repo_root, pending),
+        expected_new_version=frozen_source_version(repo_root, new_sha),
     )
     verify_forward_versions(
         versions["expected_active_version"], versions["expected_new_version"]
@@ -543,7 +619,7 @@ def _github_json(path):
     return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
 
-def github_dispatch_envelope(new_sha):
+def github_dispatch_envelope(new_sha, *, server_only=False):
     """Only the explicit authenticated GitHub dispatch provides a recovery envelope."""
     import base64
 
@@ -556,7 +632,7 @@ def github_dispatch_envelope(new_sha):
     )
     event = json.loads(Path(event_path).read_text())
     inputs = event.get("inputs", {})
-    if inputs.get("recover_failed_pending") not in (True, "true"):
+    if not server_only and inputs.get("recover_failed_pending") not in (True, "true"):
         return ""
     require(
         os.environ.get("GITHUB_REPOSITORY") == REPOSITORY
@@ -602,7 +678,7 @@ def github_dispatch_envelope(new_sha):
                 f"repos/{REPOSITORY}/collaborators/{quote(name, safe='')}/permission"
             )
         )
-    verified = dispatch_approval(inputs, run, *perms, new_sha)
+    verified = dispatch_approval(inputs, run, *perms, new_sha, server_only=server_only)
     return base64.b64encode(json.dumps(verified, sort_keys=True).encode()).decode()
 
 
@@ -610,7 +686,8 @@ if __name__ == "__main__":
     import sys
 
     require(
-        len(sys.argv) == 2 and HEX40.fullmatch(sys.argv[1]),
+        (len(sys.argv) == 2 or (len(sys.argv) == 3 and sys.argv[2] == "--server-only"))
+        and HEX40.fullmatch(sys.argv[1]),
         "exact new release SHA required",
     )
-    print(github_dispatch_envelope(sys.argv[1]))
+    print(github_dispatch_envelope(sys.argv[1], server_only=len(sys.argv) == 3))

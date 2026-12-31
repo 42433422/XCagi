@@ -315,3 +315,39 @@ def test_exact_server_run_and_receipt_jq_do_not_accept_old_source_or_artifact():
         ("admin_console", {**receipt["admin_console"], "archive_sha256": "0" * 64}),
     ):
         assert not accepted(receipt_filter, args, {**receipt, key: value})
+
+
+def test_normal_server_only_reuses_exact_gate_without_failed_pending_or_website():
+    import yaml
+
+    repo = Path(__file__).resolve().parents[3]
+    workflow = yaml.safe_load(
+        (repo / ".github/workflows/publish-release.yml").read_text()
+    )
+    resolve = workflow["jobs"]["resolve-website"]
+    server = workflow["jobs"]["server-auto-update"]
+    assert "!startsWith(inputs.run_id, 'server:')" in resolve["if"]
+    assert "startsWith(inputs.run_id, 'server:')" in server["if"]
+    assert server["environment"] == "production"
+    assert server["concurrency"]["group"] == "publish-release-server"
+    src = next(step["run"] for step in server["steps"] if step.get("id") == "source")
+    assert 'BUILD_RUN_ID="${BUILD_RUN_ID#server:}"' in src
+    assert 'test "$RECOVER_FAILED_PENDING" != true' in src
+    assert 'test "$RELEASE_SHA" = "$EXPECTED_NEW_SHA"' in src
+    assert 'test "$RELEASE_SHA" = "$GITHUB_SHA"' in src
+    assert "length == 4" in src
+    normal = next(
+        step
+        for step in server["steps"]
+        if step.get("name", "").startswith("Verify explicit normal")
+    )
+    assert "!inputs.recover_failed_pending" in normal["if"]
+    assert "--server-only" in normal["run"]
+    push = (repo / "xc/scripts/deploy/fhd-push-release.sh").read_text()
+    normal_block = push.split('if [[ "$SERVER_ONLY_REQUESTED" == yes ]]; then', 1)[
+        1
+    ].split('if [[ "$RECOVERY_REQUESTED" == yes ]]; then', 1)[0]
+    assert "--server-only" in normal_block
+    assert "verify_normal_server_forward" in normal_block
+    assert "RECOVERY_APPROVAL_B64=" not in normal_block
+    assert "another release is pending; manifest stays unchanged" in push
