@@ -434,12 +434,26 @@ def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, A
             raise ValueError("hotfix planning requires exact source and base SHA")
     if source_sha == base_sha or run(root, "git", "rev-parse", "HEAD") != source_sha:
         raise ValueError("hotfix checkout must be a distinct exact source SHA")
-    run(root, "git", "merge-base", "--is-ancestor", source_sha, "refs/remotes/origin/main")
+    run(
+        root,
+        "git",
+        "merge-base",
+        "--is-ancestor",
+        source_sha,
+        "refs/remotes/origin/main",
+    )
     run(root, "git", "merge-base", "--is-ancestor", base_sha, source_sha)
     paths = [
         p
         for p in run(
-            root, "git", "diff", "--name-only", "-z", "--no-renames", base_sha, source_sha
+            root,
+            "git",
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            base_sha,
+            source_sha,
         ).split("\0")
         if p
     ]
@@ -461,7 +475,24 @@ def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, A
         ".jpeg",
         ".webp",
     }
+    raw = run(root, "git", "diff", "--raw", "-z", "--no-renames", base_sha, source_sha)
+    entries = raw.rstrip("\0").split("\0") if raw else []
+    if len(entries) % 2:
+        raise ValueError("incomplete Git change modes")
+    modes = {}
+    for header, path in zip(entries[::2], entries[1::2], strict=True):
+        fields = header.split()
+        if len(fields) != 5 or not fields[0].startswith(":"):
+            raise ValueError("invalid Git change modes")
+        modes[path] = (fields[0][1:], fields[1])
+    if set(modes) != set(paths):
+        raise ValueError("Git change paths and modes disagree")
     for path in paths:
+        if any(mode not in {"000000", "100644"} for mode in modes[path]):
+            reasons.append(f"non_regular_mod_file:{path}")
+        if path == "xc/CHANGELOG.md" and modes[path] == ("100644", "100644"):
+            # The mandatory release note is not executable host/version source.
+            continue
         source = source_root(path)
         if not source:
             reasons.append(f"outside_existing_mod:{path}")
@@ -475,7 +506,8 @@ def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, A
             or rel.parts[0] not in {"frontend", "resources"}
             or rel.suffix.lower() not in suffixes
             or any(
-                part.lower() in {"migration", "migrations", "alembic", "native", "bin", "scripts"}
+                part.lower()
+                in {"migration", "migrations", "alembic", "native", "bin", "scripts"}
                 for part in rel.parts
             )
         ):
@@ -488,11 +520,24 @@ def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, A
         except (subprocess.CalledProcessError, ValueError):
             reasons.append(f"existing_mod_identity_missing:{source}")
             continue
-        if not isinstance(old, dict) or not isinstance(new, dict) or old.get("id") != new.get("id"):
+        if (
+            not isinstance(old, dict)
+            or not isinstance(new, dict)
+            or old.get("id") != new.get("id")
+        ):
             reasons.append(f"existing_mod_identity_changed:{source}")
             continue
+        if (
+            source.startswith("xc/mods_admin/")
+            or any(part in {"_employees", "employees"} for part in source.split("/"))
+            or str(new.get("artifact") or "mod").strip().lower() != "mod"
+        ):
+            reasons.append(f"not_ordinary_mod:{source}")
+            continue
         try:
-            increased = version(new.pop("version", None)) > version(old.pop("version", None))
+            increased = version(new.pop("version", None)) > version(
+                old.pop("version", None)
+            )
         except ValueError:
             increased = False
         # Only the existing module's version may change; an authorization,
@@ -502,7 +547,9 @@ def host_hotfix_scope(root: Path, source_sha: str, base_sha: str) -> dict[str, A
     if not sources:
         reasons.append("no_existing_mod_source")
     return {
-        "status": "candidate_only" if not reasons else "requires_full_release_or_review",
+        "status": (
+            "candidate_only" if not reasons else "requires_full_release_or_review"
+        ),
         "base_sha": base_sha,
         "source_sha": source_sha,
         "sources": sorted(sources),
@@ -584,6 +631,20 @@ def main() -> int:
     if args.public_only and args.mod_id and not rows:
         raise ValueError("requested package has no eligible public canonical release")
     if args.plan_only:
+        # The existing push workflow always emits the same read-only source plan.
+        # Classify eligible Mod-only changes in that artifact without dispatching
+        # or authorizing publication. An unrelated host change remains advisory.
+        if args.base_sha and args.public_only and not args.mod_id and hotfix is None:
+            hotfix = host_hotfix_scope(root, args.source_sha, args.base_sha)
+        if (
+            args.public_only and hotfix is not None and hotfix["status"] == "candidate_only"
+            and set(hotfix["sources"]) != {row["source"] for row in rows}
+        ):
+            hotfix["status"] = "requires_full_release_or_review"
+            hotfix["blocking_reasons"].append("not_all_sources_are_eligible_public_mods")
+        blocked_explicit = bool(args.host_hotfix_plan and hotfix and hotfix["status"] != "candidate_only")
+        if blocked_explicit:
+            rows = []
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
             json.dumps(
@@ -592,7 +653,7 @@ def main() -> int:
             ) + "\n"
         )
         print(json.dumps({"include": rows}, separators=(",", ":")))
-        return 0
+        return int(blocked_explicit)
     if args.base_sha:
         raise ValueError("base_sha is only allowed for discovery without publication authorization")
     prefix = f"repos/{args.repository}"

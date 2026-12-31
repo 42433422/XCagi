@@ -100,3 +100,86 @@ def test_cli_hotfix_report_requires_plan_only_and_never_authorizes(repository, m
     result = json.loads(output.read_text())
     assert result["plan_only"] is True and result["host_hotfix"]["release_authorized"] is False
     assert result["include"][0]["id"] == "host-one"
+
+def test_push_plan_classifies_public_mod_and_existing_changelog_without_authorizing(
+    repository, monkeypatch
+):
+    import sys
+
+    root = repository / MOD
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest.update(public_listing=True, scope="global", artifact="mod")
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    (repository / "xc/config").mkdir()
+    (repository / "xc/config/duty_roster.json").write_text("{}")
+    (repository / "xc/CHANGELOG.md").write_text("## Unreleased\n")
+    base = commit_main(repository, "existing public mod")
+    update_mod(repository)
+    (repository / "xc/CHANGELOG.md").write_text("## Unreleased\n- UI correction\n")
+    sha = commit_main(repository, "same host frontend plus changelog")
+    output = repository / "source-plan.json"
+    monkeypatch.chdir(repository)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "mod_publish_plan",
+            "--source-sha",
+            sha,
+            "--base-sha",
+            base,
+            "--repository",
+            "fixture/xcagi",
+            "--public-only",
+            "--plan-only",
+            "--output",
+            str(output),
+        ],
+    )
+    assert plan.main() == 0
+    report = json.loads(output.read_text())
+    assert report["host_hotfix"]["status"] == "candidate_only"
+    assert (
+        report["plan_only"] is True
+        and report["host_hotfix"]["release_authorized"] is False
+    )
+    assert report["include"] == [{"id": "host-one", "source": MOD, "version": "1.0.1"}]
+
+
+def test_nonregular_ui_file_and_employee_pack_are_not_hotfix_candidates(repository):
+    base = update_mod(repository)
+    (repository / MOD / "frontend/link.js").symlink_to("index.vue")
+    sha = commit_main(repository, "synthetic nonregular frontend")
+    result = plan.host_hotfix_scope(repository, sha, base)
+    assert result["status"] == "requires_full_release_or_review"
+    assert f"non_regular_mod_file:{MOD}/frontend/link.js" in result["blocking_reasons"]
+    base = sha
+    root = repository / "xc/mods_admin/_employees/admin-one"
+    manifest = json.loads((root / "manifest.json").read_text())
+    manifest["version"] = "1.0.1"
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    (root / "frontend").mkdir()
+    (root / "frontend/index.js").write_text("// fixture")
+    sha = commit_main(repository, "employee package not ordinary Mod")
+    assert (
+        plan.host_hotfix_scope(repository, sha, base)["status"]
+        == "requires_full_release_or_review"
+    )
+
+
+def test_explicit_public_hotfix_rejects_nonpublic_candidate(repository, monkeypatch):
+    import sys
+
+    (repository / "xc/config").mkdir()
+    (repository / "xc/config/duty_roster.json").write_text("{}")
+    base = commit_main(repository, "existing private module")
+    update_mod(repository)
+    sha = commit_main(repository, "private UI update")
+    output = repository / "source-plan.json"
+    monkeypatch.chdir(repository)
+    monkeypatch.setattr(sys, "argv", ["mod_publish_plan", "--source-sha", sha, "--base-sha", base,
+        "--repository", "fixture/xcagi", "--public-only", "--plan-only", "--host-hotfix-plan", "--output", str(output)])
+    assert plan.main() == 1
+    result = json.loads(output.read_text())
+    assert result["include"] == [] and result["host_hotfix"]["release_authorized"] is False
+    assert "not_all_sources_are_eligible_public_mods" in result["host_hotfix"]["blocking_reasons"]

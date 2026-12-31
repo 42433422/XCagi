@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from fastapi import HTTPException, Request
@@ -10,6 +12,46 @@ from app.application.mod_store.protocols import CatalogInstall, Payload
 from app.application.mod_store.schemas import ModStoreInstallResult, ModStoreUpdatesResponse
 
 from .packages import safe_catalog_download_path
+
+
+def _verified_public_global(install: Payload) -> bool:
+    """Owner binding alone does not make a signed public global Mod private.
+
+    Older public installs also retain their acquiring owner's scope. Read only
+    the already verified signed manifest; ambiguous/private receipts stay
+    private and can never fall back to a same-named public item.
+    """
+    from app.mod_sdk.runtime_frontend import _verified_file
+
+    if install.get("signature_verified") is not True:
+        return False
+    try:
+        manifest = json.loads(_verified_file(install, "manifest.json"))
+    except (HTTPException, ValueError, TypeError):
+        return False
+    return bool(
+        isinstance(manifest, dict)
+        and manifest.get("id") == install.get("mod_id")
+        and manifest.get("version") == install.get("package_version")
+        and manifest.get("scope") == "global"
+        and manifest.get("public_listing") is True
+        and str(manifest.get("artifact") or "mod").lower() == "mod"
+        and str(manifest.get("visibility") or "").lower()
+        not in {"private", "customer", "internal"}
+        and not any(
+            manifest.get(key)
+            for key in (
+                "customer_account",
+                "account_mod_id",
+                "owner_id",
+                "owner_user_id",
+                "customer_id",
+                "tenant_id",
+                "entitlement_mod_id",
+                "required_entitlement_mod_ids",
+            )
+        )
+    )
 
 
 class UpdateCoordinator:
@@ -70,6 +112,30 @@ class UpdateCoordinator:
             result["entitlements_refreshed"] = await refresh_delivery_entitlements(request, token)
             result["receipts"] = await retry_delivery_receipts_best_effort(request, token)
             return ModStoreInstallResult(success=True, message=result["message"], data=result)
+        from app.infrastructure.mods.install_receipts import read_verified_install
+
+        expected_sha = update["package_sha256"]
+        receipt = read_verified_install(pkg_id)
+        if receipt and _verified_public_global(receipt):
+            # The public market list projection may omit the digest; require the
+            # exact version's published catalog receipt before retrieving bytes.
+            from urllib.parse import quote
+
+            from app.infrastructure.mods.catalog_client import catalog_get_json
+
+            detail = await catalog_get_json(
+                f"/packages/{quote(pkg_id, safe='')}/{quote(update['new_version'], safe='')}"
+            )
+            digest = detail.get("sha256")
+            if (
+                detail.get("id") != pkg_id
+                or detail.get("version") != update["new_version"]
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or (expected_sha and expected_sha != digest)
+            ):
+                raise HTTPException(409, "无法核实公开模块更新版本及摘要")
+            expected_sha = digest
         download_path = safe_catalog_download_path(
             payload.get("download_path") or payload.get("download_url") or update.get("download_url")
         )
@@ -79,14 +145,14 @@ class UpdateCoordinator:
                 update["new_version"],
                 activate=True,
                 download_path=download_path,
-                expected_sha256=update["package_sha256"],
+                expected_sha256=expected_sha,
                 owner_scope=owner,
             )
         return await self._install(
             pkg_id,
             update["new_version"],
             activate=True,
-            expected_sha256=update["package_sha256"],
+            expected_sha256=expected_sha,
             owner_scope=owner,
         )
 
@@ -101,8 +167,9 @@ class UpdateCoordinator:
         user = get_logged_in_user(request)
         owner = resolve_workspace_owner_id(request, user)
         installed = self._installed()
+        receipts = {mid: read_verified_install(mid) for mid in installed}
         for mid in list(installed):
-            receipt = read_verified_install(mid)
+            receipt = receipts[mid]
             if receipt and receipt.get("owner_scope") and (receipt["owner_scope"] != owner):
                 installed.pop(mid)
         public_rows = []
@@ -123,7 +190,9 @@ class UpdateCoordinator:
         private_installed = {
             mid
             for mid in installed
-            if (receipt := read_verified_install(mid)) and receipt.get("owner_scope")
+            if (receipt := receipts[mid])
+            and receipt.get("owner_scope")
+            and not _verified_public_global(receipt)
         }
         public_rows = [
             row

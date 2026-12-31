@@ -14,8 +14,21 @@ def _facade():
 def _register_scheduler_phase_02():
 
     def _monitor_release():
-        from modstore_server.release_train_digest import monitor_officer_release
+        from modstore_server.release_train_digest import (
+            monitor_officer_desktop_ota,
+            monitor_officer_release,
+        )
+        from modstore_server.mod_hotfix_officer import monitor_officer_hotfix
 
+        for name, monitor in (
+            ("deploy-release-officer:mod-hotfix", monitor_officer_hotfix),
+            ("deploy-release-officer:desktop-ota", monitor_officer_desktop_ota),
+        ):
+            try:
+                _facade()._run_tracked_scheduler_job(name, monitor)
+            except RECOVERABLE_ERRORS:
+                _facade().logger.exception("release officer followup failed: %s", name)
+        # A followup failure must not prevent the original nightly release check.
         return _facade()._run_tracked_scheduler_job(
             "deploy-release-officer", monitor_officer_release
         )
