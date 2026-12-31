@@ -294,6 +294,7 @@ class PackageInstaller:
         *,
         owner_scope: str = "",
         owner_scope_check: Callable[[], str] | None = None,
+        employee_observe: Callable[[Path, bool], None] | None = None,
     ) -> ModStoreInstallResult:
         closed = False
         try:
@@ -319,12 +320,19 @@ class PackageInstaller:
                 files.normalized = self._normalize_upload(files.source)
                 if owner_scope_check is not None and owner_scope_check() != owner_scope:
                     raise HTTPException(status_code=403, detail="上传期间工作区归属已变更")
-                return self._install(
+                result = self._install(
                     files.normalized,
                     verify_signature=True,
                     activate=activate,
                     owner_scope=owner_scope,
                 )
+                if employee_observe is not None:
+                    try:
+                        employee_observe(Path(files.source), bool(result.success))
+                    except Exception:  # Receipt observation must never change the committed install result.
+                        self._logger.exception("employee receipt observation failed")
+                        result.data = {**(result.data or {}), "employee_receipt_observation": "unavailable"}
+                return result
         finally:
             if not closed:
                 await file.close()

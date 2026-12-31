@@ -19,15 +19,53 @@ async def admin_list_custom_employees(request: Request, user_id: int):
     if gate is not None:
         return gate
     from app.application.admin_custom_employee_delivery import (
+        _employee_node_id,
         installed_custom_employee_packs,
         list_admin_employee_assignments,
     )
 
-    username = str(request.query_params.get("username") or "").strip()
-    assignments = list_admin_employee_assignments(user_id, username)
-    sent = {str(row.get("mod_id") or "").strip(): row for row in assignments}
+    from app.application.private_mod_delivery_state import account_projects, account_scope
+
+    if user_id <= 0:
+        return JSONResponse(status_code=400, content={"success": False, "detail": "无效的市场用户 id"})
+    # 用户名可能被复用。只按目标 ID 读取，不使用账号名称回退。
+    try:
+        assignments = list_admin_employee_assignments(user_id, strict=True)
+    except (OSError, ValueError):
+        return JSONResponse(status_code=503, content={"success": False, "detail": "定制员工交付回执不可读"})
+    packs = installed_custom_employee_packs()
+    by_id = {pack["id"]: pack for pack in packs}
+    sent = {row["mod_id"]: row for row in assignments if row.get("mod_id")}
+    # 发送记录在推进节点之前写入，不能把它本身当作已完成回执。
+    try:
+        projects = account_projects(account_scope(user_id), list(sent), strict=True) if sent else []
+    except (OSError, ValueError):
+        return JSONResponse(status_code=503, content={"success": False, "detail": "定制员工交付状态不可读"})
+    if sent:
+        for project in projects:
+            mid = project.get("mod_id")
+            if mid not in sent:
+                continue
+            track = (project.get("tracks") or {}).get("employees") or {}
+            record = sent[mid]
+            record["delivery_status"] = "unknown"
+            completion = record.get("completion")
+            node_id = record.get("employee_id")
+            if not isinstance(completion, dict) or not isinstance(node_id, str) or not node_id:
+                continue
+            if (
+                not record.get("attempt_id") or not record.get("version")
+                or not completion.get("completed_at") or completion.get("status") != "delivered"
+                or any(completion.get(key) != record.get(key)
+                       for key in ("attempt_id", "market_user_id", "mod_id", "employee_id", "version", "payload_sha256"))
+            ):
+                continue
+            if mid in by_id and _employee_node_id(by_id[mid], mid) != node_id:
+                continue
+            node = (track.get("nodes") or {}).get(node_id) or {}
+            record["delivery_status"] = node.get("status") or "unknown"
     employees = []
-    for pack in installed_custom_employee_packs():
+    for pack in packs:
         mid = str(pack.get("id") or "")
         employees.append({**pack, "sent": mid in sent, "sent_record": sent.get(mid)})
     return {
@@ -43,9 +81,11 @@ async def admin_list_custom_employees(request: Request, user_id: int):
 @router.post("/admin/market/users/{user_id}/private-delivery/send-employee", response_model=None)
 async def admin_send_custom_employee(request: Request, user_id: int):
     """管理端直接把本机已安装的定制员工发送给目标账号。"""
-    from app.fastapi_routes.xcmax_admin import _require_market_admin_session
+    from app.fastapi_routes.xcmax_admin_auth import (
+        admin_approver_from_session, require_live_market_admin_session,
+    )
 
-    gate = _require_market_admin_session(request)
+    gate = require_live_market_admin_session(request)
     if gate is not None:
         return gate
     from app.application.admin_custom_employee_delivery import send_custom_employee
@@ -56,6 +96,11 @@ async def admin_send_custom_employee(request: Request, user_id: int):
         body = {}
     if not isinstance(body, dict):
         body = {}
+    if "sent_by" in body:
+        return JSONResponse(status_code=400, content={"success": False, "detail": "发送人必须由管理员会话确定"})
+    actor = admin_approver_from_session(request)
+    if not actor:
+        return JSONResponse(status_code=403, content={"success": False, "detail": "无法核验管理员发送人"})
     mod_id = str(body.get("mod_id") or "").strip()
     if not mod_id:
         return JSONResponse(status_code=400, content={"success": False, "detail": "缺少定制员工 id"})
@@ -65,7 +110,9 @@ async def admin_send_custom_employee(request: Request, user_id: int):
             mod_id,
             username=str(body.get("username") or "").strip(),
             note=str(body.get("note") or "").strip(),
-            sent_by=str(body.get("sent_by") or "admin").strip(),
+            sent_by=actor,
+            expected_version=str(body.get("expected_version") or ""),
+            expected_payload_sha256=str(body.get("expected_payload_sha256") or ""),
         )
     except LookupError as exc:
         return JSONResponse(status_code=404, content={"success": False, "detail": str(exc)})
@@ -167,3 +214,57 @@ async def admin_get_user_private_delivery(request: Request, user_id: int):
             "read_only": read_only,
         },
     }
+
+
+@router.get("/admin/market/users/{user_id}/private-delivery/employee-install-receipts", response_model=None)
+async def admin_get_employee_install_receipts(request: Request, user_id: int, after: int = 0):
+    from app.fastapi_routes.xcmax_admin import _market_admin_proxy
+    from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
+    from app.fastapi_routes.admin_control.backends import bound_market_authorization
+
+    gate = require_live_market_admin_session(request)
+    if gate is not None:
+        return gate
+    authorization = await bound_market_authorization(request)
+    if not authorization:
+        return JSONResponse(status_code=401, content={"success": False, "detail": "管理员市场会话无效"})
+    return await _market_admin_proxy(
+        request, "GET", f"/api/customer-service/employee-install-receipts/{user_id}?after={after}",
+        authorization_override=authorization,
+    )
+
+
+@router.post("/admin/market/users/{user_id}/private-delivery/employee-install-receipts/authorize", response_model=None)
+async def admin_authorize_employee_install_receipts(request: Request, user_id: int):
+    """Register a signed package fingerprint, not an installation or customer delivery."""
+    from app.fastapi_routes.xcmax_admin import _market_admin_proxy
+    from app.fastapi_routes.xcmax_admin_auth import require_live_market_admin_session
+    from app.fastapi_routes.admin_control.backends import bound_market_authorization
+
+    gate = require_live_market_admin_session(request)
+    if gate is not None:
+        return gate
+    limit = 4 * ((16 * 1024 * 1024 + 2) // 3)
+    # Bound bytes before decoding JSON; the market checks the archive independently.
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > limit + 256:
+            return JSONResponse(status_code=413, content={"success": False, "detail": "签名包大小无效"})
+        chunks.extend(chunk)
+    import json
+    try:
+        body = json.loads(chunks)
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse(status_code=422, content={"success": False, "detail": "签名包编码无效"})
+    if (
+        not isinstance(body, dict) or set(body) != {"package_base64"}
+        or not isinstance(body["package_base64"], str) or not 0 < len(body["package_base64"]) <= limit
+    ):
+        return JSONResponse(status_code=422, content={"success": False, "detail": "签名包编码无效"})
+    authorization = await bound_market_authorization(request)
+    if not authorization:
+        return JSONResponse(status_code=401, content={"success": False, "detail": "管理员市场会话无效"})
+    return await _market_admin_proxy(
+        request, "POST", f"/api/customer-service/employee-install-receipts/authorize/{user_id}/encoded",
+        json_body=body, authorization_override=authorization,
+    )

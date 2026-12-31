@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import logging
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+logger = logging.getLogger(__name__)
 
 # 历史常量保留给旧测试/脚本导入；不再参与账号权限兜底。
 SUNBIRD_CLIENT_MOD_ID = "attendance-industry"
@@ -67,9 +71,16 @@ def augment_entitled_client_mod_ids_for_username(
         out.update(enterprise_demo_industry_mod_ids())
     if str(username or "").strip():
         try:
-            from app.application.admin_custom_employee_delivery import assigned_custom_mod_ids
+            from app.application.admin_custom_employee_delivery import (
+                assigned_custom_mod_ids,
+                verified_market_user_id_for_username,
+            )
 
-            out.update(assigned_custom_mod_ids(username=username))
+            market_user_id = verified_market_user_id_for_username(username)
+            if market_user_id is not None:
+                out.update(assigned_custom_mod_ids(market_user_id))
+            else:
+                logger.warning("私有员工权益待核实：本地账号没有唯一已绑定的市场 ID")
         except RECOVERABLE_ERRORS:
-            pass
+            logger.warning("私有员工权益待核实：正式账号映射读取失败", exc_info=True)
     return out

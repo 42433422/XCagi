@@ -36,6 +36,16 @@ def verified_employee_manifest(item: dict) -> dict | None:
     root = Path(registry.mods_root)
     directory = root / ".install-receipts" / pid
     archive = directory / ("employee-" + item["sha256"] + ".zip")
+    return verified_employee_archive(archive, item)
+
+
+def verified_employee_archive(archive: Path, item: dict) -> dict | None:
+    from app.mod_sdk.tenant_employee_packs import tenant_owned_pack_ids
+
+    pid = item["package_id"]
+    if pid not in tenant_owned_pack_ids():
+        return None
+    root = Path(get_employee_registry().mods_root)
     target_parent = trusted_child_path(str(root), "_employees", directory=True)
     target = trusted_child_path(target_parent, pid, directory=True) if target_parent else None
     if not target or not archive.is_file() or archive.resolve() != archive:

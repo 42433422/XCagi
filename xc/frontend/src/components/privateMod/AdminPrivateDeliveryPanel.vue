@@ -5,36 +5,83 @@
         <h4>客户定制清单与交付状态</h4>
         <p class="muted">查看业务模块与 AI 员工每个节点的阶段、确认和返工记录；行业通用包不在此列。</p>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="load">
+      <button type="button" class="btn btn-secondary btn-sm" :disabled="loading || sending || moreInstallLoading" @click="load">
         {{ loading ? '读取中…' : '刷新交付状态' }}
       </button>
     </header>
     <div class="admin-private-delivery__send" aria-label="直接发送定制员工">
       <div>
         <strong>直接发送定制员工</strong>
-        <p class="muted">选择本机已安装的定制员工包，直接发送给该账号；发送后目标账号可在员工工作台使用。</p>
+        <p class="muted">仅显示该账号待发送、待核实或版本有变化的定制员工。已交付的员工可在下方查看回执。</p>
       </div>
-      <div class="admin-private-delivery__send-row">
-        <select v-model="selectedModId" :disabled="sending || !employees.length">
-          <option value="">{{ employees.length ? '选择定制员工包…' : '本机暂无定制员工包' }}</option>
-          <option v-for="emp in employees" :key="emp.id" :value="emp.id">
-            {{ emp.name }}（{{ emp.id }} · v{{ emp.version }}）{{ emp.sent ? ' · 已发送' : '' }}
+      <div v-if="listError" role="alert">{{ listError }}</div>
+      <div v-else class="admin-private-delivery__send-row">
+        <select v-model="selectedModId" aria-label="待发送的定制员工" :disabled="loading || sending || !pending.length">
+          <option value="">{{ loading ? '读取中…' : pending.length ? '选择定制员工包…' : '暂无待发送的定制员工' }}</option>
+          <option v-for="emp in pending" :key="emp.id" :value="emp.id" :disabled="needsReview(emp)">
+            {{ emp.name }}（{{ emp.id }} · {{ versionLabel(emp.version) }}）{{ pendingLabel(emp) }}
           </option>
         </select>
         <input v-model="sendNote" type="text" maxlength="120" placeholder="备注（可选）" :disabled="sending" />
-        <button
-          type="button"
-          class="btn btn-primary btn-sm"
-          :disabled="!selectedModId || sending"
-          @click="sendEmployee"
-        >
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!canSend || loading || sending" @click="sendEmployee">
           {{ sending ? '发送中…' : '发送给该账号' }}
         </button>
       </div>
+      <p v-if="pending.some(needsReview)" class="muted">
+        待核实项暂不可直接重发，请核对原回执后通过正式交付工单处理；已确认的升级包可正常选择。
+      </p>
       <div v-if="sendError" class="admin-entitlements-alert admin-entitlements-alert--soft" role="alert">
         {{ sendError }}
       </div>
       <div v-if="sendMessage" class="admin-private-delivery__send-ok" role="status">{{ sendMessage }}</div>
+      <details v-if="!listError" :key="userId" class="admin-private-delivery__history">
+        <summary>已交付（{{ delivered.length }}）</summary>
+        <p v-if="!delivered.length" class="muted">{{ loading ? '读取中…' : '该账号暂无已确认的交付回执。' }}</p>
+        <article v-for="row in delivered" :key="row.mod_id">
+          <strong>{{ row.name || row.mod_id }}</strong> · {{ versionLabel(row.version) }}
+          <code>{{ row.mod_id }}</code>
+          <p>发送时间：{{ formatTime(row.sent_at) }} · 发送人：{{ row.sent_by || '—' }}</p>
+          <p v-if="row.note">备注：{{ row.note }}</p>
+          <small v-if="!installed.has(row.mod_id)">本机未安装，仍保留交付记录。</small>
+          <small v-else-if="installed.get(row.mod_id)?.version !== row.version">本机版本不同，请在待发送列表核对版本后手动发送。</small>
+        </article>
+      </details>
+      <details :key="'client-' + userId" class="admin-private-delivery__history">
+        <summary>客户电脑安装回传（{{ installReceipts.length }}）</summary>
+        <p class="muted">先登记此账号获准的精确签名员工包版本。登记不会安装、发送或公开包文件。</p>
+        <div class="admin-private-delivery__send-row">
+          <input
+            :key="'receipt-file-' + userId + ':' + authorizeFileEpoch"
+            type="file"
+            accept=".xcemp"
+            aria-label="选择签名员工包"
+            :disabled="authorizing"
+            @change="chooseReceiptPackage"
+          />
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="!authorizeFile || authorizing" @click="authorizeReceiptPackage">
+            {{ authorizing ? '登记中…' : '登记此账号的回传授权' }}
+          </button>
+        </div>
+        <p v-if="authorizeMessage" role="status">{{ authorizeMessage }}</p>
+        <p v-if="installReceiptError" role="alert">{{ installReceiptError }}</p>
+        <p v-else-if="!installReceipts.length" class="muted">{{ loading ? '读取中…' : '暂无客户电脑回传，不代表已安装或未安装。' }}</p>
+        <p v-else class="muted">以下是已认证账号的客户端安装历史，非管理端发送记录。不代表所有电脑当前状态。</p>
+        <article v-for="receipt in installReceipts" :key="receipt.receipt_id">
+          <strong>{{ receipt.artifact_id }} · {{ versionLabel(receipt.installed_version) }}</strong>
+          <p>{{ installStageLabel(receipt.stage) }} · {{ installVerificationLabel() }}</p>
+          <p>客户端观测：{{ formatTime(receipt.observed_at) }} · 服务端接收：{{ formatTime(receipt.received_at) }}</p>
+          <code>SHA-256 {{ receipt.package_sha256 }}</code>
+        </article>
+        <button
+          v-if="installReceiptAfter"
+          type="button"
+          class="btn btn-secondary btn-sm"
+          :disabled="moreInstallLoading || loading"
+          @click="loadMoreInstallReceipts"
+        >
+          加载更多回传
+        </button>
+      </details>
     </div>
     <div v-if="error" class="admin-entitlements-alert admin-entitlements-alert--soft" role="status">
       {{ error }}
@@ -45,8 +92,7 @@
       <article v-for="project in projects" :key="project.mod_id" class="admin-private-delivery__project">
         <header class="admin-private-delivery__project-head">
           <div>
-            <strong>{{ project.name }}</strong
-            ><code>{{ project.mod_id }}</code>
+            <strong>{{ project.name }}</strong><code>{{ project.mod_id }}</code>
           </div>
           <span class="admin-private-delivery__overall" :data-status="project.overall_status">
             {{ project.overall_label }}
@@ -55,8 +101,7 @@
         <div class="admin-private-delivery__tracks">
           <section v-for="track in tracks" :key="track.key" class="admin-private-delivery__track">
             <div class="admin-private-delivery__track-head">
-              <strong>{{ track.label }}</strong
-              ><span>{{ stageLabel(project, track.key) }}</span>
+              <strong>{{ track.label }}</strong><span>{{ stageLabel(project, track.key) }}</span>
             </div>
             <small v-if="deliveryTrack(project, track.key)?.updated_at" class="muted">
               最近更新：{{ formatTime(deliveryTrack(project, track.key)?.updated_at) }}
@@ -90,18 +135,18 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { xcmaxAdminApi } from '@/api/xcmaxAdmin'
 
 type TrackKey = 'modules' | 'business' | 'employees'
-type Event = { status?: string; status_label?: string; at?: string; note?: string }
-type Track = { status?: string; updated_at?: string; timeline?: Event[] }
+type DeliveryEvent = { status?: string; status_label?: string; at?: string; note?: string }
+type Track = { status?: string; updated_at?: string; timeline?: DeliveryEvent[] }
 type Node = {
   id: string
   label?: string
   status?: string
   status_label?: string
-  timeline?: Event[]
+  timeline?: DeliveryEvent[]
 }
 type Project = {
   mod_id: string
@@ -113,11 +158,97 @@ type Project = {
   stage_labels?: Partial<Record<TrackKey, Record<string, string>>>
 }
 
+type Receipt = {
+  payload_sha256?: string
+  attempt_id?: string
+  market_user_id: number
+  mod_id: string
+  name?: string
+  version?: string
+  delivery_status?: string
+  sent_at?: string
+  sent_by?: string
+  note?: string
+}
+
+type InstallReceipt = {
+  market_user_id: number
+  receipt_id: string
+  artifact_id: string
+  installed_version: string
+  package_sha256: string
+  stage: string
+  observed_at?: string
+  received_at?: string
+  verification_status?: string
+}
+const installReceipts = ref<InstallReceipt[]>([])
+const installReceiptError = ref('')
+const installReceiptAfter = ref('')
+const authorizeFile = ref<File | null>(null)
+const authorizeFileEpoch = ref(0)
+const authorizing = ref(false)
+const authorizeMessage = ref('')
+function chooseReceiptPackage(event: Event) {
+  authorizeMessage.value = ''
+  authorizeFile.value = null
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  if (!file.name.toLowerCase().endsWith('.xcemp') || file.size <= 0 || file.size > 16 * 1024 * 1024) {
+    authorizeMessage.value = '请选择不超过 16 MiB 的已签名 .xcemp 员工包。'
+    authorizeFileEpoch.value++
+    return
+  }
+  authorizeFile.value = file
+}
+async function authorizeReceiptPackage() {
+  const uid = props.userId
+  const file = authorizeFile.value
+  const token = generation
+  if (!uid || !file || authorizing.value) return
+  authorizing.value = true
+  authorizeMessage.value = ''
+  try {
+    const buffer = new Uint8Array(await file.arrayBuffer())
+    if (token !== generation) return
+    // Chunk the conversion rather than spreading a whole 16 MiB buffer.
+    let binary = ''
+    for (let offset = 0; offset < buffer.length; offset += 0x4000) {
+      binary += String.fromCharCode(...buffer.subarray(offset, offset + 0x4000))
+    }
+    const response = (await xcmaxAdminApi.authorizeUserEmployeeInstallReceipt(uid, btoa(binary))) as {
+      success?: boolean
+      data?: { market_user_id?: number }
+    }
+    if (token !== generation) return
+    if (response.success !== true || response.data?.market_user_id !== uid) throw new Error('授权回执未确认')
+    authorizeMessage.value = '该账号的签名包回传授权已登记。仍需等待客户电脑回传。'
+    authorizeFile.value = null
+    authorizeFileEpoch.value++
+  } catch {
+    if (token === generation) authorizeMessage.value = '回传授权未确认，请核对签名包和账号后再处理。'
+  } finally {
+    if (token === generation) authorizing.value = false
+  }
+}
+const moreInstallLoading = ref(false)
+function installStageLabel(stage: string) {
+  return (
+    ({ installed: '客户端报告安装成功', install_failed: '客户端报告安装失败', uninstalled: '客户端报告卸载' } as Record<string, string>)[
+      stage
+    ] || '未知客户端状态'
+  )
+}
+function installVerificationLabel() {
+  return '待核验（尚无独立安装证明）'
+}
 type EmployeeOption = {
+  payload_sha256?: string
   id: string
   name: string
   version?: string
   sent?: boolean
+  sent_record?: Receipt | null
 }
 
 const props = defineProps<{ userId: number | null; username?: string }>()
@@ -125,7 +256,53 @@ const projects = ref<Project[]>([])
 const loading = ref(false)
 const error = ref('')
 const employees = ref<EmployeeOption[]>([])
+const listError = ref('')
+const assignments = ref<Receipt[]>([])
+const installed = computed(() => new Map(employees.value.map((emp) => [emp.id, emp])))
+const delivered = computed(() =>
+  assignments.value.filter((row) => {
+    if (row.market_user_id !== props.userId || row.delivery_status !== 'delivered' || !row.sent_at) return false
+    const emp = installed.value.get(row.mod_id)
+    if (!emp) return true
+    const record = emp.sent_record
+    return (
+      emp.sent === true &&
+      !!record &&
+      record.market_user_id === props.userId &&
+      record.mod_id === row.mod_id &&
+      record.delivery_status === 'delivered' &&
+      record.version === row.version &&
+      record.payload_sha256 === row.payload_sha256 &&
+      record.sent_at === row.sent_at &&
+      record.attempt_id === row.attempt_id
+    )
+  }),
+)
+const receipts = computed(() => new Map(delivered.value.map((row) => [row.mod_id, row])))
+const pending = computed(() => employees.value.filter((emp) => {
+  const receipt = receipts.value.get(emp.id)
+  return !emp.version?.trim() || receipt?.version !== emp.version ||
+    (!!receipt?.payload_sha256 && receipt.payload_sha256 !== emp.payload_sha256)
+}))
+function versionLabel(version?: string) {
+  return version ? 'v' + version : '版本未知'
+}
+function pendingLabel(emp: EmployeeOption) {
+  const receipt = receipts.value.get(emp.id)
+  if (receipt) return ' · 已交付 ' + versionLabel(receipt.version) + '，请核对版本'
+  return needsReview(emp) ? ' · 交付待核实（不可直接重发）' : ''
+}
 const selectedModId = ref('')
+const uncertain = ref(new Set<string>())
+function sendKey(emp: EmployeeOption) {
+  return JSON.stringify([props.userId, emp.id, emp.version, emp.payload_sha256])
+}
+function needsReview(emp: EmployeeOption) {
+  const receipt = receipts.value.get(emp.id)
+  return !emp.version?.trim() || !/^[0-9a-f]{64}$/.test(emp.payload_sha256 || '') ||
+    (receipt?.version === emp.version && !!receipt?.payload_sha256 && receipt.payload_sha256 !== emp.payload_sha256) || (emp.sent === true && !receipts.value.has(emp.id)) || uncertain.value.has(sendKey(emp))
+}
+const canSend = computed(() => pending.value.some((emp) => emp.id === selectedModId.value && !needsReview(emp)))
 const sendNote = ref('')
 const sending = ref(false)
 const sendError = ref('')
@@ -186,64 +363,178 @@ function formatTime(value?: string) {
   const date = new Date(raw)
   return Number.isNaN(date.getTime()) ? raw : date.toLocaleString()
 }
-async function loadEmployees() {
-  if (!props.userId) return
+// One generation per customer selection, including A → B → A.
+let generation = 0
+onBeforeUnmount(() => {
+  generation++
+})
+async function loadEmployees(uid: number, token: number) {
+  listError.value = ''
   try {
-    const body = (await xcmaxAdminApi.listUserCustomEmployees(
-      props.userId,
-      props.username || '',
-    )) as {
-      data?: { employees?: EmployeeOption[] }
+    const body = (await xcmaxAdminApi.listUserCustomEmployees(uid, props.username || '')) as {
+      success?: boolean
+      data?: { market_user_id: number; employees: EmployeeOption[]; assignments: Receipt[] }
     }
-    employees.value = Array.isArray(body.data?.employees) ? body.data.employees : []
-    if (selectedModId.value && !employees.value.some((emp) => emp.id === selectedModId.value)) {
-      selectedModId.value = ''
+    if (token !== generation) return
+    const data = body.data
+    if (!body.success || data?.market_user_id !== uid || !Array.isArray(data.employees) || !Array.isArray(data.assignments)) {
+      throw new Error('账号或回执数据不匹配')
     }
+    employees.value = data.employees
+    assignments.value = data.assignments
   } catch {
+    if (token !== generation) return
     employees.value = []
+    assignments.value = []
+    listError.value = '定制员工回执读取失败，请刷新核对后再发送。'
   }
 }
-async function load() {
-  if (!props.userId) return
-  loading.value = true
+async function loadProjects(uid: number, token: number) {
   error.value = ''
   try {
-    const body = (await xcmaxAdminApi.getUserPrivateDelivery(props.userId)) as {
-      data?: { projects?: Project[] }
+    const body = (await xcmaxAdminApi.getUserPrivateDelivery(uid)) as {
+      data?: { market_user_id?: number; projects?: Project[] }
     }
+    if (token !== generation) return
+    if (body.data?.market_user_id != null && body.data.market_user_id !== uid) throw new Error('账号不匹配')
     projects.value = Array.isArray(body.data?.projects) ? body.data.projects : []
   } catch (cause) {
+    if (token !== generation) return
     projects.value = []
     error.value = `客户交付状态读取失败：${cause instanceof Error ? cause.message : String(cause)}`
-  } finally {
-    loading.value = false
   }
-  await loadEmployees()
+}
+async function loadClientReceipts(uid: number, token: number, after = '') {
+  installReceiptError.value = ''
+  try {
+    const body = (await xcmaxAdminApi.getUserEmployeeInstallReceipts(uid, after)) as {
+      success?: boolean
+      data?: { market_user_id?: number; receipts?: InstallReceipt[]; next_after?: number | null }
+    }
+    if (token !== generation) return
+    const data = body.data
+    if (
+      body.success !== true ||
+      data?.market_user_id !== uid ||
+      !Array.isArray(data.receipts) ||
+      data.receipts.some((row) => row?.market_user_id !== uid || !row.receipt_id || row.verification_status !== 'pending_verification')
+    )
+      throw new Error('账号回传不匹配')
+    const next = data.next_after
+    if (next != null && (!Number.isSafeInteger(next) || next <= 0 || next <= Number(after || 0))) {
+      throw new Error('回传分页断点无效')
+    }
+    installReceipts.value = after
+      ? [
+          ...installReceipts.value,
+          ...data.receipts.filter((row) => !installReceipts.value.some((prior) => prior.receipt_id === row.receipt_id)),
+        ]
+      : data.receipts
+    installReceiptAfter.value = next == null ? '' : String(next)
+  } catch {
+    if (token !== generation) return
+    if (!after) {
+      installReceipts.value = []
+      installReceiptAfter.value = ''
+    }
+    installReceiptError.value = '客户电脑安装回传读取失败，请刷新核对。'
+  }
+}
+async function loadMoreInstallReceipts() {
+  const uid = props.userId
+  const token = generation
+  if (!uid || !installReceiptAfter.value || moreInstallLoading.value || loading.value) return
+  moreInstallLoading.value = true
+  await loadClientReceipts(uid, token, installReceiptAfter.value)
+  if (token === generation) moreInstallLoading.value = false
+}
+async function load() {
+  const uid = props.userId
+  if (!uid || loading.value) return
+  const token = generation
+  loading.value = true
+  selectedModId.value = ''
+  sendMessage.value = ''
+  sendError.value = ''
+  await Promise.all([loadEmployees(uid, token), loadProjects(uid, token), loadClientReceipts(uid, token)])
+  if (token === generation) loading.value = false
 }
 async function sendEmployee() {
-  if (!props.userId || !selectedModId.value || sending.value) return
+  const uid = props.userId
+  const emp = pending.value.find((item) => item.id === selectedModId.value)
+  if (!uid || !emp || needsReview(emp) || sending.value || loading.value || listError.value) return
+  const token = generation
+  const key = sendKey(emp)
+  uncertain.value.add(key)
   sending.value = true
   sendError.value = ''
   sendMessage.value = ''
   try {
-    const body = (await xcmaxAdminApi.sendCustomEmployee(props.userId, {
-      mod_id: selectedModId.value,
+    const body = (await xcmaxAdminApi.sendCustomEmployee(uid, {
+      mod_id: emp.id,
+      expected_version: emp.version!,
+      expected_payload_sha256: emp.payload_sha256!,
       username: props.username || '',
       note: sendNote.value.trim(),
-    })) as { success?: boolean; data?: { name?: string } }
-    const name = body.data?.name || selectedModId.value
-    sendMessage.value = `已发送「${name}」给 ${props.username || `用户 ${props.userId}`}`
+    })) as {
+      success?: boolean
+      detail?: string
+      data?: {
+        delivered?: boolean
+        market_user_id?: number
+        mod_id?: string
+        assignment?: { attempt_id?: string }
+        track?: { status?: string }
+      }
+    }
+    if (token !== generation) return
+    const result = body.data
+    if (
+      !body.success ||
+      result?.market_user_id !== uid ||
+      result.mod_id !== emp.id ||
+      !result.delivered ||
+      result.track?.status !== 'delivered'
+    ) {
+      throw new Error(body.detail || '交付未确认，请刷新核对')
+    }
     sendNote.value = ''
     await load()
+    if (token !== generation) return
+    const receipt = receipts.value.get(emp.id)
+    if (
+      emp.version &&
+      result.assignment?.attempt_id &&
+      receipt?.attempt_id === result.assignment.attempt_id &&
+      receipt.version === emp.version && receipt.payload_sha256 === emp.payload_sha256
+    ) {
+      uncertain.value.delete(key)
+      sendMessage.value = `已发送「${emp.name}」给 ${props.username || `用户 ${uid}`}`
+    } else {
+      sendError.value = '发送已受理，尚未核实该版本的交付回执，请刷新核对，勿重复发送。'
+    }
   } catch (cause) {
-    sendError.value = `发送失败：${cause instanceof Error ? cause.message : String(cause)}`
+    if (token === generation) sendError.value = `发送未确认：${cause instanceof Error ? cause.message : String(cause)}`
   } finally {
-    sending.value = false
+    if (token === generation) sending.value = false
   }
 }
 watch(
-  () => props.userId,
+  [() => props.userId, () => props.username],
   () => {
+    generation++
+    sending.value = false
+    loading.value = false
+    assignments.value = []
+    installReceipts.value = []
+    installReceiptAfter.value = ''
+    moreInstallLoading.value = false
+    authorizeFile.value = null
+    authorizeFileEpoch.value++
+    authorizing.value = false
+    authorizeMessage.value = ''
+    installReceiptError.value = ''
+    listError.value = ''
     projects.value = []
     error.value = ''
     employees.value = []
@@ -307,6 +598,18 @@ watch(
 }
 .admin-private-delivery__send-row input {
   flex: 1 1 160px;
+}
+.admin-private-delivery__history {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
+.admin-private-delivery__history summary {
+  cursor: pointer;
+}
+.admin-private-delivery__history article {
+  border-top: 1px solid #ead9b8;
+  margin-top: 8px;
+  padding: 8px 0;
 }
 .admin-private-delivery__send-ok {
   margin-top: 8px;

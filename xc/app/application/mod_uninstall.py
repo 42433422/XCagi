@@ -156,9 +156,13 @@ def uninstall_mod_for_request(request: Request, mod_id: str) -> tuple[bool, str]
                     raise HTTPException(
                         status_code=403, detail="旧包归属或卸载权限未通过校验，拒绝删除"
                     )
+                from app.application.mod_delivery_receipt_outbox import prepare_employee_uninstall, record_employee_uninstall
+
+                observation = prepare_employee_uninstall(request, mod_id) if tenant_employee else None
                 ok, msg = manager.uninstall_mod(mod_id, remove_files=True)
                 if ok and employee_dir is not None:
                     unmark_tenant_owned_pack(mod_id)
+                    record_employee_uninstall(observation)
                 return ok, msg
 
             install = install_receipts.read_verified_install(mod_id, mods_root=str(root))

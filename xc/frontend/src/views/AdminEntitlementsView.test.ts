@@ -9,6 +9,7 @@ const mockListUsers = vi.fn().mockResolvedValue({ users: [] })
 const mockListAssignableMods = vi.fn().mockResolvedValue({ mods: [] })
 const mockListUserMods = vi.fn().mockResolvedValue({ mod_ids: [] })
 const mockGetUserPrivateDelivery = vi.fn().mockResolvedValue({ data: { projects: [] } })
+const mockCustomEmployees = vi.fn()
 const mockBindUserMod = vi.fn().mockResolvedValue({ success: true })
 const mockUnbindUserMod = vi.fn().mockResolvedValue({ success: true })
 const mockSetUserEnterprise = vi.fn().mockResolvedValue({ success: true })
@@ -23,6 +24,7 @@ vi.mock('@/api/xcmaxAdmin', () => ({
     listAssignableMods: () => mockListAssignableMods(),
     listUserMods: (id: number) => mockListUserMods(id),
     getUserPrivateDelivery: (id: number) => mockGetUserPrivateDelivery(id),
+    listUserCustomEmployees: (id: number, name: string) => mockCustomEmployees(id, name),
     bindUserMod: (uid: number, mid: string) => mockBindUserMod(uid, mid),
     unbindUserMod: (uid: number, mid: string) => mockUnbindUserMod(uid, mid),
     setUserEnterprise: (uid: number, val: boolean) => mockSetUserEnterprise(uid, val),
@@ -67,6 +69,9 @@ describe('AdminEntitlementsView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    mockCustomEmployees.mockImplementation((id: number) => ({
+      success: true, data: { market_user_id: id, employees: [], assignments: [] },
+    }))
     mockListUsers.mockResolvedValue({ users: [] })
     mockListAssignableMods.mockResolvedValue({ mods: [] })
     mockGetUserProfiles.mockResolvedValue({ data: {}, by_market_user_id: {} })
@@ -75,6 +80,31 @@ describe('AdminEntitlementsView', () => {
       ok: true,
       json: () => Promise.resolve({ data: { installed: [], available: [] } }),
     })
+  })
+
+  it('opens the selected customer’s delivery history without offering the delivered version again', async () => {
+    mockListUsers.mockResolvedValue({ users: [{ id: 19, username: 'shop', is_enterprise: true, mod_ids: [] }] })
+    mockListUserMods.mockResolvedValue({ mod_ids: [] })
+    const receipt = { market_user_id: 19, mod_id: 'acct', version: '1', delivery_status: 'delivered', sent_at: '2026-12-01', note: '售后记录' }
+    mockCustomEmployees.mockResolvedValueOnce({
+      success: true,
+      data: {
+        market_user_id: 19,
+        employees: [{ id: 'acct', name: '定制会计', version: '1', sent: true, sent_record: receipt }],
+        assignments: [receipt],
+      },
+    })
+    const wrapper = mountComponent()
+    await flushPromises()
+    await wrapper.get('.admin-user-card').trigger('click')
+    await flushPromises()
+    expect(mockCustomEmployees).toHaveBeenCalledWith(19, 'shop')
+    const panel = wrapper.get('.admin-private-delivery')
+    expect(panel.get('select').text()).toContain('暂无待发送')
+    expect(panel.get('details').attributes('open')).toBeUndefined()
+    await panel.get('summary').trigger('click')
+    expect(panel.get('details').attributes('open')).toBeDefined()
+    expect(panel.get('details').text()).toContain('售后记录')
   })
 
   it('renders page title', async () => {
