@@ -55,7 +55,8 @@ PINNED_STORE_TREES = {
     # Private employee delivery/install receipts: exact reviewed V4 source tree;
     # independently verified live-admin/disabled-account boundaries, version and
     # payload binding, retry idempotence, native host-to-market HTTP contracts.
-    "modstore_server": "788f2b1ae11745f962f89fec1e7eea16d9027c3d",
+    # Local 188 targeted tests: release:acceptance PAT scope/admin/revocation limits and canonical repo identity.
+    "modstore_server": "9158b306e546658692a5ed3461ebe04f4250a16b",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

@@ -19,11 +19,13 @@ KNOWN_SCOPES: FrozenSet[str] = frozenset(
         # 产品语义：桌面 Mod 同步 + 用平台 Token 配置/调用模型（与具体路由对齐见下表）
         "mod:sync",
         "llm:use",
+        "release:acceptance",
     }
 )
 
 # 语义说明（供 UI / 文档展示；与 enforce 可逐步对齐）
 SCOPE_ROUTE_HINTS: Dict[str, str] = {
+    "release:acceptance": "安装验收聚合判定读取与工单验收结果回写（仍须管理员身份）",
     "mod:sync": "Mod/包目录：catalog 列表与下载、市场已购包下载等（与 catalog:read 组合使用）",
     "llm:use": "模型侧：员工执行、LLM 代理等（与 employee:execute 等组合使用）",
     "catalog:read": "GET /api/catalog/... 市场与包元数据",

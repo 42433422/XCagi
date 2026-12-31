@@ -50,7 +50,7 @@ def is_official_public_mod(record: dict[str, Any]) -> bool:
         and not is_private_package(record)
         and record.get("author") in ("成都修茈科技有限公司", "XCAGI")
         and isinstance(source, dict)
-        and source.get("source_repository") == "xcagi/XCagi"
+        and source.get("source_repository") in ("42433422/XCagi", "xcagi/XCagi")
         and bool(record.get("sha256"))
         and source.get("package_sha256") == record["sha256"]
     )

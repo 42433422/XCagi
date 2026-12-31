@@ -114,6 +114,7 @@ def _pat(sessions, scopes, *, state="valid", uid=7):
         ["webhook:manage"],
         ["llm:use"],
         ["mod:sync"],
+        ["release:acceptance"],
     ],
 )
 def test_pat_cannot_write_admin_config_or_issue_credentials(pat_case, scopes):

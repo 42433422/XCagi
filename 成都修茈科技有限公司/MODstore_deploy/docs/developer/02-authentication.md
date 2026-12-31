@@ -69,7 +69,8 @@ Refresh token 由 `/api/auth/login` 返回，刷新由前端 SDK 自动处理；
   - `webhook:manage` —— 管理订阅
   - `mod:sync` —— 调用 `/v1/mod-sync/push` 与 `/v1/mod-sync/pull`，在本地库与 XCAGI `mods/` 之间同步
   - `llm:use` —— 模型网关能力；仅在专用计费服务配置并开启后可用
-- `/v1/mod-sync/*` 校验 `mod:sync` 和资源归属；通用账号/管理/员工/工作流入口拒绝 PAT（403），空 scope 不等于全部权限。PAT 不能创建其他 PAT 或兑换 browser handoff/JWT。
+  - `release:acceptance` —— 仅限 `GET /api/update-installations/receipts/acceptance` 与 `POST /api/work-orders/acceptance` 的安装验收读取/回写，仍须持有者为管理员（定时对账可存入 `MARKET_ADMIN_TOKEN`，避免 72 小时登录 JWT 过期）
+- `/v1/mod-sync/*` 校验 `mod:sync` 和资源归属；上述两个安装验收接口校验 `release:acceptance` 与管理员身份；其余通用账号/管理/员工/工作流入口拒绝 PAT（403），空 scope 不等于全部权限。PAT 不能创建其他 PAT 或兑换 browser handoff/JWT。
 
 模型 PAT 默认关闭。部署此代码时需先应用 Java Flyway V18，以保留普通钱包和专用预授权的来源隔离；不能在缺少迁移的数据库上启动新代码。启用时 Python 侧需设置 `MODSTORE_LLM_PAT_ENABLED=1`、`PAYMENT_BACKEND=java`、`MODSTORE_LLM_WALLET_SIGNING_KEY_PATH`、`MODSTORE_LLM_WALLET_KEY_ID` 和正整数 `MODSTORE_LLM_WALLET_MAX_CENTS`；私钥文件不得对组或其他用户开放。Java 侧需显式启用 `llm.wallet.service-enabled`，配置相同 key ID、对应公钥 `llm.wallet.public-key-pem` 和正整数 `llm.wallet.max-cents`。两侧限额都必须允许本次金额。
 

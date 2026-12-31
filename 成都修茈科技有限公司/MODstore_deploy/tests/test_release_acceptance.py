@@ -187,6 +187,61 @@ class TestAcceptanceEndpoint:
                 )
             assert excinfo.value.status_code == 403
 
+    def test_acceptance_pat_scope_and_admin_boundaries(self, client) -> None:
+        import json
+
+        from modstore_server.auth_service import create_access_token, generate_pat
+        from modstore_server.models import DeveloperToken, User, get_session_factory
+
+        sf = get_session_factory()
+        suffix = uuid.uuid4().hex[:12]
+        tokens = {}
+        with sf() as db:
+            admin = User(
+                username=f"pat_admin_{suffix}", email=f"pat_admin_{suffix}@pytest.local",
+                password_hash="x", is_admin=True,
+            )
+            member = User(
+                username=f"pat_user_{suffix}", email=f"pat_user_{suffix}@pytest.local",
+                password_hash="x", is_admin=False,
+            )
+            db.add_all([admin, member])
+            db.commit()
+            db.refresh(admin)
+            db.refresh(member)
+            for label, uid, scopes, revoked in (
+                ("ok", admin.id, ["release:acceptance"], False),
+                ("wrong_scope", admin.id, ["catalog:read"], False),
+                ("non_admin", member.id, ["release:acceptance"], False),
+                ("revoked", admin.id, ["release:acceptance"], True),
+            ):
+                raw, prefix, digest = generate_pat()
+                db.add(DeveloperToken(
+                    user_id=uid, name=label, token_prefix=prefix, token_hash=digest,
+                    scopes_json=json.dumps(scopes),
+                    revoked_at=datetime.now(UTC) if revoked else None,
+                ))
+                tokens[label] = raw
+            admin_id = admin.id
+            db.commit()
+
+        def h(key: str) -> dict[str, str]:
+            return {"Authorization": f"Bearer {tokens[key]}"}
+
+        url = "/api/update-installations/receipts/acceptance"
+        body = {"issue_number": 99999999, "release_version": "1.0.2.7", "verdict": "pending"}
+        ok_get = client.get(url, params={"version": "1.0.2.7", "channel": "stable"}, headers=h("ok"))
+        assert ok_get.status_code == 200, ok_get.text
+        ok_post = client.post("/api/work-orders/acceptance", json=body, headers=h("ok"))
+        assert ok_post.status_code == 200 and ok_post.json().get("ok") is False, ok_post.text
+        for key in ("wrong_scope", "non_admin"):
+            assert client.get(url, params={"version": "1.0.2.7"}, headers=h(key)).status_code == 403
+            assert client.post("/api/work-orders/acceptance", json=body, headers=h(key)).status_code == 403
+        assert client.get(url, params={"version": "1.0.2.7"}, headers=h("revoked")).status_code == 401
+        assert client.get("/api/update-installations/receipts", headers=h("ok")).status_code == 403
+        jwt_h = {"Authorization": f"Bearer {create_access_token(admin_id, 'pat_admin', is_admin=True)}"}
+        assert client.get(url, params={"version": "1.0.2.7"}, headers=jwt_h).status_code == 200
+
     def test_acceptance_filters_by_released_build(self, client) -> None:
         """不同构建的回执不参与同一次发布的验收判定。"""
         from modstore_server.models import User, get_session_factory

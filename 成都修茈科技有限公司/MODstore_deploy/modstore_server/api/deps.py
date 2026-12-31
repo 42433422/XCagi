@@ -19,12 +19,24 @@ def get_current_user(
     authorization: Optional[str] = Header(None),
     request: Request = None,  # type: ignore[assignment]  # Legacy direct JWT callers have no Request.
 ) -> User:
+    from modstore_server.auth_service import PAT_PREFIX, resolve_pat_identity
     from modstore_server.customer_ticket_reader import PREFIX, resolve_reader
 
     raw = authorization or ""
     if raw.startswith(f"Bearer {PREFIX}"):
         # This is a service principal, never an administrator or a login-capable user.
         return resolve_reader(raw[7:], request)  # type: ignore[return-value]
+    if raw.startswith(f"Bearer {PAT_PREFIX}") and request is not None:
+        ident = resolve_pat_identity(raw[7:])
+        if not ident:
+            raise HTTPException(401, "API Token 无效、已吊销或已过期")
+        routes = {
+            ("GET", "/api/update-installations/receipts/acceptance"),
+            ("POST", "/api/work-orders/acceptance"),
+        }
+        if (request.method, request.url.path) not in routes or "release:acceptance" not in ident.scopes:
+            raise HTTPException(403, "此入口未声明 release:acceptance 权限")
+        return ident.user
     try:
         return AuthApplicationService().current_user_from_authorization(authorization)
     except ScopeAuthorizationError as e:
