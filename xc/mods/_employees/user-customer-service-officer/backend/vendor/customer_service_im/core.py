@@ -205,6 +205,25 @@ def im_status(user_id: int = 0, base_dir: str | Path | None = None) -> dict[str,
     }
 
 
+def _strip_sender_prefix(text: Any) -> str:
+    """去掉本地库群消息自带的 wxid 发送者前缀，避免模型把发送者 ID 当正文。"""
+    return re.sub(r"^wxid_[A-Za-z0-9_\-]+[:：]\s*", "", str(text or "").strip(), count=1).strip()
+
+
+def _recover_plain_reply(raw: Any) -> str:
+    """从思考标签、Markdown 或模型误输出的 tool_call XML 中提取真实回复文本。"""
+    text = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or "")).strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip().strip('"“”')
+    if re.search(r"<tool_call|<function=|<parameter", text, re.I):
+        match = re.search(
+            r"<parameter[^>]*\bname=[\"']?(?:text|reply|content|message)[\"']?[^>]*>([\s\S]*?)</parameter>",
+            text,
+            re.I,
+        )
+        return match.group(1).strip() if match else ""
+    return text.strip()
+
+
 def _extract_json(text: Any) -> dict[str, Any]:
     raw = re.sub(r"<think>[\s\S]*?</think>", "", str(text or "")).strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I).strip()
@@ -320,6 +339,7 @@ def _scene_prompt(channel: str, scene: str, contact: str, limit: int, form_url: 
         return base + (
             f"当前场景：{channel_label}群「{contact}」值守。对话记录里「对方：」后面的内容可能带有群成员昵称或包含多人对话，请结合上下文理解。\n"
             "群聊值守纪律（很重要）：只有最新消息明显是在找客服、咨询产品/价格/合作、提需求、报故障问题，或明确接你上一句回答的话时，才 should_reply=true；"
+            "群里有人明确点名找客服（如「客服」「客服呢」「在吗」「在不」「有人吗」「能正常回复吗」等）时必须 should_reply=true，简短友好回应并询问需求；"
             "如果只是群友之间闲聊、寒暄、发表情包、发广告、互相讨论 AI 技术/工具/行业资讯（没有点名找客服或问我们的产品服务），或者你刚才已经回过同一句话，必须 should_reply=false 且 reply 为空字符串，绝不插嘴刷屏。"
             "回复群里不要 @ 任何人。"
         )
@@ -369,6 +389,8 @@ async def handle_im_turn(
     msg = str(message or "").strip()
     ch = "wechat" if str(channel).startswith("wechat") else "douyin"
     sc = "group" if scene == "group" else "private"
+    if sc == "group":
+        msg = _strip_sender_prefix(msg)
     label = clean_group_title(contact) or ("对方" if ch == "wechat" else "这位抖音用户")
     if not msg:
         return {"action": "skip", "reason": "空消息"}
@@ -395,6 +417,7 @@ async def handle_im_turn(
         return {"action": "skip", "reason": "群聊回复间隔保护"}
 
     system_prompt = _scene_prompt(ch, sc, label, limit, str(cfg.get("form_url") or "https://xiu-ci.com/market/about"))
+    clean_history = [re.sub(r"wxid_[A-Za-z0-9_\-]+[:：]\s*", "", str(h or "")) for h in (history or [])]
     if sc == "private" and _is_company_question(msg):
         # This is public, preapproved information, still through the normal
         # deduplication/format guard and result (the host alone sends replies).
@@ -406,12 +429,19 @@ async def handle_im_turn(
             "handoff": False,
         }
     else:
-        raw = await llm(system_prompt, _user_prompt(label, msg, history, thread.get("notes") or [], sc, limit))
+        raw = await llm(system_prompt, _user_prompt(label, msg, clean_history, thread.get("notes") or [], sc, limit))
         obj = _extract_json(raw)
-    if not obj and sc == "private":
-        obj = {"reply": raw, "should_reply": True}
+    if not obj:
+        plain = _recover_plain_reply(raw)
+        if plain and not plain.startswith(("{", "[")) and not re.search(
+            r"(?i)no\s+reply|skip|无需|不需要回复|不用回|不插话|不应该回复|should_reply\s*[:：]?\s*false",
+            plain,
+        ):
+            obj = {"reply": plain, "should_reply": True}
     should_reply = obj.get("should_reply", True)
     reply_text = str(obj.get("reply") or "").strip()
+    if re.search(r"<tool_call|<function=|<parameter", reply_text, re.I):
+        reply_text = _recover_plain_reply(reply_text)
     # Only lock the disk transaction, never the model call. Other channels may
     # have committed while this turn awaited the model.
     path = _state_path(int(user_id or 0), bdir)
@@ -429,7 +459,12 @@ async def handle_im_turn(
             thread.update({"last_fp": fp, "last_ts": now, "ts": now})
             state["threads"][tkey] = thread
             _save_state(int(user_id or 0), bdir, state)
-            return {"action": "skip", "reason": "客服判断本条无需插话"}
+            reason = (
+                "客服判断本条无需插话"
+                if should_reply is False or str(should_reply).lower() == "false"
+                else "模型未返回有效回复正文"
+            )
+            return {"action": "skip", "reason": reason}
 
         clean = _guard_reply(reply_text, channel=ch, limit=limit)
         if not clean or clean == str(thread.get("last_reply") or ""):

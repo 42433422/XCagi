@@ -208,7 +208,7 @@ def _relay_invoke(
     try:
         base = str(os.environ.get("XCAGI_DOUYIN_RELAY_URL") or "").strip().rstrip("/")
         if not base:
-            port = str(os.environ.get("XCAGI_DESKTOP_PORT") or os.environ.get("XCAGI_PORT") or "17526").strip()
+            port = str(os.environ.get("XCAGI_DESKTOP_PORT") or os.environ.get("XCAGI_PORT") or "17500").strip()
             if not port.isdigit():
                 return None
             base = f"http://127.0.0.1:{port}"

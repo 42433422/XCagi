@@ -93,6 +93,15 @@ def _create_fastapi_app(
 
     wire_conversation_persona()
 
+    from app.domain.shared_services.wechat_delivery import register_wechat_sender
+
+    def _desktop_wechat_sender():
+        from app.application.wechat_reception import DesktopQueueWeChatSender
+
+        return DesktopQueueWeChatSender()
+
+    register_wechat_sender(_desktop_wechat_sender)
+
     from app.infrastructure.llm.providers.registry import _register_llm_port_source
 
     _register_llm_port_source()

@@ -238,6 +238,14 @@ def _douyin_specs() -> _SpecMap:
     return {key: replace(spec, permission="") for key, spec in _compile_tool_specs({"douyin": DOUYIN_WORKFLOW}).items()}
 
 
+@lru_cache(maxsize=1)
+def _wechat_specs() -> _SpecMap:
+    from app.application.tools.wechat_tools import WECHAT_WORKFLOW
+
+    # Authorization is enforced by run_tool_sync (desktop-only + bound principal/account).
+    return {key: replace(spec, permission="") for key, spec in _compile_tool_specs({"wechat": WECHAT_WORKFLOW}).items()}
+
+
 @lru_cache(maxsize=128)
 def _native_specs(source: str, aiopen: bool) -> _SpecMap:
     specs = _compile_tool_specs(json.loads(source))
@@ -271,8 +279,13 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
         if not include_mcp:
             source = get_autonomy_guard().workflow_tools_json(tool_id)
             if source == "{}" and tool_id != "aiopen":
-                return {}
-            return _native_specs(source, tool_id == "aiopen").copy()
+                if tool_id != "wechat":
+                    return {}
+                return _wechat_specs().copy()
+            specs = _native_specs(source, tool_id == "aiopen").copy()
+            if tool_id == "wechat":
+                specs.update(_wechat_specs())
+            return specs
 
     from app.application.tools.mcp.registry import merge_mcp_tools
     from app.application.tools.mod_tool_registry import merge_mod_tools
@@ -291,6 +304,7 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     if cached is None or cached[0] != source:
         specs = _compile_tool_specs(registry)
         specs.update(_douyin_specs())
+        specs.update(_wechat_specs())
         _add_aiopen_tool_specs(specs)
         cached = cache[include_mcp] = (source, specs)
     if tool_id is not None:
