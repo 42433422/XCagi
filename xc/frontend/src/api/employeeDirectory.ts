@@ -1,6 +1,9 @@
 import { readWithDeadline } from '@/utils/readDeadline'
-import { apiFetch, getActiveExtensionModHeaders, getClientModsUiOffHeader } from '@/utils/apiBase'
-import { hasKnownEnterpriseSession } from '@/utils/authSessionCache'
+import { apiFetch, getActiveExtensionModHeaders, getClientModsUiOffHeader, getApiBase } from '@/utils/apiBase'
+import { getAuthSessionEpoch, hasKnownEnterpriseSession } from '@/utils/authSessionCache'
+import { isAdminConsoleSpa } from '@/utils/adminConsoleUrl'
+import { getActivePinia } from 'pinia'
+import { useAccountProfileStore } from '@/stores/accountProfile'
 import { productReadScopeKey } from '@/utils/productReadAccountScope'
 
 /** 统一员工目录行：后端按当前会话与 manifest 可见性返回的可用员工。 */
@@ -28,11 +31,11 @@ let requestGeneration = 0
 let pending: { scope: string; promise: Promise<DirectoryEmployee[]> } | null = null
 
 export function employeeDirectoryScope(): string {
-  return productReadScopeKey(JSON.stringify([getActiveExtensionModHeaders(), getClientModsUiOffHeader()]))
+  return productReadScopeKey(JSON.stringify([getActiveExtensionModHeaders(), getClientModsUiOffHeader(), getApiBase(), isAdminConsoleSpa(), getAuthSessionEpoch()]))
 }
 
 // Keep the deadline through body consumption. An abandoned reader must never update the cache.
-async function readDirectory(): Promise<{ success?: boolean; data?: { employees?: DirectoryEmployee[]; count?: number } }> {
+async function readDirectory(): Promise<{ success?: boolean; data?: { employees?: DirectoryEmployee[]; count?: number; scope?: string } }> {
   return readWithDeadline(async signal => {
     const res = await apiFetch('/api/platform-shell/employee-directory', { cache: 'no-store', signal })
     if (!res.ok) throw new Error(`employee-directory HTTP ${res.status}`)
@@ -51,16 +54,33 @@ function usableEmployee(row: DirectoryEmployee): boolean {
         && typeof skill.label === 'string' && !!skill.label.trim())))
 }
 
+function verifiedAdminDirectoryContext(): boolean {
+  const pinia = getActivePinia()
+  if (!pinia) return false
+  const profile = useAccountProfileStore(pinia)
+  return profile.loaded && profile.workspaceReady && profile.workspaceHydrationReady &&
+    !profile.sessionCheckUnavailable && profile.isAdminAccount
+}
+
 /** 拉取统一员工目录；智能对话 / 员工工作台 / 信息形象共用。 */
 export async function fetchEmployeeDirectory(options?: { force?: boolean }): Promise<DirectoryEmployee[]> {
-  if (!hasKnownEnterpriseSession()) return []
+  const admin = isAdminConsoleSpa()
+  if (admin) {
+    if (!verifiedAdminDirectoryContext()) throw new Error('管理端登录状态未核实，请重新登录')
+  } else if (!hasKnownEnterpriseSession()) return []
   const scope = employeeDirectoryScope()
-  if (cached?.scope === scope && !options?.force) return cached.rows
+  // The admin path deliberately checks the authenticated backend on each read:
+  // an expired cookie must not revive a previous platform directory from cache.
+  if (!admin && cached?.scope === scope && !options?.force) return cached.rows
   if (pending?.scope === scope) return pending.promise
   const generation = ++requestGeneration
   const promise = (async () => {
     const body = await readDirectory()
-    if (scope !== employeeDirectoryScope() || generation !== requestGeneration) throw new Error('员工目录上下文已变更，请重试')
+    if (scope !== employeeDirectoryScope() || generation !== requestGeneration ||
+        (admin && !verifiedAdminDirectoryContext())) throw new Error('员工目录上下文已变更，请重试')
+    if ((admin && body?.data?.scope !== 'platform') || (!admin && body?.data?.scope === 'platform')) {
+      throw new Error('员工目录权限范围不匹配，请重新登录')
+    }
     const rows = body?.data?.employees
     const count = body?.data?.count
     if (body?.success !== true || !Array.isArray(rows) || (count !== undefined && count !== rows.length)) {
@@ -75,7 +95,7 @@ export async function fetchEmployeeDirectory(options?: { force?: boolean }): Pro
     }
     const usable = rows.filter(row => usableEmployee(row) && copies.get(row.pack_id) === 1)
     if (rows.length && !usable.length) throw new Error('员工目录响应无效，请重试')
-    cached = usable.length === rows.length ? { scope, rows: usable } : null
+    cached = !admin && usable.length === rows.length ? { scope, rows: usable } : null
     return usable
   })()
   pending = { scope, promise }

@@ -379,6 +379,95 @@ describe('ChatView functions – sendMessage', () => {
     localStorage.clear()
   })
 
+  it('辅助输入未派发 input/change 也应使真实发送按钮可用', async () => {
+    const { wrapper } = await mountChatView()
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    input.textContent = '辅助输入可见'
+    await flushPromises()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#sendMessageBtn').trigger('click')
+    expect(mockChatSendMessage).toHaveBeenCalledExactlyOnceWith('辅助输入可见')
+    expect(input.textContent?.replace(/[\uFEFF\u200B]/g, '')).toBe('')
+    await wrapper.get('#sendMessageBtn').trigger('click')
+    expect(mockChatSendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('同步原行辅助输入并保留光标，不自动发送', async () => {
+    const { wrapper } = await mountChatView()
+    await fillChatComposer(wrapper, '原草稿')
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    const grid = input.firstElementChild!
+    grid.textContent = '新草稿'
+    const range = document.createRange()
+    range.selectNodeContents(grid)
+    range.collapse(false)
+    window.getSelection()!.removeAllRanges()
+    window.getSelection()!.addRange(range)
+    const focus = window.getSelection()!.focusNode
+    await flushPromises()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeUndefined()
+    expect(window.getSelection()!.focusNode).toBe(focus)
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+    // A delayed old native change must not overwrite visible text.
+    wrapper.getComponent(XSender).vm.$emit('change')
+    await flushPromises()
+    expect(grid.textContent).toBe('新草稿')
+    await wrapper.get('#sendMessageBtn').trigger('click')
+    expect(mockChatSendMessage).toHaveBeenCalledExactlyOnceWith('新草稿')
+  })
+
+  it('保留浏览器替换出来的纯文本换行、空行和空白校验', async () => {
+    const { wrapper } = await mountChatView()
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    input.innerHTML = '<div>第一行</div><div><br></div><div>第二行</div>'
+    await flushPromises()
+    await wrapper.get('#sendMessageBtn').trigger('click')
+    expect(mockChatSendMessage).toHaveBeenCalledExactlyOnceWith('第一行\n\n第二行')
+    input.textContent = '  '
+    await flushPromises()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeDefined()
+    expect(mockChatSendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('输入法组合期间不发送，结束后辅助文字可由用户发送', async () => {
+    const { wrapper } = await mountChatView()
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    input.textContent = '候选词'
+    await flushPromises()
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeDefined()
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+    await flushPromises()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#sendMessageBtn').trigger('click')
+    expect(mockChatSendMessage).toHaveBeenCalledExactlyOnceWith('候选词')
+  })
+
+  it('撤回处理中辅助文本仍不能发送', async () => {
+    mockChatViewApi.isRecalling.value = true
+    try {
+      const { wrapper } = await mountChatView()
+      wrapper.get('#messageInput').element.textContent = '不能发送'
+      await flushPromises()
+      expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeDefined()
+      expect(mockChatSendMessage).not.toHaveBeenCalled()
+    } finally {
+      mockChatViewApi.isRecalling.value = false
+    }
+  })
+
+  it('辅助文本的明确 Enter 提交仍只发送一次', async ({ onTestFinished }) => {
+    const desktopUA = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    onTestFinished(() => desktopUA.mockRestore())
+    const { wrapper } = await mountChatView()
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    input.textContent = '明确回车'
+    await flushPromises()
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true, cancelable: true }))
+    await vi.waitFor(() => expect(mockChatSendMessage).toHaveBeenCalledExactlyOnceWith('明确回车'))
+  })
+
   it('空消息不发送', async () => {
     const { wrapper } = await mountChatView()
     const vm = wrapper.vm as any
@@ -503,7 +592,9 @@ describe('ChatView composer keyboard', () => {
     localStorage.clear()
   })
 
-  it('Enter 键触发发送', async () => {
+  it('Enter 键触发发送', async ({ onTestFinished }) => {
+    const desktopUA = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    onTestFinished(() => desktopUA.mockRestore())
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
     await fillChatComposer(wrapper, '测试')
@@ -512,7 +603,7 @@ describe('ChatView composer keyboard', () => {
     input.element.dispatchEvent(event)
     await flushPromises()
     expect(event.preventDefault).toHaveBeenCalled()
-    expect(mockChatSendMessage).toHaveBeenCalledWith('测试')
+    await vi.waitFor(() => expect(mockChatSendMessage).toHaveBeenCalledWith('测试'))
     wrapper.unmount()
   })
 
@@ -743,6 +834,23 @@ describe('ChatView functions – currentSessionId', () => {
     setRuntimeTenantStorageScopeInput(null)
     invalidateTenantStorageScopeCache()
     localStorage.clear()
+  })
+
+  it('切换会话前的辅助草稿只保存给原会话，回去才恢复', async () => {
+    setRuntimeTenantStorageScopeInput({ tenantId: 1, localUserId: 1 })
+    const { wrapper } = await mountChatView()
+    const vm = wrapper.vm as any
+    const original = vm.currentSessionId
+    const input = wrapper.get('#messageInput').element as HTMLElement
+    input.textContent = '甲会话未发送'
+    vm.currentSessionId = 'separate-conversation'
+    await flushPromises()
+    expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeDefined()
+    expect(input.textContent?.replace(/[\uFEFF\u200B]/g, '')).toBe('')
+    vm.currentSessionId = original
+    await flushPromises()
+    expect(input.textContent).toContain('甲会话未发送')
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
   })
 
   it('初始化时生成 session ID', async () => {

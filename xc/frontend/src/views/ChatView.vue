@@ -239,7 +239,7 @@
         :tip-config="false"
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
-        @compositionend.capture="composerIme.compositionEnd"
+        @compositionend.capture="onComposerCompositionEnd"
         @keydown.capture="protectComposerKeydown"
         @beforeinput.capture="protectComposerLineBreak"
         @input.capture="onComposerInput"
@@ -754,7 +754,32 @@ function focusComposerLast() {
 function readComposerText(): string {
   const input = composerInput()
   if (!input) return ''
-  return Array.from(input.children, row => (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')).join('\n')
+  // Native XSender places one grid per line. Accessibility tools may instead
+  // replace a grid or the entire contenteditable with plain DOM text/BRs.
+  const textOf = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? ''
+    if (!(node instanceof HTMLElement) || node.hidden || node.getAttribute('aria-hidden') === 'true') return ''
+    if (node.tagName === 'BR') return '\n'
+    // XSender's empty write is a zero-width marker followed by a caret BR.
+    // Browser-created empty paragraphs similarly use a sole BR.
+    if (node.querySelector('br') && !(node.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')
+      && Array.from(node.childNodes).every(child =>
+        child instanceof HTMLBRElement || (child.nodeType === Node.TEXT_NODE && !(child.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')))) return ''
+    return Array.from(node.childNodes, textOf).join('')
+  }
+  const lines = ['']
+  let previousRow = false
+  for (const node of input.childNodes) {
+    const isRow = node instanceof HTMLElement && ['DIV', 'P', 'LI'].includes(node.tagName)
+    if (isRow && (previousRow || lines[lines.length - 1] !== '')) lines.push('')
+    if (!isRow && previousRow && textOf(node) !== '\n') lines.push('')
+    const text = textOf(node)
+    const parts = text.split('\n')
+    lines[lines.length - 1] += parts[0]
+    lines.push(...parts.slice(1))
+    previousRow = isRow
+  }
+  return lines.join('\n').replace(/[\uFEFF\u200B]/g, '')
 }
 function syncComposerText(text: string) {
   const sender = chatSender.value?.getSender()
@@ -767,8 +792,18 @@ function syncComposerText(text: string) {
     chatNode: normalized.split('\n').map(text => [{ type: 'Write', text }]),
   })
 }
+function readLiveComposer() {
+  if (!composerInput() || composerIme.composing) return
+  messageInput.value = readComposerText()
+}
 function onComposerChange() {
-  messageInput.value = chatSender.value?.getModelValue().text ?? ''
+  // A delayed native change can carry a stale model after a browser/assistive
+  // edit. Read the visible current editor instead of overwriting that edit.
+  readLiveComposer()
+}
+function onComposerCompositionEnd() {
+  composerIme.compositionEnd()
+  readLiveComposer()
 }
 function onComposerInput(event: Event) {
   // The native model publishes after a frame; Enter may arrive before it.
@@ -783,6 +818,15 @@ watch(chatSender, (_sender, _previous, onCleanup) => {
   input.setAttribute('aria-multiline', 'true')
   input.setAttribute('aria-label', '消息')
   input.setAttribute('aria-describedby', 'chat-composer-status')
+  // The OS and assistive editors can update contenteditable without input or
+  // change. Observe only this editor; do not dispatch events or move the caret.
+  if (typeof MutationObserver !== 'undefined') {
+    const observer = new MutationObserver(() => {
+      if (composerInput() === input) readLiveComposer()
+    })
+    observer.observe(input, { childList: true, characterData: true, subtree: true })
+    onCleanup(() => observer.disconnect())
+  }
   // Preserve the original textarea's integer outer height while the native
   // editor keeps its fractional line boxes, live selection and automatic wrap.
   const paddingBottom = Number.parseFloat(getComputedStyle(input).paddingBottom)
@@ -820,7 +864,7 @@ let composerDraftTimer: ReturnType<typeof setTimeout> | undefined
 const flushComposerDraft = () => {
   if (composerDraftTimer !== undefined) clearTimeout(composerDraftTimer)
   composerDraftTimer = undefined
-  writeChatComposerDraft(composerDraftKey.value, messageInput.value)
+  writeChatComposerDraft(composerDraftKey.value, composerInput() && !composerIme.composing ? readComposerText() : messageInput.value)
 }
 watch(messageInput, (text) => {
   if (composerDraftTimer !== undefined) clearTimeout(composerDraftTimer)
@@ -830,8 +874,10 @@ watch(messageInput, (text) => {
 watch(composerDraftKey, (key, previous) => {
   if (composerDraftTimer !== undefined) clearTimeout(composerDraftTimer)
   composerDraftTimer = undefined
-  if (previous) writeChatComposerDraft(previous, messageInput.value)
+  if (previous) writeChatComposerDraft(previous, composerInput() && !composerIme.composing ? readComposerText() : messageInput.value)
   messageInput.value = readChatComposerDraft(key)
+  // When both draft refs are empty, an eventless DOM edit still needs clearing.
+  syncComposerText(messageInput.value)
 }, { flush: 'sync' })
 onMounted(() => {
   if (!messageInput.value) messageInput.value = readChatComposerDraft(composerDraftKey.value)
