@@ -259,6 +259,49 @@ def included(read: Callable, source: str, target: str) -> bool:
     return False
 
 
+def verify_merged_scope_ancestry(state, read):
+    """Re-read the actual GitHub merge and ancestry rather than trust release input."""
+    event = state["events"][-1]
+    snapshot = state["snapshot"]
+    if event.get("kind") != "MERGED_SCOPE_RELEASED":
+        raise CoordinationBlocked("missing merged scope release evidence")
+    number = event["source_pr"]
+    pull = next(row for row in snapshot["pulls"] if row["number"] == number)
+    final_head = event.get("merged_head", event["source_head"])
+    final_base = event.get("merged_base", pull["base_sha"])
+
+    def verify_pr():
+        live = read(f"pulls/{number}")
+        if (
+            pull_identity(live) != pull["_identity"]
+            or live.get("merged") is not True
+            or live.get("state") != "closed"
+            or live.get("merge_commit_sha") != event["merge_sha"]
+            or live["head"]["sha"] != final_head
+            or live["base"]["sha"] != final_base
+            or live["base"]["ref"] != "main"
+            or (live["base"].get("repo") or {}).get("id") != REPOSITORY_ID
+            or (live["head"].get("repo") or {}).get("id") != REPOSITORY_ID
+        ):
+            raise CoordinationBlocked("original GitHub merge evidence changed before scope release")
+
+    verify_pr()
+    if "merged_head" in event:
+        lease = state["claims"].get(event["task_id"])
+        frozen = lease.get("source_identity") if lease else None
+        if not frozen or lease["generation"] != event["generation"] or (
+            event["source_head"] != frozen["head_sha"]
+            or not included(read, frozen["head_sha"], final_head)
+            or not included(read, frozen["base_sha"], final_base)
+        ):
+            raise CoordinationBlocked("original frozen source ancestry is not verified")
+    if not included(read, event["merge_sha"], snapshot["main_sha"]):
+        raise CoordinationBlocked("merged commit is no longer verified in current main")
+    verify_pr()
+    if read("branches/main")["commit"]["sha"] != snapshot["main_sha"]:
+        raise CoordinationBlocked("main changed during merged scope release")
+
+
 def _read_pull(read, read_threads, number, main, required):
     pull = read(f"pulls/{number}")
     if pull.get("number") != number or (pull["base"].get("repo") or {}).get("id") != REPOSITORY_ID:

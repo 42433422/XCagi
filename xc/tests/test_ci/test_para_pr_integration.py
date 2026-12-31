@@ -872,3 +872,187 @@ def test_original_release_command_after_verified_merge_reuses_git_ancestry(
             )
         assert not store.writes
         assert store.state["events"][-1]["kind"] != "MERGED_SCOPE_RELEASED"
+
+
+@pytest.mark.parametrize("outcome", ["pass", "source_diverged", "base_diverged", "main_lost", "cas_lost"])
+def test_advanced_merged_release_verifies_real_ancestry_and_cas(git_scope_repo, outcome):
+    worktree, baseline, git = git_scope_repo
+    git("checkout", "-b", "feature")
+    (worktree / "allowed.py").write_text("old feature\n")
+    git("add", "allowed.py")
+    git("commit", "-m", "frozen feature")
+    frozen_head = git("rev-parse", "HEAD")
+    (worktree / "allowed.py").write_text("advanced feature\n")
+    git("add", "allowed.py")
+    git("commit", "-m", "advanced feature")
+    final_head = git("rev-parse", "HEAD")
+    git("checkout", "main")
+    (worktree / "outside.py").write_text("new main base\n")
+    git("add", "outside.py")
+    git("commit", "-m", "advanced base")
+    final_base = git("rev-parse", "HEAD")
+    git("merge", "--no-ff", "feature", "-m", "verified merge")
+    merge_sha = git("rev-parse", "HEAD")
+    (worktree / "outside.py").write_text("later main\n")
+    git("add", "outside.py")
+    git("commit", "-m", "later main")
+    main_sha = git("rev-parse", "HEAD")
+
+    facts = LeaseFacts()
+    facts.pull["head"]["sha"] = frozen_head
+    facts.pull["base"]["sha"] = baseline
+    facts.branch["commit"]["sha"] = baseline
+    check = facts.source.add_execution(2, run_id=1002, check_id=2, suite_id=102)
+    check["name"] = facts.source.jobs[1002][0]["name"] = "contract"
+    store = MemoryStateStore(facts.snapshot(), ready=False)
+    store.state = coordination.claim(
+        store.state, task_id="work", owner="owner", session="session",
+        scopes=["xc/app/runtime.py"], source_head=frozen_head, source_pr=2,
+        snapshot_id=store.state["snapshot"]["snapshot_id"], token="e" * 32, now=NOW,
+    )
+    later = NOW + timedelta(seconds=10)
+    facts.pull.update(
+        state="closed", merged=True, merge_commit_sha=merge_sha,
+        merged_at=(NOW + timedelta(seconds=5)).isoformat(), closed_at=later.isoformat(),
+    )
+    facts.pull["head"]["sha"] = final_head
+    facts.pull["base"]["sha"] = final_base
+    facts.branch["commit"]["sha"] = main_sha
+    lose_proof = False
+
+    def read(path):
+        if path.startswith("pulls?state=open"):
+            return []
+        if path.startswith("pulls?state=closed"):
+            return [copy.deepcopy(facts.pull)]
+        if path.startswith("compare/"):
+            source, target = path.split("/")[1].split("?")[0].split("...")
+            actual = git("merge-base", source, target)
+            diverged = (
+                lose_proof and (
+                    (outcome == "source_diverged" and source == frozen_head)
+                    or (outcome == "base_diverged" and source == baseline)
+                    or (outcome == "main_lost" and source == merge_sha)
+                )
+            )
+            return {
+                "base_commit": {"sha": source},
+                "status": "ahead" if actual == source and not diverged else "diverged",
+                "behind_by": 0 if actual == source and not diverged else 1,
+                "merge_base_commit": {"sha": actual},
+            }
+        return facts.read(path)
+
+    fresh = engineering_state.collect_snapshot(read, facts.read_threads, now=later)
+    store.state = coordination.refresh_snapshot(store.state, fresh, now=later)
+    assert store.state["claims"]["work"]["status"] == "REVOKED"
+    lose_proof = True
+    if outcome == "cas_lost":
+        store.conflict = True
+    args = SimpleNamespace(
+        action="release", task="work", owner="owner", session="session",
+        token="e" * 32, generation=store.state["claims"]["work"]["generation"], path=[],
+    )
+    if outcome == "pass":
+        result = integration.engineering_command(
+            args, store=store, read=read, read_threads=facts.read_threads, clock=lambda: later
+        )
+        assert result["status"] == "PASS"
+        event = store.state["events"][-1]
+        assert event["source_head"] == frozen_head and event["merged_head"] == final_head
+        assert event["merged_base"] == final_base
+        assert store.state["claims"]["work"]["status"] == "REVOKED"
+    else:
+        with pytest.raises(coordination.CoordinationBlocked):
+            integration.engineering_command(
+                args, store=store, read=read, read_threads=facts.read_threads, clock=lambda: later
+            )
+        assert not store.writes
+
+
+@pytest.mark.parametrize("outcome", [
+    "pass", "changed_after_prepare", "ttl_expired", "snapshot_expired", "missing_clock",
+])
+def test_advanced_release_git_store_rechecks_ancestry_at_ref_write(outcome, monkeypatch):
+    from tests.test_ci.test_para_pr_coordination_store import FakeGitHub
+
+    facts = LeaseFacts()
+    objects = FakeGitHub()
+    final_head, merge_sha = "f" * 40, "e" * 40
+    proof_reads = []
+    revalidate = False
+    clock = [NOW + timedelta(seconds=10)]
+    if outcome == "missing_clock":
+        from threading import local
+
+        monkeypatch.setattr(integration, "_API_CLOCK", local())
+    else:
+        # Only the test replaces the official authenticated server clock.
+        monkeypatch.setattr(integration, "github_now", lambda: clock[0])
+
+    def read(path):
+        if path.startswith("pulls?state="):
+            closed = facts.pull["state"] == "closed"
+            return [copy.deepcopy(facts.pull)] if (("closed" in path) == closed) else []
+        if path == f"compare/{SHA}...{final_head}?per_page=1":
+            proof_reads.append(path)
+            if revalidate and outcome == "ttl_expired":
+                clock[0] = NOW + timedelta(seconds=61)
+            if revalidate and outcome == "snapshot_expired":
+                clock[0] = NOW + timedelta(seconds=311)
+            valid = not (revalidate and outcome == "changed_after_prepare")
+            return {"base_commit": {"sha": SHA}, "status": "ahead" if valid else "diverged",
+                    "behind_by": 0 if valid else 1, "merge_base_commit": {"sha": SHA}}
+        return facts.read(path)
+
+    def api(path, method="GET", body=None):
+        if path == "" or path.startswith("git/"):
+            return objects(path, method, body)
+        assert method == "GET"
+        return read(path)
+
+    store = coordination.GitHubStateStore(api)
+    revision = store.initialize(facts.snapshot(), now=NOW)
+    state = store.read()[1]
+    state = coordination.claim(
+        state, task_id="work", owner="owner", session="session",
+        scopes=["xc/app/runtime.py"], source_head=SHA, source_pr=2,
+        snapshot_id=state["snapshot"]["snapshot_id"], token="e" * 32, now=NOW,
+        ttl_seconds=60 if outcome == "ttl_expired" else 600,
+    )
+    revision = store.write(revision, state)
+    later = NOW + timedelta(seconds=10)
+    facts.pull.update(state="closed", merged=True, merge_commit_sha=merge_sha,
+                      merged_at=(NOW + timedelta(seconds=5)).isoformat(), closed_at=later.isoformat())
+    facts.pull["head"]["sha"] = final_head
+    facts.branch["commit"]["sha"] = merge_sha
+    fresh = engineering_state.collect_snapshot(read, facts.read_threads, now=later)
+    revoked = coordination.refresh_snapshot(store.read()[1], fresh, now=later)
+    revision = store.write(revision, revoked)
+    args = dict(task_id="work", owner="owner", session="session", token="e" * 32,
+                generation=revoked["claims"]["work"]["generation"],
+                snapshot_id=fresh["snapshot_id"], now=later)
+    proposed = coordination.release(
+        revoked, **args, verify_ancestor=lambda source, target: engineering_state.included(read, source, target)
+    )
+
+    def authorized():
+        nonlocal revalidate
+        revalidate = True
+
+    if outcome == "pass":
+        new_revision = store.write(revision, proposed, authorize=authorized)
+        assert store.read()[0] == new_revision
+        assert store.read()[1]["events"][-1]["merged_head"] == final_head
+        assert len(proof_reads) >= 3  # proposed, deterministic CAS prepare, final ref authorization
+    else:
+        reason = {
+            "changed_after_prepare": "ancestry",
+            "ttl_expired": "lease expired",
+            "snapshot_expired": "snapshot is stale",
+            "missing_clock": "fresh GitHub Date",
+        }[outcome]
+        with pytest.raises(coordination.CoordinationBlocked, match=reason):
+            store.write(revision, proposed, authorize=authorized)
+        assert store.read()[0] == revision
+        assert store.read()[1] == revoked
