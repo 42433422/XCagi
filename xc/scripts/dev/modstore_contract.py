@@ -43,7 +43,11 @@ PINNED_STORE_TREES = {
     # Expired support offer: exact-tree independent review; same original report
     # is reconfirmed within the original consent boundary, 35 targeted tests.
     # Independent review of 14 files, 160 refusal comparisons and 278 targeted tests.
-    "modstore_server": "ca6fab21a1d43a64f854d12ef2abe80b62cb2f1e",
+    # Independent exact-tree review after #3710: recording authorization, public
+    # installation guidance, release monitoring, and original quote semantics
+    # retained. Reviewed targeted checks: 18 recording, 77 consultation,
+    # 9 recovery monitor and 8 rebased classification cases.
+    "modstore_server": "8305ecedae1cdf8bcd2eaeb8a5647d5b5c14bcd6",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

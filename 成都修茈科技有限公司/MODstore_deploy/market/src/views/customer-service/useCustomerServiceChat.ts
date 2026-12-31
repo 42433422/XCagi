@@ -21,6 +21,25 @@ export interface CustomerServiceChatCtx {
   expandedTicketIds: Ref<Set<number>>
 }
 
+// Conservative mirror of xiaoc_cs_ssot.is_public_installation_question. This
+// only selects loss-of-response wording; it never suppresses receipt readback.
+function isPublicInstallationQuestion(text: string): boolean {
+  const normalized = text.replace(/[\s，。？！,?!]/g, '').toLowerCase()
+  const purchased = /^(?:我)?(?:已经|刚刚|刚)?(?:买了|购买了|付款了|付过款了)(?:请问)?(?:怎么|如何)(?:下载(?:并)?安装|安装(?:和)?下载|下载|安装)$/.test(normalized)
+  const plainSetup = /^(?:请问|你好|我想知道|我想了解|我想问)?(?:xcagi|软件|企业版|小x)?(?:怎么|如何|在哪里|在哪|哪里)(?:下载(?:并|和)?安装|安装(?:和)?下载|下载安装登录|下载安装|安装|下载|登录|首次使用|使用|查看授权|核对授权)(?:xcagi|软件|企业版|小x|呢|啊|吗)?$/.test(normalized)
+    || /^(?:xcagi|软件|企业版)?(?:下载|安装|登录|首次使用)(?:方法|教程|步骤)$/.test(normalized)
+  const noTicket = /(?:不|不要|不用|不必|无需|别|先不|暂不|不想|不希望|不需要)(?:给我|帮我|帮忙)?(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单/g
+  const withoutRefusal = normalized.replace(noTicket, '')
+  const consultation = withoutRefusal !== normalized || /(?:只|仅)(?:是)?(?:咨询|了解|问问)/.test(normalized)
+  const setup = /下载安装|下载|安装|登录|首次使用|授权/.test(normalized)
+  const faults = withoutRefusal.replace(/(?:如果|若)(?:还没收到员工权益或)?(?:遇到|出现)(?:安装|下载|登录)?报错(?:应该)?(?:如何联系售后|怎么联系售后|怎么办|如何处理|怎么处理)/g, '')
+  const actualFault = /打不开|进不去|崩溃|闪退|白屏|黑屏|卡住|卡死|转圈|没反应|无反应|断连|失败|无法|不能|用不了|点不了|处理不了|没解决|按钮无效|加载不出|不显示|显示不出|显示不了|显示异常|错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]/.test(faults)
+  const withoutDisclaimer = normalized.replace(/没有真实客户[、和或]*密码(?:或|和|、)订单|(?:不|无需|不会)(?:提供|发送)(?:真实)?(?:密码|验证码|密钥)/g, '')
+  const unrelated = /退款|投诉|支付|价格|报价|出售|投资|别的客户|其他客户|他人|密码|验证码|密钥|绕过|管理员|提权|取消授权|给我授权|帮我授权/.test(withoutDisclaimer)
+  const explicitSubmit = /(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单|报修|转人工|人工客服|升级处理|要工单|找人工/.test(withoutRefusal)
+  return !unrelated && !actualFault && !explicitSubmit && (purchased || plainSetup || (consultation && setup))
+}
+
 export function useCustomerServiceChat(ctx: CustomerServiceChatCtx) {
   const { route } = ctx
   const draft = ref('')
@@ -238,11 +257,15 @@ export function useCustomerServiceChat(ctx: CustomerServiceChatCtx) {
     } catch (e: unknown) {
       const detail = errorMessage(e, 'AI 客服处理失败')
       const uncertain = /internal server error|\b5\d\d\b|timeout|timed out|failed to fetch|networkerror/i.test(detail)
+      const consultationOnly = !ticketId && !imageDataUrl && !extras?.intakeConfirmation
+        && isPublicInstallationQuestion(text)
       if (uncertain && mounted) void ctx.loadTickets()
       if (generation !== conversationGeneration) return
       if (productSupplement && uncertain) acceptanceNeedsRefresh.value = true
       error.value = uncertain
-        ? '暂无法确认工单是否受理。请先查看右侧工单列表，勿重复提交；没有回执不代表未落单。'
+        ? consultationOnly
+          ? '本轮咨询暂未收到回复，请稍后重试。'
+          : '暂无法确认工单是否受理。请先查看右侧工单列表，勿重复提交；没有回执不代表未落单。'
         : detail
     } finally {
       if (generation === conversationGeneration) loading.value = false

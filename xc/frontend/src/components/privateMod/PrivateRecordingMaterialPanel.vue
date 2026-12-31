@@ -101,7 +101,7 @@ async function load(){if(!open.value||busy.value)return;const {e,signal}=begin()
 const sections = {steps:'操作流程', requirements:'待实现需求', issues:'可见问题', acceptance:'验收步骤', questions:'待澄清'}
 async function analyze(row){
   if(busy.value || editing.value || row.owner_id!==Number(account.marketUserId) || account.impersonatingMarketUserId) return
-  if(!window.confirm(`我已审查第 ${row.segment_index} 段，确认无敏感内容。同意将抽帧交给当前账号的视觉模型处理，按账号套餐计费，结果写入本工单。抽帧可能遗漏瞬时操作，不分析声音。`)) return
+  if(!window.confirm(`我已审查第 ${row.segment_index} 段，确认无敏感内容。同意将本段抽帧交给当前账号已授权的视觉模型服务处理（可能由第三方模型供应商处理），按账号套餐计费，结果写入本工单。不发送原始录像或声音，抽帧可能遗漏瞬时操作。`)) return
   const {e,signal}=begin()
   try {
     const form=new FormData()

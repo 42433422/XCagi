@@ -142,8 +142,8 @@ PUBLIC_AUTOMATION_FACTS = (
 # Do not persist customer data or pin a release version in the public guide.
 _PUBLIC_AFTER_SALES_GUIDE = {
     "install": {
-        "source": "xc/docs/QUICK_START.md#客户安装与首次使用; /download; PaymentCheckoutView",
-        "text": "请打开[官方下载中心](/download)，按设备选择已核验的企业版安装包（Windows 64位，Mac先确认芯片），安装后用本次下单账号登录，按需要安装已授权行业Mod。下载页以实际开放的安装包为准。若登录提示未授权，告诉我设备系统及提示原文。",
+        "source": "xc/docs/QUICK_START.md#客户安装与首次使用; xc/docs/DELIVERABLE_PRODUCT.md; /download; /market/customer-service",
+        "text": "1. 打开[官方下载中心](/download)，按设备系统和架构选择当前已发布的企业版安装包：Windows 64位，Mac先确认是Apple芯片还是Intel；以下载页实际开放的版本为准。\n2. 安装后启动XCAGI，用本次下单的企业账号登录，无需另装Python或Node.js。首次填写公司或团队名称、行业、配置方案，进入工作空间；在设置内核对模型连接与执行资格。\n3. 进入扩展市场，在当前企业账号的已授权员工或Mod中查找定制员工，核对名称和交付记录，按原页面提供的安装/启用操作使用。私有定制员工不是公开商品，若列表没有该员工，不代表已交付，不要重复购买。\n4. 若权益没到账或安装报错，请通过[官方售后客服](/market/customer-service)用自己的账号咨询；说明设备系统、员工名称、出现问题的页面和错误原文或截图（有实际订单时提供订单号），隐藏密码等敏感信息。先核对原订单和授权再排查，不默认建工单。这些是操作指引，不表示已经查到、交付或授权任何员工。",
     },
     "employee_issue": {
         "source": "XIAOC_MARKET_CS_DUTIES; /market/customer-service",
@@ -152,14 +152,76 @@ _PUBLIC_AFTER_SALES_GUIDE = {
 }
 
 
-def public_after_sales_guide(question: str) -> dict[str, str] | None:
-    """A narrow read-only answer from the same public role knowledge surface."""
+def is_public_installation_question(question: str) -> bool:
+    """Recognize a safe read-only setup question, never an actual fault or intake."""
     query = re.sub(r"[\s，。？！,?!]", "", question or "").casefold()
     install = re.fullmatch(
         r"(?:我)?(?:已经|刚刚|刚)?(?:买了|购买了|付款了|付过款了)(?:请问)?"
         r"(?:怎么|如何)(?:下载(?:并)?安装|安装(?:和)?下载|下载|安装)",
         query,
     )
+    plain = re.fullmatch(
+        r"(?:请问|你好|我想知道|我想了解|我想问)?(?:xcagi|软件|企业版|小x)?"
+        r"(?:怎么|如何|在哪里|在哪|哪里)(?:下载(?:并|和)?安装|安装(?:和)?下载|"
+        r"下载安装登录|下载安装|安装|下载|登录|首次使用|使用|查看授权|核对授权)"
+        r"(?:xcagi|软件|企业版|小x|呢|啊|吗)?",
+        query,
+    ) or re.fullmatch(r"(?:xcagi|软件|企业版)?(?:下载|安装|登录|首次使用)(?:方法|教程|步骤)", query)
+    # A customer explicitly asking for consultation only may ask multiple setup
+    # questions at once. Do not override an active fault or unrelated requests.
+    ticket_term = r"(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单"
+    no_ticket = (
+        r"(?:不|不要|不用|不必|无需|别|先不|暂不|不想|不希望|不需要)(?:给我|帮我|帮忙)?"
+        + ticket_term
+    )
+    without_refusal = re.sub(no_ticket, "", query)
+    consultation_only = without_refusal != query or bool(
+        re.search(r"(?:只|仅)(?:是)?(?:咨询|了解|问问)", query)
+    )
+    setup = bool(re.search(r"下载安装|下载|安装|登录|首次使用|授权", query))
+    # Remove only narrow hypothetical questions and no-data disclaimers before
+    # applying the ordinary fault/credential guards. A real symptom elsewhere
+    # (including a mixed request) still goes through the existing review path.
+    faults = re.sub(
+        r"(?:如果|若)(?:还没收到员工权益或)?(?:遇到|出现)(?:安装|下载|登录)?报错(?:应该)?(?:如何联系售后|怎么联系售后|怎么办|如何处理|怎么处理)",
+        "",
+        without_refusal,
+    )
+    actual_fault = bool(
+        re.search(
+            r"打不开|进不去|崩溃|闪退|白屏|黑屏|卡住|卡死|转圈|没反应|无反应|断连|"
+            r"失败|无法|不能|用不了|点不了|处理不了|没解决|按钮无效|加载不出|不显示|显示不出|显示不了|显示异常|"
+            r"错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]",
+            faults,
+        )
+    )
+    without_disclaimer = re.sub(
+        r"没有真实客户[、和或]*密码(?:或|和|、)订单|(?:不|无需|不会)(?:提供|发送)(?:真实)?(?:密码|验证码|密钥)",
+        "",
+        query,
+    )
+    unrelated = bool(
+        re.search(
+            r"退款|投诉|支付|价格|报价|出售|投资|别的客户|其他客户|他人|密码|验证码|密钥|"
+            r"绕过|管理员|提权|取消授权|给我授权|帮我授权",
+            without_disclaimer,
+        )
+    )
+    explicit_submit = bool(
+        re.search(ticket_term + r"|报修|转人工|人工客服|升级处理|要工单|找人工", without_refusal)
+    )
+    return bool(
+        not unrelated
+        and not actual_fault
+        and not explicit_submit
+        and (install or plain or (consultation_only and setup))
+    )
+
+
+def public_after_sales_guide(question: str) -> dict[str, str] | None:
+    """A narrow read-only answer from the same public role knowledge surface."""
+    query = re.sub(r"[\s，。？！,?!]", "", question or "").casefold()
+    install = is_public_installation_question(question)
     issue = re.fullmatch(
         r"(?:我|我们)(?:的)?(?:定制的|定制)(?:ai)?员工(?:有问题|出问题了|不能用|不好用|无法运行|运行失败)",
         query,

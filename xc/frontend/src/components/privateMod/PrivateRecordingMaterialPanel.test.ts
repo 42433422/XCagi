@@ -47,6 +47,8 @@ it('requires separate analysis consent and rereads the original ticket',async()=
   const confirm=vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
   try {
     await button.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('第三方模型供应商处理'))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('不发送原始录像或声音'))
     expect(apiFetch).toHaveBeenCalledTimes(1)
     await button.trigger('click')
     await flushPromises()

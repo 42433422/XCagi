@@ -16,11 +16,17 @@ def _register_scheduler_phase_02():
     def _monitor_release():
         from modstore_server.release_train_digest import monitor_officer_release
 
-        return _facade()._run_tracked_scheduler_job("deploy-release-officer", monitor_officer_release)
+        return _facade()._run_tracked_scheduler_job(
+            "deploy-release-officer", monitor_officer_release
+        )
 
     _facade()._scheduler.add_job(
-        _monitor_release, _facade().CronTrigger(minute="*/15", timezone="UTC"),
-        id="deploy-release-officer", replace_existing=True, coalesce=True, max_instances=1,
+        _monitor_release,
+        _facade().CronTrigger(minute="*/15", timezone="UTC"),
+        id="deploy-release-officer",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
     )
 
     def _autonomy_metrics_snapshot() -> None:

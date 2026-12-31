@@ -24,9 +24,7 @@ def attach_release_train_to_digest(record_id: int, bump_result: Dict[str, Any]) 
             row.release_kind = str(bump_result.get("kind") or "daily")
             session.commit()
     except RECOVERABLE_ERRORS:
-        logger.exception(
-            "release_train: attach to digest record_id=%s failed", record_id
-        )
+        logger.exception("release_train: attach to digest record_id=%s failed", record_id)
 
 
 def release_train_context_for_digest(
@@ -60,9 +58,7 @@ def release_train_context_for_digest(
                 "release_kind": kind or "daily",
             }
     except RECOVERABLE_ERRORS:
-        logger.exception(
-            "release_train: context for digest record_id=%s failed", record_id
-        )
+        logger.exception("release_train: context for digest record_id=%s failed", record_id)
         snapshot = snapshot_public()
         return {
             "release_train": snapshot.get("current"),
@@ -72,8 +68,39 @@ def release_train_context_for_digest(
         }
 
 
+def _frozen_product_version(fetch, repo, sha):
+    """Read the same immutable VERSION.md anchor used by Publish Release."""
+    import base64
+    import hashlib
+    import re
+
+    path = "xc/VERSION.md"
+    item = fetch(f"/repos/{repo}/contents/{path}", {"ref": sha})
+    if (
+        item.get("type") != "file"
+        or item.get("path") != path
+        or item.get("encoding") != "base64"
+        or type(item.get("size")) is not int
+        or not 0 < item["size"] <= 65536
+    ):
+        raise ValueError("invalid frozen product version file")
+    data = base64.b64decode("".join(item["content"].split()), validate=True)
+    if len(data) != item["size"]:
+        raise ValueError("frozen product version size mismatch")
+    blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+    if item.get("sha") != blob:
+        raise ValueError("frozen product version blob mismatch")
+    lines = [line for line in data.decode().splitlines() if "**XCAGI 稳定产品版本**" in line]
+    if len(lines) != 1:
+        raise ValueError("ambiguous frozen product version")
+    version = re.search(r"`([0-9]+(?:\.[0-9]+){3})`", lines[0])
+    if not version:
+        raise ValueError("invalid stable product version")
+    return version.group(1)
+
+
 def inspect_nightly_release(fetch, now, read_manifest):
-    """Follow the nightly candidate, even when unrelated main builds are newer."""
+    """Follow the nightly version and later trusted same-version recovery builds."""
     import re
     from datetime import datetime, timedelta
 
@@ -85,42 +112,68 @@ def inspect_nightly_release(fetch, now, read_manifest):
         {"branch": "main", "event": "workflow_dispatch", "per_page": "100"},
     )["workflow_runs"]
     candidates = []
+    trusted = []
     for run in runs:
-        if (
+        if not (
             run["path"] == f".github/workflows/{workflow}"
             and run["head_branch"] == "main"
             and run["event"] == "workflow_dispatch"
             and run["head_repository"]["full_name"] == repo
             and re.fullmatch(r"[0-9a-f]{40}", run["head_sha"])
-            and re.fullmatch(
-                r"chore\(release\): nightly candidate \d+(?:\.\d+){3} from daily changelog",
-                (run.get("head_commit") or {}).get("message", "").strip(),
-            )
         ):
-            candidates.append(run)
+            continue
+        trusted.append(run)
+        marker = re.fullmatch(
+            r"chore\(release\): nightly candidate ([0-9]+(?:\.[0-9]+){3}) from daily changelog",
+            (run.get("head_commit") or {}).get("message", "").strip(),
+        )
+        if marker:
+            candidates.append((run, marker.group(1)))
     day = (now + timedelta(hours=8) - timedelta(hours=3)).date().isoformat()
     if not candidates:
         return {"ref": day, "state": "candidate_missing"}
-    run = max(candidates, key=lambda r: (r["created_at"], r["id"]))
-    created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+
+    def order(run):
+        return datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")), run["id"]
+
+    anchor, version = max(candidates, key=lambda row: order(row[0]))
+    created, _ = order(anchor)
     if (created + timedelta(hours=8)).date().isoformat() < day:
         return {"ref": day, "state": "candidate_missing"}
+    versions = {}
+
+    def source_version(run):
+        sha = run["head_sha"]
+        if sha not in versions:
+            versions[sha] = _frozen_product_version(fetch, repo, sha)
+        return versions[sha]
+
+    if source_version(anchor) != version:
+        raise ValueError("nightly marker disagrees with frozen version")
+    # Only a settled failed nightly build needs recovery. Never displace a
+    # still-running or successful anchor merely because another main build exists.
+    run = anchor
+    if anchor["status"] == "completed" and anchor.get("conclusion") in {
+        "failure",
+        "cancelled",
+        "timed_out",
+        "startup_failure",
+    }:
+        # Newest trusted recovery of exactly the same version wins; neither
+        # an unrelated older build nor an unreadable candidate becomes authority.
+        run = next(
+            candidate
+            for candidate in sorted(trusted, key=order, reverse=True)
+            if order(candidate) >= order(anchor) and source_version(candidate) == version
+        )
     rid, attempt, sha = run["id"], run["run_attempt"], run["head_sha"]
-    evidence = {
-        "ref": f"{rid}:{attempt}",
-        "sha": sha,
-        "version": run["head_commit"]["message"].split()[3],
-    }
+    evidence = {"ref": f"{rid}:{attempt}", "sha": sha, "version": version}
     jobs = fetch(f"{actions}/runs/{rid}/jobs", {"filter": "latest", "per_page": "100"})
     if not jobs["jobs"] or jobs["total_count"] != len(jobs["jobs"]):
         raise ValueError("incomplete release jobs")
     blocked, pending = [], []
     for job in jobs["jobs"]:
-        if (
-            job["head_sha"] != sha
-            or job["run_id"] != rid
-            or job["run_attempt"] > attempt
-        ):
+        if job["head_sha"] != sha or job["run_id"] != rid or job["run_attempt"] > attempt:
             raise ValueError("release job identity mismatch")
         if job["status"] != "completed":
             pending.append(job["name"])
@@ -139,9 +192,7 @@ def inspect_nightly_release(fetch, now, read_manifest):
     else:
         finished = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
         state = (
-            "publication_overdue"
-            if now - finished > timedelta(hours=1)
-            else "awaiting_publication"
+            "publication_overdue" if now - finished > timedelta(hours=1) else "awaiting_publication"
         )
     return dict(evidence, state=state)
 

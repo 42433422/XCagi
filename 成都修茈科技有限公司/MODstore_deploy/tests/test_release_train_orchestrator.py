@@ -78,9 +78,7 @@ def test_release_officer_follows_candidate_and_deduplicates(tmp_path, monkeypatc
         head_branch="main",
         event="workflow_dispatch",
         head_repository={"full_name": "42433422/XCagi"},
-        head_commit={
-            "message": "chore(release): nightly candidate 1.2.3.4 from daily changelog"
-        },
+        head_commit={"message": "chore(release): nightly candidate 1.2.3.4 from daily changelog"},
         id=123,
         head_sha=sha,
         created_at=now.isoformat(),
@@ -97,6 +95,20 @@ def test_release_officer_follows_candidate_and_deduplicates(tmp_path, monkeypatc
     )
 
     def fetch(path, params):
+        if path.endswith("/contents/xc/VERSION.md"):
+            import base64
+            import hashlib
+
+            data = "| **XCAGI 稳定产品版本** | `1.2.3.4` |".encode()
+            assert params == {"ref": sha}
+            return {
+                "type": "file",
+                "path": "xc/VERSION.md",
+                "encoding": "base64",
+                "size": len(data),
+                "sha": hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest(),
+                "content": base64.b64encode(data).decode(),
+            }
         if path.endswith("/jobs"):
             return {"total_count": 1, "jobs": [job]}
         return {"workflow_runs": [dict(run, head_commit={"message": "other"}), run]}
@@ -133,9 +145,5 @@ def test_release_officer_follows_candidate_and_deduplicates(tmp_path, monkeypatc
         with pytest.raises(RuntimeError, match="nightly:123:2:build_blocked"):
             duty.monitor_officer_release()
     with models.get_session_factory()() as db:
-        row = (
-            db.query(PendingBriefTask)
-            .filter_by(source_ref="nightly:123:2:build_blocked")
-            .one()
-        )
+        row = db.query(PendingBriefTask).filter_by(source_ref="nightly:123:2:build_blocked").one()
         assert row.owner_employee_id == "deploy-release-officer"

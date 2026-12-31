@@ -173,8 +173,9 @@ def _clear_after_sales_question(db: Session, user: User, text: str) -> tuple[str
         if license.desktop_access and license.active_plan_id != PERSONAL_PLAN_ID:
             return ("我是小C。你当前账号有企业桌面使用权益。" + guide["text"], guide["source"])
         return (
-            "我是小C。请打开[官方下载中心](/download)核对设备对应版本。"
-            "目前尚不能确认你的企业桌面权益，请告诉我购买的是哪个产品或订单号，我会帮你核对；不要另行购买。",
+            "我是小C。"
+            + guide["text"]
+            + "目前尚不能确认你的企业桌面权益，请告诉我购买的是哪个产品或订单号，我会帮你核对；不要另行购买。",
             guide["source"],
         )
     return ("我是小C。别着急。" + guide["text"] + "目前尚未建单，也未通知研发。", guide["source"])

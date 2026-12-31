@@ -218,15 +218,23 @@ async def _process_customer_turn(
     if accepted_report:
         report, review = accepted_report, pending_intake_review()
     elif renewal is None and body.intake_confirmation is None and status_number is None:
-        report, review = intake_report_for_message(
-            db,
-            user=user,
-            message=message,
-            session_id=body.session_id,
-            target_ticket_id=target_ticket_id,
+        from modstore_server.xiaoc_cs_ssot import public_after_sales_guide
+
+        guide = (
+            public_after_sales_guide(message)
+            if target_ticket_id is None and not ctx.get("has_image")
+            else None
         )
-        if review is None and report is not None:
-            review = await review_report_async(report)
+        if not guide or guide["topic"] != "install":
+            report, review = intake_report_for_message(
+                db,
+                user=user,
+                message=message,
+                session_id=body.session_id,
+                target_ticket_id=target_ticket_id,
+            )
+            if review is None and report is not None:
+                review = await review_report_async(report)
     try:
         result = handle_customer_message(
             db,

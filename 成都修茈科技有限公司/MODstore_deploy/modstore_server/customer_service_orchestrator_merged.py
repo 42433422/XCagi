@@ -806,6 +806,36 @@ def handle_customer_message(
             may_offer_confirmation=False,
             support_offer_renewal=support_offer_renewal if open_ticket is None else None,
         )
+    # Read-only setup questions use the versioned public guide without a model
+    # review. Existing ticket ownership, privilege refusal, and confirmations
+    # have already been checked; this route never creates or dispatches a ticket.
+    if not (
+        target_ticket_id is not None
+        or image_data_url
+        or intake_confirmation is not None
+        or accepted_support_offer
+    ):
+        from modstore_server.xiaoc_cs_ssot import public_after_sales_guide
+
+        guide = public_after_sales_guide(text)
+        if guide and guide["topic"] == "install":
+            return record_chat_only_reply(
+                db,
+                original=user_msg,
+                user=user,
+                session=_facade().session_payload(session),
+                default_reply=guide["text"],
+                intent="general",
+                classified={
+                    "intent": "general",
+                    "need_ticket": False,
+                    "source": "public_setup_guide",
+                },
+                extracted={},
+                reviewed_report=None,
+                intake_review=None,
+                may_offer_confirmation=False,
+            )
     anchored = target_ticket_id is not None and open_ticket is not None
     same_source_report = bool(
         open_ticket

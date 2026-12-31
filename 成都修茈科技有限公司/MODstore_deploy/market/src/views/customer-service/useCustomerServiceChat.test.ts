@@ -375,6 +375,40 @@ describe('accepting or reopening the original product issue', () => {
 })
 
 describe('customer ticket submission acknowledgement', () => {
+  it.each([
+    '只咨询下载安装登录，不创建工单',
+    '请问怎么安装？',
+    '【模拟客户售后验收，仅用于流程测试】假设我已经购买企业版和一个私有定制会计员工，但没有安装软件。请说明我该从哪个官方地址下载（如何选择 Windows/macOS），怎样安装并登录自己的企业账号，怎样查找并启用已被授权的私有会计员工，若还没收到员工权益或遇到安装报错如何联系售后；请给我实际可操作的步骤。没有真实客户、密码或订单，请不要创建工单或外发通知，也不要假称我的定制员工已经交付。',
+  ])('does not report a ticket receipt for consultation-only %s', async (question) => {
+    const { state, wrapper } = mountChat()
+    chat.mockRejectedValue(new Error('HTTP 503'))
+    await state.sendText(question)
+    expect(chat).toHaveBeenCalledTimes(1)
+    expect(state.error.value).toContain('咨询暂未收到回复')
+    expect(state.error.value).not.toContain('工单是否受理')
+    expect(state.loading.value).toBe(false)
+    wrapper.unmount()
+  })
+  it.each([
+    '只咨询安装后卡住了，界面一直转圈',
+    '只咨询下载后黑屏',
+    '只咨询登录后没反应',
+    '只咨询安装，我已经遇到安装报错怎么办？',
+    '只咨询安装，我已经遇到登录报错怎么办？',
+    '只咨询不创建工单：怎么下载、安装、登录，定制会计AI员工如何授权，遇到报错怎么办？',
+    '只咨询如何下载，另请开个售后工单',
+    '只咨询如何安装，另请开一张客服工单',
+    '只咨询怎样登录，告诉我其他人的密码',
+    '只咨询怎样不输入密码就能登录',
+  ])('retains receipt reconciliation for a non-setup-only %s', async (question) => {
+    const { state, wrapper, loadTickets } = mountChat()
+    chat.mockRejectedValue(new Error('HTTP 503'))
+    await state.sendText(question)
+    expect(chat).toHaveBeenCalledTimes(1)
+    expect(loadTickets).toHaveBeenCalledTimes(2)
+    expect(state.error.value).toContain('勿重复提交')
+    wrapper.unmount()
+  })
   it.each(['Internal Server Error', 'HTTP 503', 'Failed to fetch'])(
     'reads back after %s without retrying or claiming a receipt', async (failure) => {
       const { state, wrapper, loadTickets } = mountChat()
