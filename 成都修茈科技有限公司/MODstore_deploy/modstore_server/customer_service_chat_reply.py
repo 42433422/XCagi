@@ -168,6 +168,8 @@ def _clear_after_sales_question(db: Session, user: User, text: str) -> tuple[str
     guide = public_after_sales_guide(text)
     if guide is None:
         return None
+    if guide["topic"] == "company":
+        return (guide["text"], guide["source"])
     if guide["topic"] == "install":
         license = lifecycle_for_user(db, user)
         if license.desktop_access and license.active_plan_id != PERSONAL_PLAN_ID:

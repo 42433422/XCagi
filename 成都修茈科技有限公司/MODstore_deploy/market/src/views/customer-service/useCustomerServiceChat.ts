@@ -25,6 +25,8 @@ export interface CustomerServiceChatCtx {
 // only selects loss-of-response wording; it never suppresses receipt readback.
 function isPublicInstallationQuestion(text: string): boolean {
   const normalized = text.replace(/[\s，。？！,?!]/g, '').toLowerCase()
+  const company = /^(?:(?:请问)?(?:你们|贵公司|修茈科技|成都修茈科技)(?:是(?:一家)?什么公司|做什么(?:的)?|是(?:不是)?无人ai公司(?:吗)?|(?:的)?公司介绍)|(?:请)?介绍一下(?:你们(?:公司)?|成都修茈科技|修茈科技)|(?:请问)?(?:你们|贵公司)(?:的)?产品(?:叫什么|是什么)(?:呢|吗)?)$/.test(normalized)
+  if (company) return true
   const purchased = /^(?:我)?(?:已经|刚刚|刚)?(?:买了|购买了|付款了|付过款了)(?:请问)?(?:怎么|如何)(?:下载(?:并)?安装|安装(?:和)?下载|下载|安装)$/.test(normalized)
   const plainSetup = /^(?:请问|你好|我想知道|我想了解|我想问)?(?:xcagi|软件|企业版|小x)?(?:怎么|如何|在哪里|在哪|哪里)(?:下载(?:并|和)?安装|安装(?:和)?下载|下载安装登录|下载安装|安装|下载|登录|首次使用|使用|查看授权|核对授权)(?:xcagi|软件|企业版|小x|呢|啊|吗)?$/.test(normalized)
     || /^(?:xcagi|软件|企业版)?(?:下载|安装|登录|首次使用)(?:方法|教程|步骤)$/.test(normalized)
