@@ -232,15 +232,15 @@ def _match_contacts(contacts: list[str], root: Path, keys: dict[str, str]) -> li
         return []
     matched: list[dict[str, str]] = []
     seen: set[str] = set()
-    for username, remark, nick in rows:
-        u = str(username or "").strip()
+    for talker, remark, nick in rows:
+        u = str(talker or "").strip()
         if not u or u in seen:
             continue
         names = {str(remark or "").strip().lower(), str(nick or "").strip().lower(), u.lower()}
         if not any(w in names for w in wanted):
             continue
         seen.add(u)
-        matched.append({"username": u, "name": str(remark or "").strip() or str(nick or "").strip() or u})
+        matched.append({"talker": u, "name": str(remark or "").strip() or str(nick or "").strip() or u})
     return matched
 
 
@@ -304,7 +304,7 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
         return {"ok": False, "error": "微信数据库或密钥未配置", "items": []}
     matched = _match_contacts(contacts, root, keys)
     counts["matched"] = len(matched)
-    counts["groups"] = sum("@chatroom" in row["username"] for row in matched)
+    counts["groups"] = sum("@chatroom" in row["talker"] for row in matched)
     counts["reason"] = "no_match"
     if not matched:
         _inbox_diagnostic_emit(counts)
@@ -317,11 +317,10 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
     newest_group_ts = 0
     try:
         for contact in matched:
-            username = contact["username"]
-            # 微信表名固定为 Msg_<md5(username)>，仅用于定位本地表，不作安全用途。
-            # lgtm[py/weak-sensitive-data-hashing]
-            table = "Msg_" + hashlib.md5(username.encode("utf-8"), usedforsecurity=False).hexdigest()
-            is_group = "@chatroom" in username
+            talker = contact["talker"]
+            # 微信表名固定为 Msg_<md5(会话标识)>，仅用于定位本地表，不作安全用途。
+            table = "Msg_" + hashlib.md5(talker.encode("utf-8"), usedforsecurity=False).hexdigest()
+            is_group = "@chatroom" in talker
             for rel, conn in shards:
                 if conn is None or not _table_exists(conn, table):
                     continue
@@ -375,8 +374,8 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
                     parsed.append(
                         {
                             "contact": contact["name"],
-                            "username": username,
-                            "verified_peer": sender if not is_group and sender == username and len(text) <= 600 else "",
+                            "username": talker,
+                            "verified_peer": sender if not is_group and sender == talker and len(text) <= 600 else "",
                             "receiving_account": self_wxid,
                             "text": text[:600],
                             "local_id": int(local_id or 0),
