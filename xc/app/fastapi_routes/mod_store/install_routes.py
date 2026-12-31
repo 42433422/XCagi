@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
@@ -56,12 +58,35 @@ class InstallRoutes:
                 await file.close()
                 raise
             resolved_activate = activate if activate is not None else form_activate
-            return await packages().upload(
+            from app.application.mod_delivery_receipt_outbox import employee_receipt_identity, record_employee_upload
+
+            identity = employee_receipt_identity(request)
+            def observe(archive: Path, succeeded: bool) -> None:
+                if identity and employee_receipt_identity(request) == identity:
+                    record_employee_upload(identity, archive, succeeded)
+
+            result = await packages().upload(
                 file,
                 True if resolved_activate is None else resolved_activate,
                 owner_scope=owner_scope,
                 owner_scope_check=resolve_owner_scope,
+                **({"employee_observe": observe} if identity else {}),
             )
+            if identity:
+                # The original login/refresh retry also handles offline queued events.
+                from app.application.private_mod_delivery_context import _private_delivery_market_token
+                from app.application.mod_delivery_receipt_outbox import retry_delivery_receipts_best_effort
+
+                try:
+                    async with asyncio.timeout(3):
+                        token = await _private_delivery_market_token(request)
+                        if token and employee_receipt_identity(request) == identity:
+                            await retry_delivery_receipts_best_effort(request, token)
+                except Exception:  # Independent receipt network path must never undo an install result.
+                    import logging
+
+                    logging.getLogger(__name__).warning("Employee receipt synchronization deferred", exc_info=True)
+            return result
 
         self.mod_store_upload = mod_store_upload
 

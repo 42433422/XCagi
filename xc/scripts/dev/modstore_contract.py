@@ -52,7 +52,10 @@ PINNED_STORE_TREES = {
     # preserved by isolated host/server and normal HTTP combined regressions.
     # Independently reviewed same-host ordinary Mod update and published OTA
     # evidence followup; exact server tree, 22 focused tests on latest main.
-    "modstore_server": "f8edfdab969de673d0b967d93ab16301ac3d1811",
+    # Private employee delivery/install receipts: exact reviewed V4 source tree;
+    # independently verified live-admin/disabled-account boundaries, version and
+    # payload binding, retry idempotence, native host-to-market HTTP contracts.
+    "modstore_server": "788f2b1ae11745f962f89fec1e7eea16d9027c3d",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

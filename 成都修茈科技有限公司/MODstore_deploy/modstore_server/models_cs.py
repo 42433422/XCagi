@@ -295,3 +295,33 @@ def init_default_customer_service_standards() -> None:
                 continue
             session.add(CustomerServiceStandard(**row))
         session.commit()
+
+
+class PrivateEmployeeInstallGrant(Base):
+    """An administrator-authorized, verified private employee release identity."""
+
+    __tablename__ = "private_employee_install_grants"
+    __table_args__ = (UniqueConstraint("user_id", "artifact_id", "version"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    artifact_id = Column(String(128), nullable=False)
+    version = Column(String(64), nullable=False)
+    package_sha256 = Column(String(64), nullable=False)
+    administrator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(UTC), nullable=False)
+
+
+class PrivateEmployeeInstallReceipt(Base):
+    """Authenticated client observations; these are not remote device attestation."""
+
+    __tablename__ = "private_employee_install_receipts"
+    __table_args__ = (UniqueConstraint("user_id", "receipt_id"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    grant_id = Column(Integer, ForeignKey("private_employee_install_grants.id"), nullable=False)
+    receipt_id = Column(String(36), nullable=False)
+    stage = Column(String(24), nullable=False)
+    observed_at = Column(String(40), nullable=False)
+    received_at = Column(DateTime, default=lambda: datetime.now(UTC), nullable=False)

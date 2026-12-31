@@ -6,9 +6,12 @@ import asyncio
 import hashlib
 import inspect
 import json
+import logging
+import re
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from xcagi_core import write_private
@@ -24,6 +27,10 @@ _DELIVERY_ERRORS: tuple[type[Exception], ...] = RECOVERABLE_ERRORS + (
 
 
 _INTERACTIVE_RETRY_SECONDS = 3.0
+logger = logging.getLogger(__name__)
+_EMPLOYEE_RECEIPT_ENDPOINT = "/api/customer-service/employee-install-receipts"
+_EMPLOYEE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,95}\Z")
+
 
 
 def _digest(value: Any) -> str:
@@ -238,6 +245,157 @@ async def retry_delivery_receipts(request: Request, market_token: str) -> dict[s
     return await _retry(request, market_token, _retry_summary())
 
 
+def employee_receipt_identity(request: Request) -> tuple[str, int] | None:
+    """Resolve the actual logged-in market account, excluding administrative impersonation."""
+    from app.application.private_delivery_sync import _identity
+
+    try:
+        return _identity(request)
+    except _DELIVERY_ERRORS + (TypeError, ValueError):
+        return None
+
+
+def _employee_events(identity: tuple[str, int]) -> Path:
+    owner, market_id = identity
+    return _directory(f"{owner}:market:{market_id}:employee-install")
+
+
+def _employee_content_identity(pid: str) -> str | None:
+    from app.infrastructure.mods.employee_registry import _payload_files, get_employee_registry
+    from app.infrastructure.mods.management.paths import trusted_child_path
+
+    root = trusted_child_path(get_employee_registry().mods_root, "_employees", directory=True)
+    target = trusted_child_path(root, pid, directory=True) if root else None
+    files = _payload_files(Path(target)) if target else None
+    return _digest({str(path): value for path, value in files.items()}) if files is not None else None
+
+
+def _store_employee_event(identity: tuple[str, int], payload: dict[str, Any], content: str | None = None) -> None:
+    # Unique observed event rather than a digest of a package: reinstallation is a new observation.
+    directory = _employee_events(identity)
+    _save(directory / (payload["receipt_id"] + ".json"), {
+        "market_user_id": identity[1], "payload": payload,
+        "local_content_identity": content, "reported": False,
+    })
+
+
+def record_employee_upload(identity: tuple[str, int], archive: Path, succeeded: bool) -> None:
+    """Observe the actual signed upload result, never trust a package-supplied success flag."""
+    from app.infrastructure.mods.artifact_constants import ARTIFACT_EMPLOYEE_PACK, normalize_artifact
+    from app.infrastructure.mods.package_signing import verify_signed_package_bytes
+    from app.infrastructure.mods.solution_employee_proof import verified_employee_archive
+    from app.infrastructure.mods.package import ModPackageError, ModSignatureError
+    from zipfile import BadZipFile
+
+    try:
+        verified = verify_signed_package_bytes(archive.read_bytes())
+        manifest = verified["manifest"]
+        pid, version, sha = manifest["id"], manifest["version"], verified["package_sha256"]
+        if normalize_artifact(manifest) != ARTIFACT_EMPLOYEE_PACK or not _EMPLOYEE_ID.fullmatch(pid):
+            return
+        if not isinstance(version, str) or not version or len(version) > 96:
+            return
+        content = None
+        if succeeded:
+            from app.infrastructure.mods.employee_registry import get_employee_registry
+
+            item = {"package_id": pid, "version": version, "sha256": sha}
+            with get_employee_registry()._write_lock(pid):
+                content = _employee_content_identity(pid)
+                if not content or not verified_employee_archive(archive.resolve(), item):
+                    return  # registration alone is not verified installed bytes
+        _store_employee_event(identity, {
+            "receipt_id": str(uuid4()), "artifact_id": pid, "installed_version": version,
+            "package_sha256": sha, "stage": "installed" if succeeded else "install_failed",
+            "observed_at": utc_now_iso_z(timespec="microseconds"),
+        }, content)
+    except (ModPackageError, ModSignatureError, BadZipFile, OSError, ValueError, KeyError, TypeError):
+        logger.warning("Employee install receipt observation unavailable")
+
+
+def prepare_employee_uninstall(request: Request, pid: str) -> tuple[tuple[str, int], dict[str, Any]] | None:
+    """Only uninstall observations backed by this account's prior verified install event."""
+    identity = employee_receipt_identity(request)
+    if not identity:
+        return None
+    try:
+        content = _employee_content_identity(pid)
+        if not content:
+            return None
+        matches = []
+        for path in _employee_events(identity).glob("*.json"):
+            row = json.loads(path.read_text())
+            payload = row["payload"]
+            if payload["artifact_id"] == pid and payload["stage"] in ("installed", "uninstalled"):
+                matches.append(row)
+        if not matches:
+            return None
+        last = max(matches, key=lambda row: row["payload"]["observed_at"])
+        if last["payload"]["stage"] != "installed" or last.get("local_content_identity") != content:
+            return None
+        return identity, last["payload"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def record_employee_uninstall(observation: tuple[tuple[str, int], dict[str, Any]] | None) -> None:
+    if not observation:
+        return
+    identity, prior = observation
+    try:
+        _store_employee_event(identity, dict(prior, receipt_id=str(uuid4()), stage="uninstalled", observed_at=utc_now_iso_z(timespec="microseconds")))
+    except (OSError, ValueError):
+        logger.warning("Employee uninstall receipt observation unavailable")
+
+
+async def _retry_employee_events(request: Request, market_token: str) -> None:
+    from app.application.private_mod_delivery_artifacts import custom_delivery_remote_json
+    from app.infrastructure.mods.state_lock import state_lock
+
+    identity = employee_receipt_identity(request)
+    if not identity:
+        return
+    directory = _employee_events(identity)
+    try:
+        with state_lock(directory):
+            rows = []
+            for path in directory.glob("*.json"):
+                try:
+                    row = json.loads(path.read_text())
+                    if row.get("market_user_id") == identity[1] and not row.get("reported"):
+                        rows.append((path, row))
+                except (OSError, ValueError):
+                    continue
+            if not rows:
+                return
+            response = await custom_delivery_remote_json(market_token, _EMPLOYEE_RECEIPT_ENDPOINT + "/authorized")
+            data = response.get("data") or {}
+            if response.get("success") is not True or data.get("market_user_id") != identity[1]:
+                return
+            allowed = {
+                (item.get("artifact_id"), item.get("installed_version"), item.get("package_sha256"))
+                for item in data.get("artifacts", []) if isinstance(item, dict)
+            }
+            for path, row in sorted(rows, key=lambda pair: pair[1]["payload"]["observed_at"]):
+                if employee_receipt_identity(request) != identity:
+                    return
+                payload = row["payload"]
+                if set(payload) != {"receipt_id", "artifact_id", "installed_version", "package_sha256", "stage", "observed_at"}:
+                    continue
+                if (payload["artifact_id"], payload["installed_version"], payload["package_sha256"]) not in allowed:
+                    continue
+                result = await custom_delivery_remote_json(market_token, _EMPLOYEE_RECEIPT_ENDPOINT, method="POST", payload=payload)
+                if (result.get("success") is True
+                    and (result.get("data") or {}).get("receipt_id") == payload["receipt_id"]
+                    and (result.get("data") or {}).get("verification_status") in {"pending_verification", "verified"}):
+                    row["reported"] = True
+                    _save(path, row)
+    except _DELIVERY_ERRORS:
+        logger.info("Employee install receipt delivery deferred")
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("Employee receipt queue unavailable")
+
+
 async def _retry(request: Request, market_token: str, summary: dict[str, int]) -> dict[str, int]:
     from app.application.tenant_workspace_prefs import resolve_workspace_owner_id
     from app.infrastructure.auth.dependencies import get_logged_in_user
@@ -246,6 +404,12 @@ async def _retry(request: Request, market_token: str, summary: dict[str, int]) -
     owner = resolve_workspace_owner_id(request, get_logged_in_user(request))
     if not owner or not market_token:
         return summary
+    try:
+        # Bound the extra work so unrelated module receipt retries still run.
+        async with asyncio.timeout(1.5):
+            await _retry_employee_events(request, market_token)
+    except TimeoutError:
+        pass
     try:
         with state_lock(_directory(owner)):
             return await _retry_owner_receipts(request, market_token, owner, summary)

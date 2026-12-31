@@ -230,11 +230,18 @@ export const xcmaxAdminApi = {
   getUserPrivateDelivery(userId: number) {
     return api.get(`/api/xcmax/admin/market/users/${userId}/private-delivery`);
   },
+  authorizeUserEmployeeInstallReceipt(userId: number, packageBase64: string) {
+    return api.post(`/api/xcmax/admin/market/users/${userId}/private-delivery/employee-install-receipts/authorize`, { package_base64: packageBase64 })
+  },
+  getUserEmployeeInstallReceipts(userId: number, after = '') {
+    const query = after ? `?after=${encodeURIComponent(after)}` : ''
+    return api.get(`/api/xcmax/admin/market/users/${userId}/private-delivery/employee-install-receipts${query}`)
+  },
   listUserCustomEmployees(userId: number, username = '') {
     const query = username ? `?username=${encodeURIComponent(username)}` : '';
     return api.get(`/api/xcmax/admin/market/users/${userId}/private-delivery/employees${query}`);
   },
-  sendCustomEmployee(userId: number, payload: { mod_id: string; username?: string; note?: string }) {
+  sendCustomEmployee(userId: number, payload: { mod_id: string; expected_version: string; expected_payload_sha256: string; username?: string; note?: string }) {
     return api.post(`/api/xcmax/admin/market/users/${userId}/private-delivery/send-employee`, payload);
   },
   bindUserMod(userId: number, modId: string) {
