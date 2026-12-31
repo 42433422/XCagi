@@ -16,8 +16,10 @@ def _codex_cli_command(cli_path: str, prompt: str, output_path: Path, cwd: str) 
     ).strip()
     if sandbox not in {"read-only", "workspace-write", "danger-full-access"}:
         sandbox = "workspace-write"
+    model = os.environ.get("XCAGI_SUPER_CODEX_MODEL", "").strip()
     return [
         cli_path,
+        *(["--model", model] if model else []),
         "--ask-for-approval",
         "never",
         "exec",

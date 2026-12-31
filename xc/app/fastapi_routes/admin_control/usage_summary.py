@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import Request
@@ -138,7 +142,7 @@ class UsageSummary:
                 snapshot = await collect_snapshot()
             except self._errors.recoverable():
                 pass
-        return project_model_resources(local, snapshot)
+        return await asyncio.to_thread(project_model_resources, local, snapshot)
 
 
 def project_model_resources(local: JsonObject, snapshot: JsonObject | None = None) -> JsonObject:
@@ -155,7 +159,10 @@ def project_model_resources(local: JsonObject, snapshot: JsonObject | None = Non
     available = local.get("available") is True and local.get("estimated") is not True
     by_model = local.get("by_model") if available else {}
     by_model = by_model if isinstance(by_model, dict) else {}
-    from app.application.quota_window_projection import xiaomi_credit_windows
+    from app.application.quota_window_projection import (
+        codex_subscription_windows,
+        xiaomi_credit_windows,
+    )
 
     snapshot = snapshot or {}
     providers = []
@@ -165,10 +172,28 @@ def project_model_resources(local: JsonObject, snapshot: JsonObject | None = Non
             if isinstance(name, str) and name.partition("/")[0].lower() in aliases and isinstance(item, dict)
         ]
         status, windows = "unknown", []
-        if provider == "MiMo" and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+        if provider == "Codex":
+            try:
+                path = os.getenv("XCAGI_CODEX_QUOTA_FILE")
+                owner = os.getenv("XCAGI_PLATFORM_CODEX_ACCOUNT_ID")
+                if sys.platform == "darwin" and path is None and owner is None:
+                    root = Path.home() / "Library/Application Support/XCAGI/CodexQuota"
+                    owner = (root / "account").read_text(encoding="utf-8").strip()
+                    path = root / "snapshot.json"
+                data = json.loads(Path(path).read_text(encoding="utf-8")) if owner and path else None
+                if isinstance(data, dict):
+                    status, windows, _ = codex_subscription_windows(
+                        data, expected_account_id=owner,
+                        checked_at=data.get("checked_at"),
+                    )
+            except (OSError, ValueError):
+                status = "unknown"
+        if provider in {"Kimi","MiMo"} and snapshot.get("ok") is True and snapshot.get("scope") == "platform_ai_employees" and snapshot.get("live_probe") is False:
+            from app.application.quota_window_projection import kimi_code_windows
+            source, project = ("kimi_code", kimi_code_windows) if provider == "Kimi" else ("xiaomi", xiaomi_credit_windows)
             for row in snapshot.get("providers") or []:
-                if isinstance(row, dict) and row.get("provider") == "xiaomi" and row.get("configured") is True:
-                    status, windows = xiaomi_credit_windows(row, checked_at=snapshot.get("checked_at"))
+                if isinstance(row, dict) and row.get("provider") == source and row.get("configured") is True:
+                    status, windows = project(row, checked_at=snapshot.get("checked_at"))
                     break
         providers.append({
             "provider": provider,

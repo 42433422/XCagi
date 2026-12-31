@@ -57,6 +57,6 @@ type Resources = {
 }
 defineProps<{ data: Resources | null; loading: boolean; error: string }>()
 defineEmits<{ refresh: [] }>()
-const fmt = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(v) : '未知'
+const fmt = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(v) : '未知'
 const dateLabel = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? new Date(v).toLocaleString('zh-CN') : '未知'
 </script>

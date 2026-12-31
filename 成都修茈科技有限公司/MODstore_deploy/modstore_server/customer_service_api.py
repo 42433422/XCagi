@@ -275,7 +275,11 @@ async def _process_customer_turn(
             reply = str(exc.detail)
         else:
             quote = delivery["custom_delivery"]["crm"]["quote"]
-            price = f"本次开发费 ¥{quote['amount']:.2f}。" if quote["status"] == "sent" else "报价待核实。"
+            price = (
+                f"本次开发费 ¥{quote['amount']:.2f}。"
+                if quote["status"] == "sent"
+                else "报价待核实。"
+            )
             reply = f"已登记定制员工需求，单号 {delivery['ticket_no']}。{price}请在定制交付中核对需求和报价，确认并付款后开始研发。"
         result = record_chat_only_reply(
             db,

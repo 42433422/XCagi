@@ -45,6 +45,14 @@ def _stdout_runner(stdout: str):
     return _run
 
 
+def test_codex_model_override_only_affects_employee(monkeypatch, tmp_path):
+    build = CODEX_PROFILE.cli_command_builder
+    monkeypatch.delenv("XCAGI_SUPER_CODEX_MODEL", raising=False)
+    assert "--model" not in build("codex", "hello", tmp_path / "out", str(tmp_path))
+    monkeypatch.setenv("XCAGI_SUPER_CODEX_MODEL", "selected")
+    assert build("codex", "hello", tmp_path / "out", str(tmp_path))[1:3] == ["--model", "selected"]
+
+
 def test_super_employee_profiles_bind_to_distinct_cli_tools() -> None:
     assert CODEX_PROFILE.tool_name == "codex"
     assert CODEX_PROFILE.capability_key == "codex_cli"

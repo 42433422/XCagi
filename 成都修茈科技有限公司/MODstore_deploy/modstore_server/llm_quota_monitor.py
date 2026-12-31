@@ -337,6 +337,60 @@ async def fetch_xiaomi_token_plan_quota(api_key: str, *, base_url: str) -> dict[
         return {**unavailable, "error": "Xiaomi Token Plan quota unavailable"}
 
 
+async def kimi_code_subscription():
+    """Read only the platform Kimi Code subscription, distinct from Moonshot cash and proxy budgets."""
+    from pathlib import Path
+
+    from dotenv import dotenv_values
+
+    key = os.getenv("XCMAX_KIMI_CODE_KEY")
+    row = {
+        "provider": "kimi_code",
+        "source": "kimi_code_usages",
+        "configured": False,
+        "visibility": "unavailable",
+        "resources": [],
+    }
+    try:
+        config = Path("/etc/xcmax/para-litellm/proxy.env")
+        if not key and config.is_file():
+            info = config.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o077 or config.is_symlink():
+                return row
+            key = dotenv_values(config, interpolate=False).get("XCMAX_KIMI_CODE_KEY")
+        if not key:
+            return row
+        row["configured"] = True
+        async with httpx.AsyncClient(timeout=8, trust_env=False, follow_redirects=False) as client:
+            reply = await client.get(
+                "https://api.kimi.com/coding/v1/usages", headers={"Authorization": f"Bearer {key}"}
+            )
+            reply.raise_for_status()
+            usages = reply.json()["usages"]
+        if not isinstance(usages, dict):
+            return row
+        resources = []
+        for name in ("limit_5h", "limit_7d", "limit_month_total", "limit_month_code"):
+            item = usages.get(name)
+            if not isinstance(item, dict):
+                continue
+            ratio, reset = item.get("used_ratio"), item.get("reset_time")
+            if type(ratio) in (int, float) and 0 <= ratio <= 1 and isinstance(reset, str):
+                try:
+                    end = datetime.fromisoformat(reset)
+                except ValueError:
+                    continue
+                if end.tzinfo and end > datetime.now(UTC):
+                    resources.append(
+                        {"resource": name, "used_ratio": ratio, "reset_time": end.isoformat()}
+                    )
+        if resources:
+            row.update(visibility="exact", resources=resources, checked_at=_now_iso())
+    except (OSError, httpx.HTTPError, ValueError, TypeError, KeyError):
+        row["error"] = "Kimi Code quota unavailable"
+    return row
+
+
 def parse_moonshot_prepaid_balance(payload: Any) -> dict[str, Any]:
     """Kimi Open API mainland account money balance, never a Code/member quota.
 

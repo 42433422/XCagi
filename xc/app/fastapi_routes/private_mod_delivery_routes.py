@@ -479,6 +479,26 @@ async def upload_private_delivery_recording(
         await file.close()
 
 
+@router.post("/private-delivery/requests/{ticket_id}/recordings/{asset_id}/analyze")
+async def analyze_private_recording(
+    ticket_id: int, asset_id: int, request: Request,
+    sha256: str = Form(..., pattern="^[0-9a-f]{64}$"), owner_reviewed: bool = Form(False),
+):
+    if not owner_reviewed or asset_id <= 0:
+        raise HTTPException(400, "请确认原件与模型处理授权")
+    identity = await _recording_market_identity(request)
+    response = await _recording_market_request(
+        request, f"{_recording_market_path(ticket_id)}/{asset_id}/analyze",
+        identity=identity, method="POST", data={"sha256": sha256, "owner_reviewed": "true"},
+    )
+    body = response.json()
+    if (body.get("ticket_id"), body.get("owner_id"), body.get("asset_id"), body.get("sha256")) != (
+        ticket_id, identity[1], asset_id, sha256
+    ) or not body.get("brief"):
+        raise HTTPException(409, "原工单录像分析回执不匹配")
+    return body
+
+
 @router.get("/private-delivery/requests/{ticket_id}/recordings/{asset_id}/file")
 async def download_private_delivery_recording(ticket_id: int, asset_id: int, request: Request):
     import hashlib
