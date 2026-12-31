@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi, afterEach } from 'vitest'
+const realDelay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const mock = vi.hoisted(() => ({
-  authStatus: 200, actor: 'fixture-admin', session: 'fixture-session',
+  authStatus: 200, actor: 'fixture-admin', session: 'fixture-session', netError: '',
   calls: [] as string[], native: [] as string[],
 }))
 vi.mock('electron', () => ({ app: { getPath: () => '/synthetic' } }))
@@ -37,6 +38,11 @@ vi.mock('node:http', () => ({
       setTimeout: () => {}, destroy: () => {},
       end: () => {
         mock.calls.push(options.path)
+        if (mock.netError) {
+          const code = mock.netError
+          setTimeout(() => req.emit('error', Object.assign(new Error(`connect ${code}`), { code })), 5)
+          return
+        }
         const auth = options.path === '/api/auth/me'
         const res = Object.assign(new EventEmitter(), { statusCode: auth ? mock.authStatus : 200 })
         receive(res)
@@ -85,6 +91,7 @@ afterEach(async () => {
   stop = undefined
   vi.useRealTimers()
   mock.authStatus = 200
+  mock.netError = ''
   mock.actor = 'fixture-admin'
   mock.session = 'fixture-session'
   mock.calls.length = mock.native.length = 0
@@ -172,5 +179,46 @@ describe('verified backend probe during actual reception IPC pause', () => {
       expect(mock.calls.every(p => p === '/api/auth/me')).toBe(true)
       expect(mock.native).toEqual([])
     }
+  })
+})
+
+describe('active polling loop outage recovery with real timers (no clock jump)', () => {
+  it('enters bounded pause and auto-resumes when /api/auth/me returns 503 mid-poll while live() lags', async () => {
+    vi.useRealTimers()
+    const call = await start() // live() stays true, as cached desktop health flags do briefly
+    await realDelay(600) // continuous real-timer polling refreshes lastIdentityCheck every loop
+    mock.calls.length = 0
+    mock.authStatus = 503
+    await realDelay(1200)
+    const paused = await call('status')
+    expect(paused.running).toBe(true)
+    expect(String(paused.status)).toContain('已暂停')
+    mock.calls.length = 0
+    await realDelay(1500)
+    // While paused, business endpoints are not polled; only identity verification continues
+    expect(mock.calls.length).toBeGreaterThan(0)
+    expect(mock.calls.every(p => p === '/api/auth/me')).toBe(true)
+    mock.authStatus = 200
+    await realDelay(2500)
+    const resumed = await call('status')
+    expect(resumed.running).toBe(true)
+    expect(String(resumed.status)).not.toContain('已暂停')
+    expect(mock.calls).toContain('/api/desktop/automation/wechat-local-inbox')
+  })
+
+  it('enters bounded pause and auto-resumes on ECONNREFUSED mid-poll instead of stopping', async () => {
+    vi.useRealTimers()
+    const call = await start()
+    await realDelay(600)
+    mock.netError = 'ECONNREFUSED'
+    await realDelay(1200)
+    const paused = await call('status')
+    expect(paused.running).toBe(true)
+    expect(String(paused.status)).toContain('已暂停')
+    mock.netError = ''
+    await realDelay(2500)
+    const resumed = await call('status')
+    expect(resumed.running).toBe(true)
+    expect(String(resumed.status)).not.toContain('已暂停')
   })
 })
