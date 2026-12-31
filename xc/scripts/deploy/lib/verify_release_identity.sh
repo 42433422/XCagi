@@ -21,7 +21,7 @@ from xcagi_core import (
     ITEM_ENDS, TASK_TERMINAL, TASK_WAITING, TURN_ENDS, MemoryQuery, TurnItems, TurnMessages,
     employee_memory_owner, employee_run_source, employee_memory_matches, EMPLOYEE_MEMORY_PREFIX,
     rank_recall, relation_score, exact_identifiers, exact_matches, relation_walk, relation_mentions,
-    GoalTree, dependency_order, score_plan, rank_plans, stress_plan, uncovered_goals,
+    GoalTree, dependency_order, stress_plan, uncovered_goals,
     plan_forecast, plan_calibration, paired_delta, recovery_score, recovery_rank,
     recovery_lineage, recovery_baseline, decomposition_grade, decomposition_schedule, decomposition_failures,
     receipt_agreement, verified_files, verification_supports_business_completion,
