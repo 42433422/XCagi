@@ -246,6 +246,7 @@ def _action_direct_python_module(
     audit_runner: Any = None,
     campus_parent_owner: int | None = None,
     campus_parent_scope: dict[str, str] | None = None,
+    assigned_ticket_read: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     direct_cfg = _get_section(actions_cfg,"direct_python")
     module_name = str(direct_cfg.get("module") or "worker").strip() or "worker"
@@ -296,6 +297,8 @@ def _action_direct_python_module(
     if campus_parent_owner is not None:
         ctx["campus_parent_receipt_owner"] = campus_parent_owner
         ctx["campus_parent_scope"] = campus_parent_scope
+    if assigned_ticket_read is not None:
+        ctx["assigned_ticket_read"] = assigned_ticket_read
     if audit_runner is not None:
         ctx["run_data_key_audit"] = audit_runner
     # 拦截 specialized handler：直接走专属工具调度，不调用员工 run()
@@ -470,6 +473,27 @@ def _actions_fhd(
             if verified_scope.get("owner") != str(owner) or not verified_scope.get("tenant") or not verified_scope.get("parent_run") or not verified_scope.get("child_run"):
                 return {"handler": "direct_python", "ok": False, "error": "小X原任务报告归属不完整"}
             options["campus_parent_scope"] = verified_scope
+        # The management task, not a model/tool argument, must prove the exact
+        # currently assigned support ticket. No read on untrusted pack paths.
+        raw = dict(reasoning.get("input") or {})
+        if employee_id == "top-architect" and not skill_id and raw.get("action") == "read_assigned_ticket":
+            if trust_error:
+                return trust_error
+            from app.application.employee_runtime.engineering_ticket import (
+                READ_FAILURES,
+                read_assigned_ticket,
+            )
+
+            try:
+                options["assigned_ticket_read"] = _run_maybe_async(
+                    read_assigned_ticket, employee_id, task, raw, dict(runtime_context or {})
+                )
+            except READ_FAILURES:
+                return {
+                    "handler": "direct_python", "ok": False,
+                    "error": "未取得原派工对应的有效研发工单摘要",
+                    "execution_state": "not_started",
+                }
         return trust_error or _action_direct_python_module(
             pack_root, employee_id, actions_cfg, reasoning, task, workspace_root, **options
         )

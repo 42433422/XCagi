@@ -102,6 +102,36 @@ async def revoke_original_ticket_dispatch(
     )
 
 
+@router.get("/tickets/{ticket_id}/engineering-intake")
+async def read_assigned_engineering_ticket(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+):
+    """Return only the existing, constrained public technical vocabulary."""
+    from modstore_server.customer_ticket_xiaox import public_draft
+
+    ticket = db.get(CustomerServiceTicket, ticket_id)
+    # A management employee acts under the current assigned administrator.
+    # A guessed id, another handler's ticket or a revoked appointment grants nothing.
+    if ticket is None or ticket.assigned_admin_id != int(user.id):
+        raise HTTPException(404, "当前处理人无此工单")
+    draft = public_draft(ticket)
+    if draft is None:
+        raise HTTPException(409, "工单尚未形成有效的通用产品技术摘要")
+    return {
+        "source": "customer_ticket_engineering_intake",
+        "ticket_id": int(ticket.id),
+        "ticket_no": ticket.ticket_no,
+        "status": ticket.status,
+        "lock_version": int(ticket.lock_version or 0),
+        "title": draft["title"],
+        "summary": draft["body"],
+        "can_prepare_repair": ticket.status == "processing",
+        "read_only": True,
+    }
+
+
 @router.post("/tickets/{ticket_id}/assign")
 async def assign_ticket_handler(
     ticket_id: int,

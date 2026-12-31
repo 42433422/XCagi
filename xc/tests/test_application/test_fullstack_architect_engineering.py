@@ -178,3 +178,20 @@ def test_original_no_patch_sql_git(engineering_chat, monkeypatch):
     assert (
         chat.project / "total.py"
     ).read_text() == "def total(items):\n    return 0\n"
+
+
+def test_ticket_issue_pr_revision_are_in_original_management_capability_catalog(engineering_chat):
+    chat = engineering_chat
+    description = chat.bridge.invoke(chat.token, "capability_describe", _ACTION)["capability"]
+    fields = description["input_schema"]["properties"]
+    assert set(fields["operation"]["enum"]) >= {
+        "change", "verify", "publish_issue", "close_issue"
+    }
+    assert fields["revision"]["required"] == [
+        "prior_run_id", "expected_head_sha", "expected_pr_number"
+    ]
+    assert "ticket_id" in fields and "public_title" in fields and "public_body" in fields
+    assert "expected_issue_number" in fields
+    assert description["approval_required"] and description["risk"] == "high"
+    assert not description["read_only"] and not description["idempotent"]
+    assert not chat.queue.claim("engineering-worker", lease_seconds=60)

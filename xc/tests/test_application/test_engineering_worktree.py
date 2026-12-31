@@ -193,7 +193,10 @@ def test_cannot_publish_after_revocation(project):
     assert git(remote, "branch", "--list") == ""
 
 
-def test_draft_pr_exact_head_base_ci_and_no_duplicate_creation(project, monkeypatch):
+@pytest.mark.parametrize("from_role", [False, True])
+def test_draft_pr_exact_head_base_ci_and_no_duplicate_creation(
+    project, monkeypatch, from_role
+):
     from app.application.super_employee import engineering_pr
 
     root, remote = project
@@ -255,6 +258,37 @@ def test_draft_pr_exact_head_base_ci_and_no_duplicate_creation(project, monkeypa
         "open_pr": True,
         "publish": True,
     }
+    if from_role:
+        import importlib.util
+
+        pack = (
+            Path(__file__).resolve().parents[2] / "mods_admin/_employees/top-architect"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "draft_pr_role", pack / "backend/employees/top_architect.py"
+        )
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        proposal = worker.run(
+            {
+                "action": "prepare_draft_pr_candidate",
+                "architecture": {
+                    "workspace_id": "demo",
+                    "task": "change value",
+                    "allowed_paths": ["logic.py"],
+                    "patch": (
+                        "diff --git a/logic.py b/logic.py\n--- a/logic.py\n+++ b/logic.py\n"
+                        "@@ -1 +1 @@\n-value = 0\n+value = 1\n"
+                    ),
+                },
+            },
+            {},
+        )
+        assert proposal["status"] == "awaiting_host_approval"
+        assert proposal["read_only"] and proposal["side_effects"] == []
+        assert not posts and git(remote, "branch", "--list") == ""
+        args = {**proposal["engineering_request"]["params"], "request_id": "new-pr"}
+
     result = engineering.run_engineering(**args)
     assert result["success"], result
     assert result["pull_request"]["number"] == 41
@@ -344,3 +378,107 @@ def test_native_patch_invalid_and_failed_checks_never_publish(project, monkeypat
     )["execution_started"]
     assert git(remote, "branch", "--list") == ""
     assert (root / "logic.py").read_text() == "value = 0\n"
+
+
+def test_same_ticket_draft_revision_is_fast_forward_without_second_pr(project, monkeypatch):
+    from app.application.super_employee import engineering_pr
+
+    root, remote = project
+    repo = "acme/registered"
+    github = f"https://github.com/{repo}.git"
+    local_git = engineering._git
+    pushes = []
+
+    def hosted_origin(cwd, *args, **kwargs):
+        if args[:3] == ("remote", "get-url", "--push"):
+            return github
+        if args[0] == "push":
+            pushes.append(args)
+            assert not any("--force" in arg or arg.startswith("+") for arg in args)
+        return local_git(cwd, *(str(remote) if x == github else x for x in args), **kwargs)
+
+    monkeypatch.setattr(engineering, "_git", hosted_origin)
+    base = git(root, "rev-parse", "main")
+    posts = []
+    prs = []
+
+    def observed():
+        pr = prs[0]
+        pr["head"]["sha"] = git(remote, "rev-parse", pr["head"]["ref"])
+        return pr
+
+    def gh(*args, payload=None):
+        if "pr" in args:
+            return {"headRefOid": observed()["head"]["sha"], "statusCheckRollup": [
+                {"name": "synthetic-test", "conclusion": "SUCCESS"}
+            ]}
+        if args[-1] == f"repos/{repo}/branches/main":
+            return {"commit": {"sha": base}}
+        if "POST" in args:
+            posts.append(payload)
+            prs.append({
+                "number": 41, "html_url": f"https://github.com/{repo}/pull/41",
+                "head": {"repo": {"full_name": repo}, "ref": payload["head"]},
+                "base": {"repo": {"full_name": repo}, "ref": "main", "sha": base},
+                "draft": True, "state": "open",
+            })
+            return observed()
+        if f"repos/{repo}/pulls" in args:
+            return [observed()] if prs else []
+        if args[-1] == f"repos/{repo}/pulls/41":
+            return observed()
+        pytest.fail(f"unexpected synthetic GitHub call: {args!r}")
+
+    monkeypatch.setattr(engineering_pr, "_gh", gh)
+    patch = (
+        "diff --git a/logic.py b/logic.py\n--- a/logic.py\n+++ b/logic.py\n"
+        "@@ -1 +1 @@\n-value = 0\n+value = 1\n"
+    )
+    original = engineering.run_engineering(
+        workspace_id="demo", task="same ticket repair", request_id="ticket-initial",
+        publish=True, open_pr=True, patch=patch, ticket_id=91,
+    )
+    assert original["success"], original
+    revision_patch = patch.replace("-value = 0\n+value = 1", "-value = 1\n+value = 1  # clarified")
+    revision = {
+        "prior_run_id": "approved-original-run",
+        "expected_head_sha": original["commit"], "expected_pr_number": 41,
+    }
+    prior = {
+        "request_id": original["request_id"], "result": original,
+        "revision": None, "patch": patch,
+    }
+    args = {
+        "workspace_id": "demo", "task": "same ticket clarifying repair",
+        "request_id": "ticket-revision", "publish": True, "open_pr": True,
+        "patch": revision_patch, "ticket_id": 91, "revision": revision,
+        "revision_source": prior,
+    }
+    invalid = engineering.run_engineering(**{**args, "request_id": "wrong-ticket", "ticket_id": 92})
+    assert not invalid["success"] and len(pushes) == 1
+    invalid = engineering.run_engineering(**{
+        **args, "request_id": "wrong-head",
+        "revision": {**revision, "expected_head_sha": "d" * 40},
+    })
+    assert not invalid["success"] and len(pushes) == 1
+    invalid = engineering.run_engineering(**{
+        **args, "request_id": "wrong-pr",
+        "revision": {**revision, "expected_pr_number": 44},
+    })
+    assert not invalid["success"] and len(pushes) == 1
+    revised = engineering.run_engineering(**args)
+    assert revised["success"], revised
+    assert revised["pull_request"]["number"] == original["pull_request"]["number"] == 41
+    assert revised["published_branch"] == original["branch"]
+    assert git(remote, "rev-parse", original["branch"]) == revised["commit"]
+    assert git(root, "rev-parse", revised["commit"] + "^") == original["commit"]
+    assert len(posts) == 1 and len(pushes) == 2
+    assert engineering.verify_engineering(
+        workspace_id="demo", request_id="ticket-revision", result=revised,
+        publish=True, open_pr=True, patch=revision_patch, ticket_id=91, revision=revision,
+    )
+    # Historical local original logs remain reproducible; the remote is the revision.
+    assert not engineering.verify_engineering(
+        workspace_id="demo", request_id="ticket-initial", result=original,
+        publish=True, open_pr=True, patch=patch, ticket_id=91,
+    )
