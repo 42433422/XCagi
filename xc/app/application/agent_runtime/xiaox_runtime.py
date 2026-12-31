@@ -187,6 +187,7 @@ async def run_xiaox_agent(
     from app.domain.task_lifecycle.runtime_receipts import (
         bind_office_links,
         employee_numeric_conflicts,
+        read_goal_requires_review,
         render_ordered_reply,
         verified_employee_reply,
     )
@@ -452,7 +453,8 @@ async def run_xiaox_agent(
                 result["output"] = bind_office_links(result["output"], files)
                 if runtime_status == "completed" and not facts.get("waiting_input") and not recovered_read_candidate(rows):
                     result["output"] = render_ordered_reply(facts, rows, result["output"])
-                    facts["goal_verification"] = outcomes.completion_receipt(facts, rows, result["output"])
+                    if not read_goal_requires_review(facts["goal_contract"], rows, result["output"], facts["goal_answers"]):
+                        facts["goal_verification"] = outcomes.completion_receipt(facts, rows, result["output"])
             status: RunStatus = outcomes.classify_runtime_result(
                 result,
                 rows,
@@ -1360,6 +1362,14 @@ async def run_xiaox_agent(
                             goal_feedback = await recover_without_review(output, rows, action, hierarchy=hierarchy_feedback)
                             continue
                         if direct and recovered_read_candidate(rows):
+                            public_text = bind_office_links(output, office_files(rows, output))
+                            await review_candidate(public_text, rows)
+                            break
+                        if direct and read_goal_requires_review(
+                            binding.run.metadata["runtime_goal_contract"], rows, output, goal_answers(binding.run)
+                        ):
+                            # Keep the real read receipts and independently review the exact
+                            # original objective. Do not re-execute tools on a review gap.
                             public_text = bind_office_links(output, office_files(rows, output))
                             await review_candidate(public_text, rows)
                             break

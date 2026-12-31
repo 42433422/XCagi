@@ -857,3 +857,18 @@ def test_last_paid_action_does_not_charge_again_at_handoff(bridge_setup, monkeyp
     args = _action_args("customers", "query", {"keyword": "direct"}, call_id="last")
     assert _execute(bridge_setup, args)["success"]
     assert bridge_setup.store.get(bridge_setup.run.run_id).metadata["tool_invocation_count"] == 2
+
+
+def test_capability_search_empty_is_not_historical_execution_evidence(bridge_setup):
+    setup = bridge_setup
+    first = setup.bridge.invoke(
+        setup.grant.mcp_token, "capability_search", {"query": "customers.create"}
+    )
+    empty = setup.bridge.invoke(
+        setup.grant.mcp_token, "capability_search", {"query": "no-match-synthetic-7b92", "offset": 99999}
+    )
+    assert first["capabilities"]
+    assert empty["capabilities"] == []
+    assert empty["evidence_scope"] == "current_authorized_capability_catalog"
+    assert "空页不能证明先前未执行" in empty["next_step"]
+    assert "不盲目重放" in empty["next_step"]

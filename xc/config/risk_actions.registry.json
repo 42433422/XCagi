@@ -256,6 +256,58 @@
     }
   },
   "tools": {
+    "support_public": {
+      "description": "只读公开产品使用手册，不访问账户、客户或发包。",
+      "availability": "shared",
+      "actions": {
+        "guide": {
+          "description": "检索当前公开XCAGI安装、员工包导入、首次使用和售后资料；返回公开出处，绝不表示客户已授权、交付或已发送。",
+          "risk": "low",
+          "result_semantics": "observation",
+          "read_only": true,
+          "idempotent": true,
+          "required_params": [
+            "query"
+          ],
+          "availability": "shared",
+          "timeout_seconds": 15,
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "query"
+            ],
+            "properties": {
+              "query": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              }
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "required": [
+              "success"
+            ],
+            "properties": {
+              "success": {
+                "type": "boolean"
+              },
+              "data": {
+                "type": "object"
+              },
+              "message": {
+                "type": "string"
+              },
+              "error_code": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
     "internet_search": {
       "description": "检索公开网页并返回带编号的来源、正文摘录和检索时间",
       "availability": "shared",

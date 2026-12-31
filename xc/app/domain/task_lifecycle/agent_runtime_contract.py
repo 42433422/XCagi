@@ -370,6 +370,31 @@ def validate_goal_review(
     prior_requests = [source["text"] for key, source in sources.items() if key.startswith("history:")]
     evidence = {row["evidence_id"]: row for row in snapshot["evidence"]}
     verified = _verified_evidence(snapshot)
+    # A directory/query adapter may have a genuine host output-contract
+    # check without proving a business mutation. Reuse the same bound read
+    # contract as the original direct-read gate, only for read obligations.
+    # Never let this weaker proof stand in for a write/receipt confirmation,
+    # a bound operational objective, or independently verified artifact.
+    from app.domain.task_lifecycle.runtime_receipts import receipt_read_complete
+
+    read_rows = [
+        dict(row, child_run_id=row["evidence_id"], child_task_id=row["task_id"])
+        for row in evidence.values()
+    ]
+    read_evidence = {
+        row["child_run_id"]: evidence[row["child_run_id"]]
+        for row in read_rows
+        if row.get("read_only") is True
+        and isinstance(row["receipt"].get("tool_calls"), list)
+        and any(
+            isinstance(call, dict)
+            and call.get("status") == "completed"
+            and call.get("call_id") and call.get("step_id")
+            and all(call.get(field) == row.get(field) for field in ("tool_id", "action", "params"))
+            for call in row["receipt"]["tool_calls"]
+        )
+        and receipt_read_complete(row, peers=read_rows)
+    }
     attempts: set[str] = set()
     if contract["scope"].get("completion_basis") == "receipts" and verified.keys() != evidence.keys():
         from app.domain.task_lifecycle.runtime_read_failures import terminal_read_failure
@@ -503,13 +528,16 @@ def validate_goal_review(
             if goal.status != "satisfied" or selected != {"response"} or not output.strip():
                 errors.append(f"回复目标 {goal.goal_id} 没有完整正文")
         elif goal.kind in {"read", "write"}:
-            # Only verified receipts prove a read or write.
+            # An original contract-checked read can support an explicit
+            # read obligation after independent semantic review. Write
+            # obligations still require independently verified effects.
             receipts = selected - {"response"}
-            if not receipts or not receipts <= verified.keys():
+            admissible = {**verified, **read_evidence} if goal.kind == "read" else verified
+            if not receipts or not receipts <= admissible.keys():
                 errors.append(f"业务目标 {goal.goal_id} 缺少独立核验的原任务回执")
             if goal.status == "not_applicable":
                 if not receipts or any(
-                    not verified.get(key, {}).get("read_only") for key in receipts
+                    not admissible.get(key, {}).get("read_only") for key in receipts
                 ):
                     errors.append(f"条件目标 {goal.goal_id} 未提供只读前提证据")
             elif goal.kind == "write":
@@ -524,7 +552,7 @@ def validate_goal_review(
                         owners.append(goal.goal_id)
                     else:
                         errors.append(f"目标 {goal.goal_id} 重用了 {owners[0]} 的同一写入回执")
-            elif any(not verified.get(key, {}).get("read_only", True) for key in receipts):
+            elif any(not admissible.get(key, {}).get("read_only", True) for key in receipts):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
         elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys() - attempts:
             errors.append(f"约束 {goal.goal_id} 的核验无效")
@@ -664,6 +692,7 @@ def goal_report_coverage(
         if direct:
             from app.domain.task_lifecycle.runtime_receipts import (
                 ordered_reply,
+                read_goal_requires_review,
                 receipt_read_complete,
                 verified_receipt_artifacts,
             )
@@ -690,13 +719,19 @@ def goal_report_coverage(
             if ordered_reply(contract, rows, output, answers) == "":
                 return {**result, "error_code": "read_answer_mismatch",
                         "errors": ["答复与原清单、已核验档案或补充要求不一致，未发送资料。"]}
-            if verified == len(rows):
+            semantic_read = read_goal_requires_review(contract, rows, output, answers or ())
+            if verified == len(rows) and not semantic_read:
                 result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
                 return result
-            if not output.strip() or not recovered_read_candidate(rows) or not (report.get("review") or report.get("error_code")):
+            if not semantic_read and (
+                not output.strip() or not recovered_read_candidate(rows)
+                or not (report.get("review") or report.get("error_code"))
+            ):
                 return result
             result["basis"] = "goal_review"
             if not report.get("review"):
+                if semantic_read:
+                    result["errors"] = ["查询回执尚未核对原始目标，不能确认业务完成。"]
                 return result
         result["required"] = len(review_obligations(contract, snapshot["answers"]))
         proof = report.get("plan_delivery")
@@ -730,7 +765,9 @@ def goal_report_coverage(
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")
         goals = review["goals"]
         mode, verified, delivered, issues = review_result(review, errors)
-        if direct and mode != "business":
+        if direct and mode != "business" and not (
+            semantic_read and mode == "reply" and contract["scope"]["completion_mode"] != "business"
+        ):
             return result
         return {
             "completed": delivered and report.get("status") == "verified" and report.get("accepted") is True,

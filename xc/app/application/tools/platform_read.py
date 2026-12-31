@@ -264,6 +264,10 @@ def valid_observation(tool: str, action: str, params: dict, output: dict) -> boo
         )
     if not isinstance(data, dict):
         return False
+    if (tool, action) == ("support_public", "guide"):
+        from app.application.support_public_guide import valid_public_guide
+
+        return valid_public_guide(params, data)
     if (tool, action) == ("internet_search", "query"):
         from app.application.tools.internet_search import valid_search
 

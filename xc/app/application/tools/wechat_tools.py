@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 _ACTION_META = {
-    "chats": ("读取本机微信聊天列表名单（好友与群聊，按最近会话排序，只读）。", "low", True, True),
-    "groups": ("读取本机微信群聊名单（群名、成员数、未读数与最近会话，只读）。", "low", True, True),
-    "send": ("向本机微信接待名单内的联系人或群聊主动发送文字和/或本机附件（进入外发队列，由本机桌面端微信发送）。", "high", False, False),
+    "chats": ("读取本机微信聊天列表名单（好友与群聊，按最近会话排序，只读）。未读数不是接待处理或回复状态，不据查找结果否认历史发送。", "low", True, True),
+    "groups": ("读取本机微信群聊名单（群名、成员数、未读数与最近会话，只读）。未读数不是接待处理或回复状态，不证明消息已答复。", "low", True, True),
+    "send": ("向本机微信接待名单内的联系人或群聊主动发送文字和/或本机附件（仅提交外发队列，不证明已发送/送达/客户收到；未核验不得重发）。", "high", False, False),
 }
 
 WECHAT_TOOLS: list[dict[str, Any]] = [
@@ -121,14 +121,31 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
         queued = enqueue_wechat_active(target, text, files, source="wechat_tool")
         if not queued.get("ok"):
             return {"success": False, "code": "WECHAT_SEND_REJECTED", "message": str(queued.get("error") or "提交主动发送失败")}
+        request_id = str(queued.get("id") or "").strip()
+        if not request_id:
+            return {
+                "success": False, "tool": "wechat_send", "queued": True,
+                "execution_state": "unknown", "outcome": "unknown",
+                "reconciliation_required": True, "retryable": False,
+                "message": "外发队列反馈已受理但未返回可关联回执，结果待核实；不要重复发送。",
+            }
         return {
             "success": True,
             "tool": "wechat_send",
             "queued": True,
-            "id": str(queued.get("id") or ""),
+            "id": request_id,
+            "request_id": request_id,
+            "execution_state": "pending",
+            "retryable": False,
+            "delivery_evidence": {
+                "queue_accepted": True,
+                "channel_sent": "unverified",
+                "recipient_received": "unverified",
+                "recipient_confirmed": "unverified",
+            },
             "target": target,
             "files": len(files),
-            "message": f"已提交主动发送给「{target}」（文字{1 if text else 0}条、附件{len(files)}个），等待本机桌面端微信发送。",
+            "message": f"已提交主动发送给「{target}」（文字{1 if text else 0}条、附件{len(files)}个），仅队列受理，未核验渠道发送、送达或对方确认，请保留原回执、不要重复发送。",
         }
 
     query = str(params.get("q") or "").strip()
@@ -167,5 +184,17 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
         "count": len(items),
         "names": names,
         "items": items,
-        "message": f"已读取微信{label}共 {total} 条，返回 {len(items)} 条。",
+        "evidence_scope": "conversation_directory_summary",
+        "delivery_evidence": {
+            "reception_processed": "unknown",
+            "reply_generated": "unknown",
+            "channel_sent": "unknown",
+            "recipient_received": "unknown",
+            "recipient_confirmed": "unknown",
+        },
+        "message": (
+            f"已读取微信{label}共 {total} 条，返回 {len(items)} 条。"
+            "这是会话/联系人摘要，不是接待或外发记录；未读为0不代表已回复，"
+            "未匹配会话也不证明从未联系。需读取原接待或发送回执；证据不足保持待核实，不重复发送。"
+        ),
     }

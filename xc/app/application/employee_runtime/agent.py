@@ -808,6 +808,13 @@ def restore_xiaox_employee_gate(
     from app.application.employee_runtime.agent_runner import _xiaox_employee_tool_scope
     from app.mod_sdk.product_plane import employee_execution_block_reason
 
+    # Public support is a separate narrow host protocol, not a restored employee
+    # workspace or an automatically granted role. It may only re-read its own
+    # D-attested original input through the one public guide action.
+    if not employee_id and isinstance(input_data, dict) and input_data.get("support_gate_protocol") == "host.wechat-public-support.v1":
+        from app.application.support_runtime_help import restore_public_support_gate
+
+        return restore_public_support_gate(original_runtime_context, input_data)
     if not employee_id or original_runtime_context.get("employee_id") != employee_id:
         raise ValueError("原员工运行绑定不一致")
     expected = original_runtime_context.get("_employee_gate_contract")

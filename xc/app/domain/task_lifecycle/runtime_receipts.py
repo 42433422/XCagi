@@ -289,6 +289,25 @@ def ordered_reply(contract, rows, output="", answers=(), *, marker=None):
     return None
 
 
+def read_goal_requires_review(contract, rows, output, answers=()):
+    """A settled read proves its own operation, not a separate requested goal.
+
+    Deterministic host projections (including mismatches) are already checked
+    by ordered_reply. Other nonempty read-only answers need the original goal
+    review, even if the tool returned a valid authoritative zero.
+    """
+    from app.domain.conversation.services.chat_tool_intent import requested_office_suffix
+
+    return bool(
+        (contract or {}).get("scope", {}).get("completion_basis") == "receipts"
+        and not requested_office_suffix((contract.get("request") or {}).get("text") or "")
+        and rows and str(output or "").strip()
+        and all(row.get("read_only") is True and receipt_read_complete(row, peers=rows) for row in rows)
+        and not all(verified_document_navigation(row) for row in rows)
+        and ordered_reply(contract, rows, output, answers) is None
+    )
+
+
 def catalog_summary(goal, arguments, call):
     """Project a literal roster only after checking every public hit and miss."""
     if arguments.get("action") != "query" or arguments.get("tool_id") != call.get("tool_id"):
