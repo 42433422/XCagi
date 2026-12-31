@@ -189,6 +189,7 @@ def _authorized_registry(
                 # Platform tools retain admin approval without a business tenant.
                 or (tool_id == "super_employee" and action in {"execute", "develop"})
                 or (platform_employee_dispatch and (tool_id, action) == ("employee", "execute"))
+                or (tool_id, action) == ("external_mcp", "request")
             }
             if not visible[tool_id]["actions"]:
                 del visible[tool_id]

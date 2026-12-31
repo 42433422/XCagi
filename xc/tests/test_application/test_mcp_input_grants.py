@@ -38,7 +38,7 @@ def test_owner_employee_action_binding_revocation_and_reopen(tmp_path):
         db.commit()
     with Session(engine) as db:
         assert allows(db)
-        assert allows(db, action="get_page_x")
+        assert allows(db, action="query_docs_filesystem_x")
         assert not allows(db, employee="")
         assert not allows(db, employee="employee-b")
         assert not allows(db, action="send_message")

@@ -229,8 +229,8 @@ def x_docs_input_proposal() -> dict:
         "config": {
             "transport": "http",
             "url": "https://docs.x.com/mcp",
-            "allowed_tools": ["search_x", "get_page_x"],
-            "read_only_tools": ["search_x", "get_page_x"],
+            "allowed_tools": ["search_x", "query_docs_filesystem_x"],
+            "read_only_tools": ["search_x", "query_docs_filesystem_x"],
             "timeout_seconds": 30,
             "discovery_timeout_seconds": 20,
             "session_mode": "stateless",

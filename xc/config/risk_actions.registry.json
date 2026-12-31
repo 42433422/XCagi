@@ -256,6 +256,65 @@
     }
   },
   "tools": {
+    "external_mcp": {
+      "description": "外部 MCP 服务接入：查看已审核的公开只读服务与当前账号授权状态，或为当前管理账号申请最小只读授权。X 官方文档检索（docs.x.com/mcp，公开只读）与 X 帖子搜索（api.x.com/mcp，需单独应用授权并可能计费）是两个服务；企业微信机器人或内部通讯录也不等于外部客户联系权限。",
+      "availability": "shared",
+      "actions": {
+        "list": {
+          "description": "列出可连接的外部 MCP 服务、只读工具与当前账号授权状态，不发起外部连接。",
+          "risk": "low",
+          "result_semantics": "observation",
+          "read_only": true,
+          "idempotent": true,
+          "required_params": [],
+          "availability": "shared",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+          },
+          "output_schema": {
+            "type": "object",
+            "required": ["success", "data"],
+            "properties": {
+              "success": {"type": "boolean"},
+              "message": {"type": "string"},
+              "error_code": {"type": "string"},
+              "data": {"type": "object"}
+            }
+          }
+        },
+        "request": {
+          "description": "为当前管理账号申请已审核的外部 MCP 公开只读服务授权（仅 X 官方开发文档只读检索，不含 X 帖子搜索、发帖、客户联系或付费调用）。获批后原任务自动继续。",
+          "risk": "medium",
+          "read_only": false,
+          "idempotent": true,
+          "requires_write_approval": true,
+          "availability": "shared",
+          "required_params": ["service_id"],
+          "timeout_seconds": 30,
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["service_id"],
+            "properties": {
+              "service_id": {"type": "string", "enum": ["x-docs"]},
+              "reason": {"type": "string", "maxLength": 200}
+            }
+          },
+          "output_schema": {
+            "type": "object",
+            "required": ["success"],
+            "properties": {
+              "success": {"type": "boolean"},
+              "message": {"type": "string"},
+              "error_code": {"type": "string"},
+              "data": {"type": "object"}
+            }
+          }
+        }
+      }
+    },
     "support_public": {
       "description": "只读公开产品使用手册，不访问账户、客户或发包。",
       "availability": "shared",
