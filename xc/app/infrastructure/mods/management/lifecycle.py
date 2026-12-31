@@ -69,6 +69,76 @@ class ModLifecycle:
         self._ports = ports
 
     def load(self, mod_id: str) -> bool:
+        from app.infrastructure.mods.install_receipts import (
+            query_revision,
+            read_verified_install,
+            rollback_failed_install,
+        )
+
+        staged_sha = ""
+        if not query_revision.get():
+            pending = read_verified_install(mod_id, mods_root=self._state.mods_root)
+            if pending and pending.get("requires_restart") and pending.get("previous_active"):
+                staged_sha = str(pending.get("package_sha256") or "")
+        ok = False
+        try:
+            ok = self._load_body(mod_id)
+        except BOUNDARY_ERRORS as e:
+            self._ports.logger.error(
+                "[ModManager] Mod %s admission raised %s", mod_id, type(e).__name__, exc_info=True
+            )
+            self._ports.record(mod_id, "backend", self._ports.short_error(e))
+        if ok or not staged_sha:
+            return ok
+
+        reason = self._load_failure_reason(mod_id) or "新版本加载或健康检查未通过"
+        self._reset_failed_runtime(mod_id)
+        rolled, detail = rollback_failed_install(
+            mod_id,
+            mods_root=self._state.mods_root,
+            stage="update_activate",
+            error=reason,
+            expected_failed_sha=staged_sha,
+        )
+        if not rolled:
+            self._ports.logger.error("[ModManager] Mod %s 自动回滚失败：%s", mod_id, detail)
+            self._ports.record(mod_id, "rollback", detail)
+            return False
+        restored = False
+        try:
+            restored = self._load_body(mod_id)
+        except BOUNDARY_ERRORS as e:
+            self._ports.logger.error("[ModManager] Mod %s 回滚后重载异常: %s", mod_id, e, exc_info=True)
+            self._ports.record(mod_id, "rollback", self._ports.short_error(e))
+        if not restored:
+            self._ports.record(mod_id, "rollback", f"已恢复旧版本文件但重载失败：{reason[:200]}")
+        self._ports.logger.warning(
+            "[ModManager] Mod %s 更新失败已回滚旧版本（重载%s）：%s",
+            mod_id,
+            "成功" if restored else "失败",
+            reason,
+        )
+        return restored
+
+    def _load_failure_reason(self, mod_id: str) -> str:
+        recent = [
+            str(item.get("message") or "")
+            for item in self._state._recent_load_failures
+            if item.get("mod_id") == mod_id and item.get("message")
+        ]
+        return recent[-1] if recent else ""
+
+    def _reset_failed_runtime(self, mod_id: str) -> None:
+        from .backend import release_backend
+
+        self.unload(mod_id)
+        self._state._backend_entry_modules.pop(mod_id, None)
+        release_backend(str(Path(self._state.mods_root) / mod_id), mod_id)
+        invalidate = getattr(self._state, "invalidate_scan_cache", None)
+        if callable(invalidate):
+            invalidate()
+
+    def _load_body(self, mod_id: str) -> bool:
         from app.mod_sdk.duty_roster import is_retired_duty_employee_id
         from app.mod_sdk.industry_mod_aliases import canonical_mod_id, is_retired_runtime_mod_id
 
@@ -174,7 +244,7 @@ class ModLifecycle:
             # Direct installs can finish before the next API activation probe.
             clear_mod_missing_locally(effective_id)
             return True
-        except RECOVERABLE_ERRORS as e:
+        except BOUNDARY_ERRORS as e:
             self._ports.logger.error(
                 "[ModManager] Failed to load mod %s: %s", mod_id, e, exc_info=True
             )
@@ -209,7 +279,7 @@ class ModLifecycle:
                             raise ValueError(
                                 f"Mod {mod_id} init hook {metadata.backend_init} failed: {exc}"
                             ) from exc
-            except RECOVERABLE_ERRORS as e:
+            except BOUNDARY_ERRORS as e:
                 self._ports.logger.error(
                     "Failed to load backend entry for %s: %s", mod_id, e, exc_info=True
                 )
