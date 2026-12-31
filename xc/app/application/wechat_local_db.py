@@ -196,9 +196,17 @@ def _table_exists(conn, name: str) -> bool:
 
 
 def _decode_text(value: Any) -> str:
-    if isinstance(value, bytes):
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        if raw[:4] == b"\x28\xb5\x2f\xfd":
+            try:
+                import zstandard
+
+                raw = zstandard.ZstdDecompressor().decompress(raw, max_output_size=4 * 1024 * 1024)
+            except Exception:  # noqa: BLE001
+                return ""
         try:
-            value = value.decode("utf-8")
+            value = raw.decode("utf-8")
         except UnicodeDecodeError:
             return ""
     return str(value or "").strip()
