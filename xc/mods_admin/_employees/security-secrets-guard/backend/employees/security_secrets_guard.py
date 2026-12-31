@@ -22,6 +22,16 @@ def _contains_sensitive_key(value: Any) -> bool:
 
 
 def run(payload: dict[str, Any], _ctx: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("action") == "review_release_clearance":
+        receipt = _ctx.get("release_clearance_receipt")
+        if not isinstance(receipt, dict) or receipt.get("release_sha") != payload.get("release_sha") or receipt.get("release_authorized") is not False:
+            return {"ok": False, "status": "blocked", "summary": "原正式验签回执不可用", "issues": [],
+                    "evidence": [], "read_only": True, "side_effects": []}
+        return {
+            "ok": True, "status": "clearance_review_recorded", "summary": "正式安全状态已核对，未批准发布",
+            "issues": [] if receipt["status"] == "verified_security_report" else [{"code": receipt["status"]}],
+            "evidence": [receipt], "read_only": False, "side_effects": ["internal_review_todo"],
+        }
     summary = payload.get("finding_summary")
     # Platform-owned execution-envelope keys are outside this employee's input
     # contract.  Inspect only the declared finding_summary object, while still

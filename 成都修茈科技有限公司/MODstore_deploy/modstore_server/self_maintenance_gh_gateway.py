@@ -484,6 +484,24 @@ class GhActionsDeploymentGateway:
             or len(merge_sha) != 40
         ):
             raise DeploymentReceiptError("production_deployment_not_authorized")
+        scan_id = self.verified_security_run(merge_sha)
+        # The protected workflow still performs its own exact-SHA security,
+        # GitHub environment and original approval-ledger checks.
+        return {
+            "release_sha": merge_sha,
+            "security_scan_run_id": scan_id,
+            "previous_security_scan_run_id": scan_id,
+        }
+
+    def verified_security_run(self, merge_sha: str) -> str:
+        """Read only the existing signed-clearance verifier result, never issue reports."""
+        import re
+
+        if (
+            not isinstance(merge_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", merge_sha)
+        ):
+            raise DeploymentReceiptError("release_security_identity_invalid")
         payload = self._json(
             [
                 "gh",
@@ -546,13 +564,7 @@ class GhActionsDeploymentGateway:
                 or clearance.get("release_sha") != merge_sha
             ):
                 raise DeploymentReceiptError("release_security_clearance_unverified")
-        # The protected workflow still performs its own exact-SHA security,
-        # GitHub environment and original approval-ledger checks.
-        return {
-            "release_sha": merge_sha,
-            "security_scan_run_id": scan_id,
-            "previous_security_scan_run_id": scan_id,
-        }
+        return scan_id
 
     def wait_for_success(self, receipt: DispatchReceipt) -> WorkflowCompletion:
         deadline = time.monotonic() + self.workflow_timeout_seconds

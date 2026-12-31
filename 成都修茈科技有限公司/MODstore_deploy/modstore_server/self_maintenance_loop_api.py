@@ -94,6 +94,33 @@ def _git_is_ancestor(ancestor: str, descendant: str) -> bool:
     return result.returncode == 0
 
 
+@router.get("/security-clearance/{sha}", summary="Independently read back original R2 review")
+def read_security_clearance_followup(sha: str, admin_user: User = Depends(require_admin)):
+    from modstore_server.security_clearance_duty import clearance_followup_readback
+    try:
+        return clearance_followup_readback(sha)
+    except ValueError:
+        raise HTTPException(409, "security_clearance_readback_unavailable") from None
+
+
+@router.post("/security-clearance", summary="Existing R2 signed security report follow-up")
+def security_clearance_followup(
+    body: Dict[str, Any] = Body(...),
+    admin_user: User = Depends(require_admin),
+):
+    """Only create an internal review proposal. No external dispatch or release."""
+    from modstore_server.security_clearance_duty import record_clearance_followup
+
+    if set(body) != {"release_sha"}:
+        raise HTTPException(400, "exact release SHA only")
+    try:
+        return record_clearance_followup(body["release_sha"])
+    except ValueError:
+        raise HTTPException(409, "security_clearance_identity_unavailable") from None
+    except RuntimeError:
+        raise HTTPException(503, "security_clearance_followup_unavailable") from None
+
+
 @router.get("/status", summary="Self-maintenance loop runtime status")
 async def get_self_maintenance_status(
     limit: int = Query(default=80, ge=1, le=300),

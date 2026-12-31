@@ -415,6 +415,13 @@ class EmployeeAgent:
                 and (actions_cfg.get("direct_python") or {}).get("read_only") is True
             )
 
+            from app.application.employee_runtime.security_clearance import clearance_action
+
+            clearance_review = bool(
+                management_input and clearance_action(employee_id, management_input)
+                and not skill_id and not pack_entry and handler_list == ["direct_python"]
+            )
+
             mixed_skill = bool(skill_id) and len(handler_list) > 1
             if mixed_skill and payload.get("handler") == "specialized":
                 handler_list = ["agent"]
@@ -563,6 +570,7 @@ class EmployeeAgent:
                 and not solution_task
                 and not cooperation_draft
                 and not engineering_ticket_read
+                and not clearance_review
                 and not (chat or context_reply)
             ):
                 upstream = self._run_upstream_collaboration(
@@ -638,12 +646,12 @@ class EmployeeAgent:
                 handler_list,
                 (chat, context_reply),
                 (bool(skill_id), payload.get("handler") == "specialized"),
-                bool(pack_entry or solution_task or cooperation_draft or engineering_ticket_read or file_path_fast),
+                bool(pack_entry or solution_task or cooperation_draft or engineering_ticket_read or clearance_review or file_path_fast),
                 lambda: is_audit_employee(employee_id) or is_office_pack(employee_id),
             )
             if skip_cognition:
                 reasoning: dict[str, Any] = {
-                    "input": management_input if (mixed_skill or cooperation_draft or engineering_ticket_read) else dict(
+                    "input": management_input if (mixed_skill or cooperation_draft or engineering_ticket_read or clearance_review) else dict(
                         (input_data or {}) if pack_entry else payload
                     ),
                     "reasoning": "",

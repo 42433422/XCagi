@@ -47,10 +47,10 @@ PINNED_STORE_TREES = {
     # installation guidance, release monitoring, and original quote semantics
     # retained. Reviewed targeted checks: 18 recording, 77 consultation,
     # 9 recovery monitor and 8 rebased classification cases.
-    # Independently reviewed accepted-ticket engineering and verification union.
-    # Exact isolated same-ticket SQL/HTTP/Git exam and role/QA regressions passed;
-    # no production customer dispatch or live autonomous model claim is made.
-    "modstore_server": "785d04a75c8a8ac53697f4354cd81bae2c4200b2",
+    # Independently reviewed security clearance duty on prior ticket workflow.
+    # Original approval, exact queue receipt/readback, and original RD scope are
+    # preserved by isolated host/server and normal HTTP combined regressions.
+    "modstore_server": "da6bde56fa17b159a99a0a0271dd2c1e9a9e4234",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
