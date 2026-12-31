@@ -214,6 +214,129 @@ def published_candidate_matches(read, evidence):
     return True
 
 
+def inspect_desktop_ota(read_manifest, read_feed, evidence):
+    """Official downloads and a signed desktop feed are separate deliverables.
+
+    Only read the existing public origin. Presence is not client signature or
+    installation acceptance; those remain the installed updater's responsibility.
+    """
+    import base64
+    import re
+
+    version, sha = evidence["version"], evidence["sha"]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version) or not re.fullmatch(
+        r"[0-9a-f]{40}", sha
+    ):
+        raise ValueError("invalid desktop OTA identity")
+    origin = f"https://xiu-ci.com/xcagi-v{version}"
+    manifest = read_manifest(f"{origin}/manifest.json")
+    if (
+        manifest.get("release_ready") is not True
+        or manifest.get("version") != version
+        or manifest.get("git_sha") != sha
+        or str(manifest.get("build_workflow_run_id")) != evidence["ref"].split(":")[0]
+    ):
+        return {"state": "manifest_identity_changed"}
+    channel = (manifest.get("channels") or {}).get("auto_update")
+    signatures = manifest.get("update_metadata_signatures") or {}
+    if not isinstance(channel, dict) or not signatures:
+        return {"state": "signed_feed_missing", "official_download_ready": True}
+    if channel.get("base_url") != origin or not isinstance(signatures, dict):
+        return {"state": "feed_metadata_unverified"}
+    for platform, name in (("win", "latest.yml"), ("mac", "latest-mac.yml")):
+        signature = signatures.get(platform)
+        if not isinstance(signature, str) or not signature.startswith("ed25519:"):
+            return {"state": "signed_feed_missing", "platform": platform}
+        try:
+            if len(base64.b64decode(signature.partition(":")[2], validate=True)) != 64:
+                return {"state": "feed_metadata_unverified", "platform": platform}
+        except ValueError:
+            return {"state": "feed_metadata_unverified", "platform": platform}
+        feed = read_feed(f"{origin}/enterprise/{name}")
+        if feed is None:
+            return {"state": "feed_pointer_missing", "platform": platform}
+        if not isinstance(feed, str) or feed.strip().splitlines()[-1:] != [
+            f"signature: {signature}"
+        ]:
+            return {"state": "feed_metadata_unverified", "platform": platform}
+        import yaml
+
+        try:
+            metadata = yaml.safe_load(feed)
+        except yaml.YAMLError:
+            return {"state": "feed_metadata_unverified", "platform": platform}
+        if (
+            not isinstance(metadata, dict)
+            or metadata.get("productVersion") != version
+            or metadata.get("buildSha") != sha
+            or metadata.get("releaseId") != f"xcagi-{version}-{sha}"
+        ):
+            return {"state": "feed_metadata_unverified", "platform": platform}
+    return {"state": "metadata_present_pending_client_acceptance", "official_download_ready": True}
+
+
+def _fetch_public_ota_feed(url):
+    import httpx
+
+    # Only fixed public version feeds generated above; no credentials or redirects.
+    with httpx.Client(
+        timeout=httpx.Timeout(10.0, connect=5.0), trust_env=False, follow_redirects=False
+    ) as client:
+        with client.stream("GET", url) as response:
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            content = bytearray()
+            for chunk in response.iter_bytes():
+                content.extend(chunk)
+                if len(content) > 1024 * 1024:
+                    raise ValueError("desktop OTA metadata exceeds read budget")
+            return content.decode("utf-8")
+
+
+def monitor_officer_desktop_ota():
+    """Follow the currently public build independently of the nightly candidate."""
+    import re
+    import httpx
+
+    from modstore_server.employee_autonomy_service import enqueue_daily_brief_todos
+    from modstore_server.release_convergence import _fetch_json
+
+    pointer = _fetch_json("https://xiu-ci.com/download-release.json")
+    version, sha = pointer.get("download_version"), pointer.get("git_sha")
+    run = str(pointer.get("build_workflow_run_id", ""))
+    if (
+        pointer.get("release_ready") is not True
+        or not isinstance(version, str)
+        or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version)
+        or not isinstance(sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or not re.fullmatch(r"[1-9][0-9]*", run)
+    ):
+        raise ValueError("current public desktop release identity unavailable")
+    evidence = {"version": version, "sha": sha, "ref": run}
+    try:
+        ota = inspect_desktop_ota(_fetch_json, _fetch_public_ota_feed, evidence)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        ota = {"state": "feed_evidence_unavailable", "error": type(exc).__name__}
+    report = {"state": "desktop_ota_followup", "published": evidence, "desktop_ota": ota}
+    ref = f"desktop-ota:{sha}:{ota['state']}"
+    todo = (
+        "桌面同版本更新元数据已可读，仅安排获授权的隔离客户端验签、下载、同产品版本新SHA运行回读及失败回滚，不得试推客户或宣布真机验收。"
+        if ota["state"] == "metadata_present_pending_client_acceptance"
+        else "官网安装包与同版本桌面自动更新分开核验。核查原已授权可信签署配置及Windows/macOS feed真实回读；缺签或404时保持自动更新关闭，不能重签、绕过原批准或将普通Mod热更与宿主发布混为一谈。"
+    )
+    receipt = enqueue_daily_brief_todos(
+        owner_employee_id="deploy-release-officer",
+        source_ref=ref,
+        payload=report,
+        todo_markdown=todo,
+    )
+    if not receipt.get("ok") or not (receipt.get("created") or receipt.get("skipped")):
+        raise RuntimeError("desktop OTA release officer handoff failed")
+    return report
+
+
 def monitor_officer_release():
     from datetime import UTC, datetime
 

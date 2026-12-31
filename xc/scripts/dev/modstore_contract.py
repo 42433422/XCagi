@@ -50,7 +50,9 @@ PINNED_STORE_TREES = {
     # Independently reviewed security clearance duty on prior ticket workflow.
     # Original approval, exact queue receipt/readback, and original RD scope are
     # preserved by isolated host/server and normal HTTP combined regressions.
-    "modstore_server": "da6bde56fa17b159a99a0a0271dd2c1e9a9e4234",
+    # Independently reviewed same-host ordinary Mod update and published OTA
+    # evidence followup; exact server tree, 22 focused tests on latest main.
+    "modstore_server": "f8edfdab969de673d0b967d93ab16301ac3d1811",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 

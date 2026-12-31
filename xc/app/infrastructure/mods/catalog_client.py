@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
@@ -309,26 +310,45 @@ async def catalog_download_to(
     request_headers = _catalog_headers()
     if headers:
         request_headers.update(headers)
-    try:
-        async with httpx.AsyncClient(
-            timeout=None, trust_env=False, verify=shared_ssl_context()
-        ) as client:
-            async with client.stream("GET", url, headers=request_headers) as resp:
-                if resp.status_code >= 400:
-                    text = await resp.aread()
-                    raise HTTPException(
-                        status_code=502,
-                        detail=f"远端 Mod 包下载失败 {resp.status_code}: {text[:300].decode('utf-8', 'ignore')}",
-                    )
-                with dest.open("wb") as fh:
-                    async for chunk in resp.aiter_bytes():
-                        if chunk:
-                            fh.write(chunk)
-                return dict(resp.headers)
-    except HTTPException:
-        raise
-    except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail=f"远端 Mod 包下载不可达：{exc}") from exc
+    for attempt in range(3):
+        fd, name = tempfile.mkstemp(prefix=".catalog-download-", dir=dest.parent)
+        os.close(fd)
+        staging = Path(name)
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(60.0, connect=10.0),
+                trust_env=False,
+                verify=shared_ssl_context(),
+            ) as client:
+                async with client.stream("GET", url, headers=request_headers) as resp:
+                    if resp.status_code >= 400:
+                        if resp.status_code >= 500 and attempt < 2:
+                            await asyncio.sleep(0.8 * (attempt + 1))
+                            continue
+                        # Keep the original market auth/error classification without
+                        # reflecting a remote response body into the public UI.
+                        hint = (
+                            "登录或购买权限未通过"
+                            if resp.status_code in (401, 403)
+                            else "请核对目录状态后重试"
+                        )
+                        raise HTTPException(502, f"远端 Mod 包下载失败 {resp.status_code}: {hint}")
+                    with staging.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes():
+                            if chunk:
+                                fh.write(chunk)
+                    # A partial stream must never replace an existing complete file.
+                    os.replace(staging, dest)
+                    return dict(resp.headers)
+        except HTTPException:
+            raise
+        except httpx.RequestError as exc:
+            if attempt == 2:
+                raise HTTPException(502, "远端 Mod 包下载不可达") from exc
+            await asyncio.sleep(0.8 * (attempt + 1))
+        finally:
+            staging.unlink(missing_ok=True)
+    raise HTTPException(502, "远端 Mod 包下载重试失败")
 
 
 async def iter_catalog_packages() -> AsyncIterator[dict[str, Any]]:

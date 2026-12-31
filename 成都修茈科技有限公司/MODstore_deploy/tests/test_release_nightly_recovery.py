@@ -197,3 +197,96 @@ def test_running_or_successful_anchor_is_not_displaced(anchor_status, anchor_con
     )
     assert report["ref"] == "1:1" and report["state"] == expected
     assert not any(params.get("ref") == later["head_sha"] for _, params in calls)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("download-only", "signed_feed_missing"),
+        ("missing-pointer", "feed_pointer_missing"),
+        ("mismatched-signature", "feed_metadata_unverified"),
+        ("wrong-build", "feed_metadata_unverified"),
+        ("metadata-only", "metadata_present_pending_client_acceptance"),
+    ],
+)
+def test_official_download_is_not_desktop_same_version_update_acceptance(case, expected):
+    from modstore_server.release_train_digest import inspect_desktop_ota
+
+    sha = "a" * 40
+    evidence = {"version": VERSION, "sha": sha, "ref": "42:1"}
+    origin = f"https://xiu-ci.com/xcagi-v{VERSION}"
+    signature = "ed25519:" + base64.b64encode(b"fixture".ljust(64, b"0")).decode()
+    manifest = {
+        "version": VERSION,
+        "git_sha": sha,
+        "release_ready": True,
+        "build_workflow_run_id": 42,
+        "channels": {"official_download": {"base_url": origin}},
+        "update_metadata_signatures": {},
+    }
+    if case != "download-only":
+        manifest["channels"]["auto_update"] = {"base_url": origin}
+        manifest["update_metadata_signatures"] = {"win": signature, "mac": signature}
+    calls = []
+
+    def read_feed(url):
+        calls.append(url)
+        if case == "missing-pointer":
+            return None
+        return (
+            f"productVersion: {VERSION}\nbuildSha: {sha if case != 'wrong-build' else 'b'*40}\n"
+            f"releaseId: xcagi-{VERSION}-{sha}\nsignature: "
+            + ("wrong" if case == "mismatched-signature" else signature)
+        )
+
+    result = inspect_desktop_ota(lambda url: manifest, read_feed, evidence)
+    assert result["state"] == expected
+    if case == "download-only":
+        assert result["official_download_ready"] is True and calls == []
+    if case == "metadata-only":
+        assert calls == [f"{origin}/enterprise/latest.yml", f"{origin}/enterprise/latest-mac.yml"]
+        assert "accepted" not in result["state"]
+
+
+def test_officer_queues_missing_ota_instead_of_reporting_all_delivery_complete(monkeypatch):
+    from modstore_server import employee_autonomy_service, release_train_digest, release_convergence
+
+    sha = "a" * 40
+    # The currently published build is not the newer in-progress nightly candidate.
+    monkeypatch.setattr(
+        release_train_digest,
+        "inspect_nightly_release",
+        lambda *_: pytest.fail("independent check must not depend on nightly"),
+    )
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        return {
+            "download_version": VERSION,
+            "version": VERSION,
+            "git_sha": sha,
+            "release_ready": True,
+            "build_workflow_run_id": 42,
+            "channels": {"official_download": {}},
+            "update_metadata_signatures": {},
+        }
+
+    monkeypatch.setattr(release_convergence, "_fetch_json", fetch)
+    receipts = []
+
+    def enqueue(**kwargs):
+        receipts.append(kwargs)
+        return {"ok": True, "created": 1}
+
+    monkeypatch.setattr(employee_autonomy_service, "enqueue_daily_brief_todos", enqueue)
+    result = release_train_digest.monitor_officer_desktop_ota()
+    assert result["state"] == "desktop_ota_followup"
+    assert result["published"]["sha"] == sha
+    assert calls == [
+        "https://xiu-ci.com/download-release.json",
+        f"https://xiu-ci.com/xcagi-v{VERSION}/manifest.json",
+    ]
+    assert result["desktop_ota"]["state"] == "signed_feed_missing"
+    assert receipts[0]["owner_employee_id"] == "deploy-release-officer"
+    assert "保持自动更新关闭" in receipts[0]["todo_markdown"]
