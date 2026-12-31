@@ -205,8 +205,8 @@ def generate_api_key(
     )
 
 
-def authorize_api_key(provided: str | None, tool: str = "") -> dict[str, Any]:
-    return _keys.authorize(provided, tool)
+def authorize_api_key(provided: str | None, tool: str = "", *, directory_transport: bool = False) -> dict[str, Any]:
+    return _keys.authorize(provided, tool, directory_transport=directory_transport)
 
 
 def issue_client_key(principal: ScreenPrincipal, *, keep_existing: bool = False) -> dict[str, Any]:
@@ -282,10 +282,14 @@ def api_key_permits_execution(context: dict[str, Any], tool_id: str, action: str
     return _keys.permits_execution(context, tool_id, action)
 
 
-def revoke_api_key(key: str | None) -> bool:
-    if revoked := _keys.revoke(key):
+def revoke_api_key(key: str | None, *, principal: ScreenPrincipal | None = None) -> bool:
+    if revoked := _keys.revoke(key, principal=principal):
         notify_control()
     return revoked
+
+
+def revoke_owned_directory_keys(principal: ScreenPrincipal) -> int:
+    return _keys.revoke_owned_directory_keys(principal)
 
 
 def list_api_keys() -> list[dict[str, Any]]:

@@ -1,4 +1,4 @@
-import { watch } from 'vue'
+import { ref, watch } from 'vue'
 import { safeJsonRequest } from '@/utils/safeJsonRequest'
 import { captureAuthSession, getAuthSessionEpoch } from '@/utils/authSessionCache'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
@@ -8,7 +8,7 @@ import type { AiOpenPanelState, AiopenInstallPayload, AiopenManifestPayload, Aio
 
 type PanelResult = AiopenPanelPayload & { success?: boolean }
 type ManifestProbePayload = { success?: boolean; server?: string; tool_count?: number }
-type KeyResultPayload = { success?: boolean; key?: string; expires_at?: number }
+type KeyResultPayload = { success?: boolean; key?: string; expires_at?: number; scopes?: string[]; rate_limit_per_min?: number; daily_quota?: number }
 type SeedResultPayload = { routes?: AiopenWhitelistRoute[]; enabled_count?: number }
 type LoopVerifyPayload = { closed_loop?: boolean; success?: boolean; hint?: string }
 
@@ -56,6 +56,11 @@ export function useAiOpenPanelActions(state: AiOpenPanelState, options: { setCur
   } = state
   const { setCursorEnabled } = options
   let copyCredential: { key: string; expiresAt: number } | undefined
+  // 独立、仅在本面板会话内保留，不替换已有连接配置。
+  let directoryCredential: { key: string; expiresAt: number } | undefined
+  const directoryKeyAvailable = ref(false)
+  const directoryKeyNotice = ref('')
+  let directoryRequestPending = false
 
   const refreshInstalledClients = () => {
     installedClientIds.value = readAiopenInstalledClients()
@@ -233,6 +238,11 @@ export function useAiOpenPanelActions(state: AiOpenPanelState, options: { setCur
 
   watch([getAuthSessionEpoch, productReadAccountEpoch], () => {
     copyCredential = undefined
+    if (directoryCredential || directoryRequestPending) {
+      directoryKeyNotice.value = '原账号的目录口令可能尚未撤销，请返回原账号点击撤销本账号全部目录口令；已签发的合规口令最迟24小时失效。'
+    }
+    directoryCredential = undefined
+    directoryKeyAvailable.value = false
     newKey.value = ''
     keys.value = []
     hasActiveClientKey.value = false
@@ -316,6 +326,115 @@ export function useAiOpenPanelActions(state: AiOpenPanelState, options: { setCur
       keyRunning.value = false
     }
     return false
+  }
+
+  const revokeDirectoryKey = async () => {
+    if (!panelAvailable.value || clientMode.value || keyRunning.value || !directoryCredential) return false
+    const isCurrent = captureAuthSession()
+    const key = directoryCredential.key
+    keyRunning.value = true
+    try {
+      const result = await safeJsonRequest<{ success?: boolean; revoked?: boolean }>('/api/aiopen/keys', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key }),
+      })
+      if (!isCurrent()) return false
+      if (result.ok && result.data?.revoked === true) {
+        directoryCredential = undefined
+        directoryKeyAvailable.value = false
+        accessResult.value = '临时目录口令已撤销'
+        return true
+      }
+      accessResult.value = '临时目录口令未确认撤销，请重试；仍受原到期时间限制'
+    } catch {
+      if (isCurrent()) accessResult.value = '临时目录口令撤销失败，请重试'
+    } finally {
+      keyRunning.value = false
+    }
+    return false
+  }
+
+  const revokeOwnedDirectoryKeys = async () => {
+    if (!panelAvailable.value || clientMode.value || keyRunning.value) return false
+    const isCurrent = captureAuthSession()
+    keyRunning.value = true
+    try {
+      const result = await safeJsonRequest<{ success?: boolean; revoked_count?: number }>('/api/aiopen/directory-keys', { method: 'DELETE' })
+      if (!isCurrent()) return false
+      if (result.ok && result.data?.success === true && Number.isSafeInteger(result.data.revoked_count)
+        && Number(result.data.revoked_count) >= 0) {
+        directoryCredential = undefined
+        directoryKeyAvailable.value = false
+        directoryKeyNotice.value = ''
+        accessResult.value = '本账号全部目录口令已清理（不影响普通口令）'
+        return true
+      }
+      accessResult.value = '本账号临时目录口令未确认清理，请重试'
+    } catch {
+      if (isCurrent()) accessResult.value = '本账号临时目录口令清理失败，请重试'
+    } finally {
+      keyRunning.value = false
+    }
+    return false
+  }
+
+  const createDirectoryKey = async () => {
+    if (!panelAvailable.value || clientMode.value || keyRunning.value || directoryCredential) return false
+    const isCurrent = captureAuthSession()
+    keyRunning.value = true
+    directoryRequestPending = true
+    try {
+      const result = await safeJsonRequest<KeyResultPayload>('/api/aiopen/directory-keys', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: '临时只读工具目录', scopes: ['tools/list'], expires_in_days: 1, rate_limit_per_min: 5, daily_quota: 5 }),
+      })
+      if (!isCurrent()) {
+        directoryKeyNotice.value = '切换账号期间的签发结果未确认撤销；请返回原账号点击撤销本账号全部目录口令。'
+        return false
+      }
+      const data = result.data
+      const key = data?.key?.trim()
+      const expiresAt = Number(data?.expires_at)
+      if (!result.ok || data?.success !== true || !key) {
+        accessResult.value = '未取得临时目录口令'
+        return false
+      }
+      // 防止服务端误回广泛授权的口令；不展示、不复制，立即尝试撤销。
+      if (data.scopes?.length !== 1 || data.scopes[0] !== 'tools/list'
+        || data.rate_limit_per_min !== 5 || data.daily_quota !== 5
+        || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000
+        || expiresAt > Date.now() / 1000 + 86400 + 60) {
+        directoryCredential = { key, expiresAt: 0 }
+        directoryKeyAvailable.value = true
+        keyRunning.value = false
+        await revokeDirectoryKey()
+        if (isCurrent()) accessResult.value = directoryCredential
+          ? '口令返回范围不符，禁止复制；请立即撤销'
+          : '口令返回范围不符，已撤销'
+        return false
+      }
+      directoryCredential = { key, expiresAt }
+      directoryKeyAvailable.value = true
+      accessResult.value = '临时目录口令已生成，仅允许工具列表查询；验收后请撤销'
+      return true
+    } catch {
+      if (isCurrent()) accessResult.value = '生成临时目录口令失败'
+    } finally {
+      directoryRequestPending = false
+      keyRunning.value = false
+    }
+    return false
+  }
+
+  const copyDirectoryKey = async () => {
+    if (!panelAvailable.value || clientMode.value || keyRunning.value || !directoryCredential) return false
+    if (!(directoryCredential.expiresAt > Date.now() / 1000)) {
+      accessResult.value = '临时目录口令已过期或无效，不可复制'
+      return false
+    }
+    return copyText(directoryCredential.key)
   }
 
   const revokeClientKey = async () => {
@@ -482,6 +601,12 @@ export function useAiOpenPanelActions(state: AiOpenPanelState, options: { setCur
     loadPanel,
     copyOneLiner,
     createKey,
+    directoryKeyAvailable,
+    directoryKeyNotice,
+    createDirectoryKey,
+    copyDirectoryKey,
+    revokeDirectoryKey,
+    revokeOwnedDirectoryKeys,
     revokeClientKey,
     quickSetup,
     shutdownAiOpen,
