@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 
 class _UnavailableWeChatSender:
@@ -16,7 +16,18 @@ class _UnavailableWeChatSender:
         }
 
 
-def get_wechat_sender() -> _UnavailableWeChatSender:
+_sender_factory: Callable[[], Any] | None = None
+
+
+def register_wechat_sender(factory: Callable[[], Any] | None) -> None:
+    """Inject the host sender from the application layer; domain never imports outward."""
+    global _sender_factory
+    _sender_factory = factory
+
+
+def get_wechat_sender() -> Any:
+    if _sender_factory is not None:
+        return _sender_factory()
     return _UnavailableWeChatSender()
 
 

@@ -21,6 +21,8 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const MODEL_PATH = '/api/desktop/automation/wechat-reception'
 const OUTBOX_PATH = '/api/desktop/automation/wechat-outbox'
 const OUTBOX_ACK_PATH = '/api/desktop/automation/wechat-outbox/ack'
+const LOCAL_INBOX_PATH = '/api/desktop/automation/wechat-local-inbox'
+const LOCAL_DB_ONLY = process.env.XCAGI_WECHAT_LOCAL_DB_ONLY === '1'
 
 function cleanTitle(title: string): string {
   return title.trim().replace(/\s*[（(]\s*\d{1,6}\s*[）)]\s*$/, '').trim()
@@ -702,14 +704,56 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     return false
   }
 
+  async function deliverTextFallback(targetTitle: string, reply: string, files: string[] = [], arm = false): Promise<{ ok: boolean; error: string; detail: string }> {
+    await assertSendOwner()
+    const cleanFiles = files.map(f => String(f || '').trim()).filter(Boolean).slice(0, 8)
+    const text = arm ? reply : String(reply || '').trim().slice(0, 1800)
+    if (!text && !cleanFiles.length) return { ok: false, error: '无正文且无附件', detail: '' }
+    const st = await agent.request<Data>('status', [], 8000)
+    const win = (st.window && typeof st.window === 'object') ? st.window as Data : {}
+    const width = Number(win.w || 0)
+    const height = Number(win.h || 0)
+    if (!width || !height) return { ok: false, error: '无法读取微信窗口尺寸', detail: '' }
+    const opened = await agent.request<Data>('openChat', [targetTitle], 32_000)
+    if (!opened.ok) return { ok: false, error: `打开目标会话失败：${String(opened.error || '')}`, detail: '' }
+    await delay(700)
+    const pl = 430
+    const pr = Math.min(width - 20, 845)
+    const x = Math.round((pl + pr) / 2)
+    const y = Math.round(height - 126)
+    const notes: string[] = []
+    const errs: string[] = []
+    let textOk = !text
+    if (text) {
+      await assertSendOwner()
+      const sent = await agent.request<Data>(arm ? 'ownerHeader' : 'sendEnter', [String(x), String(y), text], 30_000)
+      if (!sent.ok) errs.push('原生发送失败：' + String(sent.error || ''))
+      else { textOk = true; notes.push('文字已发出（本地库兜底通道）') }
+    }
+    for (const fp of cleanFiles) {
+      const name = fp.split('/').pop() || fp
+      if (!existsSync(fp)) { errs.push(`文件不存在：${name}`); continue }
+      await assertSendOwner()
+      const r = await agent.request<Data>('sendFile', [String(x), String(y), String(pl), String(pr), fp], 40_000)
+      if (!r.ok) { errs.push(`${name}：${String(r.error || '文件发送调用失败')}`); continue }
+      notes.push(`已发文件：${name}`)
+    }
+    return { ok: textOk && errs.length === 0, error: errs.join('；'), detail: notes.join('；') || '已发送' }
+  }
+
   async function deliverTextAndFiles(targetTitle: string, reply: string, files: string[] = [], strict = false): Promise<{ ok: boolean; error: string; detail: string }> {
     await assertSendOwner()
     const cleanFiles = files.map(f => String(f || '').trim()).filter(Boolean).slice(0, 8)
     const text = strict ? reply : String(reply || '').trim().slice(0, 1800)
     if (!text && !cleanFiles.length) return { ok: false, error: '无正文且无附件', detail: '' }
+    if (strict && !screenOkCache) return { ok: false, detail: '', error: '无法核对屏幕会话' }
+    if (!screenOkCache) return await deliverTextFallback(targetTitle, text, cleanFiles)
 
-    const first = await scanFresh()
-    if (!first.ok) return { ok: false, error: '发送前无法读取微信画面', detail: '' }
+    const first = await scanFresh().catch(() => ({ ok: false, items: [] } as unknown as Scan))
+    if (!first.ok || !Array.isArray(first.items) || first.items.length === 0) {
+      if (strict) return { ok: false, detail: '', error: '无法核对屏幕会话' }
+      return await deliverTextFallback(targetTitle, text, cleanFiles)
+    }
     let pl = findPaneLeft(first)
     const nowTitle = cleanTitle(headerTitle(first, pl))
     if (!titleMatches(targetTitle, nowTitle)) {
@@ -903,6 +947,100 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     return `给「${target}」外发未完全成功：${out.error.slice(0, 30)}`
   }
 
+  async function pollLocalInbox(allow: string[], csCfg: CsImConfig): Promise<string | null> {
+    const contacts = [...new Set([...allow, ...csCfg.wechat_contacts, ...csCfg.wechat_groups].map(s => String(s || '').trim()).filter(Boolean))].slice(0, 50)
+    if (!contacts.length) return null
+    let res: Data
+    try {
+      res = await callBackendAuthed('POST', LOCAL_INBOX_PATH, { contacts }, await activeModId(), 25_000)
+    } catch (error) {
+      return `本地库兜底读取异常：${error instanceof Error ? error.message.slice(0, 60) : ''}`
+    }
+    if (res.ok === false) return `本地库兜底暂不可用：${String(res.error || '未配置')}`
+    const items = Array.isArray(res.items) ? res.items as Data[] : []
+    if (!items.length) return null
+    const latestByContact = new Map<string, Data>()
+    for (const item of items) {
+      const title = cleanTitle(String(item.contact || ''))
+      if (title) latestByContact.set(title, item)
+    }
+    const state = await readState()
+    const now = Date.now()
+    for (const [title, raw] of latestByContact) {
+      const text = String(raw.text || '').trim()
+      if (!title || !text) continue
+      const isGroup = Boolean(raw.is_group)
+      if (!csShouldHandleChat(title, isGroup, csCfg, allow)) continue
+      const fp = ownerLink?.title === title && raw.local_id
+        ? JSON.stringify([title, raw.shard, raw.local_id, raw.create_time]) : `${title}|${compact(text)}`
+      const prev = state.processed[title]
+      if (prev && prev.fp === fp && now - prev.ts < 86_400_000) continue
+      const mt = Number(raw.create_time || 0) * 1000
+      if (prev && mt && mt <= prev.ts) continue
+      if (!prev && mt && now - mt > 6 * 60 * 60_000) continue
+      const recent = lastHandledText.get(title)
+      if (ownerLink?.title !== title && recent && recent.text === text && now - recent.ts < 300_000) continue
+      const backoff = failBackoffs.get(title)
+      if (backoff && backoff > now) continue
+      setStatus(`收到「${title}」新消息，正在处理…`, `收到「${title}」（本地库兜底）：${text.slice(0, 24)}`)
+      let decision: Data = {}
+      try {
+        const history = Array.isArray(raw.history) ? raw.history.map(String) : []
+        decision = await ownerTurn(title, text, isGroup, raw, async () => {
+          state.processed[title] = { fp, ts: now }
+          await writeState(state)
+        }) ?? await callBackendAuthed('POST', MODEL_PATH, {
+          action: 'reply', event: randomUUID(), contact: title,
+          is_group: isGroup, message: text, history,
+        }, await activeModId(), 120_000)
+      } catch (error) {
+        if (!running) return null
+        const msg = error instanceof Error ? error.message : '模型接口异常'
+        const tries = (attemptCounts.get(fp) || 0) + 1
+        attemptCounts.set(fp, tries)
+        failBackoffs.set(title, now + 60_000)
+        addLog(`「${title}」模型处理异常（第${tries}次）：${msg.slice(0, 50)}`)
+        return null
+      }
+      if (decision.action === 'queued') {
+        state.processed[title] = { fp, ts: now, text }
+        lastHandledText.set(title, { text, ts: now })
+        failBackoffs.delete(title)
+        await writeState(state)
+        setStatus(`校园业务员已受理「${title}」，由外发队列发出`, `「${title}」已交校园业务员队列处理（本地库兜底）`)
+        return null
+      }
+      const reply = String(decision.reply || '').trim()
+      if (decision.error || !reply) {
+        const tries = (attemptCounts.get(fp) || 0) + 1
+        attemptCounts.set(fp, tries)
+        failBackoffs.set(title, now + 60_000)
+        if (tries >= 2) {
+          state.processed[title] = { fp, ts: now, text }
+          await writeState(state)
+        }
+        addLog(`「${title}」本轮未回复：${String(decision.reason || decision.error || '未生成内容').slice(0, 50)}`)
+        return `${title}：${String(decision.reason || '小X未生成回复').slice(0, 36)}`
+      }
+      const sent = decision.ownerLink ? await deliverOwnerAnswer(title, decision) : await deliverTextFallback(title, reply, [])
+      state.processed[title] = { fp, ts: now, text }
+      lastHandledText.set(title, { text, ts: now })
+      await writeState(state)
+      if (!sent.ok) {
+        addLog(`给「${title}」发送未确认成功：${sent.error}`)
+        setStatus(`回复「${title}」发送未成功：${sent.error.slice(0, 30)}`)
+        return `回复「${title}」未确认送达`
+      }
+      if (decision.ownerLink) return '已自动回复管理端正文'
+      setStatus(`已自动回复 ${title}：${reply.slice(0, 18)}`, `已发送给 ${title}（本地库兜底通道）：${reply.slice(0, 24)}`)
+      return `已自动回复 ${title}：${reply.slice(0, 18)}`
+    }
+    return null
+  }
+
+  let screenOkCache = false
+  let screenFallbackUntil = 0
+
   async function step(): Promise<string> {
     const allow = await readAllowlist()
     const csCfg = await readCsImConfig()
@@ -914,21 +1052,30 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (!live()) throw new Error('本机后端连接已断开')
 
     await checkIdleIdentity()
-    const quick = await agent.request<Watch>('watch', [], 8000)
+    let quick: Watch = { ok: false } as Watch
+    if (!ownerLink?.peer && !LOCAL_DB_ONLY && Date.now() >= screenFallbackUntil) {
+      quick = await agent.request<Watch>('watch', [], 6000).catch(() => ({ ok: false } as Watch))
+      if (!quick.ok || quick.chatTabActive === false) screenFallbackUntil = Date.now() + 300_000
+    }
     const nowMs = Date.now()
-    if (!quick.ok) throw new Error('无法读取微信窗口：' + (quick.error || '请保持微信主窗口可见'))
-    if (quick.chatTabActive === false) {
-      if (nowMs - lastTabClickAt > 2500) {
-        lastTabClickAt = nowMs
-        await agent.request('click', ['22', '125'], 8000)
-        addLog('切换到微信聊天标签')
+    const screenUsable = quick.ok && quick.chatTabActive !== false
+    screenOkCache = screenUsable
+    let note = ''
+    if (!screenUsable) {
+      try {
+        const fallback = await pollLocalInbox(allow, csCfg)
+        if (fallback) {
+          if (fallback.startsWith('已自动回复')) return fallback
+          note = fallback
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message.slice(0, 100) : '本地库兜底异常'
+        if (!note) note = `本地库兜底异常：${msg}`
       }
-      return '微信在线 · 监听中（已切回聊天标签）'
     }
 
-    let note = ''
     // Watch the currently open chat too; failures never block other unread chats or outbox delivery.
-    if (nowMs - lastOpenCheckAt > 3500) {
+    if (screenUsable && nowMs - lastOpenCheckAt > 3500) {
       lastOpenCheckAt = nowMs
       const sc = await scanFresh()
       if (sc.ok) {
@@ -942,7 +1089,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
     }
 
-    if (quick.badges?.length) {
+    if (screenUsable && quick.badges?.length) {
       const sig = quick.badges.map(b => Math.round(b.y)).sort((a, b) => a - b).join(',')
       if (!(sig === lastScanSig && nowMs < nextScanAt)) {
         lastScanSig = sig
@@ -986,6 +1133,7 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     }
 
     if (note) return `监听中（${note}）`
+    if (!screenUsable) return '微信在线 · 监听中（本地库兜底）'
     if (!quick.badges?.length) {
       lastScanSig = ''
       if (nowMs - lastScrollTopAt > 1600) {
@@ -1032,6 +1180,15 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
       }
       if (action === 'status') {
         return { running, status: lastStatus, logs }
+      }
+      if (action === 'chats' || action === 'groups') {
+        await verifiedSession()
+        const path = action === 'chats'
+          ? '/api/desktop/automation/wechat-chats'
+          : '/api/desktop/automation/wechat-groups'
+        const body: Data = { limit: Number(data.limit) || 100, q: String(data.q || '') }
+        if (action === 'chats') body.include_hidden = data.include_hidden !== false
+        return await callBackendAuthed('POST', path, body, await activeModId(), 20_000)
       }
       if (action === 'send_to') {
         const target = String(data.target || '').trim()
@@ -1101,8 +1258,9 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
         if (!(await readAllowlist()).length) return { error: '请先添加微信接待名单（好友昵称或群名）' }
         await binary()
         const st = await agent.request<Data>('status', [], 8000)
-        if (!st.screenPreflight) await agent.request<Data>('request', [], 8000)
-        if (!st.screenPreflight) return { error: '请在系统设置「隐私与安全性 → 屏幕录制」中允许本机小X后重试' }
+        if (!st.screenPreflight) {
+          try { await agent.request<Data>('request', [], 4000) } catch { /* 无屏幕录制权限时走本地库兜底 */ }
+        }
         if (!st.axTrusted) return { error: '请在系统设置「隐私与安全性 → 辅助功能」中允许本机小X后重试' }
         if (!st.running || !st.window) return { error: '请先登录微信并保持主窗口可见（勿最小化）' }
         if (!running) {
@@ -1116,8 +1274,8 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
           lastScanSig = ''
           nextScanAt = 0
           cooldowns.clear()
-          addLog('启动微信自动回复')
-          setStatus('微信在线 · 监听中', '微信自动回复已开启')
+          addLog(st.screenPreflight ? '启动微信自动回复' : '启动微信自动回复（屏幕录制未授权，已切换本地库兜底）')
+          setStatus(st.screenPreflight ? '微信在线 · 监听中' : '微信在线 · 监听中（本地库兜底）', '微信自动回复已开启')
           clearTimeout(loopTimer)
           loopTimer = setTimeout(() => { void loopOnce() }, 0)
         }

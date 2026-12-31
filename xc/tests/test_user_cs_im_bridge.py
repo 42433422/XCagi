@@ -356,3 +356,33 @@ def test_passive_reply_distinguishes_skip_and_invalid(im_env, channel, scene, ra
     assert result["action"] == expected
     if reason:
         assert result["reason"] == reason
+
+def test_group_display_prefix_keeps_original_sender_deduplication(im_env, monkeypatch):
+    mod = user_cs_im_bridge._cs_module()
+    now = [1000.0]
+    from customer_service_im import core
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: now[0]))
+    prompts = []
+
+    async def llm(_system, prompt):
+        prompts.append(prompt)
+        return json.dumps({"reply": f"这是第{len(prompts)}条咨询回复。", "should_reply": True})
+
+    first = (477, "wechat", "group", "合成群", "wxid_synthetic_a: 客服在吗", ["对方：wxid_synthetic_a: 你好"], llm)
+    assert asyncio.run(mod.handle_im_turn(*first, base_dir=im_env))["action"] == "reply"
+    assert "wxid_synthetic" not in prompts[-1]
+    assert "客服在吗" in prompts[-1] and "你好" in prompts[-1]
+    now[0] += 8
+    assert asyncio.run(mod.handle_im_turn(*first, base_dir=im_env))["action"] == "skip"
+    second = (477, "wechat", "group", "合成群", "wxid_synthetic_b: 客服在吗", [], llm)
+    assert asyncio.run(mod.handle_im_turn(*second, base_dir=im_env))["action"] == "reply"
+    assert len(prompts) == 2 and "wxid_synthetic" not in prompts[-1]
+
+def test_group_display_prefix_applies_existing_nontext_guard(im_env):
+    mod = user_cs_im_bridge._cs_module()
+
+    async def llm(_system, _prompt):
+        pytest.fail("a non-text group notification must not reach the model")
+
+    result = asyncio.run(mod.handle_im_turn(478, "wechat", "group", "合成群", "wxid_synthetic_a: [表情]", [], llm, base_dir=im_env))
+    assert result["action"] == "skip"

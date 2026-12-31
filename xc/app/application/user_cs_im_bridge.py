@@ -99,7 +99,7 @@ def _wechat_llm_caller(request: Any) -> Callable[[str, str], Awaitable[str]]:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        client = PersonaLlmClient(temperature=0.35, max_tokens=700)
+        client = PersonaLlmClient(temperature=0.35, max_tokens=None)
         with (
             request_llm_mode("normal"),
             llm_client_factory_scope(lambda: create_modstore_openai_client_from_request(request)),

@@ -137,6 +137,10 @@ def execute_registered_workflow_tool(
         from app.application.tools.douyin_tools import run_tool_sync
 
         return run_tool_sync(action, params, runtime_context)
+    if tool_id == "wechat" and action in {"chats", "groups", "send"}:
+        from app.application.tools.wechat_tools import run_tool_sync
+
+        return run_tool_sync(action, params, runtime_context)
     if tool_id in {"market", "delivery"}:
         from app.application.tools.platform_read import execute_platform_read
         from app.domain.shared_services.tools_workflow_dispatch import _run_awaitable

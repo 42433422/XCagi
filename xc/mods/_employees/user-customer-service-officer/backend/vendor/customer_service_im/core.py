@@ -221,6 +221,11 @@ _MODEL_NON_REPLY = re.compile(
 )
 
 
+def _strip_sender_prefix(text: Any) -> str:
+    """Strip the existing displayed group sender prefix only from model input."""
+    return re.sub(r"^wxid_[A-Za-z0-9_\-]+[:：]\s*", "", str(text or "").strip(), count=1).strip()
+
+
 def _visible_plain_reply(raw: Any) -> str:
     """Conservative compatibility with a visible, unstructured model answer."""
     text = str(raw or "").strip()
@@ -407,9 +412,12 @@ async def handle_im_turn(
     ch = "wechat" if str(channel).startswith("wechat") else "douyin"
     sc = "group" if scene == "group" else "private"
     label = clean_group_title(contact) or ("对方" if ch == "wechat" else "这位抖音用户")
-    if not msg:
+    # Keep original sender-bearing message for the existing dedupe identity.
+    # Only known displayed group prefixes are removed from model context.
+    display_msg = _strip_sender_prefix(msg) if sc == "group" else msg
+    if not display_msg:
         return {"action": "skip", "reason": "空消息"}
-    if sc == "group" and msg.startswith("[") and "]" in msg and "卡片" not in msg:
+    if sc == "group" and display_msg.startswith("[") and "]" in display_msg and "卡片" not in display_msg:
         return {"action": "skip", "reason": "群消息为表情或非文本提示，客服不插话"}
 
     if max_chars:
@@ -443,13 +451,14 @@ async def handle_im_turn(
             "handoff": False,
         }
     else:
-        raw = await llm(system_prompt, _user_prompt(label, msg, history, thread.get("notes") or [], sc, limit))
+        clean_history = [re.sub(r"wxid_[A-Za-z0-9_\-]+[:：]\s*", "", str(h or "")) for h in (history or [])] if sc == "group" else history
+        raw = await llm(system_prompt, _user_prompt(label, display_msg, clean_history, thread.get("notes") or [], sc, limit))
         obj = _extract_im_json(raw)
     if not obj:
         plain = _visible_plain_reply(raw)
         if plain and sc == "private":
             obj = {"reply": plain, "should_reply": True}
-        elif plain and ch == "wechat" and sc == "group" and _DIRECT_SERVICE_GREETING.fullmatch(msg):
+        elif plain and ch == "wechat" and sc == "group" and _DIRECT_SERVICE_GREETING.fullmatch(display_msg):
             # Do not relay an unstructured model's unverified claims to a group.
             obj = {"reply": "您好，客服在的，您有什么需要帮助的？", "should_reply": True}
     decision = obj.get("should_reply")
@@ -513,7 +522,7 @@ async def handle_im_turn(
         state["threads"][tkey] = thread
         if handoff:
             handoffs = list(state.get("handoffs") or [])
-            handoffs.append({"channel": ch, "scene": sc, "contact": label, "summary": note or msg[:60], "ts": now})
+            handoffs.append({"channel": ch, "scene": sc, "contact": label, "summary": note or display_msg[:60], "ts": now})
             state["handoffs"] = handoffs[-50:]
         _save_state(int(user_id or 0), bdir, state)
         return {"action": "reply", "reply": clean, "intent": thread.get("intent", "other"), "handoff": handoff}

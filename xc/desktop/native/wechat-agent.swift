@@ -212,6 +212,18 @@ func resolveWindow(force: Bool = false) async throws -> (SCWindow, CGRect, pid_t
     return (scw, frame, pid)
 }
 
+func resolveGeometry() throws -> (CGRect, pid_t) {
+    guard let app = wechatApp() else { throw fail("微信未运行") }
+    let pid = app.processIdentifier
+    guard let (axWin, rawFrame) = mainAXWindow() else {
+        throw fail("未找到微信主窗口，请先打开微信主窗口")
+    }
+    if axBool(axWin, kAXMinimizedAttribute as String) {
+        throw fail("微信主窗口已最小化，请恢复窗口后重试")
+    }
+    return (clampFrameToScreen(axWin, rawFrame), pid)
+}
+
 func pixelRGB(_ cg: CGImage, _ x: Int, _ y: Int) -> (Int, Int, Int) {
     guard let data = cg.dataProvider?.data else { return (0, 0, 0) }
     let ptr = CFDataGetBytePtr(data)!
@@ -1077,6 +1089,12 @@ func handlePostMoment(_ args: [String]) async -> [String: Any] {
     }
 }
 
+// Only continue in the input that sent the verified header. Never search again for private text.
+private var ownerWindow: (pid_t, CGRect, UInt32, UInt32, TimeInterval)?
+private func ownerCount(_ type: CGEventType) -> UInt32 {
+    CGEventSource.counterForEventType(.combinedSessionState, eventType: type)
+}
+
 func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
     do {
         switch cmd {
@@ -1202,8 +1220,7 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
             if let old { pb.clearContents(); pb.setString(old, forType: .string) }
             return ["ok": true]
         case "clearInput":
-            let (win, frame, pid) = try await resolveWindow()
-            _ = win
+            let (frame, pid) = try await resolveGeometry()
             activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
             let x = Double(args.count > 0 ? args[0] : "637") ?? 637
             let y = Double(args.count > 1 ? args[1] : "505") ?? 505
@@ -1220,8 +1237,7 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
                 return ["ok": false, "error": "缺少目标联系人"]
             }
             guard wechatApp() != nil else { return ["ok": false, "error": "微信未运行"] }
-            let (win, frame, pid) = try await resolveWindow()
-            _ = win
+            let (frame, pid) = try await resolveGeometry()
             activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
             let pb = NSPasteboard.general
             let old = pb.string(forType: .string)
@@ -1256,10 +1272,68 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
             moveMouseAway(frame)
             if let old { pb.clearContents(); pb.setString(old, forType: .string) }
             return ["ok": true, "openedViaPopup": popFrame != nil]
+        case "ownerPart":
+            let (frame, pid) = try await resolveGeometry()
+            guard let prev = ownerWindow, prev.0 == pid, prev.1 == frame,
+                  ownerCount(.leftMouseDown) == prev.2, ownerCount(.keyDown) == prev.3,
+                  ProcessInfo.processInfo.systemUptime - prev.4 < 18,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let text = args.first, !text.isEmpty else {
+                ownerWindow = nil
+                return ["ok": false, "error": "微信会话焦点已变化"]
+            }
+            ownerWindow = nil
+            let pb = NSPasteboard.general
+            let old = pb.string(forType: .string)
+            pb.clearContents(); pb.setString(text, forType: .string)
+            let change = pb.changeCount
+            defer {
+                if pb.changeCount == change {
+                    pb.clearContents()
+                    if let old { pb.setString(old, forType: .string) }
+                }
+            }
+            postKey(9, flags: .maskCommand)
+            usleep(useconds_t(min(1_500_000, 450_000 + text.count * 2500)))
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  ownerCount(.leftMouseDown) == prev.2, pb.changeCount == change else {
+                return ["ok": false, "error": "微信焦点或粘贴板发生变化"]
+            }
+            postKey(36)
+            usleep(700_000)
+            ownerWindow = (pid, frame, ownerCount(.leftMouseDown), ownerCount(.keyDown), ProcessInfo.processInfo.systemUptime)
+            return ["ok": true]
+        case "sendEnter", "ownerHeader":
+            guard args.count >= 3 else { return ["ok": false, "error": "sendEnter 需要 x y text"] }
+            let (frame, pid) = try await resolveGeometry()
+            activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
+            let x = Double(args[0]) ?? 0, y = Double(args[1]) ?? 0
+            let text = args[2...].joined(separator: " ")
+            guard !text.isEmpty else { return ["ok": false, "error": "文本为空"] }
+            let pb = NSPasteboard.general
+            let old = pb.string(forType: .string)
+            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
+            usleep(180_000)
+            postKey(0, flags: .maskCommand)
+            usleep(60_000)
+            postKey(51)
+            usleep(80_000)
+            pb.clearContents(); pb.setString(text, forType: .string)
+            usleep(80_000)
+            postKey(9, flags: .maskCommand)
+            let pasteWait = useconds_t(min(1_200_000, max(380_000, 350_000 + text.count * 2_500)))
+            usleep(pasteWait)
+            postKey(36)
+            usleep(900_000)
+            moveMouseAway(frame)
+            if let old { pb.clearContents(); pb.setString(old, forType: .string) }
+            if cmd == "ownerHeader" {
+                ownerWindow = (pid, frame, ownerCount(.leftMouseDown), ownerCount(.keyDown), ProcessInfo.processInfo.systemUptime)
+            }
+            return ["ok": true, "viaEnter": true]
         case "sendFile":
             guard args.count >= 5 else { return ["ok": false, "error": "sendFile 参数不足"] }
-            let (win, frame, pid) = try await resolveWindow()
-            _ = win
+            let (frame, pid) = try await resolveGeometry()
             activateWeChat(pid: pid, axWin: findAXWindow(pid: pid))
             let x = Double(args[0]) ?? 637, y = Double(args[1]) ?? 505
             let pl = Double(args[2]) ?? 430
@@ -1270,26 +1344,27 @@ func runCommand(_ cmd: String, _ args: [String]) async -> [String: Any] {
             }
             let pb = NSPasteboard.general
             let old = pb.string(forType: .string)
+            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
+            usleep(200_000)
+            postKey(0, flags: .maskCommand)
+            usleep(60_000)
+            postKey(51)
+            usleep(80_000)
             pb.clearContents()
             let urls = paths.map { NSURL(fileURLWithPath: $0) } as [NSPasteboardWriting]
             pb.writeObjects(urls)
-            usleep(100_000)
-            postClick(CGPoint(x: frame.origin.x + x, y: frame.origin.y + y))
-            usleep(250_000)
+            pb.addTypes([NSPasteboard.PasteboardType("NSFilenamesPboardType")], owner: nil)
+            pb.setPropertyList(paths, forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+            usleep(120_000)
             postKey(9, flags: .maskCommand)
-            usleep(2_000_000)
-            let fallback = CGPoint(x: pr - 40, y: frame.height - 45)
-            var rel = fallback
-            if let scw = WindowCache.shared.scw, let cg = try? await capture(scw, frame: frame, rect: nil),
-               let btn = greenSendButtonRel(cg, pointW: frame.width, pointH: frame.height, paneLeft: pl, paneRight: pr) {
-                rel = btn
-            }
-            postClick(CGPoint(x: frame.origin.x + rel.x, y: frame.origin.y + rel.y))
-            usleep(2_000_000)
+            usleep(1_800_000)
+            postKey(36)
+            usleep(1_800_000)
             moveMouseAway(frame)
             pb.clearContents()
             if let old { pb.setString(old, forType: .string) }
-            return ["ok": true, "fileCount": paths.count]
+            _ = (pl, pr)
+            return ["ok": true, "fileCount": paths.count, "viaEnter": true]
         case "send":
             guard args.count >= 5 else { return ["ok": false, "error": "send 需要 x y paneLeft paneRight text"] }
             let (win, frame, pid) = try await resolveWindow()
