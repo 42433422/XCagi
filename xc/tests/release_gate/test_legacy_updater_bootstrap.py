@@ -393,3 +393,25 @@ def test_automatic_release_rejects_an_older_build_before_transfer(tmp_path):
             capture_output=True,
         )
         assert (result.returncode == 0) is allowed, result.stderr
+
+
+def test_failed_recovery_envelope_cannot_use_manual_forward_bypass(setup):
+    m, args, *_ = setup
+    args.extend(["e30=", "e30="])
+    with pytest.raises(RuntimeError, match="manual forward bypass"):
+        m.bootstrap_promote(args)
+    unchanged(setup)
+
+
+def test_failed_recovery_cannot_promote_without_exact_bundled_helper(setup):
+    m, args, root, deploy, channel, old, *_ = setup
+    base = "b" * 40
+    (root / ".deploy-git-sha").write_text(base)
+    pointer = json.dumps({"git_sha": "c" * 40}).encode()
+    (channel / "fhd-manifest.json").write_bytes(pointer)
+    args[-1] = base
+    args.extend(["e30=", "e30="])
+    with pytest.raises(RuntimeError, match="missing exact recovery helper"):
+        m.bootstrap_promote(args)
+    assert (channel / "fhd-manifest.json").read_bytes() == pointer
+    assert all((deploy / name).read_bytes() == data for name, data in old.items())
