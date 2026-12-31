@@ -31,7 +31,9 @@ from modstore_server.customer_service_delivery_models import (
     custom_delivery_crm,
     custom_delivery_pricing_mode,
 )
+from modstore_server.customer_service_tools import audit, json_loads
 from modstore_server.models import User
+from modstore_server.models_cs import CustomerServiceAuditLog
 from modstore_server.payment_cs_internal import find_matching_paid_order
 
 router = APIRouter()
@@ -263,6 +265,44 @@ async def decide_custom_delivery_quote(
     if body.action == "accept":
         quote["accepted_by"] = int(user.id)
         quote["accepted_terms_sha256"] = body.terms_sha256
+    if body.action == "counter" and body.revision == 1:
+        receipt = (
+            db.query(CustomerServiceAuditLog)
+            .filter_by(
+                ticket_id=ticket.id, actor_type="system", event_type="custom_delivery_auto_quote"
+            )
+            .first()
+        )
+        detail = json_loads(receipt.detail_json, {}) if receipt else {}
+        if detail.get("terms_sha256") == body.terms_sha256:
+            if amount >= _money(quote["amount"]):
+                raise HTTPException(422, "还价需低于当前报价，可直接确认原价")
+            try:
+                revised = governed_quote(
+                    db,
+                    ticket,
+                    evidence,
+                    actor_market_user_id=None,
+                    revision=2,
+                    requested_amount=body.counter_amount,
+                    original=quote,
+                    now=now,
+                    **detail["effort"],
+                )
+            except ValueError as exc:
+                outcome = {"blocked": str(exc)}
+            else:
+                evidence["quote_history"] = [quote]
+                quote = revised
+                outcome = {"terms_sha256": revised["terms_sha256"]}
+            audit(
+                db,
+                ticket_id=ticket.id,
+                session_id=ticket.session_id,
+                actor_type="system",
+                event_type="custom_delivery_auto_counter",
+                detail=outcome,
+            )
     crm["quote"] = quote
     evidence["crm"] = crm
     if not await persist_delivery_update(

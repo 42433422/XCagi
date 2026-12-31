@@ -77,8 +77,10 @@ def load_company_quote_policy() -> dict[str, Any]:
         "max_quote_cny",
         "valid_hours",
     }
-    if not isinstance(policy, dict) or set(policy) != required:
+    if not isinstance(policy, dict) or set(policy) - {"autonomous_employee"} != required:
         raise ValueError("公司定制报价权限未配置或不完整")
+    if "autonomous_employee" in policy and policy["autonomous_employee"] != "uncapped_v1":
+        raise ValueError("自主报价授权无效")
     for key in ("version", "provider", "model"):
         if not isinstance(policy[key], str) or not policy[key].strip():
             raise ValueError("公司定制报价权限无效")
@@ -119,19 +121,33 @@ def governed_quote(
     ticket: Any,
     evidence: dict[str, Any],
     *,
-    actor_market_user_id: int,
+    actor_market_user_id: int | None,
     revision: int,
     days: int,
     input_k: int,
     output_k: int,
     requested_amount: str | None,
     now: datetime,
+    original: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return only customer-facing terms; do not expose cost, margin or floor."""
     from modstore_server.models import AiModelPrice
 
     policy = load_company_quote_policy()
-    if actor_market_user_id not in policy["authorized_market_admin_ids"]:
+    employee = evidence.get("kind") == "employee"
+    flexible = employee and policy.get("autonomous_employee") == "uncapped_v1"
+    if employee and policy["minimum_margin_bps"] < 1000:
+        raise ValueError("员工定制最低毛利率为 10%")
+    if flexible and (policy["maximum_discount_bps"] != 600 or policy["valid_hours"] != 72):
+        raise ValueError("员工报价策略与公司批准范围不一致")
+    if actor_market_user_id is None:
+        if (
+            not policy.get("autonomous_employee")
+            or evidence.get("kind") != "employee"
+            or not evidence.get("source_customer_message")
+        ):
+            raise ValueError("未授权自主员工报价")
+    elif actor_market_user_id not in policy["authorized_market_admin_ids"]:
         raise ValueError("当前管理账号未获公司定制报价授权")
     for value, upper in (
         (days, policy["max_days"]),
@@ -166,15 +182,24 @@ def governed_quote(
     target = (cost / (Decimal(1) - Decimal(policy["target_margin_bps"]) / _BPS)).quantize(
         _CENT, rounding=ROUND_CEILING
     )
+    minimum = Decimal("999") if employee else Decimal(0)
+    target = max(minimum, target)
     margin_floor = cost / (Decimal(1) - Decimal(policy["minimum_margin_bps"]) / _BPS)
     discount_floor = target * (Decimal(1) - Decimal(policy["maximum_discount_bps"]) / _BPS)
-    floor = max(margin_floor, discount_floor).quantize(_CENT, rounding=ROUND_CEILING)
+    floor = max(minimum, margin_floor, discount_floor).quantize(_CENT, rounding=ROUND_CEILING)
     amount = target if requested_amount is None else _money(requested_amount)
+    if original is not None:
+        if original["pricing_policy_version"] != policy["version"] or target != _money(
+            original["amount"]
+        ):
+            raise ValueError("原报价成本或策略已变更")
+        amount = max(floor, min(amount, target))
+    _money(amount)  # Keep the shared payment representation valid.
     if (
         amount <= 0
         or amount != amount.quantize(_CENT)
-        or not floor <= amount <= target
-        or amount > _money(policy["max_quote_cny"])
+        or amount < floor
+        or (not flexible and (amount > target or amount > _money(policy["max_quote_cny"])))
     ):
         raise ValueError("本次报价超出公司授权范围，需要负责人决定")
     quote = {
