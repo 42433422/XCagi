@@ -264,7 +264,7 @@ async def test_im_overlapping_turns_preserve_committed_state(im_env, scenario):
         })
 
     async def second_llm(_system, _user):
-        return json.dumps({"reply": "乙答复", "summary": "乙要点", "handoff": True})
+        return json.dumps({"reply": "乙答复", "summary": "乙要点", "handoff": True, "should_reply": True})
 
     first = asyncio.create_task(
         mod.handle_im_turn(7, "wechat", scene, "甲", "消息甲", [], first_llm, base_dir=im_env)
@@ -303,3 +303,56 @@ async def test_im_overlapping_turns_preserve_committed_state(im_env, scenario):
         assert len(state["handoffs"]) == 1
     assert mod.im_status(7)["threads_tracked"] == len(state["threads"])
     assert mod.im_status(8)["threads_tracked"] == 0
+
+
+@pytest.mark.parametrize("message,raw,expected", [
+    ("客服在吗", "您好，请问需要什么帮助？", "reply"),
+    ("在吗", "您好，请问需要什么帮助？", "skip"),
+    ("大家讨论人工智能", "您好，可以帮忙。", "skip"),
+    ("客服在吗", '<tool_call><parameter name="reply">内部参数</parameter></tool_call>', "skip"),
+    ("客服在吗", '<think>未完成内容', "skip"),
+    ("客服在吗", '{"reply":"你好","should_reply":false}', "skip"),
+    ("客服在吗", '{"reply":"你好"}', "skip"),
+    ("客服在吗", '{"reply":"你好","should_reply":"true"}', "skip"),
+    ("客服在吗", '{"reply":"<tool_call>内部参数","should_reply":true}', "skip"),
+    ("客服在吗", 'tool_call {"reply":"内部参数","should_reply":true}', "skip"),
+    ("客服在吗", "不用回复", "skip"),
+    ("客服在吗", "", "skip"),
+    ("你们产品能做什么", '{"reply":"可以提供软件咨询。","should_reply":true}', "reply"),
+])
+def test_wechat_group_passive_visible_reply_only(im_env, message, raw, expected):
+    mod = user_cs_im_bridge._cs_module()
+    async def llm(system, prompt):
+        return raw
+    args = (321, "wechat", "group", "合成客服群", message, [], llm)
+    result = asyncio.run(mod.handle_im_turn(*args, base_dir=im_env))
+    assert result["action"] == expected
+    if expected == "reply":
+        assert result["reply"] in {"您好，客服在的，您有什么需要帮助的？", "可以提供软件咨询。"}
+        duplicate = asyncio.run(mod.handle_im_turn(*args, base_dir=im_env))
+        assert duplicate["action"] == "skip"
+
+
+@pytest.mark.parametrize("channel,scene,raw,expected,reason", [
+    ("wechat", "private", "您好，请问需要什么帮助？", "reply", ""),
+    ("wechat", "private", "无需重新安装，登录后即可使用。", "reply", ""),
+    ("wechat", "group", '{"reply":"无需重新安装，登录后即可使用。","should_reply":true}', "reply", ""),
+    ("wechat", "private", '{"reply":"正常回复","should_reply":true}', "reply", ""),
+    ("douyin", "private", "您好，请问需要什么帮助？", "reply", ""),
+    ("wechat", "private", "不回复", "skip", "模型未返回有效回复正文"),
+    ("wechat", "private", "不回应", "skip", "模型未返回有效回复正文"),
+    ("wechat", "private", '<tool_call>{"reply":"内部参数","should_reply":true}</tool_call>', "skip", "模型未返回有效回复正文"),
+    ("wechat", "private", "<think>未闭合", "skip", "模型未返回有效回复正文"),
+    ("wechat", "group", "不回", "skip", "模型未返回有效回复正文"),
+    ("wechat", "group", '{"reply":"无需回复","should_reply":true}', "skip", "模型未返回有效回复正文"),
+    ("wechat", "group", '{"reply":"你好","should_reply":false}', "skip", "客服判断本条无需插话"),
+    ("wechat", "group", '{"reply":"你好"}', "skip", "模型未返回有效回复正文"),
+])
+def test_passive_reply_distinguishes_skip_and_invalid(im_env, channel, scene, raw, expected, reason):
+    mod = user_cs_im_bridge._cs_module()
+    async def llm(system, prompt):
+        return raw
+    result = asyncio.run(mod.handle_im_turn(376, channel, scene, "合成会话", "客服在吗", [], llm, base_dir=im_env))
+    assert result["action"] == expected
+    if reason:
+        assert result["reason"] == reason

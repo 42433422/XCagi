@@ -205,6 +205,42 @@ def im_status(user_id: int = 0, base_dir: str | Path | None = None) -> dict[str,
     }
 
 
+# A malformed model response is never itself an authority to speak in a group.
+# Only an unmistakable, standalone request for customer service qualifies for
+# a bounded, deterministic acknowledgement; group chatter retains JSON gating.
+_DIRECT_SERVICE_GREETING = re.compile(
+    r"(?:请问)?(?:客服(?:人员|同事|老师)?(?:你好|您好|在吗|在不在|在不|呢|有人吗|能正常回复吗)?|找客服|呼叫客服|有客服吗)[？?！!。\s]*$"
+)
+_MODEL_SILENT = re.compile(
+    r"(?:无需(?:回复)?|不需要回(?:复)?|不要回复|不回复|不回|不回应|不用回(?:复)?|不插话|不应该回复|跳过|沉默|no\s+reply|skip)(?:这条消息|这条|客户)?[。！!？?\s]*$",
+    re.I,
+)
+_MODEL_NON_REPLY = re.compile(
+    r"(?:should_reply|tool_call|function_call|reasoning\s*[:=])",
+    re.I,
+)
+
+
+def _visible_plain_reply(raw: Any) -> str:
+    """Conservative compatibility with a visible, unstructured model answer."""
+    text = str(raw or "").strip()
+    # No extraction from arbitrary tool parameters, hidden reasoning, or
+    # malformed structured output: those are not customer-facing replies.
+    if not text or any(c in text for c in "<>{}[]`") or _MODEL_NON_REPLY.search(text) or _MODEL_SILENT.fullmatch(text):
+        return ""
+    return text
+
+
+def _extract_im_json(text: Any) -> dict[str, Any]:
+    raw = re.sub(r"<think>[\s\S]*?</think>", "", str(text or "")).strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
 def _extract_json(text: Any) -> dict[str, Any]:
     raw = re.sub(r"<think>[\s\S]*?</think>", "", str(text or "")).strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I).strip()
@@ -320,6 +356,7 @@ def _scene_prompt(channel: str, scene: str, contact: str, limit: int, form_url: 
         return base + (
             f"当前场景：{channel_label}群「{contact}」值守。对话记录里「对方：」后面的内容可能带有群成员昵称或包含多人对话，请结合上下文理解。\n"
             "群聊值守纪律（很重要）：只有最新消息明显是在找客服、咨询产品/价格/合作、提需求、报故障问题，或明确接你上一句回答的话时，才 should_reply=true；"
+            "如果明确单独点名客服（如「客服在吗」「客服呢」「找客服」），应简短友好回应并询问需求；不把群友之间的「在吗」当点名。"
             "如果只是群友之间闲聊、寒暄、发表情包、发广告、互相讨论 AI 技术/工具/行业资讯（没有点名找客服或问我们的产品服务），或者你刚才已经回过同一句话，必须 should_reply=false 且 reply 为空字符串，绝不插嘴刷屏。"
             "回复群里不要 @ 任何人。"
         )
@@ -407,11 +444,27 @@ async def handle_im_turn(
         }
     else:
         raw = await llm(system_prompt, _user_prompt(label, msg, history, thread.get("notes") or [], sc, limit))
-        obj = _extract_json(raw)
-    if not obj and sc == "private":
-        obj = {"reply": raw, "should_reply": True}
-    should_reply = obj.get("should_reply", True)
+        obj = _extract_im_json(raw)
+    if not obj:
+        plain = _visible_plain_reply(raw)
+        if plain and sc == "private":
+            obj = {"reply": plain, "should_reply": True}
+        elif plain and ch == "wechat" and sc == "group" and _DIRECT_SERVICE_GREETING.fullmatch(msg):
+            # Do not relay an unstructured model's unverified claims to a group.
+            obj = {"reply": "您好，客服在的，您有什么需要帮助的？", "should_reply": True}
+    decision = obj.get("should_reply")
+    explicit_skip = decision is False or (sc == "private" and str(decision).lower() == "false")
+    should_reply = obj.get("should_reply", sc == "private")
+    if sc == "group":
+        should_reply = should_reply is True
     reply_text = str(obj.get("reply") or "").strip()
+    if (
+        not isinstance(obj.get("reply"), str)
+        or re.search(r"<[^>]*|(?:tool_call|function_call|reasoning)\s*[:=]", reply_text, re.I)
+        or _MODEL_SILENT.fullmatch(reply_text)
+        or _MODEL_NON_REPLY.search(reply_text)
+    ):
+        reply_text = ""
     # Only lock the disk transaction, never the model call. Other channels may
     # have committed while this turn awaited the model.
     path = _state_path(int(user_id or 0), bdir)
@@ -429,7 +482,12 @@ async def handle_im_turn(
             thread.update({"last_fp": fp, "last_ts": now, "ts": now})
             state["threads"][tkey] = thread
             _save_state(int(user_id or 0), bdir, state)
-            return {"action": "skip", "reason": "客服判断本条无需插话"}
+            reason = (
+                "客服判断本条无需插话"
+                if explicit_skip
+                else "模型未返回有效回复正文"
+            )
+            return {"action": "skip", "reason": reason}
 
         clean = _guard_reply(reply_text, channel=ch, limit=limit)
         if not clean or clean == str(thread.get("last_reply") or ""):
