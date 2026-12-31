@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.application.support_group_bindings as service
 from app.db.bootstrap.orm_tables import table_group
-from app.db.models import SupportGroupBinding, Tenant, User
+from app.db.models import SupportGroupBinding, SupportGroupNameBinding, Tenant, User
 import app.fastapi_routes.support_group_binding_routes as routes
 
 
@@ -19,7 +19,7 @@ import app.fastapi_routes.support_group_binding_routes as routes
 def engine():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     try:
-        for table in (User, Tenant, SupportGroupBinding):
+        for table in (User, Tenant, SupportGroupBinding, SupportGroupNameBinding):
             table.__table__.create(engine)
         with Session(engine) as db:
             db.add_all([
@@ -54,6 +54,7 @@ def group():
 def test_bootstrap_registration():
     group = table_group("enterprise_cognition", lambda model: model.__table__)
     assert SupportGroupBinding.__table__ in group.tables
+    assert SupportGroupNameBinding.__table__ in group.tables
     engine = create_engine("sqlite://")
     try:
         SupportGroupBinding.__table__.create(engine)
@@ -166,3 +167,107 @@ def test_http_guard_and_binding(client_and_app):
     assert client.request("DELETE", url, headers=h, json={**group, "expected_revision": 1}).status_code == 409
     assert len(client.get(url, headers=h).json()["groups"]) == 1
     assert client.post(url, headers=h, json=group).status_code == 409
+
+
+def test_market_identity_and_verified_directory(client_and_app):
+    client, app = client_and_app
+    h = {"x-synthetic-admin": "test"}
+    url = "/api/xcmax/admin/support-groups/market-users/300/selection"
+    assert client.get(url).status_code == 403
+    # Local user ID is not the market account ID; neither nickname nor guess.
+    assert client.get("/api/xcmax/admin/support-groups/market-users/30/selection", headers=h).status_code == 409
+    result = client.get(url, headers=h)
+    assert result.status_code == 200
+    missing = result.json()
+    assert missing["owner_id"] == 30 and missing["customer_tenant_id"] == 3
+    assert missing["directory_available"] is False and missing["candidates"] == []
+    app.state.approved_support_group_resolver = lambda tenant, group: (
+        service.VerifiedGroupReference("wechat", group, tenant) if group == "synthetic-group-A" else None
+    )
+    app.state.approved_support_group_directory = lambda tenant: [
+        routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wechat", "synthetic-group-A", tenant), "Synthetic name"),
+    ]
+    selected = client.get(url, headers=h).json()
+    assert selected["directory_available"] is True
+    assert selected["candidates"] == [{"stable_group_id": "synthetic-group-A", "display_name": "Synthetic name"}]
+    assert selected["groups"] == []
+    target = f"/api/xcmax/admin/support-groups/{selected['owner_id']}"
+    assert client.post(target, headers=h, json={"stable_group_id": "Synthetic name"}).status_code == 404
+    assert client.post(target, headers=h, json={"stable_group_id": "synthetic-group-A"}).status_code == 200
+    assert len(client.get(url, headers=h).json()["groups"]) == 1
+    # No enterprise WeChat, wrong support tenant, missing stable ref, duplicate reference.
+    bad_entries = [
+        [routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wecom", "external", 1), "Wrong provider")],
+        [routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wechat", "external", 2), "Wrong tenant")],
+        [routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wechat", "", 1), "No stable ref")],
+        [routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wechat", "same", 1), "A"),
+         routes.ApprovedDirectoryEntry(service.VerifiedGroupReference("wechat", "same", 1), "B")],
+    ]
+    for entries in bad_entries:
+        app.state.approved_support_group_directory = lambda tenant, entries=entries: entries
+        assert client.get(url, headers=h).status_code == 503
+
+
+def test_ambiguous_market_identity_reports_conflict(client_and_app, monkeypatch):
+    from sqlalchemy.exc import MultipleResultsFound
+
+    client, _ = client_and_app
+
+    class Ambiguous:
+        def scalars(self, _query):
+            return self
+
+        def one_or_none(self):
+            raise MultipleResultsFound()
+
+    @contextmanager
+    def ambiguous_host_db():
+        yield Ambiguous()
+
+    monkeypatch.setattr(routes, "get_host_db", ambiguous_host_db)
+    response = client.get("/api/xcmax/admin/support-groups/market-users/300/selection", headers={"x-synthetic-admin": "test"})
+    assert response.status_code == 409
+    assert "不唯一" in response.json()["detail"]
+
+def test_explicit_name_note_without_directory_never_manufactures_stable_id(client_and_app):
+    client, app = client_and_app
+    h = {"x-synthetic-admin": "test"}
+    target = "/api/xcmax/admin/support-groups/30/confirmed-name"
+    selection = "/api/xcmax/admin/support-groups/market-users/300/selection"
+    name = "Synthetic ordinary group"
+    valid = {"group_name": name, "confirmed": True}
+    assert client.post(target, json=valid).status_code == 403
+    assert client.post(target, headers=h, json={**valid, "confirmed": False}).status_code == 409
+    assert client.post(target, headers=h, json={**valid, "stable_group_id": "invented"}).status_code == 422
+    assert client.post(target, headers=h, json={**valid, "group_name": name + " "}).status_code == 409
+    assert client.post(target, headers=h, json={**valid, "provider": "wecom"}).status_code == 422
+    created = client.post(target, headers=h, json=valid)
+    assert created.status_code == 200
+    note = created.json()["group"]
+    assert note["reference_method"] == "user_confirmed_name"
+    assert note["group_name"] == name and "stable_group_id" not in note
+    assert note["provider"] == "wechat" and note["confirmed_by_actor_id"] == 10
+    assert client.post(target, headers=h, json=valid).json() == created.json()
+    data = client.get(selection, headers=h).json()
+    assert data["directory_available"] is False and data["candidates"] == [] and data["groups"] == []
+    assert data["name_groups"] == [note]
+    assert client.post("/api/xcmax/admin/support-groups/40/confirmed-name", headers=h, json=valid).status_code == 409
+    assert client.request("DELETE", target, headers=h, json={"group_name": name, "expected_revision": 2}).status_code == 409
+    assert client.request("DELETE", target, headers=h, json={"group_name": name, "expected_revision": 1}).status_code == 200
+    assert client.get(selection, headers=h).json()["name_groups"] == []
+
+
+def test_ordinary_group_exact_unique_name_preflight_is_not_a_grant():
+    name = "Synthetic ordinary group"
+    reference = service.VerifiedNameObservation("wechat", name, 1, True)
+    def preflight(items):
+        return service.unique_confirmed_name_observation(name, items, support_tenant_id=1)
+    assert preflight([reference])
+    assert not preflight([reference, reference])
+    assert not preflight([])
+    assert not preflight([service.VerifiedNameObservation("wechat", name.lower(), 1, True)])
+    assert not preflight([service.VerifiedNameObservation("wechat", name + " renamed", 1, True)])
+    assert not preflight([service.VerifiedNameObservation("wecom", name, 1, True)])
+    assert not preflight([service.VerifiedNameObservation("wechat", name, 2, True)])
+    assert not preflight([service.VerifiedNameObservation("wechat", name, 1, False)])
+    assert not preflight([name])
