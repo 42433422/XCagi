@@ -254,8 +254,12 @@ def enqueue_wechat_active(target: str, text: str, files: list[str] | None = None
     }
     with _ACTIVE_OUTBOX_LOCK:
         items = _load_active_outbox()
+        # Never evict an original outstanding/unknown send to make space.
+        items = [it for it in items if it.get("status") in ("pending", "sending", "uncertain")
+                 or time.time() - float(it.get("updated_at") or 0) < 86_400]
+        if len(items) >= 2000:
+            return {"ok": False, "error": "外发队列需要人工核对归档，未创建新原单"}
         items.append(item)
-        items = [it for it in items if it.get("status") in ("pending", "sending") or time.time() - float(it.get("updated_at") or 0) < 86_400][-200:]
         _save_active_outbox(items)
     return {"ok": True, "id": item["id"], "target": target}
 
@@ -267,7 +271,9 @@ def claim_wechat_active() -> dict[str, Any] | None:
         dirty = False
         for it in items:
             if it.get("status") == "sending" and now - float(it.get("updated_at") or 0) > 180:
-                it["status"] = "pending"
+                # A lost acknowledgement does not establish that sending did
+                # not happen. Preserve the original request; never re-claim it.
+                it["status"] = "uncertain"
                 it["updated_at"] = now
                 dirty = True
         picked = next((it for it in items if it.get("status") == "pending"), None)
@@ -289,7 +295,9 @@ def ack_wechat_active(item_id: str, ok: bool, detail: str = "", error: str = "")
         found = None
         for it in items:
             if str(it.get("id") or "") == item_id:
-                it["status"] = "sent" if ok else "failed"
+                if it.get("status") not in ("sending", "uncertain"):
+                    return None
+                it["status"] = "sent" if ok else "uncertain"
                 it["detail"] = str(detail or "")[:500]
                 it["error"] = str(error or "")[:500]
                 it["updated_at"] = now
@@ -346,7 +354,9 @@ async def campus_outbox_ack(context: dict[str, Any], body: dict[str, Any]) -> di
     error = str(body.get("error") or "")
     active = await asyncio.to_thread(ack_wechat_active, item_id, ok_flag, detail, error)
     if active is not None:
-        return {"ok": True, "id": item_id, "status": active.get("status"), "detail": active.get("detail"), "error": active.get("error")}
+        return {"ok": True, "id": item_id, "status": active.get("status"), "detail": active.get("detail"), "error": active.get("error"), "recipient_confirmed": False}
+    if item_id.startswith("wxactive-"):
+        return {"ok": False, "id": item_id, "status": "unverified"}
     for mod in _wechat_bridge_modules():
         owns_fn = getattr(mod, "outbox_owns", None)
         if callable(owns_fn) and await asyncio.to_thread(owns_fn, uid, item_id):
