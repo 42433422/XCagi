@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from contextvars import ContextVar
@@ -318,6 +319,77 @@ def activate_pending_install(mod_id: str, *, mods_root: str) -> bool:
         return True
 
 
+def rollback_failed_install(
+    mod_id: str,
+    *,
+    mods_root: str,
+    stage: str,
+    error: str,
+    expected_failed_sha: str = "",
+) -> tuple[bool, str]:
+    """Atomically restore the previous verified active package and record the failed update."""
+    if not _ID.fullmatch(mod_id):
+        return False, "无效的 Mod 标识"
+    from app.infrastructure.mods.package import (
+        ModPackage,
+        ModPackageError,
+        ModSignatureError,
+    )
+
+    root = _root(mods_root)
+    state = _state_dir(root, mod_id)
+    try:
+        with _LOCK, state_lock(state):
+            recover_mod_state(state)
+            current = _read(state / "receipt.json")
+            if not current or current.get("mod_id") != mod_id:
+                return False, "当前安装回执不存在，拒绝自动回滚"
+            if expected_failed_sha and current.get("package_sha256") != expected_failed_sha:
+                return False, "当前安装状态已变化，拒绝过期自动回滚"
+            previous = _previous_active(current)
+            if not previous or not previous.get("signature_verified"):
+                return False, "没有可自动恢复的同所有者旧版本"
+            verified = _verified_archive(state, mod_id, previous)
+            if not verified:
+                return False, "旧版本签名归档校验失败，拒绝自动回滚"
+            manifest, expected_files = verified
+            target = root / mod_id
+            row = {
+                "mod_id": mod_id,
+                "package_version": str(manifest.get("version") or ""),
+                "package_sha256": str(previous["package_sha256"]),
+                "signature_verified": True,
+                "installed_root": str(target),
+                "owner_scope": current.get("owner_scope") or "",
+                "requires_restart": False,
+                "install_process_id": PROCESS_ID,
+                "runtime_process_id": "",
+                "runtime_status": "installed",
+                "last_update_failure": {
+                    "status": "rolled_back",
+                    "stage": str(stage)[:64],
+                    "from_version": str(current.get("package_version") or ""),
+                    "to_version": str(manifest.get("version") or ""),
+                    "target_sha256": str(current.get("package_sha256") or ""),
+                    "restored_sha256": str(previous["package_sha256"]),
+                    "error": str(error or "")[:480],
+                    "recorded_at": time.time(),
+                },
+            }
+            with tempfile.TemporaryDirectory(prefix=".mod-rollback-", dir=root) as tmp:
+                extracted_path, _ = ModPackage.extract_package(
+                    str(state / (str(previous["package_sha256"]) + ".zip")), tmp, verify_signature=True
+                )
+                if not _files_match(Path(extracted_path), expected_files):
+                    return False, "旧版本归档解包内容与签名摘要不一致"
+                staged = Path(tmp) / "restored" / mod_id
+                shutil.copytree(extracted_path, staged)
+                _publish_tree(staged, target, state, row)
+    except (OSError, ValueError, zipfile.BadZipFile, ModPackageError, ModSignatureError) as e:
+        return False, f"旧版本恢复失败：{str(e)[:300]}"
+    return True, f"已自动回滚到 {row['package_version']}"
+
+
 def visible_install_version(mod_id: str) -> str:
     """Project the signed package for this account without creating market lookup state."""
     from fastapi import HTTPException
@@ -352,7 +424,9 @@ def read_verified_install(mod_id: str, *, mods_root: str | None = None) -> dict[
 
 
 def _receipt_snapshot(row: dict[str, Any], *, keep_previous: bool = False) -> dict[str, Any]:
-    snapshot = {k: v for k, v in row.items() if k not in {"file_sha256", "previous_active"}}
+    snapshot = {
+        k: v for k, v in row.items() if k not in {"file_sha256", "previous_active", "last_update_failure"}
+    }
     if keep_previous and (previous := _previous_active(row)):
         snapshot["previous_active"] = _receipt_snapshot(previous)
     return snapshot
