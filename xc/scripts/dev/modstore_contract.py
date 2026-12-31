@@ -47,7 +47,10 @@ PINNED_STORE_TREES = {
     # installation guidance, release monitoring, and original quote semantics
     # retained. Reviewed targeted checks: 18 recording, 77 consultation,
     # 9 recovery monitor and 8 rebased classification cases.
-    "modstore_server": "8305ecedae1cdf8bcd2eaeb8a5647d5b5c14bcd6",
+    # Independently reviewed natural installation follow-up; original normal
+    # HTTP and rendered customer UI each passed seven scenarios, plus four
+    # isolated failure/intake boundaries with no production-side effects.
+    "modstore_server": "ad2265e93726498c840f50350592d166f096ee9f",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
