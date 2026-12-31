@@ -218,3 +218,24 @@ def verify_pr(
         observed[key] == receipt[key]
         for key in ("repository", "head", "base", "commit", "url", "number")
     )
+
+
+def read_open_draft_pr(receipt, *, repository, head, base, base_commit, commit):
+    """Read only the same, still-open draft at the exact prior/new head."""
+    number = receipt["number"]
+    if type(number) is not int or number <= 0 or receipt.get("draft") is not True:
+        raise ValueError("需要原已批准草稿 PR")
+    pr = _gh("api", "--hostname", "github.com", f"repos/{repository}/pulls/{number}")
+    observed = _reference(pr, repository, head, base, commit)
+    if (
+        pr.get("state") != "open"
+        or observed["draft"] is not True
+        or pr["base"]["sha"] != base_commit
+        or any(
+            receipt[key] != observed[key] for key in ("number", "url", "repository", "head", "base")
+        )
+    ):
+        raise ValueError("原草稿 PR 基线或身份已变化，需要重新审批")
+    observed["base_commit"] = base_commit
+    observed["ci_status"] = _ci_status(repository, number, commit)
+    return observed

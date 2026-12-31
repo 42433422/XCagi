@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import uuid
@@ -27,6 +28,7 @@ from modstore_server.models_cs import CustomerServiceAction, CustomerServiceTick
 router = APIRouter()
 ISSUE_ACTION = "github.issue"
 RUN_ACTION = "github.run"
+CLOSE_ACTION = "github.issue.close"
 
 
 def public_incident(payload):
@@ -267,6 +269,12 @@ class StartRun(BaseModel):
     request_id: uuid.UUID
 
 
+class CloseTechnicalIssue(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_issue_number: int = Field(gt=0)
+    confirm_close: bool = False
+
+
 @router.get("/github/workspace")
 def workspace(db: Session = Depends(get_db), user: User = Depends(require_admin)):
     rows = (
@@ -453,17 +461,31 @@ def detail(ticket_id: int, db: Session = Depends(get_db), user: User = Depends(r
     row = _actions(db, ticket.id).first()
     run = _actions(db, ticket.id, RUN_ACTION).order_by(CustomerServiceAction.id.desc()).first()
     execution, jobs = _execution(db, run)
+    closure = (
+        _actions(db, ticket.id, CLOSE_ACTION).order_by(CustomerServiceAction.id.desc()).first()
+    )
     result = {
         **configuration(),
         "issue": _receipt(row),
+        "technical_close": _receipt(closure),
         "run": execution,
         "jobs": jobs,
         "pulls": [],
     }
     if row and row.status == "completed":
-        repo = json_loads(row.request_json, {})["repository"]
+        original = json_loads(row.request_json, {})
+        repo = original["repository"]
         number = json_loads(row.result_json, {})["number"]
         result.update(repository=repo, url=f"https://github.com/{repo}")
+        original_body = original.get("body")
+        if isinstance(original_body, str) and isinstance(original.get("title"), str):
+            public_body, separator, marker = original_body.rpartition("\n\n")
+            if separator and re.fullmatch(r"<!-- xcmax-repair:[0-9a-f]{64} -->", marker):
+                result["issue"]["public_content_sha256"] = hashlib.sha256(
+                    json.dumps(
+                        [original["title"], public_body], ensure_ascii=False, separators=(",", ":")
+                    ).encode()
+                ).hexdigest()
         try:
             if execution and execution.get("run_id"):
                 worker = github("GET", f"/repos/{repo}/actions/runs/{execution['run_id']}")
@@ -476,6 +498,13 @@ def detail(ticket_id: int, db: Session = Depends(get_db), user: User = Depends(r
                         error="GitHub 执行器已结束，原任务回执待核对",
                     )
             issue = github("GET", f"/repos/{repo}/issues/{number}")
+            if "public_content_sha256" in result["issue"] and (
+                issue.get("number") != number
+                or issue.get("pull_request") is not None
+                or issue.get("title") != original.get("title")
+                or issue.get("body") != original_body
+            ):
+                result["issue"].pop("public_content_sha256", None)
             result["issue"]["state"] = issue["state"]
             timeline = github("GET", f"/repos/{repo}/issues/{number}/timeline?per_page=100")
             if not isinstance(timeline, list) or any(
@@ -569,6 +598,256 @@ def start(
         {"event_key": event_key, "request_id": str(body.request_id)},
         "queued",
     )
+
+
+def _close_binding(db, ticket, number):
+    """Only an original, accepted shared-core repair can close its linked issue."""
+    from modstore_server.customer_ticket_disposition import read_disposition
+
+    db.refresh(ticket, with_for_update=True)
+    evidence = json_loads(ticket.evidence_json, {})
+    from modstore_server.customer_issue_delivery_contract import issue_resolution
+
+    resolution = issue_resolution(ticket, evidence)
+    target = resolution.get("release_target")
+    if (
+        ticket.intent != "product_issue"
+        or ticket.status != "resolved"
+        or ticket.decision_status != "approved"
+        or not ticket.closed_at
+        or resolution.get("route") != "shared_core"
+        or resolution.get("state") != "resolved"
+        or resolution.get("repair_verified") is not True
+        or evidence.get("fault_remains")
+        or evidence.get("dispatch_revocation")
+        or read_disposition(evidence)
+        or not isinstance(target, dict)
+        or target.get("owner_user_id") != int(ticket.user_id)
+        or target.get("ticket_id") != int(ticket.id)
+        or not all(
+            isinstance(target.get(key), str) and re.fullmatch(pattern, target[key])
+            for key, pattern in (
+                ("fix_sha", r"[0-9a-f]{40}"),
+                ("head_sha", r"[0-9a-f]{40}"),
+                ("host_sha", r"[0-9a-f]{40}"),
+                ("signed_metadata_sha256", r"[0-9a-f]{64}"),
+            )
+        )
+        or target.get("case_id") != f"customer-confirmation:{ticket.id}:{target['fix_sha']}"
+        or not isinstance(target.get("release_id"), str)
+        or not target["release_id"]
+        or type(target.get("action_id")) is not int
+        or target["action_id"] <= 0
+        or type(target.get("change_request_id")) is not int
+        or target["change_request_id"] <= 0
+        or not isinstance(target.get("required_checks"), list)
+        or not target["required_checks"]
+        or any(not isinstance(check, str) or not check for check in target["required_checks"])
+    ):
+        raise HTTPException(409, "待原客户验收与正式发布核验完成后才能关闭技术 Issue")
+    action = db.get(CustomerServiceAction, target.get("action_id"))
+    if (
+        action is None
+        or action.ticket_id != ticket.id
+        or action.user_id != ticket.user_id
+        or action.status != "completed"
+        or action.action_type not in {"issue.repair.result", "issue.repair.shared"}
+        or action.target_id != str(target.get("change_request_id"))
+        or action.id <= int(resolution.get("reopen_after_action_id") or 0)
+        or json_loads(action.result_json, {}).get("team_verified") is not True
+    ):
+        raise HTTPException(409, "未找到本轮经核验的原研发回执")
+    from datetime import datetime
+
+    def after_binding(timestamp):
+        try:
+            bound = datetime.fromisoformat(target["bound_at"])
+            accepted_at = datetime.fromisoformat(timestamp)
+            return bool(bound.tzinfo and accepted_at.tzinfo and accepted_at >= bound)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+
+    source = resolution.get("repair_verified_by")
+    decisions = evidence.get("customer_decisions") or []
+    decision = decisions[-1] if isinstance(decisions, list) and decisions else None
+    accepted = (
+        source == "customer_decision"
+        and resolution.get("closed_by_user_id") == int(ticket.user_id)
+        and isinstance(decision, dict)
+        and decision.get("decision") == "resolved"
+        and decision.get("user_id") == int(ticket.user_id)
+        and after_binding(decision.get("at"))
+    ) or (
+        source == "customer_runtime_receipt"
+        and any(
+            isinstance(row, dict)
+            and row.get("verified") is True
+            and row.get("customer_confirmed") is True
+            and row.get("owner_user_id") == int(ticket.user_id)
+            and row.get("ticket_id") == int(ticket.id)
+            and after_binding(row.get("received_at"))
+            and all(
+                row.get(key) == target.get(key)
+                for key in (
+                    "case_id",
+                    "host_sha",
+                    "release_id",
+                    "signed_metadata_sha256",
+                )
+            )
+            for row in evidence.get("host_receipts") or []
+        )
+    )
+    if not accepted:
+        raise HTTPException(409, "没有原客户对这一修复的验收记录")
+    linked = _actions(db, ticket.id).with_for_update().first()
+    config = configuration()
+    if not config["configured"] or not os.environ.get("MODSTORE_GITHUB_REPOSITORY", "").strip():
+        raise HTTPException(503, "尚未明确登记技术仓库")
+    repo = config["repository"]
+    if linked is None or linked.status != "completed" or linked.user_id != ticket.user_id:
+        raise HTTPException(409, "缺少原工单的 Issue 关联")
+    request, receipt = json_loads(linked.request_json, {}), json_loads(linked.result_json, {})
+    marker = (request.get("body") or "").split("\n")[-1]
+    # A reused Issue belongs to the original repair and cannot be closed from a
+    # secondary ticket. Shared/unknown references require independent review.
+    if (
+        request.get("repository") != repo
+        or request.get("reuse_number")
+        or receipt.get("number") != number
+        or receipt.get("url") != f"https://github.com/{repo}/issues/{number}"
+        or marker != _marker(ticket)
+    ):
+        raise HTTPException(409, "Issue 与原工单、当前授权仓库或唯一标识不符")
+    others = (
+        db.query(CustomerServiceAction)
+        .filter(CustomerServiceAction.action_type == ISSUE_ACTION)
+        .filter(CustomerServiceAction.id != linked.id)
+        .filter(CustomerServiceAction.request_json.contains(repo))
+        .all()
+    )
+    if any(
+        json_loads(other.request_json, {}).get("repository") == repo
+        and (
+            json_loads(other.request_json, {}).get("reuse_number") == number
+            or json_loads(other.result_json, {}).get("number") == number
+        )
+        for other in others
+    ):
+        raise HTTPException(409, "Issue 已由多份工单共享，须另行逐单核验，不能直接关闭")
+    pr_url = f"https://github.com/{repo}/pull/"
+    raw_pr = target.get("pull_request")
+    if not isinstance(raw_pr, str) or not re.fullmatch(re.escape(pr_url) + r"[1-9][0-9]*", raw_pr):
+        raise HTTPException(409, "正式修复 PR 不属于当前授权仓库")
+    pr_number = int(raw_pr.removeprefix(pr_url))
+    return {
+        "repository": repo,
+        "number": number,
+        "marker": marker,
+        "pull_request": pr_number,
+        "head_sha": target["head_sha"],
+        "fix_sha": target["fix_sha"],
+        "case_id": target["case_id"],
+    }
+
+
+def _observed_issue(binding):
+    repo, number = binding["repository"], binding["number"]
+    issue = github("GET", f"/repos/{repo}/issues/{number}")
+    if (
+        not isinstance(issue, dict)
+        or issue.get("number") != number
+        or issue.get("pull_request") is not None
+        or issue.get("html_url") != f"https://github.com/{repo}/issues/{number}"
+        or not isinstance(issue.get("body"), str)
+        or binding["marker"] not in issue["body"].splitlines()
+        or issue.get("state") not in {"open", "closed"}
+    ):
+        raise HTTPException(409, "GitHub 原 Issue 身份无法核实")
+    return issue
+
+
+def _verify_close_pr(binding):
+    repo = binding["repository"]
+    pr = github("GET", f"/repos/{repo}/pulls/{binding['pull_request']}")
+    if (
+        not isinstance(pr, dict)
+        or pr.get("number") != binding["pull_request"]
+        or pr.get("html_url") != f"https://github.com/{repo}/pull/{binding['pull_request']}"
+        or pr.get("merged") is not True
+        or (pr.get("base") or {}).get("ref") != "main"
+        or ((pr.get("base") or {}).get("repo") or {}).get("full_name") != repo
+        or (pr.get("head") or {}).get("sha") != binding["head_sha"]
+        or pr.get("merge_commit_sha") != binding["fix_sha"]
+    ):
+        raise HTTPException(409, "GitHub 正式合入回执与客户验收修复不符")
+
+
+@router.post("/tickets/{ticket_id}/github/close")
+def close_technical_issue(
+    ticket_id: int,
+    body: CloseTechnicalIssue,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+):
+    """One explicit administrator decision, never an automatic customer-ticket closure."""
+    if not body.confirm_close:
+        raise HTTPException(422, "请明确确认关闭该技术 Issue")
+    ticket = _ticket(db, ticket_id)
+    binding = _close_binding(db, ticket, body.expected_issue_number)
+    _verify_close_pr(binding)
+    observed = _observed_issue(binding)
+    row, claimed = _claim(db, ticket, CLOSE_ACTION, str(binding["number"]), binding)
+    # A lost response is settled only by readback, not by a repeated PATCH.
+    # Recheck the original ticket after the durable claim's commit, immediately
+    # before mutation. Holding the row lock prevents concurrent customer reopen.
+    try:
+        if _close_binding(db, ticket, body.expected_issue_number) != binding:
+            raise HTTPException(409, "原验收或 Issue 关联已变化")
+        observed = _observed_issue(binding)
+        if observed["state"] == "closed":
+            if row.status == "completed":
+                return _receipt(row)
+            return _record(
+                db,
+                row,
+                user,
+                {
+                    "number": binding["number"],
+                    "state": "closed",
+                    "pull_request": binding["pull_request"],
+                    "fix_sha": binding["fix_sha"],
+                    "observed_closed": True,
+                },
+            )
+        if not claimed:
+            raise HTTPException(409, "已有关闭操作或不明确结果，保留原回执，不能重复关闭")
+        github(
+            "PATCH",
+            f"/repos/{binding['repository']}/issues/{binding['number']}",
+            {
+                "state": "closed",
+                "state_reason": "completed",
+            },
+        )
+        if _observed_issue(binding)["state"] != "closed":
+            raise HTTPException(502, "GitHub 尚未确认关闭")
+        return _record(
+            db,
+            row,
+            user,
+            {
+                "number": binding["number"],
+                "state": "closed",
+                "pull_request": binding["pull_request"],
+                "fix_sha": binding["fix_sha"],
+                "observed_closed": True,
+            },
+        )
+    except HTTPException:
+        if claimed:
+            _record(db, row, user, {}, "unknown", "关闭未确认，请查询原回执")
+        raise
 
 
 def authorized_incident(db, payload, event_id):

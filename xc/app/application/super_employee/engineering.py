@@ -16,6 +16,7 @@ from app.application.super_employee.cli import CliExecutionError, CliExecutor
 from app.application.super_employee.engineering_pr import (
     ensure_draft_pr,
     github_repository,
+    read_open_draft_pr,
     verify_pr,
 )
 from app.application.super_employee.policy import EmployeePolicy
@@ -31,9 +32,7 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _git(
-    cwd: Path, *args: str, optional: bool = False, input_text: str | None = None
-) -> str:
+def _git(cwd: Path, *args: str, optional: bool = False, input_text: str | None = None) -> str:
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(
         ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
@@ -297,6 +296,9 @@ def run_engineering(
     expected_binding: dict | None = None,
     before_publish: Callable[[], None] | None = None,
     patch: str | None = None,
+    ticket_id: int | None = None,
+    revision: dict | None = None,
+    revision_source: dict | None = None,
 ) -> dict:
     result = {
         "success": False,
@@ -340,6 +342,60 @@ def run_engineering(
             except (ImportError, OSError, RuntimeError) as exc:
                 raise ValueError("宿主未安装 Codex 工程执行器") from exc
         signature_data = [binding, task, operation, publish, open_pr]
+        if ticket_id is not None:
+            if type(ticket_id) is not int or ticket_id <= 0 or not open_pr:
+                raise ValueError("工单关联仅限正式草稿 PR 交付")
+            result["ticket_id"] = ticket_id
+            signature_data.append(ticket_id)
+        published_branch = branch
+        prior_pr = None
+        if revision is not None:
+            if (
+                ticket_id is None
+                or patch is None
+                or not isinstance(revision_source, dict)
+                or revision.get("expected_head_sha") is None
+            ):
+                raise ValueError("草稿 PR 修订需要原工单、原已批准回执及限定补丁")
+            prior = revision_source["result"]
+            prior_request = revision_source["request_id"]
+            prior_pr = prior["pull_request"]
+            if (
+                prior["ticket_id"] != ticket_id
+                or prior["commit"] != revision["expected_head_sha"]
+                or prior_pr["number"] != revision["expected_pr_number"]
+                or prior_pr["base_commit"] != binding["base_commit"]
+                or prior_pr["repository"] != repository
+                or not verify_engineering(
+                    workspace_id=workspace_id,
+                    request_id=prior_request,
+                    result=prior,
+                    publish=True,
+                    open_pr=True,
+                    patch=revision_source["patch"],
+                    ticket_id=ticket_id,
+                    revision=revision_source["revision"],
+                )
+            ):
+                raise ValueError("原已批准草稿 PR 回执或远端 HEAD 已变化")
+            published_branch = prior_pr["head"]
+            base = prior["commit"]
+            read_open_draft_pr(
+                prior_pr,
+                repository=repository,
+                head=published_branch,
+                base=binding["default_branch"],
+                base_commit=binding["base_commit"],
+                commit=base,
+            )
+            result.update(
+                revision=revision,
+                prior_request_id=prior_request,
+                published_branch=published_branch,
+            )
+            signature_data.extend([revision, prior_request])
+        elif revision_source is not None:
+            raise ValueError("修订必须由原工程审批明确提出")
         if patch is not None:
             result["patch_sha256"] = _digest(patch)
             signature_data.append(result["patch_sha256"])
@@ -361,6 +417,8 @@ def run_engineering(
                 operation=operation,
                 open_pr=open_pr,
                 patch=patch,
+                ticket_id=ticket_id,
+                revision=revision,
             ):
                 return saved
             raise ValueError("已有原任务记录，需要核对")
@@ -439,22 +497,52 @@ def run_engineering(
                 raise ValueError("发布前工作区或推送目标发生变化")
             if before_publish is not None:
                 before_publish()
-            _git(root, "push", "origin", f"{commit}:refs/heads/{branch}")
+            if prior_pr is not None:
+                # Exact prior head and draft state again, after tests and live approval.
+                origin = _git(root, "remote", "get-url", "--push", "origin")
+                ref = f"refs/heads/{published_branch}"
+                if (
+                    _git(root, "ls-remote", "--refs", "--", origin, ref) != f"{base}\t{ref}"
+                    or _git(root, "rev-parse", f"{commit}^") != base
+                ):
+                    raise ValueError("原草稿 PR 分支已变化，停止修订")
+                read_open_draft_pr(
+                    prior_pr,
+                    repository=repository,
+                    head=published_branch,
+                    base=binding["default_branch"],
+                    base_commit=binding["base_commit"],
+                    commit=base,
+                )
+                # Ordinary fast-forward push only. Never force, rewrite or merge.
+                if before_publish is not None:
+                    before_publish()
+            _git(root, "push", "origin", f"{commit}:refs/heads/{published_branch}")
             result["published"] = True
         if open_pr:
             stage = "pull_request"
             if engineering_workspace_binding(workspace_id) != binding:
                 raise ValueError("创建 PR 前登记仓库或基线已变化")
-            if before_publish is not None:
-                before_publish()
-            result["pull_request"] = ensure_draft_pr(
-                repository=repository,
-                head=branch,
-                base=binding["default_branch"],
-                base_commit=base,
-                commit=commit,
-                before_create=before_publish,
-            )
+            if prior_pr is not None:
+                result["pull_request"] = read_open_draft_pr(
+                    prior_pr,
+                    repository=repository,
+                    head=published_branch,
+                    base=binding["default_branch"],
+                    base_commit=binding["base_commit"],
+                    commit=commit,
+                )
+            else:
+                if before_publish is not None:
+                    before_publish()
+                result["pull_request"] = ensure_draft_pr(
+                    repository=repository,
+                    head=branch,
+                    base=binding["default_branch"],
+                    base_commit=base,
+                    commit=commit,
+                    before_create=before_publish,
+                )
         # The branch/objects and host logs survive worktree removal; keep a dirty tree for inspection.
         try:
             _git(root, "worktree", "remove", str(worktree))
@@ -487,6 +575,9 @@ def verify_engineering(
     operation: str = "change",
     open_pr: bool = False,
     patch: str | None = None,
+    ticket_id: int | None = None,
+    revision: dict | None = None,
+    historical: bool = False,
 ) -> bool:
     """Read the host-owned validation logs, local object/ref and optional remote ref again."""
     try:
@@ -503,6 +594,8 @@ def verify_engineering(
             or result["operation"] != operation
             or result.get("patch_sha256") != (_digest(patch) if patch is not None else None)
             or result["success"] is not True
+            or result.get("ticket_id") != ticket_id
+            or result.get("revision") != revision
             or result["branch"] != branch
             or result["published"] is not publish
             or not result["verification"]
@@ -528,14 +621,28 @@ def verify_engineering(
             origin = _git(root, "remote", "get-url", "--push", "origin")
             if _digest(origin) != receipt["binding"]["origin_sha256"]:
                 return False
-            remote = _git(root, "ls-remote", "--refs", "--", origin, f"refs/heads/{branch}")
-            if remote and remote != f"{commit}\trefs/heads/{branch}":
+            published_branch = result.get("published_branch", branch)
+            if revision is not None and (
+                result["pull_request"]["head"] != published_branch
+                or result.get("prior_request_id") is None
+                or result["base_commit"] != revision["expected_head_sha"]
+                or result["pull_request"]["number"] != revision["expected_pr_number"]
+            ):
+                return False
+            # Historical evidence is accepted only by the SQL successor verifier,
+            # which must separately verify the exact current PR and its receipt chain.
+            if historical:
+                return bool(ticket_id and open_pr and result.get("pull_request"))
+            remote = _git(
+                root, "ls-remote", "--refs", "--", origin, f"refs/heads/{published_branch}"
+            )
+            if remote and remote != f"{commit}\trefs/heads/{published_branch}":
                 return False
             if open_pr:
                 return verify_pr(
                     result["pull_request"],
                     repository=github_repository(origin),
-                    head=branch,
+                    head=published_branch,
                     base=receipt["binding"]["default_branch"],
                     commit=commit,
                     require_merged=not remote,

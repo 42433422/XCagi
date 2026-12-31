@@ -1367,3 +1367,353 @@ async def test_xiaox_asks_for_structured_approval_without_reasoning_fallback(mon
 
     monkeypatch.setattr(llm_chat_proxy, "chat_dispatch", dispatch)
     assert await customer_ticket_xiaox._review({"title": "公开摘要"}, "test") is True
+
+
+def _accepted_repair(ticket):
+    """Fixture for a server-recorded release + original customer decision.
+    Does not sign or generate real release metadata; only gates the close endpoint.
+    """
+    from datetime import UTC, datetime
+
+    from modstore_server.customer_service_tools import (
+        build_action,
+        json_dumps,
+        json_loads,
+    )
+
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket)
+        action = build_action(
+            db,
+            ticket_id=row.id,
+            user_id=row.user_id,
+            action_type="issue.repair.result",
+            target_type="employee_change_request",
+            target_id="4",
+        )
+        action.status = "completed"
+        action.result_json = json_dumps({"team_verified": True, "change_request_id": 4})
+        db.flush()
+        now = datetime.now(UTC)
+        row.status = "resolved"
+        row.closed_at = now
+        row.decision_status = "approved"
+        evidence = json_loads(row.evidence_json, {})
+        evidence["resolution"] = {
+            "state": "resolved",
+            "repair_verified": True,
+            "repair_verified_by": "customer_decision",
+            "closed_by_user_id": row.user_id,
+            "release_target": {
+                "ticket_id": row.id,
+                "owner_user_id": row.user_id,
+                "action_id": action.id,
+                "change_request_id": 4,
+                "fix_sha": "a" * 40,
+                "head_sha": "b" * 40,
+                "host_sha": "c" * 40,
+                "signed_metadata_sha256": "d" * 64,
+                "case_id": f"customer-confirmation:{row.id}:" + "a" * 40,
+                "release_id": "synthetic-release",
+                "bound_at": now.isoformat(),
+                "pull_request": "https://github.com/42433422/XCMAX/pull/124",
+                "required_checks": ["synthetic-check"],
+            },
+        }
+        evidence["customer_decisions"] = [
+            {"decision": "resolved", "user_id": row.user_id, "at": now.isoformat()}
+        ]
+        row.evidence_json = json_dumps(evidence)
+        db.commit()
+
+
+@pytest.fixture
+def close_github(client, ticket, monkeypatch):
+    """Simulated authorized GitHub transport; no network or real repository."""
+    calls = []
+    number = 100000 + ticket
+    state = {
+        "number": number,
+        "original_number": number,
+        "state": "open",
+        "body": "",
+        "lose_patch": False,
+    }
+    repo = "42433422/XCMAX"
+
+    def issue():
+        return {
+            "number": state["number"],
+            "state": state["state"],
+            "body": state["body"],
+            "html_url": f"https://github.com/{repo}/issues/{number}",
+        }
+
+    def github(method, path, body=None):
+        calls.append((method, path, body))
+        if method == "POST" and path == f"/repos/{repo}/issues":
+            state["body"] = body["body"]
+            return issue()
+        if method == "GET" and path == f"/repos/{repo}/issues/{number}/timeline?per_page=100":
+            return []
+        if method == "GET" and path == f"/repos/{repo}/pulls/124":
+            return {
+                "number": 124,
+                "merged": True,
+                "html_url": f"https://github.com/{repo}/pull/124",
+                "base": {"ref": "main", "repo": {"full_name": repo}},
+                "head": {"sha": "b" * 40},
+                "merge_commit_sha": "a" * 40,
+            }
+        if path == f"/repos/{repo}/issues/{number}" and method == "GET":
+            return issue()
+        if path == f"/repos/{repo}/issues/{number}" and method == "PATCH":
+            assert body == {"state": "closed", "state_reason": "completed"}
+            state["state"] = "closed"
+            if state["lose_patch"]:
+                raise HTTPException(502, "simulated lost response")
+            return issue()
+        pytest.fail(f"unexpected synthetic GitHub call {method} {path}")
+
+    monkeypatch.setattr(bridge, "github", github)
+    path = f"/api/customer-service/tickets/{ticket}/github"
+    assert client.post(path, json=DRAFT).status_code == 200
+    return path + "/close", calls, state
+
+
+def test_close_linked_issue_requires_formal_release_and_customer_acceptance(
+    client, ticket, close_github
+):
+    path, calls, state = close_github
+    close = {"expected_issue_number": state["original_number"], "confirm_close": True}
+    assert client.post(path, json=close).status_code == 409
+    assert not any(method == "PATCH" for method, *_ in calls)
+    _accepted_repair(ticket)
+    assert client.post(path, json={**close, "confirm_close": False}).status_code == 422
+    assert (
+        client.post(
+            path, json={**close, "expected_issue_number": state["original_number"] + 1}
+        ).status_code
+        == 409
+    )
+    assert client.post(path, json={**close, "repository": "foreign/repo"}).status_code == 422
+    for _ in range(2):
+        result = client.post(path, json=close)
+        assert result.status_code == 200, result.text
+        assert result.json()["observed_closed"] is True
+    assert state["state"] == "closed"
+    detail = client.get(path.removesuffix("/close"))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["technical_close"]["state"] == "closed"
+    assert sum(method == "PATCH" for method, *_ in calls) == 1
+
+
+def test_close_lost_response_preserves_single_write_and_readback(client, ticket, close_github):
+    path, calls, state = close_github
+    _accepted_repair(ticket)
+    state["lose_patch"] = True
+    close = {"expected_issue_number": state["original_number"], "confirm_close": True}
+    assert client.post(path, json=close).status_code == 502
+    result = client.post(path, json=close)
+    assert result.status_code == 200, result.text
+    assert result.json()["state"] == "closed"
+    assert sum(method == "PATCH" for method, *_ in calls) == 1
+    # An externally reopened issue is not silently closed again.
+    state["state"] = "open"
+    assert client.post(path, json=close).status_code == 409
+    assert sum(method == "PATCH" for method, *_ in calls) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "unverified",
+        "foreign_pr",
+        "wrong_owner",
+        "wrong_marker",
+        "other_issue",
+        "revoked",
+        "stale_acceptance",
+    ],
+)
+def test_close_denies_mismatched_or_unverified_repair(client, ticket, close_github, bad):
+    from modstore_server.customer_service_tools import json_dumps, json_loads
+
+    path, calls, state = close_github
+    _accepted_repair(ticket)
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket)
+        evidence = json_loads(row.evidence_json, {})
+        resolution = evidence["resolution"]
+        if bad == "unverified":
+            resolution["repair_verified_by"] = "incident_team"
+        elif bad == "foreign_pr":
+            resolution["release_target"][
+                "pull_request"
+            ] = "https://github.com/foreign/repo/pull/124"
+        elif bad == "wrong_owner":
+            evidence["customer_decisions"][-1]["user_id"] = 0
+        elif bad == "revoked":
+            evidence["dispatch_revocation"] = {"revoked": True}
+        elif bad == "stale_acceptance":
+            evidence["customer_decisions"][-1]["at"] = "2000-01-01T00:00:00+00:00"
+        row.evidence_json = json_dumps(evidence)
+        db.commit()
+    if bad == "wrong_marker":
+        state["body"] = "not the original issue"
+    elif bad == "other_issue":
+        state["number"] = 999
+    assert (
+        client.post(
+            path,
+            json={
+                "expected_issue_number": state["original_number"],
+                "confirm_close": True,
+            },
+        ).status_code
+        == 409
+    )
+    assert not any(method == "PATCH" for method, *_ in calls)
+
+
+def test_close_requires_current_admin(client, ticket, close_github):
+    path, calls, state = close_github
+    _accepted_repair(ticket)
+
+    def denied():
+        raise HTTPException(403, "admin required")
+
+    app.dependency_overrides[require_admin] = denied
+    assert (
+        client.post(
+            path,
+            json={
+                "expected_issue_number": state["original_number"],
+                "confirm_close": True,
+            },
+        ).status_code
+        == 403
+    )
+    assert not any(method == "PATCH" for method, *_ in calls)
+
+
+def test_close_shared_issue_requires_separate_customer_review(client, ticket, close_github):
+    from modstore_server.customer_service_tools import build_action, json_dumps
+
+    path, calls, state = close_github
+    _accepted_repair(ticket)
+    with get_session_factory()() as db:
+        original = db.get(CustomerServiceTicket, ticket)
+        other = CustomerServiceTicket(
+            user_id=original.user_id,
+            session_id=original.session_id,
+            ticket_no=uuid.uuid4().hex,
+            intent="product_issue",
+            status="processing",
+            title="Synthetic secondary customer report",
+        )
+        db.add(other)
+        db.flush()
+        action = build_action(
+            db,
+            ticket_id=other.id,
+            user_id=other.user_id,
+            action_type=bridge.ISSUE_ACTION,
+            target_type="github",
+            target_id="issue",
+            request={
+                "repository": "42433422/XCMAX",
+                "reuse_number": state["original_number"],
+            },
+        )
+        action.status = "completed"
+        action.result_json = json_dumps({"number": state["original_number"]})
+        db.commit()
+    result = client.post(
+        path,
+        json={"expected_issue_number": state["original_number"], "confirm_close": True},
+    )
+    assert result.status_code == 409
+    assert not any(method == "PATCH" for method, *_ in calls)
+
+
+def test_close_accepts_exact_owner_runtime_receipt(client, ticket, close_github):
+    from modstore_server.customer_service_tools import json_dumps, json_loads
+
+    path, calls, state = close_github
+    _accepted_repair(ticket)
+    with get_session_factory()() as db:
+        row = db.get(CustomerServiceTicket, ticket)
+        evidence = json_loads(row.evidence_json, {})
+        resolution = evidence["resolution"]
+        resolution["repair_verified_by"] = "customer_runtime_receipt"
+        target = resolution["release_target"]
+        evidence.pop("customer_decisions")
+        evidence["host_receipts"] = [
+            {
+                "owner_user_id": row.user_id,
+                "ticket_id": row.id,
+                "verified": True,
+                "customer_confirmed": True,
+                "received_at": target["bound_at"],
+                **{
+                    key: target[key]
+                    for key in (
+                        "case_id",
+                        "host_sha",
+                        "release_id",
+                        "signed_metadata_sha256",
+                    )
+                },
+            }
+        ]
+        row.evidence_json = json_dumps(evidence)
+        db.commit()
+    response = client.post(
+        path,
+        json={"expected_issue_number": state["original_number"], "confirm_close": True},
+    )
+    assert response.status_code == 200, response.text
+    assert sum(method == "PATCH" for method, *_ in calls) == 1
+
+
+def test_public_issue_readback_digest_requires_exact_remote_safe_content(
+    client, ticket, monkeypatch
+):
+    import hashlib
+    import json
+
+    posts = []
+    remote = {}
+    repo = "42433422/XCMAX"
+
+    def github(method, path, body=None):
+        if method == "POST":
+            posts.append(body)
+            remote.update(
+                {
+                    **body,
+                    "number": 887,
+                    "state": "open",
+                    "html_url": f"https://github.com/{repo}/issues/887",
+                }
+            )
+            return remote
+        if path == f"/repos/{repo}/issues/887":
+            return remote
+        return []
+
+    monkeypatch.setattr(bridge, "github", github)
+    path = f"/api/customer-service/tickets/{ticket}/github"
+    assert client.post(path, json=DRAFT).status_code == 200
+    read = client.get(path).json()
+    digest = hashlib.sha256(
+        json.dumps(
+            [DRAFT["title"], DRAFT["body"]], ensure_ascii=False, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    assert read["issue"]["public_content_sha256"] == digest
+    assert DRAFT["body"] not in str(read)
+    assert len(posts) == 1
+    remote["body"] = "unexpected edit"
+    assert "public_content_sha256" not in client.get(path).json()["issue"]

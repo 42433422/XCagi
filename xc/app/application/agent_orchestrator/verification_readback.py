@@ -35,12 +35,19 @@ _MAX_FILE_BYTES = 32 * 1024 * 1024
 
 def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str, Any]) -> bool:
     from app.application.admin_control.duty_dispatch import (
-        _matches_reservation, platform_employee_actor, reserved_employee_child,
+        _matches_reservation,
+        platform_employee_actor,
+        reserved_employee_child,
     )
-    from app.application.admin_control.solution_reception import cooperation_action, reception_action
+    from app.application.admin_control.solution_reception import (
+        cooperation_action,
+        reception_action,
+    )
     from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.employee_runtime.engineering_ticket import engineering_ticket_action
+    from app.application.super_employee.engineering_candidate import engineering_candidate_action
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     selection = step.params.get("input") or {}
@@ -49,7 +56,9 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
         or not isinstance(selection, dict)
         or not ((selection.get("handler"), selection.get("tool")) == ("specialized", "list_docs")
                 or reception_action(step.params.get("employee_id"), selection)
-                or cooperation_action(step.params.get("employee_id"), selection))
+                or cooperation_action(step.params.get("employee_id"), selection)
+                or engineering_ticket_action(step.params.get("employee_id"), selection)
+                or engineering_candidate_action(step.params.get("employee_id"), selection))
     ):
         return False
     repo = get_agent_run_repository()
@@ -86,7 +95,8 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
             reserved_employee_child(child, parent)
             or (
                 bool(context.get("tenant_id"))
-                and cooperation_action(step.params.get("employee_id"), selection)
+                and (cooperation_action(step.params.get("employee_id"), selection)
+                     or engineering_ticket_action(step.params.get("employee_id"), selection))
                 and str(context.get("tenant_id")) == str(original.get("tenant_id"))
                 and str(context.get("tenant_id")) == str((parent.metadata.get("runtime_context") or {}).get("tenant_id"))
                 and platform_employee_actor(context, interactive=True)
@@ -498,12 +508,26 @@ def verify_independent_result(
         from app.application.super_employee.engineering_action import (
             engineering_request_id,
             original_engineering_call,
+            verify_superseded_draft,
         )
 
         source = "engineering_git_receipt"
         denied = actor_tool_denial(*action, context, step.params)
         if denied is not None or not original_engineering_call(run, step, call, context):
             return _report("inconclusive", "engineering_scope_unavailable", source)
+        if step.params.get("operation") in {"publish_issue", "close_issue"}:
+            from app.application.super_employee.engineering_ticket_issue import verify_ticket_issue
+
+            source = "engineering_ticket_issue_receipt"
+            if not verify_ticket_issue(
+                step.params, context, engineering_request_id(run, step, call), output
+            ):
+                return _report("failed", "engineering_issue_receipt_mismatch", source)
+            return _report(
+                "verified", "result_verified", source,
+                ticket_id=step.params["ticket_id"], operation=step.params["operation"],
+                issue_number=output["issue_number"], issue_url=output["issue_url"],
+            )
         if not verify_engineering(
             workspace_id=step.params["workspace_id"],
             request_id=engineering_request_id(run, step, call),
@@ -512,7 +536,9 @@ def verify_independent_result(
             publish=step.params.get("publish", False),
             open_pr=step.params.get("open_pr", False),
             patch=step.params.get("patch"),
-        ):
+            ticket_id=step.params.get("ticket_id"),
+            revision=step.params.get("revision"),
+        ) and not verify_superseded_draft(run, step, call, output, context):
             return _report("failed", "engineering_receipt_mismatch", source)
         return _report(
             "verified",
@@ -598,7 +624,36 @@ def verify_independent_result(
             cooperation_action,
             reception_action,
         )
+        from app.application.employee_runtime.engineering_ticket import (
+            engineering_ticket_action,
+            verify_ticket_receipt,
+        )
 
+        if employee and engineering_ticket_action(employee, step.params.get("input")):
+            fact = verify_ticket_receipt(step.params, output, context) if (
+                output == call.output and _management_employee_scope(run, step, call, context)
+            ) else None
+            if fact is not None:
+                return _report("verified", "engineering_ticket_read", "assigned_customer_ticket",
+                               ticket_id=fact["ticket_id"], ticket_no=fact["ticket_no"],
+                               lock_version=fact["lock_version"], ticket_status=fact["status"])
+            return _report("failed", "engineering_ticket_receipt_mismatch", "assigned_customer_ticket")
+        from app.application.super_employee.engineering_candidate import (
+            engineering_candidate_action,
+            verified_candidate,
+        )
+
+        if employee and engineering_candidate_action(employee, step.params.get("input")):
+            proposal = verified_candidate(step.params, output) if (
+                output == call.output and _management_employee_scope(run, step, call, context)
+            ) else None
+            if proposal is not None:
+                return _report(
+                    "verified", "engineering_candidate_prepared", "management_original_receipt",
+                    employee_id=employee, ticket_id=proposal["ticket_id"],
+                    operation=proposal["operation"], draft_only=True,
+                )
+            return _report("failed", "engineering_candidate_receipt_mismatch", "management_original_receipt")
         if employee and cooperation_action(employee, step.params.get("input")):
             fact = checked_cooperation_output(step.params, output) if (
                 output == call.output and _management_employee_scope(run, step, call, context)
