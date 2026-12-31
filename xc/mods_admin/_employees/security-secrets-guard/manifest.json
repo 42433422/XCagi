@@ -16,6 +16,10 @@
       {
         "label": "skill-secret-audit",
         "description": ""
+      },
+      {
+        "label": "review-release-clearance",
+        "description": "固定提交的原正式验签状态与内部审核待办；不批准发布"
       }
     ]
   },
@@ -51,7 +55,8 @@
           "始终围绕安全密钥守卫的职责范围处理请求。",
           "优先使用 input 中提供的 manifest_signals / role_context / yuangon 节选作答；缺口用「待确认」标注，不要补造缺失事实。",
           "当输入不足、工具失败或结论不确定时，明确说明原因和需要补充的信息。",
-          "输出保持结构化、可执行，避免泛泛而谈。"
+          "输出保持结构化、可执行，避免泛泛而谈。",
+          "正式发布证据仅按固定提交使用 review_release_clearance；不读取签发材料、报告正文、公钥配置或密钥，不把fixture或内部待办回执当正式发布审批。"
         ],
         "few_shot_examples": [],
         "model": {
@@ -81,20 +86,39 @@
       ],
       "direct_python": {
         "module": "security_secrets_guard",
-        "action": "audit_redacted_findings",
+        "action": "audit_redacted_findings_or_review_release_clearance",
         "implementation": "employee_module",
         "execution_mode": "deterministic",
-        "read_only": true,
+        "read_only": false,
         "input_schema": {
           "type": "object",
-          "required": [
-            "finding_summary"
-          ],
-          "properties": {
-            "finding_summary": {
-              "type": "object"
+          "oneOf": [
+            {
+              "required": [
+                "finding_summary"
+              ],
+              "properties": {
+                "finding_summary": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "required": [
+                "action",
+                "release_sha"
+              ],
+              "properties": {
+                "action": {
+                  "const": "review_release_clearance"
+                },
+                "release_sha": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{40}$"
+                }
+              }
             }
-          }
+          ]
         },
         "output_schema": {
           "type": "object",

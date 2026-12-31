@@ -47,6 +47,7 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.employee_runtime.engineering_ticket import engineering_ticket_action
+    from app.application.employee_runtime.security_clearance import clearance_action
     from app.application.super_employee.engineering_candidate import engineering_candidate_action
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -58,7 +59,8 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
                 or reception_action(step.params.get("employee_id"), selection)
                 or cooperation_action(step.params.get("employee_id"), selection)
                 or engineering_ticket_action(step.params.get("employee_id"), selection)
-                or engineering_candidate_action(step.params.get("employee_id"), selection))
+                or engineering_candidate_action(step.params.get("employee_id"), selection)
+                or clearance_action(step.params.get("employee_id"), selection))
     ):
         return False
     repo = get_agent_run_repository()
@@ -654,6 +656,17 @@ def verify_independent_result(
                     operation=proposal["operation"], draft_only=True,
                 )
             return _report("failed", "engineering_candidate_receipt_mismatch", "management_original_receipt")
+        from app.application.employee_runtime.security_clearance import clearance_action, verify_clearance_receipt
+
+        if employee and clearance_action(employee, step.params.get("input")):
+            fact = verify_clearance_receipt(step.params, output, context) if (
+                output == call.output and _management_employee_scope(run, step, call, context)
+            ) else None
+            if fact is not None:
+                return _report("verified", "security_review_todo_readback", "official_security_review",
+                    employee_id=employee, release_sha=fact["release_sha"],
+                    security_status=fact["status"], release_authorized=False)
+            return _report("failed", "security_review_receipt_mismatch", "official_security_review")
         if employee and cooperation_action(employee, step.params.get("input")):
             fact = checked_cooperation_output(step.params, output) if (
                 output == call.output and _management_employee_scope(run, step, call, context)
