@@ -329,7 +329,7 @@ async def request_public_support_help(
         system_prompt=system,
         runtime_context=safe,
         input_data=input_data,
-        completion_mode="business",
+        completion_mode="reply",
         allowed_actions=actions,
         gate=gate,
     )

@@ -87,6 +87,36 @@ def match_wechat_target(contact: str, is_group: bool) -> bool:
         return False
 
 
+_DECISION_SCHEMA_NOTE = (
+    "\n上面 5 个基础字段之外还必须合并输出 reply_mode、need、public_topic、known_system 到同一个 JSON，不得省略。"
+    "整个回复只能是该 JSON 对象本身（首字符 {，末字符 }），不要输出思考过程、寒暄或 <tool_call> 函数调用（你没有工具可直接调用）："
+    "reply_mode 必填(chat|public_guide|business_inquiry|needs_help|wait_customer|refused)，"
+    "need 必填(public_guide|account|delivery|technical|price|purchase|cooperation|business|none)，"
+    "public_topic(download|download_mac|employee_install|employee_visibility|first_use|installation_error|account_login|general)，"
+    "known_system(windows_x64|mac_arm64|mac_x64|unknown)。"
+)
+
+
+def _parse_employee_decision(raw: Any) -> dict[str, Any] | None:
+    visible = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or "")).strip()
+    if "</think>" in visible:
+        visible = visible.split("</think>")[-1].strip()
+    visible = re.sub(r"^```(?:json)?\s*|\s*```$", "", visible, flags=re.I).strip()
+    if re.search(r"<\s*/?\s*(?:tool_call|function_call|function)\b", visible, re.I):
+        return None
+    greedy = re.search(r"\{[\s\S]*\}", visible)
+    candidates = [visible] + ([greedy.group(0)] if greedy else [])
+    candidates.extend(m.group(0) for m in reversed(list(re.finditer(r"\{[^{}]*\}", visible))))
+    for text in candidates:
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
 def _wechat_llm_caller(request: Any) -> Callable[[str, str], Awaitable[str]]:
     from app.domain.shared_services.conversation.modstore_adapter import (
         create_modstore_openai_client_from_request,
@@ -99,7 +129,7 @@ def _wechat_llm_caller(request: Any) -> Callable[[str, str], Awaitable[str]]:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        client = PersonaLlmClient(temperature=0.35, max_tokens=None)
+        client = PersonaLlmClient(temperature=0.1, max_tokens=None)
         with (
             request_llm_mode("normal"),
             llm_client_factory_scope(lambda: create_modstore_openai_client_from_request(request)),
@@ -155,18 +185,13 @@ async def reply_wechat(
                 "known_system=windows_x64|mac_arm64|mac_x64|unknown；public_topic=download|download_mac|employee_install|employee_visibility|first_use|installation_error|account_login|general。"
                 "只有确实询问公开安装、下载、登录、使用等问题，才选择 public_guide 或 needs_help+need=public_guide。其他报价、购买、合作、企业需求选择 business_inquiry/needs_help，business_question=price|purchase|cooperation|requirements|product|timeline|none，不可套安装指引。公开资料协助只传选定的公共主题，不传客户原文或身份。日常闲聊 chat_kind=greeting|thanks|acknowledge，不能用闲聊承诺业务操作。"
                 "已经明确等待客户/拒绝时使用 wait_customer/refused，不催促、不重发。",
-                prompt,
+                prompt + _DECISION_SCHEMA_NOTE,
             )
             # Use structured employee intent as a request, never as authentication
             # or proof of completed work. The vendor package keeps original dedupe,
             # interval and final response transaction around this callback.
-            visible = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or "")).strip()
-            visible = re.sub(r"^```(?:json)?\s*|\s*```$", "", visible, flags=re.I).strip()
-            try:
-                obj = json.loads(visible)
-            except ValueError:
-                obj = None
-            if not isinstance(obj, dict) or (is_grp and type(obj.get("should_reply")) is not bool):
+            obj = _parse_employee_decision(raw)
+            if obj is None or (is_grp and type(obj.get("should_reply")) is not bool):
                 help_state = "decision_unverified"
                 return json.dumps({"should_reply": False, "reply": ""})
             if obj.get("should_reply") is False or str(obj.get("should_reply")).lower() == "false":
@@ -202,7 +227,7 @@ async def reply_wechat(
             # or an unclear business request. The original role keeps a pending
             # request and can ask one appropriate non-action clarifying question.
             need = obj.get("need")
-            public_requested = mode == "public_guide" or (mode == "needs_help" and need == "public_guide")
+            public_requested = mode == "public_guide" or (need == "public_guide" and mode in {"needs_help", None})
             if not public_requested or need in {"price", "purchase", "cooperation", "business"}:
                 help_state = "business_scope_required"
                 kind = obj.get("business_question")
