@@ -319,7 +319,7 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
         for contact in matched:
             username = contact["username"]
             # 微信表名固定为 Msg_<md5(username)>，仅用于定位本地表，不作安全用途。
-            table = "Msg_" + hashlib.md5(username.encode("utf-8"), usedforsecurity=False).hexdigest()
+            table = "Msg_" + hashlib.md5(username.encode("utf-8"), usedforsecurity=False).hexdigest()  # codeql[py/weak-sensitive-data-hashing]
             is_group = "@chatroom" in username
             for rel, conn in shards:
                 if conn is None or not _table_exists(conn, table):
@@ -329,9 +329,12 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
                 try:
                     id_rows = conn.execute("SELECT rowid, user_name FROM Name2Id").fetchall()
                     rowid_name = {int(r[0]): str(r[1] or "") for r in id_rows}
+                    # 表名只可能是 32 位十六进制摘要，仍做一次标识符约束后再拼接。
+                    if len(table) != 36 or any(ch not in "0123456789abcdef" for ch in table[4:]):
+                        continue
                     rows = conn.execute(
-                        f"SELECT local_id, local_type, create_time, real_sender_id, message_content "
-                        f"FROM [{table}] ORDER BY create_time DESC, local_id DESC LIMIT ?",
+                        "SELECT local_id, local_type, create_time, real_sender_id, message_content "
+                        "FROM [" + table + "] ORDER BY create_time DESC, local_id DESC LIMIT ?",
                         (max(limit, 20),),
                     ).fetchall()
                 except Exception:  # noqa: BLE001
