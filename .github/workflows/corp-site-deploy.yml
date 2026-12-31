@@ -1,11 +1,10 @@
 # 官网静态（xiu-ci.com）：developer.html、logo-river assets、styles.css、nginx root。
 # 与 market-live-deploy（仅 market/dist）分离；解决「点开发者门户仍是首页」「logo 白底未更新」。
 #
-# Secrets（与 FHD push 共用）：
-#   FHD_PUSH_HOST、FHD_PUSH_SSH_KEY
-# Variables（可选）：
-#   XCMAX_REMOTE_ROOT   默认依次尝试 /root/XCMAX、/root/modstore-git
-#   XCMAX_GIT_BRANCH    默认 main
+# 与既有 production 发布共用已批准的主机变量和服务器凭据绑定。
+#   FHD_PUSH_HOST (variable), FHD_PUSH_SSH_KEY / SERVER_SSH_KEY (secret)
+#   XCMAX_REMOTE_ROOT（可选）默认依次尝试 /root/XCMAX、/root/modstore-git
+# 只允许受保护 main 上的原正式入口发布官网，不从请求输入选择主机或分支。
 
 name: Deploy corp site (xiu-ci.com)
 
@@ -13,9 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: Git branch to deploy on server
+        description: Protected production branch
         required: false
         default: main
+        type: choice
+        options: [main]
   # Cursor 云代理 token 没有 actions:write，不能 workflow_dispatch。
   # 合入 main 后用 repository_dispatch（event_type=corp-site-deploy）触发同一套发布。
   repository_dispatch:
@@ -71,21 +72,27 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.repository == '42433422/XCagi' && github.repository_id == '1484367460' && (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch' || vars.XCMAX_AUTO_SITE_DEPLOY == 'true')
+    if: >-
+      github.repository == '42433422/XCagi' && github.repository_id == '1484367460' &&
+      github.ref == 'refs/heads/main' && github.ref_protected == true &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch' || vars.XCMAX_AUTO_SITE_DEPLOY == 'true') &&
+      (github.event_name != 'workflow_dispatch' || (github.event.inputs.branch || 'main') == 'main') &&
+      (github.event_name != 'repository_dispatch' || (github.event.client_payload.branch || 'main') == 'main')
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - name: SSH — git sync + xcmax-site-auto-update + nginx reload
         uses: appleboy/ssh-action@v1.2.5
         with:
-          host: ${{ secrets.FHD_PUSH_HOST }}
+          host: ${{ vars.FHD_PUSH_HOST }}
           username: root
-          key: ${{ secrets.FHD_PUSH_SSH_KEY }}
+          key: ${{ secrets.FHD_PUSH_SSH_KEY || secrets.SERVER_SSH_KEY }}
           command_timeout: 25m
           script: |
             set -euo pipefail
-            BRANCH="${{ github.event.inputs.branch || github.event.client_payload.branch }}"
-            if [ -z "${BRANCH}" ]; then BRANCH="${{ vars.XCMAX_GIT_BRANCH }}"; fi
-            if [ -z "${BRANCH}" ]; then BRANCH="main"; fi
+            # Job eligibility is restricted before any deployment credential is used.
+            # Never interpolate a caller-selected branch into the remote shell.
+            BRANCH=main
             REMOTE_ROOT="${{ vars.XCMAX_REMOTE_ROOT }}"
             if [ -z "${REMOTE_ROOT}" ]; then
               for candidate in /root/XCMAX /root/modstore-git; do
