@@ -608,3 +608,5 @@
 原工单录像抽帧复用 [PyAV 17.1.0](https://github.com/PyAV-Org/PyAV/tree/v17.1.0)（BSD-3-Clause）及现有视觉计费网关。每段最多采样 16 帧，需本人确认隐私和模型处理。XCAGI_SUPER_CODEX_MODEL 只指定超级员工调用的模型。macOS 本机授权时可使用 ~/Library/Application Support/XCAGI/CodexQuota 下的 account 与 snapshot.json，分别保存绑定 ID 和定时采集结果。
 
 Kimi Code 订阅窗口沿用 [MoonshotAI/kimi-code managed-usage](https://github.com/MoonshotAI/kimi-code/blob/82bb2eabcba1529d5108e507e6051f127504ff65/packages/account/src/managed-usage.ts)（MIT）的 used_ratio 与 reset_time 契约。管理员只读查询复用平台订阅配置和 HTTPX，不使用个人凭据、开放平台余额或代理预算估算。
+
+发布部署主管复用 [APScheduler 3.11.3](https://github.com/agronholm/apscheduler/tree/3.11.3)（MIT）和现有员工待办。每 15 分钟按候选源码和构建轮次检查，官网目录与版本清单一致只证明该候选已上架，设备验收另计。

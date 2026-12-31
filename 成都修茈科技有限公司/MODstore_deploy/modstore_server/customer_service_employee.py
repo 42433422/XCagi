@@ -13,10 +13,10 @@ logger = logging.getLogger(__name__)
 Reply = dict[str, Any]
 Operation = Callable[[], Awaitable[Reply]]
 Status = Callable[[str], Awaitable[Reply]]
-_SUBMIT_TERM = r"(?:提交|创建|新建|登记|发起|开)(?:一[张个份])?(?:故障|售后|客服)?工单|报修"
+_SUBMIT_TERM = r"(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:故障|售后|客服)?工单|报修"
 _SUBMIT = re.compile(_SUBMIT_TERM)
 _SUBMIT_NEGATED = re.compile(
-    r"(?:不要|不用|不必|无需|别|暂不|先不|不想|不希望|不需要)\s*(?:帮我|帮忙|立即|现在|再)?\s*(?:"
+    r"(?:不要|不用|不必|无需|别|暂不|先不|不想|不希望|不需要|不)\s*(?:给我|帮我|帮忙|立即|现在|再)?\s*(?:"
     + _SUBMIT_TERM
     + r")"
 )
@@ -26,7 +26,7 @@ _SUBMIT_QUESTION = re.compile(
     + r")"
 )
 _SUBMIT_IMPERATIVE = re.compile(
-    r"(?:^|[，。；：,;:\s])(?:请\s*(?:帮我|帮忙|你)?|麻烦\s*(?:你|帮我|帮忙)?|帮我|帮忙|我要|我想)\s*(?:"
+    r"(?:^|[，。；：,;:\s])(?:(?:另|再|顺便)\s*)?(?:请\s*(?:帮我|帮忙|你)?|麻烦\s*(?:你|帮我|帮忙)?|帮我|帮忙|我要|我想)\s*(?:"
     + _SUBMIT_TERM
     + r")|^\s*(?:"
     + _SUBMIT_TERM

@@ -114,9 +114,31 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
         and v["sha256"] == hashlib.sha256(data).hexdigest()
     )
     assert v["duration_ms"] == 3000 and not v["privacy_reviewed"]
-    from modstore_server import llm_api_merged
+    from modstore_server import (
+        llm_api_merged,
+        workbench_studio_assets_api as recordings,
+    )
 
     calls = []
+
+    def change_ticket(*, status=None, authorized=None):
+        with get_session_factory()() as db:
+            ticket = db.get(CustomerServiceTicket, ids[0])
+            if status is not None:
+                ticket.status = status
+            if authorized is not None:
+                evidence = custom_delivery_evidence(ticket)
+                evidence["recording_materials"][0]["authorized_by_owner"] = authorized
+                ticket.evidence_json = json.dumps(evidence, ensure_ascii=False)
+            ticket.lock_version += 1
+            db.commit()
+
+    def authorization_readback():
+        with get_session_factory()() as db:
+            ticket = db.get(CustomerServiceTicket, ids[0])
+            return custom_delivery_evidence(ticket)["recording_materials"][0].get(
+                "vision_authorization"
+            )
 
     async def vision(request, body, db, user):
         assert body.model == "auto" and not body.allow_failover
@@ -124,6 +146,11 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
         assert len(parts) == 6 and parts[1]["image_url"]["url"].startswith(
             "data:image/jpeg;base64,"
         )
+        consent = authorization_readback()
+        assert consent["owner_id"] == oid and consent["sha256"] == v["sha256"]
+        assert consent["request_key"] == body.client_request_id
+        assert consent["purpose"] == "account_authorized_vision_model"
+        assert consent["consented_at"]
         calls.append(body.client_request_id)
         return {
             "ok": True,
@@ -146,11 +173,64 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
     assert client.post(analysis, headers=h2, data=review).status_code == 404
     assert client.post(analysis, headers=h1, data={**review, "sha256": "wrong"}).status_code == 404
     assert not calls
+    original_images = recordings._recording_images
+
+    def close_during_decode(path, row):
+        parts = original_images(path, row)
+        change_ticket(status="closed")
+        return parts
+
+    monkeypatch.setattr(recordings, "_recording_images", close_during_decode)
+    assert client.post(analysis, headers=h1, data=review).status_code == 409
+    assert not calls and authorization_readback() is None
+    change_ticket(status="processing")
+
+    def revoke_during_decode(path, row):
+        parts = original_images(path, row)
+        change_ticket(authorized=False)
+        return parts
+
+    monkeypatch.setattr(recordings, "_recording_images", revoke_during_decode)
+    assert client.post(analysis, headers=h1, data=review).status_code == 404
+    assert not calls and authorization_readback() is None
+    change_ticket(authorized=True)
+    monkeypatch.setattr(recordings, "_recording_images", original_images)
+
+    original_save = recordings._save_recordings
+
+    def close_after_consent(*args):
+        original_save(*args)
+        change_ticket(status="closed")
+
+    monkeypatch.setattr(recordings, "_save_recordings", close_after_consent)
+    assert client.post(analysis, headers=h1, data=review).status_code == 409
+    assert authorization_readback() and not calls
+    change_ticket(status="processing")
+    monkeypatch.setattr(recordings, "_save_recordings", original_save)
+
+    # An interrupted model attempt must retain the same digest-bound consent
+    # and request key on retry; the real model ledger separately owns dispatch.
+    from fastapi import HTTPException
+
+    failed_keys = []
+
+    async def interrupted(request, body, db, user):
+        consent = authorization_readback()
+        assert consent["request_key"] == body.client_request_id
+        failed_keys.append(body.client_request_id)
+        raise HTTPException(503, "synthetic model unavailable")
+
+    monkeypatch.setattr(llm_api_merged, "llm_chat", interrupted)
+    assert client.post(analysis, headers=h1, data=review).status_code == 503
+    prior_consent = authorization_readback()
+    assert prior_consent and not calls
+    monkeypatch.setattr(llm_api_merged, "llm_chat", vision)
     for _ in range(2):
         got = client.post(analysis, headers=h1, data=review)
         assert got.status_code == 200, got.text
         assert got.json()["brief"]["acceptance"] == ["确认蓝色"]
-    assert len(calls) == 1
+    assert len(calls) == 1 and calls == failed_keys
+    assert authorization_readback() == prior_consent
     assert client.get(url, headers=h1).json()["recordings"][0]["brief"] == got.json()["brief"]
     assert post(h1).status_code == 409
     assert post(h1, segment_index="2", source_start_ms="3000").status_code == 409
@@ -191,3 +271,26 @@ def test_private_recording_same_owner_original_http(client, auth_headers, tmp_pa
     path.write_bytes(b"x" * len(data))
     assert client.get(fil, headers=h1).status_code == 409
     assert client.get(url, headers=h1).json()["recordings"][0]["integrity_ok"] is False
+
+    second = ok2.json()
+    second_url = f"{url}/{second['asset_id']}/analyze"
+    second_file = f"/api/workbench/studio-assets/{second['asset_id']}"
+    before = len(calls)
+
+    def delete_during_decode(path, row):
+        parts = original_images(path, row)
+        assert client.delete(second_file, headers=h1).status_code == 200
+        return parts
+
+    monkeypatch.setattr(recordings, "_recording_images", delete_during_decode)
+    assert (
+        client.post(
+            second_url, headers=h1, data={"owner_reviewed": "true", "sha256": second["sha256"]}
+        ).status_code
+        == 404
+    )
+    assert len(calls) == before
+    with get_session_factory()() as db:
+        ticket = db.get(CustomerServiceTicket, ids[0])
+        material = custom_delivery_evidence(ticket)["recording_materials"][1]
+        assert not material.get("vision_authorization") and not material.get("brief")

@@ -2,14 +2,124 @@
 
 from __future__ import annotations
 
+import pytest
+
 from modstore_server import customer_service_api
 from modstore_server.customer_service_tools import json_loads
 from modstore_server.customer_ticket_intake_review import IntakeReview
 from modstore_server.models import get_session_factory
 from modstore_server.models_cs import CustomerServiceTicket
 from tests.test_customer_service_api import _as_user, _make_user
+from tests.test_customer_service_public_manual import ORIGINAL_INSTALL_CONSULTATION
 
 BASE = "/api/customer-service"
+
+
+def test_install_consultation_is_model_independent_and_creates_no_ticket(client, monkeypatch):
+    async def no_model(*args, **kwargs):
+        raise AssertionError("ordinary public installation help must not need ticket review")
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", no_model)
+    monkeypatch.setattr(
+        customer_service_api,
+        "_schedule_customer_ticket_incident",
+        lambda *_: pytest.fail("consultation dispatched a ticket"),
+    )
+    owner = _make_user("public_setup")
+    session_id = None
+    with _as_user(owner):
+        for message in (
+            "请问怎么安装？",
+            "登录步骤",
+            "只咨询不创建工单：怎么下载、安装、登录，定制会计AI员工怎么授权，如果遇到报错怎么办？",
+            ORIGINAL_INSTALL_CONSULTATION,
+        ):
+            res = client.post(f"{BASE}/chat", json={"message": message, "session_id": session_id})
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["ticket"] is None
+            assert "/download" in body["message"]["content"]
+            assert "企业账号登录" in body["message"]["content"]
+            assert "错误原文" in body["message"]["content"]
+            assert "/market/customer-service" in body["message"]["content"]
+            assert "不表示已经查到、交付或授权任何员工" in body["message"]["content"]
+            assert body["intent"]["need_ticket"] is False
+            session_id = body["session"]["id"]
+    with get_session_factory()() as db:
+        assert db.query(CustomerServiceTicket).filter_by(user_id=owner.id).count() == 0
+
+
+def test_public_site_installation_consultation_needs_no_model(client, monkeypatch):
+    from modstore_server import agent_butler_api as butler
+
+    monkeypatch.setattr(
+        butler, "_resolve_corp_credentials", lambda *_: pytest.fail("setup needs no model")
+    )
+    monkeypatch.setattr(butler, "_corp_chat_rate_allow", lambda *_: None)
+    for page_id in ("solutions", "home"):
+        response = client.post(
+            "/api/agent/butler/corp-chat",
+            json={
+                "page_id": page_id,
+                "messages": [{"role": "user", "content": ORIGINAL_INSTALL_CONSULTATION}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert "/download" in response.json()["content"]
+        assert "企业账号登录" in response.json()["content"]
+
+
+def test_mixed_installation_and_real_ticket_request_preserves_intake(client, monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(
+        customer_service_api, "_schedule_customer_ticket_incident", scheduled.append
+    )
+
+    async def review(text):
+        return IntakeReview(
+            disposition="needs_review",
+            intent="product_issue",
+            reason="合成待核实",
+            evidence_excerpt=text,
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", review)
+    owner = _make_user("mixed_setup")
+    with _as_user(owner):
+        message = "只咨询如何下载，另请开个售后工单"
+        response = client.post(f"{BASE}/chat", json={"message": message})
+        assert response.status_code == 200, response.text
+        ticket = response.json()["ticket"]
+        assert ticket and ticket["user_id"] == owner.id
+        assert ticket["summary"] == message
+        assert ticket["dispatch_status"] == "pending_review"
+    assert scheduled == []
+
+
+def test_already_encountered_fault_is_not_a_hypothetical_install_question(client, monkeypatch):
+    reviewed = []
+
+    async def review(text):
+        reviewed.append(text)
+        return IntakeReview(
+            disposition="needs_review",
+            intent="product_issue",
+            reason="合成待核实",
+            evidence_excerpt=text,
+        )
+
+    monkeypatch.setattr(customer_service_api, "review_report_async", review)
+    owner = _make_user("reported_install_fault")
+    questions = [
+        "只咨询安装，我已经遇到安装报错怎么办？",
+        "只咨询安装，我已经遇到登录报错怎么办？",
+    ]
+    with _as_user(owner):
+        for question in questions:
+            response = client.post(f"{BASE}/chat", json={"message": question})
+            assert response.status_code == 200, response.text
+            assert response.json()["ticket"] is None
+    assert reviewed == questions
 
 
 def test_natural_affirmative_intake_stays_owned_and_deduplicated(client, monkeypatch):
@@ -37,6 +147,7 @@ def test_natural_affirmative_intake_stays_owned_and_deduplicated(client, monkeyp
             "库存页面 TEST-E02 打不开，暂时不要提交客服工单。",
             "请问如何提交客服工单？",
             "库存页面 TEST-E02 打不开，不需要提交工单。",
+            "只咨询安装后卡住了，不创建工单。",
             "我只是问价格，请不要创建工单。",
         ):
             res = client.post(f"{BASE}/chat", json={"message": phrase, "context": {}})

@@ -1105,7 +1105,15 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
     latest = body.messages[-1] if body.messages else None
     if latest and latest.role == "user" and isinstance(latest.content, str):
         question = re.sub(r"[\s？?。！!]+", "", latest.content).casefold()
-        from modstore_server.xiaoc_cs_ssot import direct_public_automation_answer
+        from modstore_server.xiaoc_cs_ssot import (
+            direct_public_automation_answer,
+            public_after_sales_guide,
+        )
+
+        guide = public_after_sales_guide(latest.content)
+        if guide and guide["topic"] == "install":
+            text = guide["text"]
+            return {"success": True, "content": text, "message": text}
 
         previous = body.messages[-2] if len(body.messages) >= 2 else None
         previous_answer = (
