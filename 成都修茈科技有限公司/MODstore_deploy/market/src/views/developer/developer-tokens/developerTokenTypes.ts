@@ -22,7 +22,7 @@ export interface KeyExportAuditEvent {
   client_ip?: string | null
 }
 
-export const SCOPE_HINTS = ['mod:sync', 'llm:use', 'workflow:read', 'workflow:execute', 'employee:execute', 'catalog:read', 'webhook:manage']
+export const SCOPE_HINTS = ['mod:sync', 'llm:use', 'workflow:read', 'workflow:execute', 'employee:execute', 'catalog:read', 'webhook:manage', 'release:acceptance']
 
 export function errText(e: unknown, fallback: string): string {
   if (e instanceof ApiError) return e.message

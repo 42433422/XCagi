@@ -207,7 +207,7 @@ const {
               <span>权限范围（逗号分隔）</span>
               <input v-model="draft.scopesCsv" type="text" placeholder="mod:sync,catalog:read" />
               <small class="dt-field__hint">
-                当前明确支持 <code>mod:sync</code>；其他 scope 名称不表示通用接口已开放，空 scope 不授予全部权限。
+                当前明确支持 <code>mod:sync</code> 与 <code>release:acceptance</code>（限对应接口且验收仍须管理员）；其他 scope 不表示通用接口已开放，空 scope 不授予全部权限。
                 <br />
                 可选：
                 <button v-for="s in SCOPE_HINTS" :key="s" type="button" class="dt-field__chip" @click="addScope(s)">

@@ -577,20 +577,35 @@ def test_auto_publish_repository_defaults_to_current_monorepo(monkeypatch):
 
     monkeypatch.delenv("MODSTORE_AUTO_PUBLISH_REPOSITORY", raising=False)
     payload = {
-        "source_repository": "xcagi/XCagi",
+        "source_repository": "42433422/XCagi",
         "source_sha": "a" * 40,
         "workflow_run_id": "123",
         "package_sha256": "b" * 64,
     }
     assert validated_automation_provenance(payload, package_sha256="b" * 64) == payload
-    with pytest.raises(HTTPException) as exc:
-        validated_automation_provenance(
-            {**payload, "source_repository": "42433422/XCMAX"}, package_sha256="b" * 64
-        )
-    assert exc.value.status_code == 403
+    for rejected_repo in ("xcagi/XCagi", "42433422/XCMAX"):
+        with pytest.raises(HTTPException) as exc:
+            validated_automation_provenance(
+                {**payload, "source_repository": rejected_repo}, package_sha256="b" * 64
+            )
+        assert exc.value.status_code == 403
     monkeypatch.setenv("MODSTORE_AUTO_PUBLISH_REPOSITORY", "owner/repo")
     custom = {**payload, "source_repository": "owner/repo"}
     assert validated_automation_provenance(custom, package_sha256="b" * 64) == custom
+
+
+@pytest.mark.parametrize(
+    "repo,expected",
+    [("42433422/XCagi", True), ("xcagi/XCagi", True), ("42433422/XCMAX", False), ("evil/XCagi", False)],
+)
+def test_official_public_mod_repository_identity_across_transfer(repo, expected):
+    from modstore_server.catalog_publication_policy import is_official_public_mod
+
+    record = {
+        "public_listing": True, "artifact": "mod", "author": "XCAGI", "sha256": "b" * 64,
+        "automation_provenance": {"source_repository": repo, "package_sha256": "b" * 64},
+    }
+    assert is_official_public_mod(record) is expected
 
 
 @pytest.mark.parametrize("record_state", ["new_invalid", "legacy_invalid", "legacy_object"])
