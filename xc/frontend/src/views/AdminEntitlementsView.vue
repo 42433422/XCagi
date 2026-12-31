@@ -330,7 +330,7 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from 'vue'
 import AdminPrivateDeliveryPanel from '@/components/privateMod/AdminPrivateDeliveryPanel.vue'
-import AdminSupportGroupPanel from '@/components/admin/AdminSupportGroupPanel.vue'
+import AdminSupportGroupPanel from '../components/admin/AdminSupportGroupPanel.vue'
 import { isCompanyIndustryChoice, listOnboardingIndustryOptions } from '@/constants/onboardingIndustryCatalog'
 import {
   ACCOUNT_TIER_OPTIONS,
