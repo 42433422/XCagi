@@ -2,33 +2,33 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 
-class _DesktopQueueWeChatSender:
-    """Active WeChat sender backed by the desktop reception outbox queue."""
+class _UnavailableWeChatSender:
+    """Default host transport when no outbound WeChat backend is installed."""
 
     def send_wechat_message(self, contact: str, text: str) -> dict[str, Any]:
-        from app.application.wechat_reception import enqueue_wechat_active
-
-        queued = enqueue_wechat_active(contact, text, source="host_delivery")
-        if not queued.get("ok"):
-            return {
-                "success": False,
-                "message_sent": False,
-                "error": str(queued.get("error") or "提交微信外发队列失败"),
-            }
         return {
-            "success": True,
-            "message_sent": True,
-            "queued": True,
-            "id": str(queued.get("id") or ""),
-            "detail": "已提交本机微信外发队列，等待桌面端发送",
+            "success": False,
+            "message_sent": False,
+            "error": "desktop automation backend not installed in this build",
         }
 
 
-def get_wechat_sender() -> _DesktopQueueWeChatSender:
-    return _DesktopQueueWeChatSender()
+_sender_factory: Callable[[], Any] | None = None
+
+
+def register_wechat_sender(factory: Callable[[], Any] | None) -> None:
+    """Inject the host sender from the application layer; domain never imports outward."""
+    global _sender_factory
+    _sender_factory = factory
+
+
+def get_wechat_sender() -> Any:
+    if _sender_factory is not None:
+        return _sender_factory()
+    return _UnavailableWeChatSender()
 
 
 def message_was_sent(receipt: object) -> bool:

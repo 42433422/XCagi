@@ -318,7 +318,8 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
     try:
         for contact in matched:
             username = contact["username"]
-            table = "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+            # 微信表名固定为 Msg_<md5(username)>，仅用于定位本地表，不作安全用途。
+            table = "Msg_" + hashlib.md5(username.encode("utf-8"), usedforsecurity=False).hexdigest()
             is_group = "@chatroom" in username
             for rel, conn in shards:
                 if conn is None or not _table_exists(conn, table):

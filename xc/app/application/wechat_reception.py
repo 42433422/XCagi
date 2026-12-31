@@ -300,6 +300,26 @@ def ack_wechat_active(item_id: str, ok: bool, detail: str = "", error: str = "")
         return found
 
 
+class DesktopQueueWeChatSender:
+    """Active WeChat sender backed by the desktop reception outbox queue."""
+
+    def send_wechat_message(self, contact: str, text: str) -> dict[str, Any]:
+        queued = enqueue_wechat_active(contact, text, source="host_delivery")
+        if not queued.get("ok"):
+            return {
+                "success": False,
+                "message_sent": False,
+                "error": str(queued.get("error") or "提交微信外发队列失败"),
+            }
+        return {
+            "success": True,
+            "message_sent": True,
+            "queued": True,
+            "id": str(queued.get("id") or ""),
+            "detail": "已提交本机微信外发队列，等待桌面端发送",
+        }
+
+
 async def campus_outbox_claim(context: dict[str, Any]) -> dict[str, Any]:
     uid = int(context.get("user_id") or 0)
     item = await asyncio.to_thread(claim_wechat_active)
