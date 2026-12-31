@@ -637,3 +637,69 @@ def test_merged_release_cas_preserves_permanent_revocation_and_ref_fences():
                         source_head="e" * 40, source_pr=None, token="d" * 32, now=later)
     store.write(revision2, successor)
     _guards_blocked(store.read()[1], credentials(released, now=later), "main or source")
+
+
+def test_advanced_merged_scope_requires_ancestry_for_both_changed_shas():
+    later = NOW + timedelta(seconds=10)
+    final_head, final_base = "f" * 40, "d" * 40
+    revoked = coordination.refresh_snapshot(
+        claimed(), _merged_snapshot(now=later, head_sha=final_head, base_sha=final_base), now=later
+    )
+    args = credentials(revoked, now=later)
+    with pytest.raises(coordination.CoordinationBlocked, match="ancestry"):
+        coordination.release(revoked, **args)
+    with pytest.raises(coordination.CoordinationBlocked, match="ancestry"):
+        coordination.release(
+            revoked, **args, verify_ancestor=lambda source, target: (source, target) == (HEAD, final_head)
+        )
+    with pytest.raises(coordination.CoordinationBlocked, match="ancestry"):
+        coordination.release(revoked, **args, verify_ancestor=lambda source, target: 1)
+    calls = []
+
+    def verified(source, target):
+        calls.append((source, target))
+        return (source, target) in {(HEAD, final_head), (MAIN, final_base)}
+
+    released = coordination.release(revoked, **args, verify_ancestor=verified)
+    assert calls == [(HEAD, final_head), (MAIN, final_base)]
+    event = released["events"][-1]
+    assert event["source_head"] == HEAD and event["merged_head"] == final_head
+    assert event["merged_base"] == final_base
+    assert released["claims"]["runtime"] == revoked["claims"]["runtime"]
+    _guards_blocked(released, args, "main or source")
+    successor = claimed(
+        released, task_id="successor", owner="agent-b", session="session-b",
+        source_head="e" * 40, source_pr=None, token="d" * 32, now=later,
+    )
+    coordination.validate_state(successor)
+
+
+@pytest.mark.parametrize("change", [
+    {"head_repository_id": 9}, {"base_repository_id": 9}, {"head_ref": "replacement"},
+    {"base_ref": "another"}, {"github_state": "open"}, {"github_merged": False},
+    {"main_inclusion": False}, {"engineering_observation": "UNKNOWN"},
+])
+def test_advanced_merge_keeps_identity_and_inclusion_guards(change):
+    later = NOW + timedelta(seconds=10)
+    facts = _merged_snapshot(now=later, head_sha="f" * 40, **change)
+    revoked = coordination.refresh_snapshot(claimed(), facts, now=later)
+    with pytest.raises(coordination.CoordinationBlocked):
+        coordination.release(revoked, **credentials(revoked, now=later),
+                             verify_ancestor=lambda source, target: True)
+
+
+def test_advanced_release_rejects_unverified_store_write():
+    api = FakeGitHub()
+    store = coordination.GitHubStateStore(api)
+    revision = store.initialize(snapshot(), now=NOW)
+    revision = store.write(revision, claimed())
+    later = NOW + timedelta(seconds=10)
+    revoked = coordination.refresh_snapshot(
+        store.read()[1], _merged_snapshot(now=later, head_sha="f" * 40), now=later
+    )
+    revision = store.write(revision, revoked)
+    proposed = coordination.release(revoked, **credentials(revoked, now=later),
+                                    verify_ancestor=lambda source, target: True)
+    with pytest.raises(coordination.CoordinationBlocked, match="live authorization"):
+        store.write(revision, proposed)
+    assert store.read()[0] == revision

@@ -413,8 +413,13 @@ def _validate_state(state: dict, *, repository: str, _check_size: bool = True) -
             generation = event.get("generation")
             _identifier(task, "released scope task")
             if (
-                set(event) != {"kind", "at", "task_id", "generation", "source_pr",
-                               "source_head", "merge_sha", "main_sha", "snapshot_id", "merged_at"}
+                set(event) not in (
+                    {"kind", "at", "task_id", "generation", "source_pr",
+                     "source_head", "merge_sha", "main_sha", "snapshot_id", "merged_at"},
+                    {"kind", "at", "task_id", "generation", "source_pr",
+                     "source_head", "merge_sha", "main_sha", "snapshot_id", "merged_at",
+                     "merged_head", "merged_base"},
+                )
                 or type(generation) is not int
                 or not 1 <= generation <= state["epoch"]
                 or type(event.get("source_pr")) is not int
@@ -426,6 +431,9 @@ def _validate_state(state: dict, *, repository: str, _check_size: bool = True) -
                 raise CoordinationBlocked("invalid merged scope release evidence")
             for field in ("source_head", "merge_sha", "main_sha"):
                 _sha(event[field], f"merged scope release {field}")
+            if "merged_head" in event:
+                _sha(event["merged_head"], "merged scope final head")
+                _sha(event["merged_base"], "merged scope final base")
             released_at = _time(event["at"], "merged scope released at")
             merged_at = _time(event["merged_at"], "merged scope merged at")
             fence = revoked_fences.get((task, generation))
@@ -808,6 +816,7 @@ def renew(
 def _release_merged_scope(
     state: dict, *, task_id: str, owner: str, session: str, token: str,
     generation: int, snapshot_id: str, now: datetime,
+    verify_ancestor: Callable[[str, str], bool] | None = None,
 ) -> dict:
     """End only the reservation of a permanently revoked, actually merged generation."""
     snapshot = _live_snapshot(state, snapshot_id, now)
@@ -831,8 +840,15 @@ def _release_merged_scope(
         raise CoordinationBlocked("main or source changed; lease revoked; merged PR evidence is unavailable")
     pull = matches[0]
     identity = _source_identity(pull)
+    frozen = lease.get("source_identity")
+    # Normal integration may advance head and main base. Every non-SHA
+    # identity field remains immutable; advancing either SHA requires live
+    # ancestry evidence rather than trusting a PR number or a caller flag.
     if (
-        identity != lease.get("source_identity")
+        not isinstance(frozen, dict)
+        or set(frozen) != set(identity)
+        or frozen["head_sha"] != lease["source_head"]
+        or any(frozen[key] != identity[key] for key in identity if key not in {"head_sha", "base_sha"})
         or identity["base_ref"] != "main"
         or identity["head_repository"] != REPOSITORY
         or identity["base_repository"] != REPOSITORY
@@ -851,12 +867,18 @@ def _release_merged_scope(
         lease["revoked_at"], "lease revoked at"
     ) or merged_at > _time(snapshot["observed_at"], "snapshot observed at"):
         raise CoordinationBlocked("main or source changed; lease revoked; merge did not precede the original lease revocation")
+    advanced = {}
+    for key in ("head_sha", "base_sha"):
+        if frozen[key] != identity[key]:
+            if not callable(verify_ancestor) or verify_ancestor(frozen[key], identity[key]) is not True:
+                raise CoordinationBlocked("original frozen source ancestry is not verified")
+            advanced = {"merged_head": identity["head_sha"], "merged_base": identity["base_sha"]}
     result = copy.deepcopy(state)
     _event(
         result, "MERGED_SCOPE_RELEASED", now,
         task_id=task_id, generation=generation, source_pr=lease["source_pr"],
         source_head=lease["source_head"], merge_sha=merge_sha, main_sha=snapshot["main_sha"],
-        snapshot_id=snapshot_id, merged_at=pull["merged_at"],
+        snapshot_id=snapshot_id, merged_at=pull["merged_at"], **advanced,
     )
     return result
 
@@ -871,12 +893,14 @@ def release(
     generation: int,
     snapshot_id: str,
     now: datetime,
+    verify_ancestor: Callable[[str, str], bool] | None = None,
 ) -> dict:
     lease = state["claims"].get(task_id)
     if lease and lease["status"] == "REVOKED" and lease.get("revocation_reason") == "SOURCE_CHANGED":
         return _release_merged_scope(
             state, task_id=task_id, owner=owner, session=session, token=token,
             generation=generation, snapshot_id=snapshot_id, now=now,
+            verify_ancestor=verify_ancestor,
         )
     check_claim(
         state,
@@ -894,7 +918,10 @@ def release(
     return result
 
 
-def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
+def _prepare_update(
+    previous: dict, state: dict, revision: str,
+    *, verify_ancestor: Callable[[str, str], bool] | None = None,
+) -> dict:
     """Fence every update against its parent, then archive persisted history if needed."""
     count = len(previous["events"])
     if state["events"][:count] != previous["events"] or state.get("audit_archive") != previous.get(
@@ -929,6 +956,7 @@ def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
             previous, task_id=original["task_id"], owner=original["owner"],
             session=original["session"], token=original["token"], generation=original["generation"],
             snapshot_id=previous["snapshot"]["snapshot_id"], now=_time(event["at"], "release at"),
+            verify_ancestor=verify_ancestor,
         )
         if expected != state:
             raise CoordinationBlocked("merged scope release cannot change other persisted facts")
@@ -1005,12 +1033,56 @@ class GitHubStateStore(_GitStateStore):
     """The single coordination contract over the existing Git persistence adapter."""
 
     def __init__(self, api: Callable[..., Any]):
+        def prepare(previous: dict, proposed: dict, revision: str) -> dict:
+            from scripts.ci.para_pr_state import included
+
+            return _prepare_update(
+                previous, proposed, revision,
+                verify_ancestor=lambda source, target: included(api, source, target),
+            )
+
         super().__init__(
             api,
             new_state=new_state,
             validate_state=validate_state,
-            prepare_update=_prepare_update,
+            prepare_update=prepare,
         )
+
+    def write(
+        self, expected_revision: str, state: dict,
+        *, authorize: Callable[[], None] | None = None,
+    ) -> str:
+        # New advanced-head releases need the original owner's normal live
+        # authorization and an independent final readback, not just a locally
+        # constructed event or the caller's ancestry assertion.
+        events = state.get("events") if isinstance(state, dict) else None
+        event = events[-1] if isinstance(events, list) and events else {}
+        if isinstance(event, dict) and event.get("kind") == "MERGED_SCOPE_RELEASED" and "merged_head" in event:
+            if not callable(authorize):
+                raise CoordinationBlocked("advanced merged release requires live authorization")
+            original_authorize = authorize
+
+            def authorize() -> None:
+                from scripts.ci.para_pr_integration import github_now
+                from scripts.ci.para_pr_state import verify_merged_scope_ancestry
+
+                if original_authorize() is not None:
+                    raise CoordinationBlocked("final authorization did not return a verified receipt")
+                verify_merged_scope_ancestry(state, self.api)
+                # This independent network readback may outlive the caller's
+                # earlier authorization. Recheck trusted time after its final
+                # GitHub response, immediately before the non-forced CAS.
+                now = github_now()
+                validate_snapshot(state["snapshot"], now=now, require_complete=True)
+                lease = state["claims"][event["task_id"]]
+                if not (
+                    _time(lease["revoked_at"], "lease revoked at")
+                    <= _time(event["at"], "release at")
+                    <= now < _time(lease["expires_at"], "lease expires at")
+                ):
+                    raise CoordinationBlocked("lease expired during final merged ancestry verification")
+
+        return super().write(expected_revision, state, authorize=authorize)
 
     def read_pre_transfer(self) -> tuple[str, dict]:
         return self._read(_validate_pre_transfer_state)

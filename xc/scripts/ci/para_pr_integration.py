@@ -700,37 +700,9 @@ def changed_worktree_paths(worktree: Path, source_head: str) -> list[str]:
 
 
 def _verify_merged_scope_ancestry(state, read):
-    """Re-read the actual GitHub merge and ancestry rather than trust release input."""
-    from scripts.ci.para_pr_state import included, pull_identity
+    from scripts.ci.para_pr_state import verify_merged_scope_ancestry
 
-    event = state["events"][-1]
-    snapshot = state["snapshot"]
-    if event.get("kind") != "MERGED_SCOPE_RELEASED":
-        raise CoordinationBlocked("missing merged scope release evidence")
-    number = event["source_pr"]
-    pull = next(row for row in snapshot["pulls"] if row["number"] == number)
-
-    def verify_pr():
-        live = read(f"pulls/{number}")
-        if (
-            pull_identity(live) != pull["_identity"]
-            or live.get("merged") is not True
-            or live.get("state") != "closed"
-            or live.get("merge_commit_sha") != event["merge_sha"]
-            or live["head"]["sha"] != event["source_head"]
-            or live["base"]["ref"] != "main"
-            or (live["base"].get("repo") or {}).get("id") != REPOSITORY_ID
-            or (live["head"].get("repo") or {}).get("id") != REPOSITORY_ID
-        ):
-            raise CoordinationBlocked("original GitHub merge evidence changed before scope release")
-
-    verify_pr()
-    if not included(read, event["merge_sha"], snapshot["main_sha"]):
-        raise CoordinationBlocked("merged commit is no longer verified in current main")
-    verify_pr()
-    if read("branches/main")["commit"]["sha"] != snapshot["main_sha"]:
-        raise CoordinationBlocked("main changed during merged scope release")
-
+    return verify_merged_scope_ancestry(state, read)
 
 def engineering_command(
     args, *, read=github, read_threads=github_review_threads, store=None, clock=None
@@ -864,7 +836,12 @@ def engineering_command(
         if merged_release:
             if paths:
                 raise CoordinationBlocked("merged scope release acts on the entire original reservation")
-            state = release(state, **credentials)
+            from scripts.ci.para_pr_state import included
+
+            def verify_ancestor(source, target):
+                return included(read, source, target)
+
+            state = release(state, **credentials, verify_ancestor=verify_ancestor)
             _verify_merged_scope_ancestry(state, read)
         else:
             check_claim(state, **credentials, paths=paths)
@@ -915,9 +892,11 @@ def engineering_command(
             validate_snapshot(snapshot, now=clock(), require_complete=True)
             if args.action != "refresh":
                 if merged_release:
-                    release(original, **{**credentials, "now": clock()})
+                    release(original, **{**credentials, "now": clock()},
+                            verify_ancestor=verify_ancestor)
                     _verify_merged_scope_ancestry(state, read)
-                    release(original, **{**credentials, "now": clock()})
+                    release(original, **{**credentials, "now": clock()},
+                            verify_ancestor=verify_ancestor)
                 elif args.action == "renew":
                     # Renewal may bind a refreshed snapshot, but only its persisted
                     # original holder and still-live TTL can authorize that change.
