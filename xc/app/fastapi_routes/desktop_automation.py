@@ -123,6 +123,57 @@ def _check_campus_desktop(request: Request) -> None:
         raise HTTPException(status_code=403, detail="仅限本机桌面端")
 
 
+@router.post("/wechat-local-inbox")
+async def wechat_local_inbox(body: dict[str, Any], request: Request):
+    import asyncio
+
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_local_db import read_recent_incoming
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="自动回复需要 L5 或以上")
+    contacts = [str(x).strip() for x in (body.get("contacts") or []) if str(x).strip()][:50]
+    return await asyncio.to_thread(read_recent_incoming, contacts)
+
+
+@router.post("/wechat-chats")
+async def wechat_chats(request: Request, body: dict[str, Any] | None = None):
+    import asyncio
+
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_local_db import list_chats
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="需要 L5 或以上")
+    payload = body if isinstance(body, dict) else {}
+    return await asyncio.to_thread(
+        list_chats,
+        int(payload.get("limit") or 100),
+        bool(payload.get("include_hidden", True)),
+        str(payload.get("q") or ""),
+    )
+
+
+@router.post("/wechat-groups")
+async def wechat_groups(request: Request, body: dict[str, Any] | None = None):
+    import asyncio
+
+    from app.application.desktop_consent import reception_level
+    from app.application.wechat_local_db import list_groups
+
+    _check_campus_desktop(request)
+    if await reception_level(request) < 5:
+        raise HTTPException(status_code=403, detail="需要 L5 或以上")
+    payload = body if isinstance(body, dict) else {}
+    return await asyncio.to_thread(
+        list_groups,
+        int(payload.get("limit") or 100),
+        str(payload.get("q") or ""),
+    )
+
+
 @router.get("/wechat-outbox")
 async def wechat_outbox_claim(request: Request):
     from app.application.desktop_consent import reception_level

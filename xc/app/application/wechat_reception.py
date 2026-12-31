@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import json
 import logging
+import os
 import re
+import threading
+import time
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -155,9 +159,152 @@ def _wechat_bridge_modules() -> list[Any]:
     return mods
 
 
+_ACTIVE_OUTBOX_LOCK = threading.Lock()
+
+
+def _wechat_data_dir():
+    from pathlib import Path
+
+    explicit = (
+        os.environ.get("XCAGI_DATA_DIR")
+        or os.environ.get("XCAGI_DESKTOP_USER_DATA_DIR")
+        or os.environ.get("XCAGI_DESKTOP_DATA_DIR")
+    )
+    return Path(explicit).expanduser() if explicit else Path.home() / ".xcagi"
+
+
+def _active_outbox_path():
+    return _wechat_data_dir() / "wechat-active-outbox.json"
+
+
+def _load_active_outbox() -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(_active_outbox_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = raw.get("items") if isinstance(raw, dict) else raw
+    return [dict(it) for it in items if isinstance(it, dict)] if isinstance(items, list) else []
+
+
+def _save_active_outbox(items: list[dict[str, Any]]) -> None:
+    p = _active_outbox_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _active_target_allowed(target: str) -> bool:
+    try:
+        raw = json.loads((_wechat_data_dir() / "wechat-allowlist.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    allow = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+    a = str(target or "").strip()
+    if not a:
+        return False
+    for g in allow:
+        b = str(g or "").strip()
+        if not b:
+            continue
+        if a == b or (len(b) >= 2 and a.startswith(b)) or (len(a) >= 2 and b.startswith(a)):
+            return True
+    return False
+
+
+def enqueue_wechat_active(target: str, text: str, files: list[str] | None = None, *, source: str = "wechat_delivery") -> dict[str, Any]:
+    from pathlib import Path
+
+    target = str(target or "").strip()
+    text = str(text or "").strip()
+    raw_files = files if isinstance(files, list) else []
+    clean_files: list[str] = []
+    for raw in raw_files:
+        raw_path = str(raw or "").strip()
+        if not raw_path:
+            continue
+        if len(clean_files) >= 8:
+            return {"ok": False, "error": "附件最多 8 个"}
+        fp = Path(raw_path).expanduser()
+        if not fp.is_file():
+            return {"ok": False, "error": f"附件不存在：{raw_path}"}
+        if fp.stat().st_size <= 0:
+            return {"ok": False, "error": f"附件是空文件：{fp.name}"}
+        clean_files.append(str(fp.resolve()))
+    if not target:
+        return {"ok": False, "error": "缺少接收人/群名称"}
+    if not text and not clean_files:
+        return {"ok": False, "error": "缺少发送内容或附件"}
+    if len(text) > 2000:
+        return {"ok": False, "error": "消息内容不能超过 2000 字"}
+    if not _active_target_allowed(target):
+        return {"ok": False, "error": f"目标「{target}」不在微信接待名单内，已拦截"}
+    if re.search(r"<\s*/?\s*(?:tool_call|function|parameter)\b", text, re.I):
+        return {"ok": False, "error": "外发文本含工具标记，已安全拦截"}
+    item = {
+        "id": f"wxactive-{uuid.uuid4().hex[:16]}",
+        "kind": "chat",
+        "target": target,
+        "text": text,
+        "files": clean_files,
+        "source": str(source or ""),
+        "status": "pending",
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    with _ACTIVE_OUTBOX_LOCK:
+        items = _load_active_outbox()
+        items.append(item)
+        items = [it for it in items if it.get("status") in ("pending", "sending") or time.time() - float(it.get("updated_at") or 0) < 86_400][-200:]
+        _save_active_outbox(items)
+    return {"ok": True, "id": item["id"], "target": target}
+
+
+def claim_wechat_active() -> dict[str, Any] | None:
+    now = time.time()
+    with _ACTIVE_OUTBOX_LOCK:
+        items = _load_active_outbox()
+        dirty = False
+        for it in items:
+            if it.get("status") == "sending" and now - float(it.get("updated_at") or 0) > 180:
+                it["status"] = "pending"
+                it["updated_at"] = now
+                dirty = True
+        picked = next((it for it in items if it.get("status") == "pending"), None)
+        if picked is not None:
+            picked["status"] = "sending"
+            picked["updated_at"] = now
+            dirty = True
+        if dirty:
+            _save_active_outbox(items)
+        return dict(picked) if picked is not None else None
+
+
+def ack_wechat_active(item_id: str, ok: bool, detail: str = "", error: str = "") -> dict[str, Any] | None:
+    if not str(item_id or "").startswith("wxactive-"):
+        return None
+    now = time.time()
+    with _ACTIVE_OUTBOX_LOCK:
+        items = _load_active_outbox()
+        found = None
+        for it in items:
+            if str(it.get("id") or "") == item_id:
+                it["status"] = "sent" if ok else "failed"
+                it["detail"] = str(detail or "")[:500]
+                it["error"] = str(error or "")[:500]
+                it["updated_at"] = now
+                found = dict(it)
+                break
+        if found is not None:
+            _save_active_outbox(items)
+        return found
+
+
 async def campus_outbox_claim(context: dict[str, Any]) -> dict[str, Any]:
     uid = int(context.get("user_id") or 0)
-    item = None
+    item = await asyncio.to_thread(claim_wechat_active)
+    if item:
+        return {"item": item}
     try:
         item = await asyncio.to_thread(_campus_module().outbox_claim, uid)
     except Exception as exc:  # noqa: BLE001 - 校园包不可用时仍允许其它已声明桥接的员工包出队
@@ -177,6 +324,9 @@ async def campus_outbox_ack(context: dict[str, Any], body: dict[str, Any]) -> di
     ok_flag = bool(body.get("ok"))
     detail = str(body.get("detail") or "")
     error = str(body.get("error") or "")
+    active = await asyncio.to_thread(ack_wechat_active, item_id, ok_flag, detail, error)
+    if active is not None:
+        return {"ok": True, "id": item_id, "status": active.get("status"), "detail": active.get("detail"), "error": active.get("error")}
     for mod in _wechat_bridge_modules():
         owns_fn = getattr(mod, "outbox_owns", None)
         if callable(owns_fn) and await asyncio.to_thread(owns_fn, uid, item_id):

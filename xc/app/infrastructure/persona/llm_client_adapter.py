@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 class PersonaLlmClient:
     """同步 OpenAI 兼容客户端 → 异步 ``chat_completion`` 适配器。"""
 
-    def __init__(self, temperature: float = 0.0, max_tokens: int = 300, model: str | None = None):
+    def __init__(self, temperature: float = 0.0, max_tokens: int | None = 300, model: str | None = None):
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._model = model
@@ -45,14 +45,16 @@ class PersonaLlmClient:
 
         with model_call_slot(None, profile="persona"):
             admit_model_call(None, profile="persona")
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": self._temperature,
+                **options,
+            }
+            if self._max_tokens is not None:
+                kwargs["max_tokens"] = self._max_tokens
             try:
-                resp = create(
-                    model=model,
-                    messages=messages,
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    **options,
-                )
+                resp = create(**kwargs)
             except APITimeoutError as exc:
                 raise TimeoutError("Persona LLM API timed out") from exc
             except APIConnectionError as exc:
