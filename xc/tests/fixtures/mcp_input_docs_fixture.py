@@ -11,11 +11,11 @@ async def list_tools(context, params):
         return types.Tool(name=name, description="Synthetic test tool",
                           inputSchema={"type":"object","properties":{key:{"type":"string"}},"required":[key],"additionalProperties":False},
                           annotations=types.ToolAnnotations(readOnlyHint=read))
-    return types.ListToolsResult(tools=[tool("search_x","query",True),tool("get_page_x","path",True),
+    return types.ListToolsResult(tools=[tool("search_x","query",True),tool("query_docs_filesystem_x","command",True),
                                         tool("unapproved_write","text",True),tool("unapproved_private_read","id",True)])
 
 async def call_tool(context, params):
-    if params.name not in ("search_x","get_page_x"):
+    if params.name not in ("search_x","query_docs_filesystem_x"):
         raise RuntimeError("Forbidden fixture action dispatched")
     value = next(iter(params.arguments.values()))
     if value == "synthetic-error":

@@ -247,6 +247,13 @@ def actor_tool_denial(
                 from app.application.desktop_admin_gate import local_admin_request
 
                 local = bool(local_admin_request.get() or ctx.get("_local_admin_request") is True)
+            if tool_id in {MANAGED_INPUT_TOOL, "external_mcp"}:
+                from app.application.tools.mcp.input_grants import live_input_owner
+
+                # 小X desktop local-admin sessions carry a sealed admin actor but the
+                # mirrored role has no dynamic tool.* permission row.
+                if live_input_owner(ctx) is not None:
+                    return True
             return bool(tool_session_granted(
                 ctx, tool_id, actor, local, agent_mod_scope.primary_admin, desktop_consent
             ))

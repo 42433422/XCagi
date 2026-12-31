@@ -1317,6 +1317,10 @@ class XiaoxToolBridge:
             )
 
             approval_preview = engineering_approval_preview(params)
+        if action == ("external_mcp", "request"):
+            from app.application.tools.mcp.external_access import approval_summary
+
+            approval_preview = approval_summary(params)
         if action == ("employee", "execute"):
             from app.application.agent_orchestrator.verification_development import (
                 trusted_development_reader,

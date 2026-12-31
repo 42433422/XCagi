@@ -209,8 +209,15 @@ def _discover(
                 and not actions.keys() & set(config.session_start_tools)
             ):
                 continue
-        tools[tool_id] = {
-            "description": (
+        from app.application.tools.mcp.input_grants import TOOL_ID as MANAGED_INPUT_TOOL
+
+        if tool_id == MANAGED_INPUT_TOOL:
+            description = (
+                f"X 官方开发文档公开只读检索（外部 MCP 服务器 {config.name}，{len(actions)} 个工具）。"
+                "仅限公开文档；不含 X 帖子搜索、发帖、客户联系或付费调用。"
+            )
+        else:
+            description = (
                 f"外部 MCP 服务器 {config.name}（{len(actions)} 个工具）"
                 + (
                     "。Xiaox 按实际 browser_snapshot 发现 ref 并逐个提交明确动作；"
@@ -218,7 +225,9 @@ def _discover(
                     if config.browser and config.session_mode == "persistent"
                     else ""
                 )
-            ),
+            )
+        tools[tool_id] = {
+            "description": description,
             "availability": "shared",
             "actions": actions,
         }
