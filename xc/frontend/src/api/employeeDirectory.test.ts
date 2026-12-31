@@ -1,17 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
 import { setRuntimeTenantStorageScopeInput } from '@/utils/tenantStorageScopeRuntime'
 import { fetchEmployeeDirectory, invalidateEmployeeDirectoryCache } from './employeeDirectory'
 
-const request = vi.hoisted(() => ({ fetch: vi.fn(), modId: '' }))
-const session = vi.hoisted(() => ({ known: true }))
+const request = vi.hoisted(() => ({ fetch: vi.fn(), modId: '', base: '' }))
+const session = vi.hoisted(() => ({ known: true, epoch: 0, adminSpa: false, admin: false, ready: true, unavailable: false }))
 vi.mock('@/utils/apiBase', () => ({
   apiFetch: request.fetch,
+  getApiBase: () => request.base,
   getActiveExtensionModHeaders: () => ({ 'X-XCAGI-Active-Mod-Id': request.modId }),
   getClientModsUiOffHeader: () => ({}),
 }))
 vi.mock('@/utils/authSessionCache', () => ({
   hasKnownEnterpriseSession: () => session.known,
+  getAuthSessionEpoch: () => session.epoch,
+}))
+
+vi.mock('@/utils/adminConsoleUrl', () => ({ isAdminConsoleSpa: () => session.adminSpa }))
+vi.mock('@/stores/accountProfile', () => ({
+  useAccountProfileStore: () => ({
+    loaded: session.ready, workspaceReady: session.ready, workspaceHydrationReady: session.ready,
+    sessionCheckUnavailable: session.unavailable, isAdminAccount: session.admin,
+  }),
 }))
 
 function response(id: string) {
@@ -26,7 +37,14 @@ describe('employee directory ownership and recovery', () => {
   beforeEach(() => {
     request.fetch.mockReset()
     request.modId = ''
+    request.base = ''
     session.known = true
+    session.epoch = 0
+    session.adminSpa = false
+    session.admin = false
+    session.ready = true
+    session.unavailable = false
+    setActivePinia(createPinia())
     invalidateEmployeeDirectoryCache()
     account('a')
   })
@@ -37,6 +55,54 @@ describe('employee directory ownership and recovery', () => {
     expect(request.fetch).not.toHaveBeenCalled()
   })
   afterEach(() => setRuntimeTenantStorageScopeInput(null))
+
+  it('verified admin without enterprise hint reads the original authenticated platform directory', async () => {
+    session.adminSpa = true
+    session.admin = true
+    session.known = false
+    const data = { employees: [{ pack_id: 'manager', label: '管理', management_employee: true }], count: 1, scope: 'platform' }
+    request.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data })))
+    expect((await fetchEmployeeDirectory())[0].pack_id).toBe('manager')
+    expect(request.fetch).toHaveBeenCalledWith('/api/platform-shell/employee-directory', expect.objectContaining({ cache: 'no-store' }))
+    // Expired cookie cannot fall back to yesterday's platform directory.
+    request.fetch.mockResolvedValueOnce(new Response('', { status: 401 }))
+    await expect(fetchEmployeeDirectory()).rejects.toThrow('HTTP 401')
+    expect(request.fetch).toHaveBeenCalledTimes(2)
+    request.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { employees: [], count: 0, scope: 'platform' } })))
+    expect(await fetchEmployeeDirectory()).toEqual([])
+  })
+
+  it.each(['anonymous', 'enterprise', 'unavailable'])('admin SPA refuses %s profile without reading', async state => {
+    session.adminSpa = true
+    session.admin = state === 'unavailable'
+    session.ready = state !== 'anonymous'
+    session.unavailable = state === 'unavailable'
+    await expect(fetchEmployeeDirectory()).rejects.toThrow('管理端登录状态未核实')
+    expect(request.fetch).not.toHaveBeenCalled()
+  })
+
+  it('rejects tenant response on admin SPA and platform response in enterprise', async () => {
+    session.adminSpa = true
+    session.admin = true
+    request.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { employees: [], scope: 'tenant' } })))
+    await expect(fetchEmployeeDirectory()).rejects.toThrow('权限范围不匹配')
+    session.adminSpa = false
+    request.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, data: { employees: [], scope: 'platform' } })))
+    await expect(fetchEmployeeDirectory()).rejects.toThrow('权限范围不匹配')
+  })
+
+  it('retires a pending platform response after auth expiry even with the same account scope', async () => {
+    session.adminSpa = true
+    session.admin = true
+    let finish!: (value: Response) => void
+    request.fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = fetchEmployeeDirectory()
+    session.epoch++
+    session.ready = false
+    finish(new Response(JSON.stringify({ success: true, data: { employees: [{ pack_id: 'manager', label: '管理' }], scope: 'platform' } })))
+    await expect(pending).rejects.toThrow('上下文已变更')
+    await expect(fetchEmployeeDirectory()).rejects.toThrow('管理端登录状态未核实')
+  })
 
   it('expires a stalled response body, releases the shared read and discards late rows after retry', async () => {
     vi.useFakeTimers()
