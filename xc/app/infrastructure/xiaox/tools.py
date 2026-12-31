@@ -1251,7 +1251,12 @@ class XiaoxToolBridge:
         if blocked:
             # Refuse before claiming the call, so plan mode cannot mint a child task
             # or an approval that a later turn could resume.
-            return tool_refusal("execution_mode_plan_blocked", blocked)
+            return tool_refusal(
+                "execution_mode_plan_blocked",
+                blocked + " 本轮不能通过重复调用解除；请停止该动作，向用户说明原因和下一步"
+                "（明确回复「现在开始执行」后再继续），不要反复重试，也不要声称任务已完成。",
+                retryable=False,
+            )
         with _pre_dispatch():
             self._check_schema(spec, args)
         validation = validate_tool_call(

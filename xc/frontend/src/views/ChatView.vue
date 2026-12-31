@@ -361,6 +361,7 @@
 </template>
 
 <script setup lang="ts">
+import { useApprovalMode } from '@/composables/useApprovalMode'
 import { ref, shallowRef, computed, inject, watch, onMounted, onBeforeUnmount, onActivated, onDeactivated, nextTick } from 'vue'
 import { storeToRefs } from 'pinia'
 import { ElIcon } from 'element-plus'
@@ -431,6 +432,15 @@ const router = useRouter()
 const adminConsole = import.meta.env.VITE_XCMAX_ADMIN_CONSOLE === '1'
 const localAdmin = adminConsole && Boolean(window.xcagiAdminControl)
 const account = useAccountProfileStore()
+const localApproval = useApprovalMode()
+// The desktop management preload is present only in the local admin partition.
+// Never enable this default for enterprise chat or an unauthenticated view.
+watch(
+  () => localAdmin && account.isAdminAccount && account.localUserId !== null,
+  (eligible) => localApproval.setLocalAdminDefault(eligible),
+  { immediate: true, flush: 'sync' },
+)
+
 const shellReady = inject(startupReadyKey, null)
 const modsStore = useModsStore()
 const { mods: modsFromStore } = storeToRefs(modsStore)

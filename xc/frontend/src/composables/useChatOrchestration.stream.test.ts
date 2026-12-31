@@ -322,6 +322,19 @@ describe('useChatOrchestration stream', () => {
       expect(getRun).not.toHaveBeenCalled()
       expect(continueRun).not.toHaveBeenCalled()
     })
+
+    it('does not auto-confirm restored history under the implicit local-admin default', async () => {
+      const { api, mode } = approvalSession('auto')
+      mode.setLocalAdminDefault(true)
+      onTestFinished(() => mode.setLocalAdminDefault(false))
+      expect(mode.state).toEqual({ enabled: true, mode: 'auto' })
+      api.messages.value = [{ role: 'ai', content: '确认历史计划', time: '', turnId: 'old-turn',
+        approvalCard: parseApprovalCardFromPayload({ data: { action: 'workflow_confirmation_required',
+          data: { approval_card: { plan_id: 'plan-old', approval_required: false } } } })! }]
+      await flushPromises()
+      expect(requestChatByModeWithTimeout).not.toHaveBeenCalled()
+      expect(api.messages.value[0].approvalCard?.status).toBe('pending')
+    })
   })
 
   describe('full-mode step approval', () => {
