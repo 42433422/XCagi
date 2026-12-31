@@ -107,8 +107,10 @@ print("|".join(values))
 PY
 )"
 
+RESUME_PACK="${FHD_RESUME_PACK_RECEIPT:-false}"
+case "$RESUME_PACK" in true|false) ;; *) echo "[err] invalid server pack resume flag" >&2; exit 64 ;; esac
 TARBALL="$OUT_DIR/$ARTIFACT"
-if [[ -z "$ARTIFACT" || ! -f "$TARBALL" ]]; then
+if [[ -z "$ARTIFACT" || ( "$RESUME_PACK" == false && ! -f "$TARBALL" ) ]]; then
   echo "[err] tarball 不存在: $TARBALL" >&2
   deploy_emit push failed "missing_tarball"
   exit 1
@@ -134,6 +136,16 @@ fi
   exit 1
 }
 
+RESUME_SIZE=""
+RESUME_MANIFEST_SHA=""
+if [[ "$RESUME_PACK" == true ]]; then
+  [[ "$CHANNEL" == stable && "$DEPLOY_MODE" == tarball && "${FHD_SKIP_PACK:-0}" == 1 && "${FHD_PUSH_REQUIRE_FORWARD:-0}" == 1 && "$OFFICIAL_MAIN_RELEASE" == 1 && "${GITHUB_ACTIONS:-}" == true ]]
+  [[ "$(git -C "$FHD_ROOT" rev-parse HEAD)" == "$GIT_SHA" ]]
+  resume_helper="$SCRIPT_DIR/lib/server_pack_resume.py"
+  cmp -s "$resume_helper" <(git -C "$FHD_ROOT" show "$GIT_SHA:xc/scripts/deploy/lib/server_pack_resume.py")
+  IFS='|' read -r RESUME_SIZE RESUME_MANIFEST_SHA <<<"$(python3 "$resume_helper" verify "$OUT_DIR")"
+  [[ "$RESUME_SIZE" =~ ^[1-9][0-9]*$ && "$RESUME_MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+else
 LOCAL_SHA="$(python3 - <<'PY' "$TARBALL"
 import hashlib, sys
 h = hashlib.sha256()
@@ -148,6 +160,7 @@ if [[ "$LOCAL_SHA" != "$SHA256" ]]; then
   echo "[err] manifest sha256 与本地 tarball 不符" >&2
   deploy_emit push failed "sha256_mismatch"
   exit 1
+fi
 fi
 [[ "$ADMIN_CONSOLE_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
   echo "[err] manifest 缺少管理端不可变资产身份" >&2
@@ -207,6 +220,30 @@ with open(sys.argv[1], encoding="utf-8") as stream:
 print("yes" if requested else "no")
 PY_RECOVERY_EVENT
 )"
+  SERVER_ONLY_REQUESTED="$(python3 - "${GITHUB_EVENT_PATH:?missing dispatch event}" <<'PY_SERVER_ONLY_EVENT'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    run_id = json.load(stream).get("inputs", {}).get("run_id", "")
+print("yes" if isinstance(run_id, str) and run_id.startswith("server:") else "no")
+PY_SERVER_ONLY_EVENT
+)"
+  if [[ "$SERVER_ONLY_REQUESTED" == yes ]]; then
+    [[ "$RECOVERY_REQUESTED" == no && "${FHD_PUSH_REQUIRE_FORWARD:-0}" == 1 && "${FHD_PUSH_OFFICIAL_MAIN_RELEASE:-0}" == 1 && "$CHANNEL" == stable ]] || {
+      echo "[err] normal server-only release requires original authenticated forward release and no failed-pending recovery" >&2
+      exit 1
+    }
+    NORMAL_HELPER="$SCRIPT_DIR/lib/failed_release_recovery.py"
+    cmp -s "$NORMAL_HELPER" <(git -C "$FHD_ROOT" show "$GIT_SHA:xc/scripts/deploy/lib/failed_release_recovery.py")
+    normal_approval="$(python3 "$NORMAL_HELPER" "$GIT_SHA" --server-only)"
+    [[ -n "$normal_approval" ]] || { echo "[err] explicit normal server-only approval missing" >&2; exit 1; }
+    python3 - "$FHD_ROOT" "$FORWARD_BASE" "$GIT_SHA" "$NORMAL_HELPER" <<'PY_NORMAL_FORWARD'
+import runpy, sys
+root, active, sha, helper = sys.argv[1:]
+runpy.run_path(helper)["verify_normal_server_forward"](root, active, sha)
+PY_NORMAL_FORWARD
+    # Deliberately leave RECOVERY_APPROVAL_B64 empty: original locked pointer
+    # admission rejects any unrelated pending release, without superseding it.
+  fi
   if [[ "$RECOVERY_REQUESTED" == yes ]]; then
     [[ "${FHD_PUSH_REQUIRE_FORWARD:-0}" == 1 && "${FHD_PUSH_OFFICIAL_MAIN_RELEASE:-0}" == 1 && "$CHANNEL" == stable ]] || {
       echo "[err] recovery requires the original authenticated forward release" >&2
@@ -237,7 +274,9 @@ fi
 
 deploy_emit push started "artifact=$ARTIFACT version=$VERSION sha=$GIT_SHA immutable_dir=$IMMUTABLE_REMOTE_DIR"
 
-"${SSH[@]}" "$REMOTE" "mkdir -p '$REMOTE_DIR' '$IMMUTABLE_REMOTE_DIR'"
+if [[ "$RESUME_PACK" == false ]]; then
+  "${SSH[@]}" "$REMOTE" "mkdir -p '$REMOTE_DIR' '$IMMUTABLE_REMOTE_DIR'"
+fi
 
 atomic_upload() {
   local src="$1"
@@ -263,6 +302,11 @@ PY_HASH
   part="${dest}.${local_digest}.${transfer_tag}.part"
   printf -v check_command 'set -euo pipefail; dest=%q; expected=%q; # CHECK_IMMUTABLE\n' "$dest" "$local_digest"
   check_command+='if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then echo CONFLICT; elif [[ -f "$dest" ]]; then actual=$(sha256sum -- "$dest"); if [[ "${actual%% *}" == "$expected" ]]; then echo IDENTICAL; else echo CONFLICT; fi; else echo MISSING; fi'
+  if [[ "$CHANNEL" == stable ]]; then
+    # Existing immutable stable originals must already be root-owned; refuse legacy UID, never silently chmod it.
+    printf -v owner_check 'set -euo pipefail; dest=%q; if [[ -e "$dest" && ! -L "$dest" ]] && ! [[ $(stat -c %%u -- "$dest") == 0 && $((8#$(stat -c %%a -- "$dest") & 022)) == 0 ]]; then echo CONFLICT; exit 0; fi;\n' "$dest"
+    check_command="$owner_check$check_command"
+  fi
   disposition="$("${SSH[@]}" "$REMOTE" "$check_command")" || return 1
   case "$disposition" in
     IDENTICAL) deploy_emit transfer skipped "artifact=$(basename "$src") reason=immutable_digest_match"; return 0 ;;
@@ -281,11 +325,15 @@ PY_HASH
   deploy_emit transfer started "artifact=$(basename "$src") mode=$transfer_mode bytes=$local_sz"
   # Atomically create the immutable destination without replacing any prior
   # inode. An identical concurrent winner is an idempotent success.
-  printf -v commit_command 'set -euo pipefail; part=%q; dest=%q; expected=%q; local_sz=%q;\n' "$part" "$dest" "$local_digest" "$local_sz"
+  printf -v commit_command 'set -euo pipefail; part=%q; dest=%q; expected=%q; local_sz=%q; channel=%q;\n' "$part" "$dest" "$local_digest" "$local_sz" "$CHANNEL"
   commit_command+='[[ -f "$part" && ! -L "$part" ]] || exit 1
 REMOTE_SZ=$(wc -c < "$part" | tr -d '[:space:]')
 actual=$(sha256sum -- "$part")
 if [[ "$REMOTE_SZ" != "$local_sz" || "${actual%% *}" != "$expected" ]]; then rm -f -- "$part"; exit 1; fi
+if [[ "$channel" == stable ]]; then
+  [[ $(stat -c %u -- "$part") == 0 ]] || exit 73
+  chmod 0600 -- "$part"
+fi
   # The publish link is created with os.link: it treats the destination as a
   # file, never links into a directory, and fails on any existing entry.  That
   # is the ln -T contract without depending on GNU coreutils.
@@ -293,14 +341,17 @@ if [[ "$REMOTE_SZ" != "$local_sz" || "${actual%% *}" != "$expected" ]]; then rm 
     rm -f -- "$part"; echo OK_MOVED; exit 0
   fi
 if [[ -f "$dest" && ! -L "$dest" ]]; then
+  if [[ "$channel" == stable ]]; then [[ $(stat -c %u -- "$dest") == 0 && $((8#$(stat -c %a -- "$dest") & 022)) == 0 ]] || exit 73; fi
   actual=$(sha256sum -- "$dest")
   if [[ "${actual%% *}" == "$expected" ]]; then rm -f -- "$part"; echo OK_IDENTICAL; exit 0; fi
 fi
 echo "immutable original conflict" >&2
 exit 73'
+  local rsync_ownership=()
+  if [[ "$CHANNEL" == stable ]]; then rsync_ownership=(--no-owner --no-group); fi
   for attempt in 1 2 3; do
     if [[ "$transfer_mode" == "rsync" ]]; then
-      if rsync --archive --partial "$rsync_resume_flag" --timeout=180 \
+      if rsync --archive ${rsync_ownership[@]+"${rsync_ownership[@]}"} --partial "$rsync_resume_flag" --timeout=180 \
           --progress -e "$RSYNC_SHELL" "$src" "${REMOTE}:${part}" |
           awk -v attempt="$attempt" '
             BEGIN { RS = "[\r\n]"; threshold = 10 }
@@ -338,7 +389,20 @@ exit 73'
   return 1
 }
 
-atomic_upload "$TARBALL" "${IMMUTABLE_REMOTE_DIR}/${ARTIFACT}"
+verify_existing_resume() {
+  # Revalidate the official previous receipt and root immutable pair immediately
+  # before the original promotion gate. A missing or untrusted pair never promotes.
+  status="$(FHD_PUSH_HOST="$HOST" FHD_PUSH_USER="$USER" FHD_PUSH_SSH_KEY="$SSH_KEY" python3 "$resume_helper" probe "$OUT_DIR")"
+  [[ "$status" == complete ]]
+}
+
+if [[ "$RESUME_PACK" == true ]]; then
+  [[ "${FHD_PUSH_IMAGE_TAR:-0}" == 0 && "$IMMUTABLE_REMOTE_DIR" == "$IMMUTABLE_DEFAULT" && "$REMOTE_DIR" == /var/www/update/releases/stable/server ]]
+  verify_existing_resume
+  deploy_emit transfer skipped "artifact=$ARTIFACT reason=official_same_run_verified_immutable_receipt"
+else
+  atomic_upload "$TARBALL" "${IMMUTABLE_REMOTE_DIR}/${ARTIFACT}"
+fi
 
 IMAGE_TAR="$OUT_DIR/fhd-api-image.tar.gz"
 PUSH_IMAGE_TAR="${FHD_PUSH_IMAGE_TAR:-auto}"
@@ -379,7 +443,12 @@ with open(sys.argv[1], "rb") as stream:
 PY
 )"
 IMMUTABLE_MANIFEST_NAME="fhd-manifest.${MANIFEST_SHA256:0:12}.json"
-atomic_upload "$MANIFEST" "${IMMUTABLE_REMOTE_DIR}/${IMMUTABLE_MANIFEST_NAME}"
+if [[ "$RESUME_PACK" == true ]]; then
+  [[ "$MANIFEST_SHA256" == "$RESUME_MANIFEST_SHA" ]]
+  deploy_emit transfer skipped "artifact=$IMMUTABLE_MANIFEST_NAME reason=official_same_run_verified_immutable_receipt"
+else
+  atomic_upload "$MANIFEST" "${IMMUTABLE_REMOTE_DIR}/${IMMUTABLE_MANIFEST_NAME}"
+fi
 # Bind controller bytes to the same already-integrated source SHA, never the dirty checkout.
 CONTROLLER_HASHES_B64="e30="
 if [[ "$CHANNEL" == "stable" ]]; then

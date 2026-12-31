@@ -409,6 +409,20 @@ def test_real_git_pending_ancestry_and_wrong_identity(tmp_path):
             new_lower,
         )
 
+    # Normal server-only update accepts a distinct descendant within the same product version, not a replay, side branch, or client-version bump.
+    git("commit", "--allow-empty", "-m", "same 1.0.2.8 hotfix")
+    same_version = git("rev-parse", "HEAD")
+    recovery.verify_normal_server_forward(tmp_path, new_lower, same_version)
+    for old, target in (
+        (same_version, same_version),
+        (high_active, new_lower),
+        (active, pending),
+        (side, new),
+        (new_lower, high_active),
+    ):
+        with pytest.raises(RuntimeError):
+            recovery.verify_normal_server_forward(tmp_path, old, target)
+
 
 def test_manifest_versions_must_match_frozen_approval_and_active_not_downgrade():
     versions = dict(
@@ -425,3 +439,59 @@ def test_manifest_versions_must_match_frozen_approval_and_active_not_downgrade()
             recovery.verify_recovery_versions(
                 approved, {"version": pending}, {"version": new}
             )
+
+
+def test_normal_server_only_dispatch_requires_explicit_mode_and_admin():
+    inputs = dict(
+        run_id="server:800",
+        run_attempt="2",
+        recover_failed_pending="false",
+        expected_new_sha=NEW,
+    )
+    approved = recovery.dispatch_approval(
+        inputs, run_identity(), permission(), permission(), NEW, server_only=True
+    )
+    assert approved["approval_source"] == "official_admin_server_only_dispatch"
+    assert approved["candidate_run_id"] == "800"
+    assert approved["candidate_run_attempt"] == "2"
+    assert "expected_pending_sha" not in approved and "failed_deploy_id" not in approved
+    for changed in (
+        {**inputs, "run_id": "800"},
+        {**inputs, "recover_failed_pending": "true"},
+        {**inputs, "expected_pending_sha": PENDING},
+        {**inputs, "failed_deploy_id": F_ID},
+        {**inputs, "expected_active_sha": LIVE},
+        {**inputs, "expected_new_sha": LIVE},
+        {**inputs, "run_attempt": "0"},
+    ):
+        with pytest.raises(RuntimeError):
+            recovery.dispatch_approval(
+                changed,
+                run_identity(),
+                permission(),
+                permission(),
+                NEW,
+                server_only=True,
+            )
+    with pytest.raises(RuntimeError):
+        recovery.dispatch_approval(
+            inputs,
+            run_identity(),
+            permission("write"),
+            permission(),
+            NEW,
+            server_only=True,
+        )
+    with pytest.raises(RuntimeError):
+        recovery.dispatch_approval(
+            inputs,
+            {**run_identity(), "head_sha": PENDING},
+            permission(),
+            permission(),
+            NEW,
+            server_only=True,
+        )
+    with pytest.raises(RuntimeError):
+        recovery.dispatch_approval(
+            inputs, run_identity(), permission(), permission(), NEW
+        )
