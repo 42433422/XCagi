@@ -31,6 +31,8 @@ def test_install_consultation_is_model_independent_and_creates_no_ticket(client,
         for message in (
             "请问怎么安装？",
             "登录步骤",
+            "软件安装好后，我该怎么用购买时的企业账号登录？",
+            "假设五星花定制会计员工已经授权，怎么在企业版安装并启用？",
             "只咨询不创建工单：怎么下载、安装、登录，定制会计AI员工怎么授权，如果遇到报错怎么办？",
             ORIGINAL_INSTALL_CONSULTATION,
         ):

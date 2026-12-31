@@ -28,16 +28,18 @@ function isPublicInstallationQuestion(text: string): boolean {
   const purchased = /^(?:我)?(?:已经|刚刚|刚)?(?:买了|购买了|付款了|付过款了)(?:请问)?(?:怎么|如何)(?:下载(?:并)?安装|安装(?:和)?下载|下载|安装)$/.test(normalized)
   const plainSetup = /^(?:请问|你好|我想知道|我想了解|我想问)?(?:xcagi|软件|企业版|小x)?(?:怎么|如何|在哪里|在哪|哪里)(?:下载(?:并|和)?安装|安装(?:和)?下载|下载安装登录|下载安装|安装|下载|登录|首次使用|使用|查看授权|核对授权)(?:xcagi|软件|企业版|小x|呢|啊|吗)?$/.test(normalized)
     || /^(?:xcagi|软件|企业版)?(?:下载|安装|登录|首次使用)(?:方法|教程|步骤)$/.test(normalized)
+  const loginFollowup = /^(?:软件|xcagi|企业版)?(?:安装(?:好|完|完成)(?:了)?后)?(?:请问)?(?:我)?(?:该|应该)?(?:怎么|如何|怎样)(?:用|使用|通过)(?:购买时的|下单时的|本次下单的|自己的|本人的|同一个)?(?:企业|公司)账号(?:登录|登陆)(?:呢|吗)?$/.test(normalized)
+  const authorizedEmployeeFollowup = /^(?:假设|如果|若)(?:我(?:的)?|我们(?:的)?)?[0-9a-z\u4e00-\u9fff]{0,32}定制(?:ai)?[0-9a-z\u4e00-\u9fff]{0,12}员工(?:已经|已)(?:被)?授权(?:请问)?(?:我)?(?:该|应该)?(?:怎么|如何|怎样)(?:在(?:企业版|xcagi|扩展市场|员工市场|ai市场))?(?:查找|安装|启用|使用)(?:(?:并|和|后)(?:安装|启用|使用))?(?:这个员工|该员工|呢|吗)?$/.test(normalized)
   const noTicket = /(?:不|不要|不用|不必|无需|别|先不|暂不|不想|不希望|不需要)(?:给我|帮我|帮忙)?(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单/g
   const withoutRefusal = normalized.replace(noTicket, '')
   const consultation = withoutRefusal !== normalized || /(?:只|仅)(?:是)?(?:咨询|了解|问问)/.test(normalized)
   const setup = /下载安装|下载|安装|登录|首次使用|授权/.test(normalized)
   const faults = withoutRefusal.replace(/(?:如果|若)(?:还没收到员工权益或)?(?:遇到|出现)(?:安装|下载|登录)?报错(?:应该)?(?:如何联系售后|怎么联系售后|怎么办|如何处理|怎么处理)/g, '')
-  const actualFault = /打不开|进不去|崩溃|闪退|白屏|黑屏|卡住|卡死|转圈|没反应|无反应|断连|失败|无法|不能|用不了|点不了|处理不了|没解决|按钮无效|加载不出|不显示|显示不出|显示不了|显示异常|错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]/.test(faults)
+  const actualFault = /打不开|进不去|崩溃|闪退|白屏|黑屏|卡住|卡死|转圈|没反应|无反应|断连|失败|无法|不能|用不了|点不了|处理不了|没解决|按钮无效|加载不出|不显示|显示不出|显示不了|显示异常|错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]|授权缺失|未授权|没有授权|没授权|没收到员工权益|权限不足/.test(faults)
   const withoutDisclaimer = normalized.replace(/没有真实客户[、和或]*密码(?:或|和|、)订单|(?:不|无需|不会)(?:提供|发送)(?:真实)?(?:密码|验证码|密钥)/g, '')
   const unrelated = /退款|投诉|支付|价格|报价|出售|投资|别的客户|其他客户|他人|密码|验证码|密钥|绕过|管理员|提权|取消授权|给我授权|帮我授权/.test(withoutDisclaimer)
   const explicitSubmit = /(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单|报修|转人工|人工客服|升级处理|要工单|找人工/.test(withoutRefusal)
-  return !unrelated && !actualFault && !explicitSubmit && (purchased || plainSetup || (consultation && setup))
+  return !unrelated && !actualFault && !explicitSubmit && (purchased || plainSetup || loginFollowup || authorizedEmployeeFollowup || (consultation && setup))
 }
 
 export function useCustomerServiceChat(ctx: CustomerServiceChatCtx) {

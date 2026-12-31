@@ -167,6 +167,22 @@ def is_public_installation_question(question: str) -> bool:
         r"(?:xcagi|软件|企业版|小x|呢|啊|吗)?",
         query,
     ) or re.fullmatch(r"(?:xcagi|软件|企业版)?(?:下载|安装|登录|首次使用)(?:方法|教程|步骤)", query)
+    # Follow-up questions use ordinary conversational wording even after a
+    # complete installation guide. Keep these full-match read-only questions
+    # distinct from actually changing an account or granting an employee.
+    login_followup = re.fullmatch(
+        r"(?:软件|xcagi|企业版)?(?:安装(?:好|完|完成)(?:了)?后)?(?:请问)?"
+        r"(?:我)?(?:该|应该)?(?:怎么|如何|怎样)(?:用|使用|通过)"
+        r"(?:购买时的|下单时的|本次下单的|自己的|本人的|同一个)?(?:企业|公司)账号(?:登录|登陆)(?:呢|吗)?",
+        query,
+    )
+    authorized_employee_followup = re.fullmatch(
+        r"(?:假设|如果|若)(?:我(?:的)?|我们(?:的)?)?[0-9a-z\u4e00-\u9fff]{0,32}"
+        r"定制(?:ai)?[0-9a-z\u4e00-\u9fff]{0,12}员工(?:已经|已)(?:被)?授权"
+        r"(?:请问)?(?:我)?(?:该|应该)?(?:怎么|如何|怎样)(?:在(?:企业版|xcagi|扩展市场|员工市场|ai市场))?"
+        r"(?:查找|安装|启用|使用)(?:(?:并|和|后)(?:安装|启用|使用))?(?:这个员工|该员工|呢|吗)?",
+        query,
+    )
     # A customer explicitly asking for consultation only may ask multiple setup
     # questions at once. Do not override an active fault or unrelated requests.
     ticket_term = r"(?:提交|创建|新建|登记|发起|开|建)(?:一?[张个份])?(?:客服|售后|故障)?工单"
@@ -191,7 +207,8 @@ def is_public_installation_question(question: str) -> bool:
         re.search(
             r"打不开|进不去|崩溃|闪退|白屏|黑屏|卡住|卡死|转圈|没反应|无反应|断连|"
             r"失败|无法|不能|用不了|点不了|处理不了|没解决|按钮无效|加载不出|不显示|显示不出|显示不了|显示异常|"
-            r"错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]",
+            r"错误码|报错|出错|异常|故障|缺陷|功能问题|产品问题|bug|错误[：:]|提示[：:]|"
+            r"授权缺失|未授权|没有授权|没授权|没收到员工权益|权限不足",
             faults,
         )
     )
@@ -214,7 +231,13 @@ def is_public_installation_question(question: str) -> bool:
         not unrelated
         and not actual_fault
         and not explicit_submit
-        and (install or plain or (consultation_only and setup))
+        and (
+            install
+            or plain
+            or login_followup
+            or authorized_employee_followup
+            or (consultation_only and setup)
+        )
     )
 
 
