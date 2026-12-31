@@ -19,7 +19,35 @@ it('all official pages are exact static projections of the one canonical navigat
   expect(navLinks('#main-nav [data-nav]')).toEqual(navLinks('#mobile-menu [data-nav]'))
   expect(page.querySelector('#main-nav [data-nav="download-breakpoints"]')).toBeNull()
   expect(page.querySelector('#mobile-menu [data-nav="download-goals"]')).toBeNull()
-  expect(navLinks('#main-nav [data-nav]').map(([key]) => key)).toEqual(['product','solutions','cases','pricing','download','evolution','market','verify','developer','world-will'])
+  expect(navLinks('#main-nav [data-nav]').map(([key]) => key)).toEqual(['product','solutions','cases','pricing','download','evolution','market','verify','about','developer','world-will'])
+})
+
+it('about Xiu Ci is a primary desktop and mobile destination with the correct active page', () => {
+  const home = parse(html)
+  const about = parse(readFileSync(join(site, 'about.html'), 'utf8'))
+  for (const selector of ['#main-nav', '#mobile-menu']) {
+    const links = home.querySelectorAll<HTMLAnchorElement>(selector + ' [data-nav="about"]')
+    expect(links).toHaveLength(1)
+    expect(links[0].getAttribute('href')).toBe('/about.html')
+    expect(links[0].textContent).toBe('关于修茈')
+    expect(links[0].closest('.nav-secondary, .mobile-secondary')).toBeNull()
+    expect(links[0].hasAttribute('aria-current')).toBe(false)
+    const selected = about.querySelector(selector + ' [data-nav="about"]')!
+    expect(selected.classList.contains('active')).toBe(true)
+    expect(selected.getAttribute('aria-current')).toBe('page')
+  }
+  expect(Array.from(about.querySelectorAll('h2'), node => node.textContent)).toContain('合作生态持续流动')
+  const main = about.querySelector('main')!
+  expect(main.querySelector('h1')?.textContent).toBe('成都修茈科技')
+  expect(main.textContent).toContain('成都修茈科技有限公司是一家数字公司')
+  expect(main.textContent).toContain('AI 员工外派服务')
+  expect(main.textContent).toContain('关键事项由负责人审批')
+  expect(main.textContent).toContain('不涉及真人劳务派遣')
+  expect(main.textContent).not.toMatch(/从[^。\n]*(开始|讲起|说起|起步)|统一宿主|送货单/)
+  expect(main.querySelector('.cta-band a[href="/download"]')).not.toBeNull()
+  expect(main.querySelector('.cta-band a[href="/solutions.html#online-consultation"]')).not.toBeNull()
+  expect(main.querySelector('.logo-river-section a[href="/developer.html"]')).not.toBeNull()
+  expect(main.querySelectorAll('.logo-river__lane')).toHaveLength(3)
 })
 
 it('the consolidated solutions entry preserves legacy contact destinations and forms', () => {
