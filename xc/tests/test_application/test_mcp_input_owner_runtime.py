@@ -17,7 +17,7 @@ def test_fixed_input_owner_discovery_call_and_immediate_revoke(trusted_actor, mo
     fixture = Path(__file__).parents[1] / "fixtures" / "mcp_input_docs_fixture.py"
     fixed = McpServerConfig(
         name="aio-input-x-docs", command=sys.executable, args=(str(fixture),),
-        allowed_tools=("search_x", "get_page_x"), read_only_tools=("search_x", "get_page_x"),
+        allowed_tools=("search_x", "query_docs_filesystem_x"), read_only_tools=("search_x", "query_docs_filesystem_x"),
     )
     monkeypatch.setattr(input_grants, "managed_config", lambda: fixed)
     monkeypatch.setattr("app.node_role.company_platform_host", lambda: True)
@@ -51,7 +51,7 @@ def test_fixed_input_owner_discovery_call_and_immediate_revoke(trusted_actor, mo
             input_grants.write_grant(db, owner, expected_revision=0, active=True, employee_id="")
         specs = build_tool_specs_v2(tool_id=tool)
         own = authorized_tool_specs(context, specs=specs)
-        assert set(own) == {(tool, "search_x"), (tool, "get_page_x")}
+        assert set(own) == {(tool, "search_x"), (tool, "query_docs_filesystem_x")}
         assert not authorized_tool_specs(other.context, specs=specs)
         assert actor_tool_denial(tool, "search_x", {}, {}) is not None
         assert actor_tool_denial(tool, "search_x", other.context, {}) is not None
@@ -79,7 +79,7 @@ def test_fixed_input_owner_discovery_call_and_immediate_revoke(trusted_actor, mo
         pack_dir = tmp_path / "installed" / employee
         pack_dir.mkdir(parents=True)
         manifest_file = pack_dir / "manifest.json"
-        manifest = {"id": employee, "name": employee, "tools": [f"{tool}.search_x", f"{tool}.get_page_x"]}
+        manifest = {"id": employee, "name": employee, "tools": [f"{tool}.search_x", f"{tool}.query_docs_filesystem_x"]}
         manifest_file.write_text(json.dumps(manifest))
         monkeypatch.setattr(loader, "resolve_pack_dir", lambda name: pack_dir if name == employee else None)
         with actor.factory.begin() as db:
@@ -92,7 +92,7 @@ def test_fixed_input_owner_discovery_call_and_immediate_revoke(trusted_actor, mo
             input_grants.write_grant(db, owner, expected_revision=2, active=True, employee_id=employee)
         assert not authorized_tool_specs(context, specs=specs)
         assert set(authorized_tool_specs(employee_context, specs=specs)) == {
-            (tool, "search_x"), (tool, "get_page_x"),
+            (tool, "search_x"), (tool, "query_docs_filesystem_x"),
         }
         assert tool_scope.resolve_employee_tools(employee, manifest, config, employee_context)
         assert actor_tool_denial(tool, "search_x", employee_context, {}) is None

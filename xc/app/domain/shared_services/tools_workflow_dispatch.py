@@ -241,6 +241,12 @@ def _registered_router_kellai(action, params, runtime_context, profile, user_mes
     return execute_kellai(action, params, runtime_context)
 
 
+def _registered_router_external_mcp(action, params, runtime_context, profile, user_message):
+    from app.application.tools.mcp.external_access import execute_external_mcp
+
+    return execute_external_mcp(action, params, runtime_context)
+
+
 class _WorkflowRouterMap(dict):
     _hidden_keys = {"employee", "business_db"}
 
@@ -292,6 +298,7 @@ _REGISTERED_WORKFLOW_ROUTERS: dict[str, Callable[..., dict]] = _WorkflowRouterMa
         "conversation_history": _registered_router_conversation_history,
         "image_generate": _registered_router_image_generate,
         "kellai": _registered_router_kellai,
+        "external_mcp": _registered_router_external_mcp,
         "openclaw": _registered_router_openclaw,
         "tasks": _registered_router_tasks,
         "excel_analysis": _registered_router_excel_analysis,

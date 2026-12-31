@@ -16,7 +16,7 @@ from app.db.models.ai_employee import AiEmployeeProfile
 
 PRESET = "x-docs"
 TOOL_ID = "mcp__aio_input_x_docs"
-TOOLS = frozenset({"search_x", "get_page_x"})
+TOOLS = frozenset({"search_x", "query_docs_filesystem_x"})
 
 
 @dataclass(frozen=True)
@@ -126,25 +126,48 @@ def stored_input_allowed(db, owner: InputOwner, *, employee_id: str, tool_id: st
 
 
 def live_input_owner(context: dict) -> InputOwner | None:
-    """Use the existing platform management identity, not headers or model arguments."""
+    """Use the live platform or desktop local-admin identity, never request inputs."""
+    from app.application.desktop_admin_gate import is_desktop_runtime, local_admin_request
     from app.application.tools.platform_read import platform_read_allowed
-    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
+    from app.infrastructure.auth.agent_mod_scope import (
+        AgentModAuthorizationError,
+        _bound_actor,
+        verified_market_admin,
+    )
     from app.node_role import company_platform_host, passive_node_enabled
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     if (
-        not company_platform_host() or passive_node_enabled()
-        or not isinstance(context, dict) or "_credential_authorization" in context
+        passive_node_enabled() or not isinstance(context, dict)
+        or "_credential_authorization" in context
     ):
+        return None
+    desktop = not company_platform_host()
+    if desktop and not is_desktop_runtime():
         return None
     try:
         actor = _bound_actor(context)
-        if not platform_read_allowed(context, resolved_actor=actor):
+        binding = context.get("_actor_authorization")
+        if not isinstance(binding, dict):
             return None
-        binding = context["_actor_authorization"]
+        if desktop:
+            # 小X desktop admin runs on the same host as its local session; only the
+            # host-issued local-admin request and a sealed non-impersonating admin qualify.
+            if not (
+                (local_admin_request.get() or context.get("_local_admin_request") is True)
+                and verified_market_admin(binding)
+                and str(binding.get("tier") or "") == "admin"
+                and not binding.get("mod_id")
+                and str(context.get("user_id") or "") == str(actor.id)
+            ):
+                return None
+        elif not platform_read_allowed(context, resolved_actor=actor):
+            return None
         market = binding["market_authorization"]
         tenant = binding["execution_tenant_id"]
         if tenant != binding["tenant_id"]:
+            return None
+        if desktop and str(context.get("tenant_id") or "") != str(tenant or ""):
             return None
         owner = InputOwner(actor.id, market["session_owner_id"], int(tenant) if tenant else None)
         owner.storage_owner()
@@ -209,11 +232,14 @@ def any_active_input_grant() -> bool:
 
     No account metadata, credentials or authority enter the shared catalog.
     """
+    from app.application.desktop_admin_gate import is_desktop_runtime
     from app.db import HostSessionLocal
     from app.node_role import company_platform_host, passive_node_enabled
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-    if not company_platform_host() or passive_node_enabled():
+    if passive_node_enabled() or (
+        not company_platform_host() and not is_desktop_runtime()
+    ):
         return False
     try:
         with HostSessionLocal() as db:
