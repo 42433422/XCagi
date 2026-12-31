@@ -56,6 +56,72 @@ def record_dispatch_failure(payload: dict[str, Any], error: str) -> None:
         db.commit()
 
 
+def has_prior_plain_chat_intake(
+    db: Session, ticket: CustomerServiceTicket, *, message: str, context: dict[str, Any]
+) -> bool:
+    """Recognize a pre-upgrade exact ordinary report without replaying old events.
+
+    Old events contain the original summary, owner and scope but not the
+    request fingerprint. Never guess equivalence when there are attachments,
+    order/item scope, new material, or a different description.
+    """
+    evidence = json_loads(ticket.evidence_json, {})
+    if (
+        not isinstance(evidence, dict)
+        or ticket.intent != "product_issue"
+        or ticket.subject_id
+        or evidence.get("source") not in (None, "", "customer_chat")
+        or message != str(ticket.summary or "").strip()
+        or len(message) > 1500
+        or any(context.get(key) for key in (
+            "image_data_url", "evidence", "artifact", "order_no", "catalog_id",
+            "pkg_id", "item_name", "device_id", "occurred_at", "customer_instance_id",
+        ))
+        or any(evidence.get(key) for key in (
+            "order_no", "catalog_id", "pkg_id", "item_name", "artifact",
+            "attachments", "has_image", "evidence",
+        ))
+    ):
+        return False
+    from modstore_server.eventing.db_outbox import OutboxEvent
+
+    rows = (
+        db.query(OutboxEvent)
+        .filter_by(event_name=INTAKE_EVENT, producer="customer-issue-intake")
+        .filter(OutboxEvent.aggregate_id.startswith(f"{ticket.ticket_no}:"))
+        .order_by(OutboxEvent.id.desc()).limit(100).all()
+    )
+    resolution = issue_resolution(ticket, evidence)
+    for row in rows:
+        if row.aggregate_id.startswith(f"{ticket.ticket_no}:chat-v2-"):
+            continue
+        item = json_loads(row.payload_json, {})
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get("source") == "customer_ticket"
+            and item.get("ticket_id") == ticket.id
+            and item.get("user_id") == ticket.user_id
+            and item.get("ticket_no") == ticket.ticket_no
+            and item.get("intent") == ticket.intent
+            and item.get("summary") == message
+            and item.get("issue_domain") == evidence.get("issue_domain", "platform")
+            and item.get("user_confirmed_domain") == (
+                evidence.get("user_confirmed_domain") or evidence.get("issue_domain")
+            )
+            and (item.get("target_mod_id") or "") == (resolution.get("target_mod_id") or "")
+            and isinstance(item.get("resolution"), dict)
+            and item["resolution"].get("route") == resolution.get("route")
+            and not item.get("github_workspace")
+            and all((item.get(key) or "") == (evidence.get(key) or "") for key in (
+                "installed_version", "work_order_id", "support_bundle_sha256",
+                "customer_instance_id", "product_version", "git_sha",
+            ))
+        ):
+            return True
+    return False
+
+
 def enqueue_issue(
     db: Session,
     ticket: CustomerServiceTicket,
@@ -63,6 +129,7 @@ def enqueue_issue(
     revision: str = "",
     private_factory: bool = False,
     support_report: dict[str, Any] | None = None,
+    new_event_only: bool = False,
 ) -> str:
     if intake_dispatch_block_reason(ticket):
         return ""
@@ -134,7 +201,9 @@ def enqueue_issue(
         from modstore_server.customer_ticket_xiaox import enqueue
 
         enqueue(db, ticket)
-    db_outbox.enqueue(db, INTAKE_EVENT, key, payload, producer="customer-issue-intake")
+    event = db_outbox.enqueue(db, INTAKE_EVENT, key, payload, producer="customer-issue-intake")
+    if event is None and new_event_only:
+        return ""
     return f"{INTAKE_EVENT}:{key}"
 
 

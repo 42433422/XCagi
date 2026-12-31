@@ -716,6 +716,26 @@ def handle_customer_message(
             .with_for_update()
             .first()
         )
+    # A concrete, explicitly separate event must not silently overwrite the
+    # latest open ticket in this conversation. The owner must describe the new
+    # event and the existing intake review must positively identify it.
+    separate_event = bool(
+        open_ticket is not None
+        and target_ticket_id is None
+        and not intake_confirmation
+        and reviewed_report == text
+        and text != str(open_ticket.summary or "").strip()
+        and intake_review
+        and intake_review.disposition == "actionable"
+        and _facade().wants_ticket_escalation(text)
+        and _facade().re.search(
+            r"(?:另(?:外|行)?|单独|分别)(?:再|请|帮我)?(?:新?建|开|提交|创建)"
+            r"(?:一?[个张份])?(?:故障|售后|客服)?工单",
+            text,
+        )
+    )
+    if separate_event:
+        open_ticket = None
     confirmed_intake = None
     if intake_confirmation is not None:
         if (
@@ -818,7 +838,7 @@ def handle_customer_message(
         from modstore_server.xiaoc_cs_ssot import public_after_sales_guide
 
         guide = public_after_sales_guide(text)
-        if guide and guide["topic"] == "install":
+        if guide and guide["topic"] in {"install", "company"}:
             return record_chat_only_reply(
                 db,
                 original=user_msg,
@@ -844,6 +864,27 @@ def handle_customer_message(
     )
     prior = json_loads(open_ticket.evidence_json, {}) if open_ticket else {}
     prior = prior if isinstance(prior, dict) else {}
+    if (
+        same_source_report and not anchored and not accepted_support_offer
+        and not image_data_url and any(
+            context.get(key) not in (None, "") and context.get(key) != prior.get(key)
+            for key in ("order_no", "catalog_id", "pkg_id", "item_name", "artifact", "evidence")
+        )
+    ):
+        # Do not silently overwrite an original report with client-supplied
+        # material under an identical text. Offer the existing owner's ticket
+        # for a supplement or a separately described and reviewed incident.
+        return record_chat_only_reply(
+            db, original=user_msg, user=user,
+            session=_facade().session_payload(session),
+            default_reply=(
+                f"我是小C。当前反馈已登记为 {open_ticket.ticket_no}，但本次附加材料不同。"
+                "如果是同一事件，请在原工单补充；如果是新事件，请说明不同的订单、设备或时间后另建工单。"
+                "本次未改动原工单，也未新建或派发。"
+            ), intent=open_ticket.intent or "general",
+            classified={"intent": open_ticket.intent or "general", "need_ticket": False},
+            extracted={}, reviewed_report=None, intake_review=None, may_offer_confirmation=False,
+        )
     material = ("order_no", "catalog_id", "complaint_type", "provider", "model")
     extracted = _facade().extract_fields(text, {} if anchored or same_source_report else context)
     if anchored or same_source_report:
@@ -894,12 +935,37 @@ def handle_customer_message(
         classified.update(intent="general", triage_lane=resolve_triage_lane("general"))
     intent = str(classified.get("intent") or "general")
     need_ticket = bool(classified.get("need_ticket"))
-    if _facade().wants_ticket_escalation(text) or (
+    if _facade().wants_ticket_escalation(text) or separate_event or (
         accepted_support_offer and intent == "product_issue"
     ):
         need_ticket = True
     if accepted_support_offer and need_ticket:
         classified["need_ticket"] = True
+    if (
+        need_ticket
+        and open_ticket is None
+        and not image_data_url
+        and not accepted_support_offer
+        and not intake_confirmation
+        and _facade()._is_escalate_only(text)
+        and not reviewed_report
+    ):
+        # A bare filing command is not an original report. Ask for the facts,
+        # never create an empty ticket even when the review model is unavailable.
+        classified.update(need_ticket=False)
+        return record_chat_only_reply(
+            db,
+            original=user_msg,
+            user=user,
+            session=_facade().session_payload(session),
+            default_reply="我是小C。请先说明要处理的问题、所用页面和具体情况，本次尚未建单。",
+            intent="general",
+            classified=classified,
+            extracted={},
+            reviewed_report=None,
+            intake_review=None,
+            may_offer_confirmation=False,
+        )
     domain_clarify = _facade()._parse_domain_clarify_reply(text)
     domain_info = _facade().resolve_issue_domain(
         intent=intent,
@@ -1031,6 +1097,55 @@ def handle_customer_message(
     if reviewed_report and not anchored:
         extracted["reason"] = reviewed_report[:2000]
         extracted["_issue_summary"] = _facade()._summarize_user_issue(reviewed_report)
+    if (
+        open_ticket is None
+        and not anchored
+        and not image_data_url
+        and not intake_confirmation
+        and (report := str(reviewed_report or "").strip())
+        and len(report) <= 2000
+    ):
+        # An identical, still-open report from the same owner in another
+        # conversation may be a retry, not a separate defect. Do not silently
+        # attach it or confuse distinct incidents; ask the owner to distinguish.
+        # The text alone is not proof that two reports concern the same
+        # order, item or device. Compare only the existing report context,
+        # never use it for authorization or customer identification.
+        scope_fields = ("order_no", "catalog_id", "pkg_id", "item_name",
+                        "artifact", "issue_domain", "evidence")
+        candidates = (
+            db.query(_facade().CustomerServiceTicket)
+            .filter_by(user_id=user.id, intent=intent, summary=report, closed_at=None)
+            .filter(_facade().CustomerServiceTicket.session_id != session.id)
+            .filter(_facade().CustomerServiceTicket.status.in_(_ACTIVE_TICKET_STATUSES))
+            .order_by(_facade().CustomerServiceTicket.id.desc()).limit(20).all()
+        )
+        prior_ticket = None
+        for candidate in candidates:
+            candidate_evidence = json_loads(candidate.evidence_json, {})
+            if isinstance(candidate_evidence, dict) and all(
+                candidate_evidence.get(key) == extracted.get(key) for key in scope_fields
+            ):
+                prior_ticket = candidate
+                break
+        if prior_ticket is not None:
+            classified.update(need_ticket=False)
+            return record_chat_only_reply(
+                db,
+                original=user_msg,
+                user=user,
+                session=_facade().session_payload(session),
+                default_reply=(
+                    f"我是小C。发现你名下已有相同反馈的未结束工单 {prior_ticket.ticket_no}。"
+                    "若是同一问题，请在原工单补充；若是独立事件，请说明不同发生时间、页面或现象。本次未新建工单。"
+                ),
+                intent=intent,
+                classified=classified,
+                extracted={},
+                reviewed_report=None,
+                intake_review=None,
+                may_offer_confirmation=False,
+            )
     if not same_ticket:
         extracted["intake_review"] = (intake_review or pending_intake_review()).model_dump()
     elif target_ticket_id is not None or intake_dispatch_block_reason(open_ticket):
@@ -1784,10 +1899,7 @@ def _looks_like_product_issue(user_text: str) -> bool:
         return False
     if _facade()._looks_like_forbidden_privilege_request(t):
         return False
-    if _facade().re.fullmatch(
-        "(请)?(帮我)?(提交工单|创建工单|转人工|人工客服|升级处理|要工单|找人工)(吧|一下|处理|核查)?[.!！。]?",
-        t,
-    ):
+    if _facade()._is_escalate_only(t):
         return False
     defect_marks = (
         "看不清",
@@ -2117,7 +2229,9 @@ def _is_escalate_only(text: str) -> bool:
     t = (text or "").strip()
     return bool(
         _facade().re.fullmatch(
-            "(请)?(帮我)?(提交工单|创建工单|转人工|人工客服|升级处理|要工单|找人工)(吧|一下|处理|核查)?[.!！。]?",
+            r"(请|麻烦)?(帮我|帮忙|给我)?"
+            r"((提交|创建|新建|登记|发起|开|建)(一?[张个份])?(故障|售后|客服)?工单"
+            r"|报修|转人工|人工客服|升级处理|要工单|找人工)(吧|一下|处理|核查)?[.!！。]?",
             t,
         )
     )

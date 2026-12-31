@@ -225,7 +225,7 @@ async def _process_customer_turn(
             if target_ticket_id is None and not ctx.get("has_image")
             else None
         )
-        if not guide or guide["topic"] != "install":
+        if not guide or guide["topic"] not in {"install", "company"}:
             report, review = intake_report_for_message(
                 db,
                 user=user,
@@ -308,7 +308,7 @@ async def _process_customer_turn(
     dispatch_event = ""
     if t and not skip_dispatch:
         from modstore_server.customer_corp_download_case import bind_submitted_corp_download_report
-        from modstore_server.customer_issue_intake import enqueue_issue
+        from modstore_server.customer_issue_intake import enqueue_issue, has_prior_plain_chat_intake
 
         ticket = db.get(CustomerServiceTicket, int(t.get("id") or 0))
         if ticket is not None and not intake_dispatch_block_reason(ticket):
@@ -316,11 +316,48 @@ async def _process_customer_turn(
                 db, ticket, owner_id=int(user.id), submitted_text=message, reviewed_report=report
             )
             import hashlib
+            import json
 
-            revision = hashlib.sha256(
-                json_dumps({"message": message, "evidence": t.get("evidence")}).encode()
+            # Never derive dispatch identity from mutable internal resolution,
+            # progress, timestamps, or attachment row IDs. A repeated customer
+            # report must retain the same durable event, while changed text,
+            # image or verified business scope remains a new revision.
+            evidence = t.get("evidence") or {}
+            revision = "chat-v2-" + hashlib.sha256(
+                json.dumps(
+                    {
+                        "message": message,
+                        "image_sha256": hashlib.sha256(
+                            str(ctx.get("image_data_url") or "").encode()
+                        ).hexdigest(),
+                        "intent": ticket.intent,
+                        "subject_type": ticket.subject_type,
+                        "subject_id": ticket.subject_id,
+                        "scope": {
+                            key: evidence.get(key)
+                            for key in (
+                                "issue_domain",
+                                "user_confirmed_domain",
+                                "order_no",
+                                "catalog_id",
+                                "provider",
+                                "model",
+                                "product_version",
+                                "installed_version",
+                                "git_sha",
+                                "work_order_id",
+                                "target_mod_id",
+                                "pkg_id", "item_name", "artifact", "evidence",
+                            )
+                        },
+                    },
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                ).encode()
             ).hexdigest()[:24]
-            dispatch_event = enqueue_issue(db, ticket, revision=revision)
+            if not has_prior_plain_chat_intake(db, ticket, message=message, context=ctx):
+                dispatch_event = enqueue_issue(
+                    db, ticket, revision=revision, new_event_only=True
+                )
             result["ticket"] = ticket_payload(ticket)
     db.commit()
     if dispatch_event:

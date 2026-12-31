@@ -251,10 +251,41 @@ def _guard_reply(text: Any, *, channel: str, limit: int) -> str:
     return t
 
 
+_COMPANY_INTRO = (
+    "我们是成都修茈科技，正在用自己研发的数字企业操作系统 XCAGI 打造一家无人 AI 公司。AI 员工负责日常客户接待、工单处理和研发协作，关键事项由负责人审批。"
+)
+
+# Only explicit standalone public company questions; mixed support, sales and
+# group chatter retain their existing routing/approval behavior.
+_COMPANY_QUERY = re.compile(
+    r"(?:请问)?(?:你们|贵公司|修茈科技|成都修茈科技)(?:是(?:一家)?什么公司|做什么(?:的)?|"
+    r"是(?:不是)?无人ai公司(?:吗)?|(?:的)?公司介绍)|(?:请)?介绍一下(?:你们(?:公司)?|成都修茈科技|修茈科技)|"
+    r"(?:请问)?(?:你们|贵公司)(?:的)?产品(?:叫什么|是什么)(?:呢|吗)?",
+    re.I,
+)
+
+def _is_company_question(message: str) -> bool:
+    return bool(_COMPANY_QUERY.fullmatch(message.strip().rstrip("？?。！!")))
+
+
+def _company_intro_for_limit(limit: int) -> str:
+    for text in (
+        _COMPANY_INTRO,
+        "成都修茈科技用XCAGI打造无人AI公司，AI员工接待、处理工单及协作研发，关键事项负责人审批。",
+        "我们用XCAGI打造无人AI公司，关键事项由负责人审批。",
+        "成都修茈科技，产品XCAGI。",
+    ):
+        if len(text) <= limit:
+            return text
+    return ""
+
+
+
 _PERSONA = (
-    "你是修茈科技（XCMAX）的「用户客服员工」，正在接待真实用户。说自然、真诚、口语化的中文，像有经验的业务与售后顾问，"
+    "你是成都修茈科技（产品名 XCAGI）的「用户客服员工」，正在接待真实用户。说自然、真诚、口语化的中文，像有经验的业务与售后顾问，"
     "不要像机器人背模板，不要自称「小X」（你的名字是用户客服员工，日常对话不用刻意报名字）。\n"
-    "你的职责：1）解答用户关于修茈 XCMAX 与 AI 员工（如客服、校园业务、办公与表格处理等数字化员工）的咨询；"
+    "公开公司介绍口径：" + _COMPANY_INTRO + "不要声称所有运营完全无人审批，不使用旧产品名。\n"
+    "你的职责：1）解答用户关于XCAGI 与 AI 员工（如客服、校园业务、办公与表格处理等数字化员工）的咨询；"
     "2）采集需求（行业场景、目前人工痛点、希望 AI 接手哪一步、期望达到的效果），每轮最多自然追问 1～2 个最关键的问题，不要一次甩一长串问卷；"
     "3）受理售后/故障反馈（打不开、报错、数据不对、回复异常等），先安抚并问清软件功能、具体报错现象或截图、发生时间，记下反馈；"
     "4）遇到具体报价/折扣/合同承诺、付款退款转账、强烈投诉或用户要求找负责人时，礼貌告知已记录并会让负责人对接（handoff=true），绝不擅自承诺。\n"
@@ -364,8 +395,19 @@ async def handle_im_turn(
         return {"action": "skip", "reason": "群聊回复间隔保护"}
 
     system_prompt = _scene_prompt(ch, sc, label, limit, str(cfg.get("form_url") or "https://xiu-ci.com/market/about"))
-    raw = await llm(system_prompt, _user_prompt(label, msg, history, thread.get("notes") or [], sc, limit))
-    obj = _extract_json(raw)
+    if sc == "private" and _is_company_question(msg):
+        # This is public, preapproved information, still through the normal
+        # deduplication/format guard and result (the host alone sends replies).
+        raw = ""
+        obj = {
+            "reply": _company_intro_for_limit(limit),
+            "should_reply": True,
+            "intent": "consult",
+            "handoff": False,
+        }
+    else:
+        raw = await llm(system_prompt, _user_prompt(label, msg, history, thread.get("notes") or [], sc, limit))
+        obj = _extract_json(raw)
     if not obj and sc == "private":
         obj = {"reply": raw, "should_reply": True}
     should_reply = obj.get("should_reply", True)

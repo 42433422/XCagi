@@ -1111,7 +1111,7 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
         )
 
         guide = public_after_sales_guide(latest.content)
-        if guide and guide["topic"] == "install":
+        if guide and guide["topic"] in {"install", "company"}:
             text = guide["text"]
             return {"success": True, "content": text, "message": text}
 

@@ -209,7 +209,7 @@ def _demand_intake(payload: dict[str, Any]) -> dict[str, Any]:
     ]
     message_text = "\n".join(
         [
-            f"{greeting}，我是修茈 XCMAX 的业务顾问。",
+            f"{greeting}，我是成都修茈科技 XCAGI 的业务顾问。",
             f"我先按您刚才的场景整理了一个需求采集入口：{form_url}",
             "请您打开后补充公司、联系方式和关键需求，我们会按提交编号分配销售并安排 AI 员工跟进。",
             f"我已记录的背景：{brief[:500]}",

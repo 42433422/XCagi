@@ -141,6 +141,10 @@ PUBLIC_AUTOMATION_FACTS = (
 # official download center, PaymentCheckoutView and the existing support intake.
 # Do not persist customer data or pin a release version in the public guide.
 _PUBLIC_AFTER_SALES_GUIDE = {
+    "company": {
+        "source": "/about.html; README.md#P001-P002",
+        "text": "我们是成都修茈科技，正在用自己研发的数字企业操作系统 XCAGI 打造一家无人 AI 公司。AI 员工负责日常客户接待、工单处理和研发协作，关键事项由负责人审批。",
+    },
     "install": {
         "source": "xc/docs/QUICK_START.md#客户安装与首次使用; xc/docs/DELIVERABLE_PRODUCT.md; /download; /market/customer-service",
         "text": "1. 打开[官方下载中心](/download)，按设备系统和架构选择当前已发布的企业版安装包：Windows 64位，Mac先确认是Apple芯片还是Intel；以下载页实际开放的版本为准。\n2. 安装后启动XCAGI，用本次下单的企业账号登录，无需另装Python或Node.js。首次填写公司或团队名称、行业、配置方案，进入工作空间；在设置内核对模型连接与执行资格。\n3. 进入扩展市场，在当前企业账号的已授权员工或Mod中查找定制员工，核对名称和交付记录，按原页面提供的安装/启用操作使用。私有定制员工不是公开商品，若列表没有该员工，不代表已交付，不要重复购买。\n4. 若权益没到账或安装报错，请通过[官方售后客服](/market/customer-service)用自己的账号咨询；说明设备系统、员工名称、出现问题的页面和错误原文或截图（有实际订单时提供订单号），隐藏密码等敏感信息。先核对原订单和授权再排查，不默认建工单。这些是操作指引，不表示已经查到、交付或授权任何员工。",
@@ -244,12 +248,18 @@ def is_public_installation_question(question: str) -> bool:
 def public_after_sales_guide(question: str) -> dict[str, str] | None:
     """A narrow read-only answer from the same public role knowledge surface."""
     query = re.sub(r"[\s，。？！,?!]", "", question or "").casefold()
+    company = re.fullmatch(
+        r"(?:请问)?(?:你们|贵公司|修茈科技|成都修茈科技)(?:是(?:一家)?什么公司|做什么(?:的)?|"
+        r"是(?:不是)?无人ai公司(?:吗)?|(?:的)?公司介绍)|(?:请)?介绍一下(?:你们(?:公司)?|成都修茈科技|修茈科技)|"
+        r"(?:请问)?(?:你们|贵公司)(?:的)?产品(?:叫什么|是什么)(?:呢|吗)?",
+        query,
+    )
     install = is_public_installation_question(question)
     issue = re.fullmatch(
         r"(?:我|我们)(?:的)?(?:定制的|定制)(?:ai)?员工(?:有问题|出问题了|不能用|不好用|无法运行|运行失败)",
         query,
     )
-    topic = "install" if install else ("employee_issue" if issue else "")
+    topic = "company" if company else ("install" if install else ("employee_issue" if issue else ""))
     if not topic:
         return None
     return {"topic": topic, **_PUBLIC_AFTER_SALES_GUIDE[topic]}
