@@ -79,3 +79,65 @@ describe('useApprovalMode', () => {
     expect(useApprovalMode().state).toEqual({ enabled: false, mode: 'manual' })
   })
 })
+
+async function loadApproval(saved?: string) {
+  const { vi } = await import('vitest')
+  localStorage.removeItem('xcagi_approval_mode')
+  if (saved !== undefined) localStorage.setItem('xcagi_approval_mode', saved)
+  vi.resetModules()
+  return import('./useApprovalMode')
+}
+
+describe('local admin default approval', () => {
+  it('selects enabled auto (not full) and sends chat_approval_mode=auto for new local-admin turns', async () => {
+    const { useApprovalMode } = await loadApproval()
+    const approval = useApprovalMode()
+    approval.setLocalAdminDefault(true)
+    expect(approval.state).toEqual({ enabled: true, mode: 'auto' })
+    expect(approval.approvalContext()).toEqual({ chat_approval_mode: 'auto' })
+    expect(localStorage.getItem('xcagi_approval_mode')).toBeNull()
+  })
+
+  it('keeps an explicit manual choice and does not attach approval context', async () => {
+    const saved = JSON.stringify({ enabled: true, mode: 'manual' })
+    const { useApprovalMode } = await loadApproval(saved)
+    const approval = useApprovalMode()
+    approval.setLocalAdminDefault(true)
+    expect(approval.state).toEqual({ enabled: true, mode: 'manual' })
+    expect(approval.approvalContext()).toEqual({})
+  })
+
+  it('keeps an explicit disabled auto choice turned off', async () => {
+    const saved = JSON.stringify({ enabled: false, mode: 'auto' })
+    const { useApprovalMode } = await loadApproval(saved)
+    const approval = useApprovalMode()
+    approval.setLocalAdminDefault(true)
+    expect(approval.state).toEqual({ enabled: false, mode: 'auto' })
+    expect(approval.approvalContext()).toEqual({})
+  })
+
+  it('does not enable anything when local admin eligibility is false (enterprise or unauthenticated)', async () => {
+    const { useApprovalMode } = await loadApproval()
+    const approval = useApprovalMode()
+    approval.setLocalAdminDefault(false)
+    expect(approval.state).toEqual({ enabled: false, mode: 'manual' })
+    expect(approval.approvalContext()).toEqual({})
+  })
+
+  it('resets the implicit default after leaving local admin scope, while explicit choices persist', async () => {
+    const { useApprovalMode } = await loadApproval()
+    const approval = useApprovalMode()
+    approval.setLocalAdminDefault(true)
+    expect(approval.state.mode).toBe('auto')
+    approval.setLocalAdminDefault(false)
+    expect(approval.state).toEqual({ enabled: false, mode: 'manual' })
+    expect(approval.implicitDefault.value).toBe(false)
+
+    approval.setLocalAdminDefault(true)
+    approval.setMode('manual')
+    expect(localStorage.getItem('xcagi_approval_mode')).toBe(JSON.stringify({ enabled: true, mode: 'manual' }))
+    approval.setLocalAdminDefault(false)
+    approval.setLocalAdminDefault(true)
+    expect(approval.state).toEqual({ enabled: true, mode: 'manual' })
+  })
+})

@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 
 /** 自动审批仍受服务端的逐项执行策略约束；full 为产品所有者显式授权的全权限自动。 */
 export type ApprovalMode = 'manual' | 'auto' | 'full'
@@ -32,8 +32,31 @@ function readState(): ApprovalModeState {
 /** 模块级单例：跨组件共享同一审批状态。 */
 const state = reactive<ApprovalModeState>(readState())
 let confirmationRevision = 0
+const implicitDefault = ref(false)
+// An absent preference is different from a malformed or explicitly disabled one.
+let explicitPreference = (() => {
+  try { return localStorage.getItem(STORAGE_KEY) !== null }
+  catch { return true }
+})()
+
+function setLocalAdminDefault(eligible: boolean): void {
+  if (implicitDefault.value && !eligible) {
+    confirmationRevision++
+    implicitDefault.value = false
+    state.enabled = false
+    state.mode = 'manual'
+  } else if (eligible && !explicitPreference && state.mode !== 'full') {
+    confirmationRevision++
+    implicitDefault.value = true
+    state.mode = 'auto'
+    state.enabled = true
+  }
+}
+
 
 function persist(): void {
+  explicitPreference = true
+  implicitDefault.value = false
   try {
     if (state.mode === 'full') localStorage.removeItem(STORAGE_KEY)
     else localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
@@ -78,5 +101,5 @@ export function useApprovalMode() {
     return enabled && (mode === 'auto' || mode === 'full') ? { chat_approval_mode: mode } : {}
   }
 
-  return { state, setEnabled, setMode, beginFullConfirmation, invalidateFullConfirmation, approvalContext }
+  return { state, implicitDefault, setLocalAdminDefault, setEnabled, setMode, beginFullConfirmation, invalidateFullConfirmation, approvalContext }
 }

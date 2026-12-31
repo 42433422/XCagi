@@ -567,6 +567,8 @@ def test_plan_mode_does_not_create_workbook_write_or_approval(workbook_runtime):
     state.repository.save(parent)
     denied = state.invoke("edit", state.params)
     assert denied["error_code"] == "execution_mode_plan_blocked"
+    assert denied["retryable"] is False
+    assert "停止该动作" in denied["message"]
     assert state.store.get(parent.run_id).metadata["calls"] == {}
 
 

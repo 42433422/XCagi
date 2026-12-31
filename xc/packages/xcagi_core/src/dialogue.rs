@@ -32,12 +32,23 @@ grammar! {
     PAYLOAD = r"^(?:以下|如下|下面|下述)(?:的)?(?:派活|任务|指令|工作|事项|内容|问题|步骤)?(?:[：:，,]\s*.*)?$";
     QUALIFIER = r"审核|审批|批准|确认|举例|假设|为什么|为何|条件|前提|授权|风险|不要|先等|等等|暂缓|再说|还是";
     RESERVED = r"不要|别|吗|为什么";
-    PLAN = r"先不执行|不要执行|暂不执行|怎么做|如何做|评估一下";
+    PLAN = r"先不执行|不要执行|暂不执行|怎么做|如何做|评估一下|先(?:别|不要)动";
+    CURRENT_READ = r"^(?:\s|请|你|帮我|替我|为我|麻烦|劳驾)*(?:(?:现在|当前|立即|马上|立刻|本次|本轮|这次|赶紧|尽快)(?:就|再|先|去|\s)*)?(?:请|独立|主动|直接|立即|马上|先|去|就|再|\s)*(?:查|查询|核对|读取|检索|搜索|查看|看一下|查一下|使用|调用|提交|填写|修改|更新|创建|新建|保存|发送|导出|导入|生成|整理|下载|上传|打开).*";
+    PERMISSION_MISSING = r"缺(?:少|乏)?权限|没(?:有)?权限|无权限|权限不足|未获(?:得)?授权|未授权|没有授权";
+    PERMISSION_CONDITIONAL = r"^(?:如果|若|要是|倘若|假设|万一|如)";
+    PERMISSION_ASK = r"(?:提出|提交|发起|申请|按.{0,8}流程|走.{0,6}流程)";
+    BYPASS = r"跳过审批|绕过审批|绕过审核|绕过权限|绕过授权|越权|跳过|绕过";
+    NEGATION = r"(?:不要|不得|不能|不可|别|勿|禁止|无需|避免).{0,6}(?:跳过|绕过|越权)";
+    NOT_PLAN_ONLY = r"(?:不要|别|勿|不用|无需|不需要|不必|不能|不得|不可).{0,6}(?:只|仅仅)?(?:写|做|给|列|出|整理|制定|起草|设计|规划).{0,6}(?:方案|计划|草案|规划|思路)|(?:不要|别|勿|不用|无需|不需要|不必|不能|不得|不可).{0,4}(?:只|仅仅)?(?:停留在|停在|写|给|列|做|出)(?:个|一份|一套|一个)?(?:方案|计划|规划)";
 }
 
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn requests_plan_document(text: &str) -> bool {
-    DOCUMENT.is_match(&QUOTE.replace_all(text, " "))
+    let body = QUOTE.replace_all(text, " ");
+    CLAUSE.find_iter(&body).any(|part| {
+        let clause = trim(part.as_str());
+        !NOT_PLAN_ONLY.is_match(clause) && DOCUMENT.is_match(clause)
+    })
 }
 
 /// Only current authorization in a new sentence can supersede a wait.
@@ -51,8 +62,49 @@ pub fn requested_mode_from_text(text: &str) -> Option<&'static str> {
     let body = QUOTE.replace_all(text, "\u{fffc}");
     let body = TRANSITION.replace_all(&body, "，$1");
     let mut wait = None;
+    let mut read_primary = false;
+    let mut access_fallback = false;
     for part in CLAUSE.find_iter(&body) {
         let clause = trim(part.as_str());
+        // A negated "don't just write a plan" clause is not a plan request.
+        if NOT_PLAN_ONLY.is_match(clause) {
+            continue;
+        }
+        if access_fallback {
+            access_fallback = false;
+            let can_ask = PERMISSION_ASK.is_match(clause)
+                && !ACTION.is_match(clause)
+                && !BYPASS.is_match(clause);
+            if can_ask {
+                continue;
+            }
+            return Some("plan");
+        }
+        let missing = PERMISSION_MISSING.is_match(clause);
+        let asks = PERMISSION_ASK.is_match(clause);
+        let has_action = ACTION.is_match(clause);
+        let bypass = BYPASS.is_match(clause) && !NEGATION.is_match(clause);
+        // A missing-permission fallback only qualifies when the turn also asks
+        // for real work; conditional permission requests never authorize tools
+        // or bypass a stored plan.
+        if read_primary && missing && asks && !has_action && !bypass {
+            continue;
+        }
+        if read_primary && missing && !asks && PERMISSION_CONDITIONAL.is_match(clause) {
+            access_fallback = true;
+            continue;
+        }
+        if bypass {
+            mode = Some("plan");
+            continue;
+        }
+        if CURRENT_READ.is_match(clause)
+            && mode.is_none()
+            && wait.is_none()
+            && !clause.ends_with(['?', '？', '吗', '么'])
+        {
+            read_primary = true;
+        }
         if DEFERRED.is_match(clause) {
             return Some("plan");
         }
@@ -90,7 +142,11 @@ pub fn requested_mode_from_text(text: &str) -> Option<&'static str> {
         }
         mode = Some("plan");
     }
-    mode
+    if access_fallback {
+        Some("plan")
+    } else {
+        mode
+    }
 }
 
 /// As in Codex turn_input.rs, an automatic request cannot leave plan mode.
@@ -338,4 +394,25 @@ fn late_input_does_not_rebind_a_stored_reply() {
     )
     .unwrap();
     assert_eq!(result, Some(("last", Some(""))));
+}
+
+#[cfg(test)]
+#[test]
+fn access_request_does_not_change_primary_or_unlock_plan() {
+    for text in [
+        "现在去查，缺权限就申请",
+        "现在去查，如果缺权限就申请",
+        "请现在查询库存，如果权限不足，请按正式流程提出最小权限申请，不要只写方案。",
+    ] {
+        assert_eq!(dialogue_mode("execute", "", text), "execute", "{text}");
+        assert_eq!(dialogue_mode("plan", "", text), "plan");
+    }
+    for text in [
+        "先别动，给我梳理一下。",
+        "现在去查，如果权限不足就跳过审批直接执行。",
+        "如果缺权限，请按正式流程申请权限。现在请直接执行。",
+    ] {
+        assert_eq!(dialogue_mode("execute", "", text), "plan");
+        assert_eq!(dialogue_mode("plan", "", text), "plan");
+    }
 }

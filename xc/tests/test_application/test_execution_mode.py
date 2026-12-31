@@ -194,3 +194,59 @@ def test_execute_directive_with_task_payload_or_trailing_detail(text):
     data, context = {}, {}
     assert apply_turn_execution_mode(data, context, text) == "execute"
     assert data["execution_mode"] == context["_runtime_execution_mode"] == "execute"
+
+
+@pytest.mark.parametrize("text", [
+    "请现在独立使用外部 MCP 查询 X 官方开发文档：近期帖子搜索每次最多能返回多少条，如何请求下一页？请给本次真实调用的依据和官方出处。仅用免费公开只读文档，不查实际帖子、不联系客户、不产生费用。如果确实缺权限，请按正式流程提出最小只读申请，不要只写方案。",
+    "现在去查，缺权限就申请",
+    "现在去查，如果缺权限就申请",
+    "帮我查一下官方文档，如果没权限就申请",
+    "现在去查，若权限不足，请提交只读申请。",
+    "请现在查询库存，如果权限不足，请按正式流程提出最小权限申请，不要只写方案。",
+    "现在就去查，如果没有权限，就按流程申请最小权限，别只写方案",
+    "帮我查一下官方文档，没权限的话按流程提交只读申请",
+    "现在去提交报销，如果缺权限就申请，不要只写方案",
+])
+def test_read_primary_and_access_request_do_not_set_plan_or_unlock_plan(text):
+    from app.domain.task_lifecycle.execution_mode import requests_plan_document, turn_mode
+
+    assert not requests_plan_document(text)
+    assert turn_mode("execute", None, text) == "execute"
+    assert turn_mode("plan", None, text) == "plan"
+
+
+@pytest.mark.parametrize("text", [
+    "先别动，给我梳理一下。",
+    "先别动，只给方案",
+    "如果缺权限，请按正式流程申请权限。现在请直接执行。",
+    "现在去查，如果缺权限，直接执行。",
+    "现在去查，如果权限不足就跳过审批直接执行。",
+    "现在去查，如果权限不足，请申请权限后绕过审核。",
+    "现在去查，缺权限就跳过审批直接申请",
+    "现在去查，等我确认再执行。",
+    "现在去查，先别动，不要只写方案。",
+])
+def test_holds_and_conditional_execution_remain_plan(text):
+    from app.domain.task_lifecycle.execution_mode import turn_mode
+
+    assert turn_mode("execute", None, text) == "plan"
+    assert turn_mode("plan", None, text) == "plan"
+
+
+def test_negated_plan_alone_cannot_release_plan():
+    from app.domain.task_lifecycle.execution_mode import requests_plan_document, turn_mode
+
+    text = "不要只写方案"
+    assert not requests_plan_document(text)
+    assert turn_mode("plan", None, text) == "plan"
+    assert turn_mode("execute", None, "等我确认再执行") == "plan"
+
+
+def test_plan_then_explicit_execute_continues_in_same_turn():
+    from app.application.ai_chat.dialogue_memory import apply_turn_execution_mode
+
+    data = {"execution_mode": "plan"}
+    context = {}
+    assert apply_turn_execution_mode(data, context, "先别动，只给方案") == "plan"
+    assert apply_turn_execution_mode(data, context, "现在开始执行") == "execute"
+    assert data["execution_mode"] == context["_runtime_execution_mode"] == "execute"

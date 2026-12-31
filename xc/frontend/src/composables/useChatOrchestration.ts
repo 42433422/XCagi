@@ -1083,7 +1083,12 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   const taskOrderNumber = computed(() => getTaskOrderNumber(currentTask.value))
 
   // 自动审批沿用已登记的工作流入口。full 档额外自动续跑待确认的运行步骤。
-  const { state: approvalModeState, invalidateFullConfirmation } = useApprovalMode()
+  const { state: approvalModeState, implicitDefault, invalidateFullConfirmation } = useApprovalMode()
+  // Default approval only applies to turns initiated in this mounted scope.
+  // Restored pending cards cannot borrow an implicit default.
+  const freshAutomaticTurns = new Set<string>()
+  watch([sessionId, chatIdentity], () => freshAutomaticTurns.clear(), { flush: 'sync' })
+
   watch([sessionId, chatIdentity], invalidateFullConfirmation, { flush: 'sync' })
   onDeactivated(invalidateFullConfirmation)
   onBeforeUnmount(invalidateFullConfirmation)
@@ -1134,6 +1139,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       if (runId && stepId) cardSteps.add(JSON.stringify([runId, stepId]))
       else if (runId) cardRuns.add(runId)
       if (card.submitting || card.error || card.approval_path || card.approval_request_ids?.length) continue
+      if (implicitDefault.value && (!msg.turnId || !freshAutomaticTurns.has(msg.turnId))) continue
       if (mode === 'auto' && (msg.runtimeContinuation?.runId || (runId && card.approval_target !== 'plan') || card.approval_required || card.confirm_mode === 'approval')) continue
       if (mode === 'full' && runId && !stepId && !node?.node_id && card.kind !== 'workflow_confirmation_required') continue
       if (msg.runtimeContinuation?.runId && (!runId || msg.runtimeContinuation.runId === runId)) continue
@@ -1264,6 +1270,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     const taskSessionId = String(sessionId.value || '').trim() || 'default'
     if (isLoading.value) stopReply({ supersede: true })
     const turnId = createBusinessHarnessId('turn')
+    if (implicitDefault.value) freshAutomaticTurns.add(turnId)
     const generation = chatSessionActivity.beginRound(taskSessionId, turnId)
     generation.setLoading(true)
     addMessage(message, 'user', { turnId })
