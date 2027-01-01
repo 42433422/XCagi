@@ -505,7 +505,7 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     actor = SimpleNamespace(context=ctx, factory=factory, user_id=1, tenant_id=1)
     task = _make_bridge(
         lambda **kw: actor, monkeypatch, tmp_path, kind="read", direct=True, customer_names=(),
-        message="查询未登记的公开 MCP，先核对官网，再试连并实际检索，不保留长期配置。",
+        message="查询未登记的公开 MCP，检索 Workers KV expirationTtl 和 cacheTtl，先核对官网，再试连并实际检索，不保留长期配置。",
     )
     repo = task.store.repository
     monkeypatch.setattr(run_repository, "_agent_run_repository", repo)
@@ -550,10 +550,10 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
 
     monkeypatch.setattr(client, "_public_client", lambda _, **kw: httpx2.AsyncClient(transport=httpx2.MockTransport(upstream)))
 
-    def run(action, **params):
+    def run(action, key=None, **params):
         tool = "internet_search" if action == "query" else "external_mcp"
-        _execute(task, _action_args(tool, action, params, call_id=action))
-        call = repo.get(task.run.run_id).metadata["xiaox_runtime"]["calls"][action]
+        _execute(task, _action_args(tool, action, params, call_id=key or action))
+        call = repo.get(task.run.run_id).metadata["xiaox_runtime"]["calls"][key or action]
         receipt = call["receipt"]
         assert call["read_only"] and call["state"] == "completed" and receipt["success"] and receipt["verified"], receipt
         return receipt["tool_calls"][0]["output"]["data"]
@@ -568,14 +568,31 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     probe = run("probe", documentation=source_url)
     assert probe["endpoint"] == endpoint
     tool = probe["tools"][0]
-    read = run("read", documentation=source_url, endpoint=probe["endpoint"], tool=tool["name"])
+    terms = ("Workers KV expirationTtl", "cacheTtl")
+    for i, query in enumerate(terms):
+        read = run("read", key=f"read{i}", documentation=source_url, endpoint=endpoint, tool=tool["name"], query=query)
+        assert read["arguments"] == {"query": query}
     from app.application.tools.mcp.external_access import valid_public_observation
-    params = {"documentation": source_url, "endpoint": endpoint, "tool": tool["name"]}
+    params = {"documentation": source_url, "endpoint": endpoint, "tool": tool["name"], "query": terms[-1]}
     assert not valid_public_observation("read", {**params, "endpoint": doc}, read)
     assert not valid_public_observation("read", params, {**read, "arguments": {"query": "private"}})
     assert not valid_public_observation("probe", params, {**probe, "tools": [{**tool, "read_only": False}]})
     assert read["contract"] == tool["contract"] and read["content"].startswith("Document A")
     if discovery == "discover":
         assert read["sources"] == [{"title": "Document A", "url": doc}]
-    assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", {"query": "Model Context Protocol"})]
+    assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", {"query": q}) for q in terms]
     assert json.loads(clean_operator_env[0].read_text()) == {"servers": {}}
+
+
+def test_public_query_only_uses_original_short_terms_and_preserves_relevant_excerpt():
+    from app.application.tools.mcp.external_access import _public_query, _trial_evidence
+
+    task = "用公开文档查 Workers KV expirationTtl，password=PrivateValue，用户 mail@example.org"
+    assert _public_query(task, "Workers KV expirationTtl")
+    for invalid in ("", None, "Model Context Protocol", task, "mail", "PrivateValue", "Workers KV other"):
+        assert not _public_query(task, invalid)
+    url = "https://docs.example.org/reference"
+    raw = "<result><url>https://docs.example.org/intro</url><title>Intro</title><text>" + "x" * 3000
+    raw += f"</text></result><result><url>{url}</url><title>API</title><text>expirationTtl in seconds</text></result>"
+    text, refs = _trial_evidence({}, raw, "expirationTtl")
+    assert refs[0]["url"] == url and text.startswith("API\nexpirationTtl in seconds")
