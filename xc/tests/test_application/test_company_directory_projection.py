@@ -13,6 +13,16 @@ ROLE_IDS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def company_artifact(tmp_path, monkeypatch, request):
+    from app import node_role
+
+    (tmp_path / ".build-identity.json").write_text('{"host_role":"company_platform"}')
+    monkeypatch.setattr(node_role, "__file__", str(tmp_path / "app/node_role.py"))
+    node_role._company_platform_release.cache_clear()
+    request.addfinalizer(node_role._company_platform_release.cache_clear)
+
+
 def _owner(trusted_actor, monkeypatch, tenant=7, market_id=41):
     from app.application.agent_orchestrator.runtime_context import request_runtime_context
     from app.db.models.user import Session
@@ -168,3 +178,19 @@ def test_original_directory_http_owner_and_ordinary(trusted_actor, monkeypatch):
     data = r.json()["data"]
     assert data["scope"] == "tenant"
     assert not ROLE_IDS.intersection(row["pack_id"] for row in data["employees"])
+
+
+def test_default_intake_route_uses_active_skill_owner():
+    from pathlib import Path
+    from runpy import run_path
+
+    from app.mod_sdk import duty_roster as roster
+
+    root = Path(__file__).resolve().parents[2] / "mods_admin/_employees/intake-dispatcher"
+    run = run_path(str(root / "backend/employees/intake_dispatcher.py"))["run"]
+    rows = [{"id": key, "text": "核对虚构库存"} for key in ("r1", "r2")]
+    result = run({"requests": rows, "burn_in_read_only": True}, {})
+    assert result["duplicate_count"] == 1 and result["side_effects"] == []
+    route, = result["routing_plan"]
+    owner = roster.load_duty_roster_document()["management_skill_owners"][route["management_skill_id"]]
+    assert route["proposed_owner"] == owner in roster.all_planned_duty_employee_ids() - roster.retired_duty_employee_ids()

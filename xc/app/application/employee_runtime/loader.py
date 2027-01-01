@@ -359,7 +359,11 @@ def build_employee_context(employee_id: str, input_data: dict[str, Any]) -> dict
     return {"employee_id": employee_id, "input_data": input_data or {}}
 
 
-def list_installed_pack_records() -> list[dict[str, Any]]:
+class EmployeeDirectoryUnavailable(OSError):
+    """No authoritative inventory was read. Never cache this as an empty roster."""
+
+
+def read_installed_pack_records() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         from app.infrastructure.mods.employee_registry import get_employee_registry
@@ -372,9 +376,17 @@ def list_installed_pack_records() -> list[dict[str, Any]]:
                 out.append(load_employee_pack_from_disk(pack_id))
             except DATA_SHAPE:
                 logger.debug("skip broken employee pack %s", pack_id, exc_info=True)
-    except RECOVERABLE_ERRORS:
-        logger.debug("list_installed_pack_records failed", exc_info=True)
+    except RECOVERABLE_ERRORS as exc:
+        raise EmployeeDirectoryUnavailable("员工安装目录暂不可读") from exc
     return out
+
+
+def list_installed_pack_records() -> list[dict[str, Any]]:
+    try:
+        return read_installed_pack_records()
+    except EmployeeDirectoryUnavailable:
+        logger.debug("list_installed_pack_records failed", exc_info=True)
+        return []
 
 
 __all__ = [

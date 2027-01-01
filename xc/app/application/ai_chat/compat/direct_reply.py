@@ -210,13 +210,14 @@ def xiaox_text_turn(body: XcagiCompatChatBody, context: Context) -> bool:
 def direct_reply_eligible(body: XcagiCompatChatBody, context: Context) -> bool:
     """Cheap prefilter; the model still owns the final lane decision."""
     from app.application.agent_runtime.chat import is_offline
+    from app.domain.task_lifecycle.execution_mode import requested_mode_from_text
 
     if _xiaox_chat(body, context) or is_offline(body.mode) or body.db_write_token or body.system_prompt:
         return False
     text = str(body.message or "").strip()
     if not text or len(text) > MAX_DIRECT_CHARS:
         return False
-    if any(context.get(key) for key in _BLOCKING_CONTEXT_KEYS):
+    if requested_mode_from_text(text) == "execute" or any(context.get(key) for key in _BLOCKING_CONTEXT_KEYS):
         return False
     if _management_negotiation_needs_employee(body, context):
         return False

@@ -180,3 +180,13 @@ def test_read_only_staff_discovery_never_dispatches_sample_export(agent_and_dire
                   "params": {"file_path": "示例.xlsx", "rows": [{"品名": "示例", "数量": 1}]}})
     assert denied["error_code"] == "execution_mode_plan_blocked"
     assert setup.store.get(parent.run_id).metadata["calls"] == {}
+
+
+@pytest.mark.parametrize("grants", [[], ["employee.list"]])
+def test_unknown_staff_count_without_live_grants(trusted_actor, monkeypatch, tmp_path, grants):
+    from tests.test_application.test_xiaox_tools import _make_bridge
+
+    setup = _make_bridge(trusted_actor, monkeypatch, tmp_path, kind="read", customer_names=(), extra_permissions=grants)
+    reply = setup.bridge.invoke(setup.grant.mcp_token, "capability_search", {"employees_only": True})
+    assert reply["success"] is False and reply["employee_total"] is None
+    assert reply["employees"] == [] and "employee_execution_contract" not in reply
