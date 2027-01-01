@@ -158,11 +158,12 @@ class CompatChatApplication:
             return self._attach(
                 result.payload, ChatTurn(body, body.message, result.context, turn.channel)
             )
-        from .direct_reply import direct_reply
+        from .direct_reply import direct_reply, xiaox_text_turn
 
-        direct = await direct_reply(request, body, context)
-        if direct is not None:
-            return direct
+        if not xiaox_text_turn(body, context):
+            direct = await direct_reply(request, body, context)
+            if direct is not None:
+                return direct
         context, kitten_extra = await self.fast_paths.prepare_online(request, body, context)
         turn = ChatTurn(body, body.message, context, "compat_chat", kitten_extra or None)
         admitted = self.admission.check(request, turn)

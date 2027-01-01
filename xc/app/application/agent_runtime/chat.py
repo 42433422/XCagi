@@ -57,7 +57,10 @@ def assistant_identity(context: dict[str, Any]) -> str:
 
 
 _INSTRUCTIONS = (
-    "只有确需企业数据、实际操作或续办原业务任务时，才发现当前账号的企业能力并按契约调用。"
+    "你负责从原始目标到验收。结合上下文决定直接回复、检索、执行或委派，不依赖前置分诊。"
+    "只需对话时直接作答，问候不自动续办旧任务。需要新证据时先用当前授权工具取证。"
+    "每次观察回执后核对还缺什么；在原任务预算内继续可做的步骤，失败时先定位原因，"
+    "有合规替代路径就换方法验证。不要把重试当成进展，不能重放结果未知的操作。"
     "企业动作只能通过受控工具执行，权限、审批、幂等和执行证据由 XCAGI 管理。"
     "等待审批时报告原任务状态，不把用户普通文字当作审批凭据。缺少必要信息时使用 request_input。"
     "可在对话内完成的方案、草案和修订（如行程、预算拆分、文案）直接交付，不查询企业能力或登记业务子任务。"
@@ -182,7 +185,9 @@ def runtime_chat_files(result: dict[str, Any]) -> list[dict[str, Any]]:
     return files if isinstance(files, list) else released_runtime_artifacts(result)
 
 
-def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -> dict[str, Any]:
+def runtime_chat_payload(
+    result: dict[str, Any], *, conversation_id: str = "", context: dict[str, Any] | None = None, message: str = ""
+) -> dict[str, Any]:
     from app.application.agent_orchestrator.run_state_dimensions import STATE_DIMENSION_FIELDS
     from app.domain.task_lifecycle.results import STATE_DIMENSION_PROTOCOL
 
@@ -257,6 +262,10 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
         and isinstance(row.get("receipt"), dict)
         and row["receipt"].get("pending_approval") is True
     ]
+    if context and state == "completed" and result.get("ok") is True and not reconciling and "(local:" in text:
+        from app.application.media_companion import render_saved_media
+
+        text = render_saved_media(text, context, message)
     card = next((item for item in cards if isinstance(item, dict) and item.get("run_id")), None)
     output_files = runtime_chat_files(result)
     sources = (
@@ -437,11 +446,13 @@ def _run_runtime_chat(
     """Run every general chat through the authenticated fixed task gateway."""
     run_id = str(context.get("agent_runtime_run_id") or "")
     session = str(context.get("session_id") or context.get("conversation_id") or "")
-    # 纯问候/闲聊：沿用意图识别结果直答，且不携带上一轮任务历史，避免被当成续办任务。
+    # Only the legacy enterprise lane can narrow a social turn. Xiao X always
+    # sees the original turn and history, with the same tools and completion policy.
     reply_only = (
         not run_id
         and not file_context
         and "attachment_upload_ids" not in context
+        and not xiaox_admin(context)
         and _is_small_talk(message)
     )
     try:
@@ -453,6 +464,9 @@ def _run_runtime_chat(
             task=message,
             system_prompt=assistant_identity(context)
             + _INSTRUCTIONS
+            + ("用户明确要在对话中显示本人收藏时，仅输出 ![表情包](local:sticker) 或 ![视频](local:video)，"
+               "由本机校验并显示；新生图用 image_generate.generate。"
+               if context.get("_local_admin_request") is True and xiaox_admin(context) else "")
             + device_guidance(context)
             + (_SMALL_TALK_INSTRUCTIONS if reply_only else "")
             + prompt_suffix(context),
@@ -505,7 +519,7 @@ def _run_runtime_chat(
             result["run_id"] = run_id
             if not execution_result_outcome_unknown(result, include_execution=True):
                 result.update(resume_required=True, execution_state="blocked")
-        return runtime_chat_payload(result, conversation_id=session)
+        return runtime_chat_payload(result, conversation_id=session, context=context, message=message)
     except RuntimePolicyError as exc:
         failure = public_runtime_failure(exc)
         return runtime_chat_payload(

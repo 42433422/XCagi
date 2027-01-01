@@ -873,10 +873,27 @@ async def run_xiaox_agent(
             with store.scope(grant.mcp_token, "mcp") as current:
                 binding = resume_pending_plan_migration(recovery_bridge, current)
 
-        def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
-            nonlocal timeout
+        max_calls = int(pinned.get("max_model_calls", 24))
+
+        def reserve_review(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.infrastructure.llm.model_admission import model_call_ceiling
 
+            store._validate_current(run, metadata, generation)
+            if "verification_budget" in metadata:
+                return
+            budget = initialize_verification_budget(
+                run, metadata, context_window=config.context_window,
+                max_model_calls=min(max_calls, model_call_ceiling()),
+                total_seconds=min(timeout, runtime_time_remaining(run, metadata, verification=True)),
+            )
+            if direct:
+                # The new envelope covers remaining calls. The ledger counts all reviews
+                # since admission, including the paid verdict that revealed this gap.
+                paid = sum(r.get("purpose") == "verification" for r in metadata["model_requests"].values())
+                metadata["verification_budget"]["max_model_calls"] = budget["max_model_calls"] + paid
+
+        def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            nonlocal timeout
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
             store._validate_current(_run, metadata, generation)
@@ -890,15 +907,8 @@ async def run_xiaox_agent(
             )
             if timeout <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务活动预算已耗尽")
-            max_calls = int(pinned.get("max_model_calls", 24))
             if not direct:  # Keep the frozen envelope for pre-upgrade jobs.
-                initialize_verification_budget(
-                    _run,
-                    metadata,
-                    context_window=config.context_window,
-                    max_model_calls=min(max_calls, model_call_ceiling()),
-                    total_seconds=timeout,
-                )
+                reserve_review(_run, metadata)
             ensure_control(metadata, max_calls)
             metadata.update(active_started_at=now, deadline_at=now + timeout)
             # Charge frozen review reserve against the run before applying the invocation limit.
@@ -1361,19 +1371,15 @@ async def run_xiaox_agent(
                         if hierarchy_feedback:
                             goal_feedback = await recover_without_review(output, rows, action, hierarchy=hierarchy_feedback)
                             continue
-                        if direct and recovered_read_candidate(rows):
-                            public_text = bind_office_links(output, office_files(rows, output))
-                            await review_candidate(public_text, rows)
-                            break
-                        if direct and read_goal_requires_review(
-                            binding.run.metadata["runtime_goal_contract"], rows, output, goal_answers(binding.run)
+                        contract = binding.run.metadata["runtime_goal_contract"]
+                        if direct and (
+                            recovered_read_candidate(rows)
+                            or read_goal_requires_review(contract, rows, output, goal_answers(binding.run))
+                            or (rows and outcomes.terminal_read_failure(rows)
+                                and all(row.get("state") in {"completed", "failed"} for row in rows))
                         ):
-                            # Keep the real read receipts and independently review the exact
-                            # original objective. Do not re-execute tools on a review gap.
-                            public_text = bind_office_links(output, office_files(rows, output))
-                            await review_candidate(public_text, rows)
-                            break
-                        if direct:
+                            output = public_text = bind_office_links(output, office_files(rows, output))
+                        elif direct:
                             from app.domain.conversation.services.chat_tool_intent import (
                                 is_honest_unavailable_reply,
                                 looks_like_raw_sql,
@@ -1384,7 +1390,12 @@ async def run_xiaox_agent(
                             missing_file = bool(office_suffix) and all(
                                 row.get("read_only") is True and receipt_read_complete(row) for row in rows
                             )
-                            needs_evidence = not conflicts and not rows and requires_host_tool_evidence(task)
+                            needs_evidence = not conflicts and not rows and (
+                                completion_mode == "business" or requires_actions(progress[CONTROL_KEY])
+                                or any(goal["kind"] in {"read", "write"}
+                                       for goal in (contract.get("obligations") or {}).get("goals", ()))
+                                or requires_host_tool_evidence(task)
+                            )
                             decision = turn.direct_reply(
                                 bool(conflicts), missing_file, needs_evidence,
                                 needs_evidence and looks_like_raw_sql(task), reserve_retry,
@@ -1456,11 +1467,21 @@ async def run_xiaox_agent(
                             turn, binding.run, rows, plan_delivery.output if plan_delivery is not None else output,
                             business=completion_mode == "business", structured=structured_plan,
                         ):
+                            if direct:
+                                break  # A reworded answer without new evidence cannot reopen review.
                             public_text = ""
                             goal_feedback = await recover_without_review(output, rows, channel)
                             continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)
                         binding = store.get(run_id)
+                        if direct:
+                            # Only an independent, actionable read gap can continue this thread.
+                            # Reserve a recheck inside the original limits, never replay a write.
+                            if (review.get("status") != "needs_work"
+                                    or not requires_actions(binding.metadata[CONTROL_KEY])
+                                    or any(row.get("read_only") is not True for row in rows)):
+                                break
+                            binding = mutate(reserve_review)
                         feedback = turn.compensation(review, lambda: _compensation_feedback(binding, rows))
                         if feedback is None:
                             break

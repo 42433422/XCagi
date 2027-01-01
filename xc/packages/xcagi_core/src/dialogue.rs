@@ -33,7 +33,6 @@ grammar! {
     QUALIFIER = r"审核|审批|批准|确认|举例|假设|为什么|为何|条件|前提|授权|风险|不要|先等|等等|暂缓|再说|还是";
     RESERVED = r"不要|别|吗|为什么";
     PLAN = r"先不执行|不要执行|暂不执行|怎么做|如何做|评估一下|先(?:别|不要)动";
-    EXECUTION_TURN = r"^(?:\s|请|你|帮我|替我|现在|本轮|这次|独立|自主|只读|直接|立即|开始)*执行[^吗么？?的\s]";
     READ_ONLY_TURN = r"(?:^|[：:])(?:\s|请|你|帮我|替我|本轮|本次|这次|现在|仅|限|独立|自主|执行一次)*(?:只读(?:核|查|检|验|搜|执|任务|模式|操作|[：:\s]|$)|仅查公开信息|(?:仅|只)用[^，。；]{0,16}只读能力)";
     CURRENT_READ = r"^(?:\s|请|你|帮我|替我|为我|麻烦|劳驾)*(?:(?:现在|当前|立即|马上|立刻|本次|本轮|这次|赶紧|尽快)(?:就|再|先|去|\s)*)?(?:请|独立|主动|直接|立即|马上|先|去|就|再|\s)*(?:查|查询|核对|读取|检索|搜索|查看|看一下|查一下|使用|调用|提交|填写|修改|更新|创建|新建|保存|发送|导出|导入|生成|整理|下载|上传|打开).*";
     PERMISSION_MISSING = r"缺(?:少|乏)?权限|没(?:有)?权限|无权限|权限不足|未获(?:得)?授权|未授权|没有授权";
@@ -53,19 +52,8 @@ pub fn requests_plan_document(text: &str) -> bool {
     })
 }
 
-/// Routing is independent of authority. Task detail can require an agent
-/// without being an instruction to release a previously locked plan.
-#[cfg_attr(feature = "python", pyo3::pyfunction)]
-pub fn requests_execution_turn(text: &str) -> bool {
-    match requested_mode_from_text(text) {
-        Some(mode) => mode == "execute",
-        None => CLAUSE.find_iter(&QUOTE.replace_all(text, " ")).any(|part| {
-            let clause = trim(part.as_str());
-            !clause.ends_with(['?', '？', '吗', '么']) && EXECUTION_TURN.is_match(clause)
-        }),
-    }
-}
-
+/// A read-only constraint can only narrow the tool policy of this run.
+/// It never selects a responder or releases a conversation plan.
 #[cfg_attr(feature = "python", pyo3::pyfunction)]
 pub fn requests_read_only_turn(text: &str) -> bool {
     CLAUSE.find_iter(&QUOTE.replace_all(text, " "))
@@ -392,8 +380,7 @@ mod python {
     pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         metrics::register(m)?;
         native_functions!(m;
-            requests_plan_document, requested_mode_from_text, requests_execution_turn,
-            requests_read_only_turn, dialogue_mode, dialogue_turn,
+            requests_plan_document, requested_mode_from_text, requests_read_only_turn, dialogue_mode, dialogue_turn,
             dialogue_pending, dialogue_receipts,
         )
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 import re
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
@@ -21,6 +22,38 @@ _ANALYSIS_SYSTEM_PROMPT = get_prompt("direct_reader_analysis").text
 _OPEN_ANALYSIS_RE = re.compile(
     r"原因|建议|方案|诊断|排查|修复|改进|优化|为什么|为何|怎么|如何|分析|解释|评估|总结|风险"
 )
+
+
+def _save_authorized_uploads(message: str, context: Context, media: list[dict], local: bool) -> dict | None:
+    """Only an exact local collection command authorizes writing the attached originals."""
+    from app.application import media_companion
+    from app.application.ai_chat.dialogue_memory import attach_execution_mode
+
+    command = message.strip()
+    if command in ("存视频", "保存视频", "收藏视频"):
+        kind, save = "video", media_companion.save_videos_from_message
+    elif command in ("存表情包", "保存表情包", "收藏表情包", "存图片", "保存图片", "收藏图片", "保存照片"):
+        kind, save = "image", media_companion.save_stickers_from_message
+    else:
+        return None
+    receipt = {"kind": kind, "requested": len(media), "saved": 0, "ok": False, "error": ""}
+    try:
+        if (
+            not local or context.get("_runtime_execution_mode", "execute") != "execute"
+            or attach_execution_mode(dict(context)) != "execute"
+        ):
+            receipt["error"] = "需要本机主管理员本人在执行模式下收藏原件。"
+        elif any(row.get("analysis_only") or row.get("kind") != kind for row in media):
+            receipt["error"] = "预览或混合附件不能作为同类原件收藏。"
+        else:
+            saved = save([row.get("data_url", "") for row in media], message, owner=media_companion.media_owner(context))
+            receipt.update(saved=len(saved), ok=len(saved) == len(media))
+            if not receipt["ok"]:
+                receipt["error"] = "部分或全部原件未保存，请核对类型、大小和数量。"
+    except (RuntimeError, *RECOVERABLE_ERRORS) as exc:
+        logging.getLogger(__name__).warning("media storage failed: %s", type(exc).__name__)
+        receipt.update(saved=None, error="无法确认原件保存结果，请核对原收藏记录。")
+    return receipt
 
 
 def _capability_summary(context: Context) -> _Inventory | None:

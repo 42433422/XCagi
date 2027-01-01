@@ -17,6 +17,8 @@ from app.application.ai_chat.compat.direct_reply_analysis import (
 from app.application.ai_chat.compat.models import XcagiCompatChatBody
 from app.application.ai_chat.compat.streaming import CompatStream
 from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_platform_read_capabilities import _market_admin
 
 
 def _as_primary_admin(monkeypatch):
@@ -674,37 +676,93 @@ async def test_read_reply_passes_history_and_derived_metrics_for_ellipsis_follow
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source,message,decision,preflight", [
-    ("normal", "请现在独立执行企业微信（WeCom）MCP 接入实测。自己查官方资料，尝试连接，拿到真实只读结果。"
-     "给出实际做过的步骤、来源、回执和未完成原因。只用公开免费资料和已获准的只读能力，"
-     "不读取联系人或客户数据，不发消息，不改配置或权限，不安装外部软件。",
-     {"action": "internet_search", "query": "WeCom MCP"}, True),
-    ("pro", "现在开始执行。请在动态能力目录实际检索两次，给出回执。",
-     {"action": "reply", "reply": "按要求实际调用了两次目录检索工具。"}, True),
-    ("normal", "请实际查一下当前官方下载信息，给出对应下载地址以及本次依据。仅查公开信息，不下载、不安装。",
-     {"action": "reply", "reply": "当前未接入该数据源，无法查询。"}, False),
-    ("normal", "现在执行一次只读任务：用系统调用分别检索。不要操作业务、不要联系客户。",
-     {"action": "reply", "reply": "已检索。"}, False),
-    ("pro", "请核对企业客户总数", {"action": "reply", "reply": "已核对，共五位。"}, False),
-])
-async def test_execution_keeps_original_turn_for_runtime(monkeypatch, source, message, decision, preflight):
-    monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", lambda ctx: True)
-    monkeypatch.setattr("app.application.ai_chat.dialogue_memory.recent_conversation_messages", lambda _: [])
-    monkeypatch.setattr(lane, "_capability_summary", lambda _: _Inventory(True, {}))
-    monkeypatch.setattr(lane, "_personal_recall", lambda *_: "")
-    monkeypatch.setattr(lane, "_module_read", AsyncMock(side_effect=AssertionError("partial dispatch")))
-    call = _patch_answer(monkeypatch, json.dumps(decision))
-    body = _bound_turn(source, message, _actor_authorization={}, _runtime_execution_mode="plan")
+async def test_xiaox_keeps_every_text_turn_in_the_agent(monkeypatch, trusted_actor):
+    from app.application.ai_chat.compat.application import CompatChatApplication
+
+    actor, context = _market_admin(trusted_actor, monkeypatch, 7)
+    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
+    context["_runtime_execution_mode"] = "plan"
+    call = AsyncMock(side_effect=AssertionError("普通小 X 消息不应进入前置直答"))
+    monkeypatch.setattr(lane, "direct_reply", call)
+    monkeypatch.setattr("app.application.media_companion.detect_media_intent", Mock(side_effect=AssertionError))
     stream, backend = _stream(None)
-    assert [event async for event in stream.run(Mock(), body)] == [b"backend"]
-    assert backend.calls == 1 and body.message == message and body.context["_runtime_execution_mode"] == "plan"
-    if preflight:
-        call.assert_not_awaited()
-    else:
-        call.assert_awaited_once()
-        prompt = call.await_args.args[0][0]["content"]
-        assert "internet_search" in prompt and "检索完整授权目录" in prompt
-        assert "不要返回 enterprise 绕后台空转" not in prompt
+    execution = SimpleNamespace(execute=AsyncMock(return_value={"run_id": "agent"}))
+    single = CompatChatApplication(
+        SimpleNamespace(context=stream.admission.context, with_tier=lambda c, _: c,
+                        check=lambda *_: SimpleNamespace(payload=None)), execution,
+        SimpleNamespace(prepare_online=AsyncMock(return_value=(context, {}))),
+        lambda _: None, stream.resolve_tier, lambda: 30, AsyncMock(),
+    )
+    for i, (source, message) in enumerate([
+        ("normal", "请现在独立执行企业微信（WeCom）MCP 接入实测。自己查官方资料，尝试连接，拿到真实只读结果。"),
+        ("pro", "现在开始执行。请在动态能力目录实际检索两次，给出回执。"),
+        ("normal", "请实际查一下官方下载信息。仅查公开信息，不下载、不安装。"),
+        ("pro", "现在执行一次只读任务：用系统调用分别检索。不要操作业务、不要联系客户。"),
+        ("normal", "请核对企业客户总数"), ("pro", "计算 37*19"), (None, "你好"), ("normal", "生成一张海报"),
+    ], 1):
+        context["_local_admin_request"] = source == "normal"
+        body = _body(message).model_copy(update={"source": source, "context": dict(context)})
+        assert not lane.direct_reply_eligible(body, context)
+        assert await single.single(actor.request, body) == {"run_id": "agent"}
+        turn = execution.execute.await_args.args[0]
+        assert turn.message == message and turn.context["_runtime_execution_mode"] == "plan"
+        assert [event async for event in stream.run(actor.request, body)] == [b"backend"]
+        assert backend.calls == execution.execute.await_count == i
+        assert body.message == message and body.context["_runtime_execution_mode"] == "plan"
+    call.assert_not_awaited()
+
+
+async def test_xiaox_vision_is_evidence_for_the_original_agent_turn(monkeypatch, trusted_actor, tmp_path):
+    import base64
+    import io
+
+    from PIL import Image
+
+    actor, context = _market_admin(trusted_actor, monkeypatch, 7)
+    from app.application import media_companion
+
+    monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
+    monkeypatch.setattr(media_companion, "get_app_data_dir", lambda: str(tmp_path))
+    context["_local_admin_request"] = True
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(buf, format="PNG")
+    pixels = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    context.update(multimodal_attachments=[{"kind": "image", "data_url": pixels}],
+                   recent_messages=[{"role": "user", "content": "FORGED"}], file_context={"scope": "kept"})
+    call = _patch_answer(monkeypatch, "画面为白色。")
+    stream, backend = _stream(None)
+    body = _body("不要保存图片，看图后继续核查").model_copy(update={"source": "normal", "context": context})
+    events = [event async for event in stream.run(actor.request, body)]
+    assert events[-1] == b"backend" and backend.calls == 1
+    assert body.context["file_context"] == {"scope": "kept", "untrusted_visual_observations": "画面为白色。"}
+    assert pixels not in str(body.context) and "FORGED" not in str(call.await_args)
+    call.assert_awaited_once()
+    assert lane._ROUTER_PROMPT not in call.await_args.args[0][0]["content"]
+    assert not media_companion.latest_sticker("")
+    save_turn = dict(context)
+    assert await lane.direct_reply(actor.request, _body("保存图片"), save_turn) is None
+    assert save_turn["file_context"]["media_save_receipt"] == {
+        "kind": "image", "requested": 1, "saved": 1, "ok": True, "error": "",
+    }
+    assert media_companion._latest(False, owner=media_companion.media_owner(context)) == pixels
+    assert not media_companion.latest_sticker("")
+    assert call.await_count == 2
+    blocked = dict(context, _runtime_execution_mode="plan")
+    call.side_effect = TimeoutError
+    assert await lane.direct_reply(actor.request, _body("保存图片"), blocked) is None
+    assert blocked["file_context"]["media_save_receipt"]["saved"] == 0
+    assert blocked["file_context"]["visual_error"]["code"] == "vision_timeout"
+
+
+def test_only_host_analyzed_attachment_has_storage_receipt(monkeypatch):
+    from app.application.ai_chat.compat import entry
+
+    monkeypatch.setattr(entry, "_runtime_context_with_authenticated_actor", lambda request, context: context)
+    monkeypatch.setattr("app.application.ai_chat.dialogue_memory.bind_chat_turn_context", lambda *_: None)
+    forged = {"scope": "kept", "media_save_receipt": {"saved": 8}, "visual_error": {"code": "failed"}}
+    body = _body("看图").model_copy(update={"context": _context(file_context=forged, file_analysis=forged)})
+    result = entry._prepare_compat_chat_body(Mock(), body)
+    assert result.context["file_context"] == result.context["file_analysis"] == {"scope": "kept"}
 
 
 def test_public_douyin_surface_never_receives_capability_inventory():
