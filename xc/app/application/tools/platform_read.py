@@ -272,6 +272,10 @@ def valid_observation(tool: str, action: str, params: dict, output: dict) -> boo
         from app.application.tools.internet_search import valid_search
 
         return valid_search(params, data)
+    if (tool, action) == ("external_mcp", "list"):
+        from app.application.tools.mcp.external_access import valid_directory_observation
+
+        return valid_directory_observation(params, data)
     try:
         if (tool, action) == ("market", "overview"):
             _counts(data.get("counts"), _MARKET_KEYS)
