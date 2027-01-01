@@ -826,11 +826,21 @@ class XiaoxToolBridge:
                 observed = self._employee_list_contract(binding, observed)
                 observed = _employee_list_model_view(observed)
             if host_read and "call_id" not in observed:
-                return {**observed, "call_id": arguments["call_id"]}
-            if model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):
-                return _catalog_view(binding, arguments, observed)
-            if model_view and name in {"execute_action", "task_evidence"}:
-                return _assignment_model_view(observed)
+                observed = {**observed, "call_id": arguments["call_id"]}
+            elif model_view and name == "execute_action" and arguments.get("tool_id") in ("products", "customers"):
+                observed = _catalog_view(binding, arguments, observed)
+            elif model_view and name in {"execute_action", "task_evidence"}:
+                observed = _assignment_model_view(observed)
+            if model_view:
+                from app.application.agent_runtime.verification_budget import execution_headroom
+
+                budget = execution_headroom(binding.metadata)
+                if budget and budget["execution_calls_left"] <= 5:
+                    return {
+                        **observed,
+                        "model_budget": budget,
+                        "budget_guidance": "剩余执行次数含生成答复，核验另留。合并独立只读操作；最后一次依据回执答复，证据不足说明缺项。",
+                    }
             return observed
 
     def _employee_list_contract(self, binding: XiaoxBinding, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -1404,14 +1414,34 @@ class XiaoxToolBridge:
                 {"tool_id": spec.tool_id, "action": spec.action, "params": params}
             )
             generation = runtime.get("generation")
+            transient_failures = 0
+            progressed = False
             for existing_id, existing in reversed(calls.items()):
                 if existing.get("generation") != generation or existing.get("read_only") is not True:
                     break
+                receipt = existing.get("receipt") or {}
                 if existing.get("fingerprint") != fingerprint:
+                    progressed |= existing.get("state") == "completed" and receipt.get("verified") is True
                     continue
                 if existing.get("goal_node_id") or (call_id != existing_id and call_id in calls):
                     break
-                receipt = existing.get("receipt") or {}
+                if existing.get("state") in {"blocked", "failed"} and not progressed:
+                    # Only an explicit, safe transient failure admits a second identical read.
+                    # Each new dispatch still crosses the original SQL budget/authorization gate.
+                    records = receipt.get("tool_calls") or []
+                    output = records[-1].get("output") if records else None
+                    if not isinstance(output, dict) or output.get("success") is not False:
+                        break
+                    if output.get("retryable") is True and not receipt.get("reconciliation_required"):
+                        transient_failures += 1
+                        if transient_failures == 1:
+                            continue
+                    return {
+                        **self._evidence(binding, existing_id),
+                        "duplicate_suppressed": True,
+                        "retryable": False,
+                        "next_step": "原参数未取得新证据，已保留失败回执。请修正参数或换其他已授权途径。",
+                    }
                 if existing.get("state") == "completed" and receipt.get("success") is True:
                     return {
                         **self._evidence(binding, existing_id),

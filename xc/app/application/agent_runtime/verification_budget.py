@@ -152,6 +152,21 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     return reserve
 
 
+def execution_headroom(metadata: dict[str, Any]) -> dict[str, int]:
+    """Read the same physical call ledger and review reserve as gateway admission."""
+    from app.infrastructure.llm.model_admission import model_call_ceiling
+
+    limit = (metadata.get("runtime_config") or {}).get("max_model_calls")
+    if type(limit) is not int:
+        return {}
+    reserved, _ = verification_reserve(metadata)
+    used = len(metadata.get("model_requests") or {})
+    return {
+        "execution_calls_left": max(0, min(limit, model_call_ceiling()) - used - reserved),
+        "verification_calls_reserved": reserved,
+    }
+
+
 def review_window(run: Any, metadata: dict[str, Any]) -> tuple[str, float]:
     """Bind the grant and phase deadline to the same host observation."""
     grant, deadline = verification_window(run.metadata.get(JOB_KEY), metadata)

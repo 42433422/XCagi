@@ -458,6 +458,46 @@ def test_duplicate_read_reuses_completed_receipt_instead_of_rerunning(bridge_set
     assert len(dispatched) == 1
 
 
+@pytest.mark.parametrize("transient, expected", [(False, 1), (True, 2)])
+def test_same_failed_read_needs_new_evidence_or_bounded_retry(bridge_setup, monkeypatch, transient, expected):
+    setup = bridge_setup
+    run, grant = _new_goal(setup, "查询客户", kind="read")
+    attempts = []
+
+    def dispatch(tool, action, params):
+        attempts.append(params["keyword"])
+        return {
+            "success": False, "retryable": transient, "message": "暂时不可用" if transient else "参数无效",
+            "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+        }
+
+    monkeypatch.setattr(_WORKFLOW_TOOL, dispatch)
+    args = _action_args("customers", "query", {"keyword": "missing"})
+    args["schema_digest"] = _describe_action(setup.bridge, grant.mcp_token, args)["capability"]["schema_digest"]
+    for i in range(expected + 1):
+        last = setup.bridge.invoke(grant.mcp_token, "execute_action", {**args, "call_id": f"a{i}"})
+    assert last["duplicate_suppressed"] and not last["success"] and not last["retryable"]
+    fault = _reopen_sql_store(setup).get(run.run_id).metadata["first_failure"]
+    assert fault["stage"] == "tool" and fault["call_id"] == "a0"
+    assert fault["kind"] in {"tool_failed", "tool_blocked"} and fault["retryable"] is transient
+    assert attempts == ["missing"] * expected
+    assert len(setup.store.get(run.run_id).metadata["calls"]) == expected
+    changed = {**args, "params": {"keyword": "changed"}, "call_id": "changed"}
+    setup.bridge.invoke(grant.mcp_token, "execute_action", changed)
+    assert attempts[-1] == "changed"
+
+
+def test_model_receives_execution_headroom_outside_verified_receipt(bridge_setup):
+    setup = bridge_setup
+    run, grant = _new_goal(setup, "查询客户", kind="read", runtime_config={"max_model_calls": 3})
+    args = _action_args("customers", "query", {"keyword": "lookup"}, call_id="one")
+    args["schema_digest"] = _describe_action(setup.bridge, grant.mcp_token, args)["capability"]["schema_digest"]
+    result = setup.bridge.invoke(grant.mcp_token, "execute_action", args, model_view=True)
+    assert len(grant.binding.metadata["model_requests"]) == 2  # Original inventory already consumed two calls.
+    assert result["model_budget"] == {"execution_calls_left": 1, "verification_calls_reserved": 0}
+    assert result["verified"] and "model_budget" not in setup.store.get(run.run_id).metadata["calls"]["one"]["receipt"]
+
+
 def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monkeypatch):
     setup = bridge_setup
     run, grant = _new_goal(setup, "查询产品并按结果继续查询", kind="write")

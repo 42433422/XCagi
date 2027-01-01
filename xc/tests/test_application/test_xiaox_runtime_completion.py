@@ -212,6 +212,20 @@ def test_unknown_outcome_is_durable_and_never_replayed(turn, recovered):
     assert again.inputs == [] and again.started == []
 
 
+def test_first_failure_survives_unknown_write_and_continuation_refusal(turn):
+    first = {"kind": "rate_limited", "stage": "model", "http_status": 429}
+    row = dict(_business_receipt("unknown"), read_only=False)
+    store = Store(rows=[row])
+    store.run.metadata["xiaox_runtime"]["first_failure"] = first
+    result = turn(store)
+    assert result["first_failure"] == first and result["failure_kind"] == "business_outcome_unknown"
+    assert result["recovery_progress"]["uncertain_write_ids"] == ["model-call"]
+    assert not result["recovery_progress"]["verified_call_ids"]
+    again = Transport(store)
+    assert turn(store, again)["reconciliation_required"] and not again.inputs
+    assert store.run.final_output["xiaox_result"]["first_failure"] == first
+
+
 def test_malformed_child_receipt_preserves_unknown_during_final_projection(turn):
     row = receipt()
     row["receipt"] = ["malformed"]
@@ -370,6 +384,8 @@ def test_transport_loss_cannot_restart_or_bypass_independent_goal_review(turn, v
         assert store.log.index("revoke") < store.log.index("interrupt") < store.log.index("exit")
         return
     assert result["business_completed"] is False and result["runtime_completed"] is False
+    assert result["first_failure"]["kind"] == "xiaox_connection_lost"
+    assert result["recovery_progress"]["verified_call_ids"] == ["model-call"]
     assert result["goal_coverage"]["completed"] is False
     assert store.run.status == "blocked" and not result["retryable"]
     for payload in (result, store.run.final_output["xiaox_result"]):
@@ -623,6 +639,23 @@ def test_receipt_turn_replans_from_observations_without_replaying(setup_runtime,
                 _synthetic_read_row("external_mcp", action="probe", index=3),
                 _synthetic_read_row("external_mcp", action="read", index=4),
             ])
+            row = store.rows[-1]
+            params = {"documentation": "https://example.org/guide", "endpoint": "https://example.org/mcp",
+                      "tool": "search", "query": "MCP"}
+            row.update(params=params, created_at="2026-11-01T00:00:01Z")
+            row["fingerprint"] = canonical_digest({k: row[k] for k in ("tool_id", "action", "params")})
+            row["receipt"]["child_updated_at"] = "2026-11-01T00:00:03Z"
+            data = {**params, "content": "MCP supports search", "arguments": {"q": "MCP"}, "query_field": "q",
+                    "defaults": {}, "read_id": row["child_task_id"], "retrieved_at": "2026-11-01T00:00:02Z"}
+            row["receipt"]["tool_calls"][0].update(params=params, output={"success": True, "data": data})
+            obligation = store.run.metadata["runtime_goal_contract"]["obligations"]["goals"][0]
+            store.reviews.append({
+                "goals": [{**{k: obligation[k] for k in ("goal_id", "source_id", "source", "kind")},
+                           "status": "satisfied", "evidence_ids": [row["child_run_id"]], "reason": "实查",
+                           "read_citations": [{"evidence_id": row["child_run_id"], "source_excerpt": data["content"],
+                                               "response_excerpt": "已核对公开只读查询回执"}]}],
+                "violations": [], "uncovered_sources": [], "feedback": "",
+            })
         else:
             if first == "failed":
                 assert not json.loads(feedback)["completed_read_actions"]

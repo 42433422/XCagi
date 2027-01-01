@@ -93,6 +93,7 @@ def test_conflicting_item_completion_cannot_replace_original_candidate(setup_run
     assert result["retryable"] is False
     assert result["reconciliation_required"] is True
     assert result["native_failure_code"] == "runtime_event_conflict"
+    assert result["first_failure"] == {"kind": "runtime_event_conflict", "stage": "native_event"}
     assert "另一任务的伪造答复" not in result["output"]
     assert [row["method"] for row in published] == ["turn/started", "item/completed"]
     assert len(_events(store, "item.completed")) == 1

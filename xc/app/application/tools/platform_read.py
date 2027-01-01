@@ -272,7 +272,7 @@ def valid_observation(tool: str, action: str, params: dict, output: dict) -> boo
         from app.application.tools.internet_search import valid_search
 
         return valid_search(params, data)
-    if tool == "external_mcp" and action in {"probe", "read", "discover"}:
+    if tool == "external_mcp" and action in {"probe", "read", "discover", "document"}:
         from app.application.tools.mcp.external_access import valid_public_observation
 
         return valid_public_observation(action, params, data)

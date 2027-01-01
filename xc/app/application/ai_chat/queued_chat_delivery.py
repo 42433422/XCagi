@@ -558,7 +558,7 @@ def metered_delivery(
     ):
         return None
     files = published_drafts(run, repository.get, source_key=key) + intermediate_artifacts(run, repository.get)
-    text = "操作已完成，模型回复中断，无需重复提交。"
+    text = "已有操作回执，模型回复中断。请在原任务核对结果，勿重复提交。"
     if files:
         links = [f'[{item["name"].translate(_LINK_ESCAPE)}]({item["uri"]})' for item in files]
         text = "文件已生成，模型回复中断，无需重复提交。\n" + "\n".join(links)
@@ -761,6 +761,10 @@ def committed_queued_chat_message_ids(
                 and summary.get("turn_id") == turn_id
                 and summary.get("run_id") == run.run_id
             )
+            # A lost ACK may be repaired only from the content that was committed
+            # for this result. Legacy turns have only the original result binding.
+            if "delivery_content_digest" in harness and harness["delivery_content_digest"] != canonical_digest(row.content):
+                continue
             if (queued_chat_binding(metadata) == binding or synchronous_binding) and harness.get(
                 "delivery_result_digest"
             ) == result_digest:

@@ -105,6 +105,7 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
     result = asyncio.run(scenario())
     assert not result["ok"]
     assert result["error_code"] == "goal_verification_interrupted"
+    assert result["first_failure"]["stage"] == "goal_verification"
     assert result["execution_state"] == "blocked" and result["retryable"] is True
     assert store.run.metadata["runtime_goal_verification_task"]["state"] == "pending"
     assert store.run.metadata["xiaox_runtime"]["runtime_status"] == "interrupted"
@@ -134,6 +135,9 @@ def test_paused_verification_resumes_only_its_frozen_candidate(setup_runtime, mo
     transport = Transport(store)
     second = asyncio.run(invoke(store, transport))
     assert second["ok"] and second["verification_state"] == "verified"
+    assert first["recovery_progress"]["verified_call_ids"] == second["recovery_progress"]["verified_call_ids"] == ["model-call"]
+    assert first["recovery_progress"]["verification_state"] == "pending"
+    assert second["recovery_progress"]["verification_state"] == "verified"
     assert transport.config is None and transport.inputs == []
     assert transport.started == transport.resumed == []
     assert store.run.metadata["runtime_goal_verification_task"]["job_id"] == job["job_id"]

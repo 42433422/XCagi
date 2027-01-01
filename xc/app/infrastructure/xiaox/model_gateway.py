@@ -223,6 +223,10 @@ class _ModelCallLimitReached(Exception):
 
     def record(self, _run: Any, metadata: dict[str, Any]) -> None:
         maximum, used = self.args
+        metadata.setdefault("first_failure", {
+            "stage": "model", "phase": "admission", "kind": "model_call_budget_exhausted",
+            "http_status": 429, "outcome": "not_started",
+        })
         metadata["model_call_limit"] = {
             "reason": "model_call_budget_exhausted",
             "max_model_calls": maximum,
@@ -415,6 +419,17 @@ def _claim(
         )
         try:
             update(claim)
+        except HTTPException as denied:
+            if denied.status_code == 429:
+                # reserve_sample refused the request before billing or network dispatch.
+                kind = "goal_verification_budget_exhausted" if verification_job else "verification_calls_reserved"
+                def record_denial(run, metadata):
+                    fault = {"stage": "model", "phase": "admission", "kind": kind,
+                             "http_status": 429, "outcome": "not_started"}
+                    metadata.setdefault("first_failure", fault)
+                    run.add_event("runtime.model.admission_denied", data=fault)
+                update(record_denial)
+            raise
         except _ModelCallLimitReached as exhausted:
             update(exhausted.record)
             raise HTTPException(429, "Task model-call limit reached") from exhausted
@@ -805,10 +820,15 @@ async def forward_responses(request: Request):
         )
 
     async def record_event(kind: str, message: str = "", **facts: Any) -> None:
-        await update_run(
-            lambda run, _: run.add_event(kind, message, data=facts),
-            generation=binding.metadata.get("generation"),
-        )
+        def record(run, metadata):
+            if facts.get("failure_kind"):
+                metadata.setdefault("first_failure", {
+                    "kind": facts["failure_kind"], "stage": "model", "phase": "admission",
+                    "outcome": "not_started", "http_status": 429,
+                })
+            run.add_event(kind, message, data=facts)
+
+        await update_run(record, generation=binding.metadata.get("generation"))
 
     async def update_call(**facts: Any) -> None:
         await update_run(lambda _, metadata: metadata["model_requests"][request_id].update(facts))
@@ -880,6 +900,14 @@ async def forward_responses(request: Request):
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
                 provider_failure(call, details, rate_limited, refusal)
+                # This survives route retries and the terminal unknown-outcome fence.
+                # Never copy provider payloads, exception text or credentials.
+                metadata.setdefault("first_failure", {
+                    "kind": details["failure_kind"], "stage": "model",
+                    "phase": details.get("stream_phase") or details["request_phase"],
+                    **{k: details[k] for k in ("attempt", "http_status", "stream_frame", "outcome")
+                       if details.get(k) is not None},
+                })
                 run.metadata["runtime_failure_kind"] = details["failure_kind"]
                 run.metadata["runtime_failure_reason"] = details["failure_reason"]
                 run.metadata["runtime_failure_stage"] = "model"

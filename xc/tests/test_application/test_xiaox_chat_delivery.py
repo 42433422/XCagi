@@ -652,8 +652,9 @@ def test_delivery_and_business_write_use_same_host_then_mod_lock_order(
     assert len(state.calls) == 1
 
 
+@pytest.mark.parametrize("changed", [False, True])
 def test_committed_message_recovers_missing_delivery_ack_without_reexecution(
-    runtime_entry, monkeypatch
+    runtime_entry, monkeypatch, changed
 ):
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
@@ -669,6 +670,14 @@ def test_committed_message_recovers_missing_delivery_ack_without_reexecution(
         row = db.get(AIConversation, ack["message_ids"][1])
         assert row.content == completed.final_output["xiaox_result"]["output"]
         digest = json.loads(row.conversation_metadata)["business_harness"]["delivery_result_digest"]
+        if changed:
+            row.content = "other content"
+            db.commit()
+    if changed:
+        assert not reconcile_queued_chat_reply(context, context["turn_id"], completed.run_id)
+        assert queued_delivery_status(state.repository.get(completed.run_id)) != "delivered"
+        assert len(state.calls) == 1
+        return
     _, original = _queued_receipt(completed)
     assert digest == canonical_digest(original["result"])
 

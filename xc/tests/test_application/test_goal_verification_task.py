@@ -467,6 +467,8 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
 
     def script(_binding, _text):
         state.assess(fixture_task_complexity(source=original_task, tools=[f"customers.{action}"]))
+        # Each correction must follow an independent review of the preceding attempt.
+        assert len(state.model_requests) == len(turns)
         first = not turns
         turns.append(first)
         name = "rejected-customer" if first else "recovered-customer"
@@ -513,8 +515,9 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
             settings=state.settings,
         )
     )
-    # Only an existing independent review may request a compensation turn.
-    compensate = eligible and pre_receipt
+    # A settled read failure now enters delivery-time review. A write still
+    # needs a prior review and proof that the original attempt had no effect.
+    compensate = failure == "read" or (failure == "write" and pre_receipt)
     assert len(turns) == (2 if compensate else 1), result
     assert len(state.assessments) == len(turns)
     assert all(row["success"] is True for row in state.assessments)
@@ -529,6 +532,17 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
     assert len(parent.metadata["xiaox_runtime"]["calls"]) == len(turns)
     if compensate:
         assert parent.metadata[JOB_KEY]["state"] == "verified"
+        initial, final = state.model_requests
+        assert initial["original_request"]["text"] == final["original_request"]["text"] == original_task
+        rejected = original["run_id"]
+        corrected = parent.metadata["xiaox_runtime"]["calls"]["corrected-attempt"]
+        assert corrected["child_run_id"] != rejected
+        assert [row["evidence_id"] for row in initial["evidence"]] == [rejected]
+        field = "keyword" if kind == "read" else "unit_name"
+        assert {row["evidence_id"]: (row["state"], row["params"][field]) for row in final["evidence"]} == {
+            rejected: ("failed", "rejected-customer"),
+            corrected["child_run_id"]: ("completed", "recovered-customer"),
+        }
     elif eligible:
         assert JOB_KEY not in parent.metadata and result["execution_state"] == "failed"
     else:
