@@ -15,7 +15,6 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 @pytest.fixture
 def pending(tmp_path, monkeypatch, trusted_actor):
     # Keep the SDK's lazy imports bound to real owner resolution across test cases.
-    actor = trusted_actor(user_id=1, tenant_id=1)
     monkeypatch.setattr(
         "app.infrastructure.mods.install_receipts.read_verified_install",
         lambda _: {
@@ -39,7 +38,7 @@ def pending(tmp_path, monkeypatch, trusted_actor):
         package_sha256="b" * 64,
         receipt_token="fixture-grant-token-long",
     )
-    return actor.request, tmp_path
+    return trusted_actor(user_id=1, tenant_id=1).request, tmp_path
 
 
 def _mock_remote_http(monkeypatch, handler):
