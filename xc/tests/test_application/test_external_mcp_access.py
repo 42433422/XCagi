@@ -212,6 +212,10 @@ def test_operator_configured_services_listed_with_query_and_no_secret_leak(clean
     from app.application.tools.mcp.external_access import valid_directory_observation
 
     assert valid_directory_observation({"query": "伙伴云"}, data)
+    from app.application.tools.platform_read import valid_observation
+
+    assert valid_observation("external_mcp", "list", {"query": "伙伴云"}, listed) is True
+    assert valid_observation("external_mcp", "list", {"query": "其他词"}, listed) is False
     for needle in ("PARTNER", "partner", sid):
         matched = execute_external_mcp("list", {"query": needle}, context)["data"]
         assert sid in matched["matched_service_ids"]
