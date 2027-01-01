@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncGenerator
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import anyio
@@ -46,6 +47,7 @@ from modstore_server.llm_model_concurrency import (
 from modstore_server.llm_model_concurrency import controller as concurrency
 from modstore_server.llm_model_concurrency import (
     is_throttled,
+    quota_cooldown_key,
     retry_after_seconds,
 )
 from modstore_server.llm_model_gates import assert_llm_chat_allowed
@@ -61,6 +63,7 @@ _TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
 _ERRORS: tuple[type[Exception], ...] = (HTTPException, APIError, *RECOVERABLE_ERRORS)
 _QUOTA_REJECTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
 _INPUT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
+logger = logging.getLogger(__name__)
 
 
 def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
@@ -283,6 +286,73 @@ def _error_counters(error: Exception) -> dict[str, str]:
     }
 
 
+def _generation_fields(value: Any) -> bool:
+    return isinstance(value, dict) and not value.keys().isdisjoint(
+        {
+            "output",
+            "output_text",
+            "usage",
+            "choices",
+            "delta",
+            "tool_calls",
+            "response",
+            "output_tokens",
+            "completion_tokens",
+        }
+    )
+
+
+def _no_generation_observed(exc: Exception, detail: Any, transport: ResponsesTransport) -> bool:
+    # OpenAI unwraps .body. Check the original envelope and any explicit
+    # gateway cost as well. A zero cost does not substitute for counters.
+    wire = getattr(exc, "body", None)
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    try:
+        if isinstance(exc, APIStatusError):
+            wire = exc.response.json()
+        if (
+            "x-litellm-response-cost" in headers
+            and not Decimal(str(headers["x-litellm-response-cost"])).is_zero()
+        ):
+            return False
+    except (InvalidOperation, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(wire, dict)
+        and not _generation_fields(wire)
+        and not _generation_fields(detail)
+        and not transport.observed
+        and transport.usage is None
+        and transport.source is None
+    )
+
+
+def _moonshot_quota(detail: dict[str, Any]) -> bool:
+    message = detail["message"]
+    prefix, _, encoded = message.partition(" - ")
+    if prefix in {
+        "litellm.RateLimitError: RateLimitError: OpenAIException",
+        "litellm.RateLimitError: OpenAIException",
+    }:
+        try:
+            envelope, _ = json.JSONDecoder().raw_decode(encoded)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(envelope, dict) or set(envelope) != {"error"}:
+            return False
+        detail = envelope["error"]
+        if not isinstance(detail, dict) or _generation_fields(detail):
+            return False
+    if "type" in detail:
+        return detail["type"] == "exceeded_current_quota_error"
+    # Earlier adapters emitted only the original window notice.
+    return detail.get("message") == (
+        "You've reached your 5-hour usage limit. Your quota will reset when the current "
+        "5-hour window ends. To continue now, purchase extra usage or upgrade your plan: "
+        "https://www.kimi.com/settings/subscription?tab=quota"
+    )
+
+
 def _confirmed_rejection(status: int | None, detail: Any, upstream_vendor: str) -> str | None:
     if status == 403 and _account_overdue(detail):
         return ledger.UPSTREAM_ACCOUNT_OVERDUE
@@ -355,10 +425,7 @@ def _confirmed_rejection(status: int | None, detail: Any, upstream_vendor: str) 
         # 2056 is MiniMax's explicit Token Plan resource-window rejection. It is
         # returned before generation, unlike a disconnect after dispatch.
         return _QUOTA_REJECTED
-    if (
-        vendor == "moonshot"
-        and "You've reached your 5-hour usage limit. Your quota will reset" in message
-    ):
+    if vendor == "moonshot" and _moonshot_quota(detail):
         return _QUOTA_REJECTED
     return None
 
@@ -451,6 +518,21 @@ async def run_billed_responses(
         user_id=uid,
         config_revision=route.config_revision,
     )
+    quota_key = quota_cooldown_key(model_key, uid)
+    if not byok and (remaining := concurrency.cooldown_remaining(db, quota_key)):
+        # Existing keys were reconciled above. A new request has not acquired
+        # a journal row, a wallet hold or any upstream execution rights.
+        raise HTTPException(
+            429,
+            {
+                "code": "MODEL_CONCURRENCY_SATURATED",
+                "scope": "model",
+                "reason": "quota_cooldown",
+                "dispatched": False,
+                "message": "当前模型线路额度冷却中，本次请求未发送。",
+            },
+            headers={"Retry-After": str(remaining)},
+        )
     lease = await concurrency.acquire(db, model_key, wait_s=_CONCURRENCY_WAIT_S, timeout_s=timeout)
     if lease is None:
         # Saturated admission is a local decision: no journal row, no hold, no dispatch.
@@ -626,12 +708,33 @@ async def run_billed_responses(
             rejection_code = _confirmed_rejection(status, detail, runtime["upstream_vendor"])
             counters = _error_counters(exc)
             billable_hold_ok = byok or hold.enabled
+            single_attempt = not (provider == "litellm" or counters) or gateway_single_attempt(
+                counters
+            )
+            if status == 429:
+                no_output = _no_generation_observed(exc, detail, transport)
+                logger.warning(
+                    "Responses 429 quota=%s attempts=%s denied=%s retries_header=%s "
+                    "fallbacks_header=%s gateway_single_attempt=%s no_output=%s hold_ok=%s",
+                    rejection_code == _QUOTA_REJECTED,
+                    transport.attempts,
+                    transport.denied,
+                    "x-litellm-attempted-retries" in counters,
+                    "x-litellm-attempted-fallbacks" in counters,
+                    single_attempt,
+                    no_output,
+                    billable_hold_ok,
+                )
+                if not no_output:
+                    rejection_code = None
+                if rejection_code == _QUOTA_REJECTED and not byok:
+                    concurrency.report_throttled(
+                        db, quota_key, retry_after_seconds(exc, default=60)
+                    )
             verified_named = (
                 transport.attempts == 1
                 and not transport.denied
-                and not (
-                    (provider == "litellm" or counters) and not gateway_single_attempt(counters)
-                )
+                and single_attempt
                 and billable_hold_ok
             )
             pre_generation_4xx = (
@@ -642,6 +745,8 @@ async def run_billed_responses(
             elif pre_generation_4xx:
                 rejection_code = ledger.UPSTREAM_REFUSED
             else:
+                if status == 429 and rejection_code == _QUOTA_REJECTED and not byok:
+                    raise unresolved() from None
                 if not isinstance(exc, _ERRORS):
                     if is_throttled(exc):
                         concurrency.report_throttled(db, model_key, retry_after_seconds(exc))

@@ -390,7 +390,10 @@ def child_continuation(run: AgentRun) -> bool:
     latest = _mapping(_mapping(meta.get("runtime_requests")).get(key))
     task = pending.get("task")
     return (
-        latest.get("source") == "verified_child_receipts" and not latest.get("turn_id")
+        (latest.get("source") == "verified_child_receipts" or (
+            latest.get("source") == "released_model_receipt" and task == run.message
+            and bool(_mapping(meta.get("xiaox_runtime")).get("released_model_attempt"))
+        )) and not latest.get("turn_id")
         and isinstance(task, str) and (task == run.message or task.startswith(run.message + "\n\n【子任务最新回执】\n"))
         and pending.get("input_data") == meta.get("_xiaox_input_data")
         and pending.get("answer_to_waiting_input") is False
@@ -420,6 +423,15 @@ def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] 
     latest_result = _mapping(latest.get("result"))
     pending_task = pending.get("task")
     continuation = child_continuation(run)
+    from app.infrastructure.xiaox.queued_runtime import model_route_recovery
+
+    if model_route_recovery(run, waiting=True):
+        return None, False
+    if continuation and latest.get("source") == "released_model_receipt":
+        if latest.get("state") != "returned" or not _delivery_outcome_matches(run, latest_result):
+            return None, False
+        if latest_result.get("run_id") == run.run_id and latest_result.get("ok") is False:
+            return latest_result, True
     same_turn = (
         isinstance(latest.get("turn_id"), str)
         and pending.get("request_key")
@@ -496,7 +508,7 @@ def queued_delivery_status(run: AgentRun) -> str | None:
     if (
         repaired
         and current_key.startswith("receipt_")
-        and current.get("source") == "verified_child_receipts"
+        and current.get("source") in ("verified_child_receipts", "released_model_receipt")
         and current.get("turn_id") is None
     ):
         # A verified child continuation repairs the original turn; it has no new turn.

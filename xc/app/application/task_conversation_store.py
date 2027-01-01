@@ -341,6 +341,12 @@ def _refresh_queued_turn(
             return {**view, "status": "completed", "message": delivery[0], "reply_completed": True,
                     "business_completed": False, "model_reconciliation_required": True,
                     "requires_reconciliation": False, "retryable": False}
+    from app.infrastructure.xiaox.queued_runtime import model_route_recovery
+
+    if view["status"] in {"queued", "running"} and model_route_recovery(run, waiting=True):
+        return _turn_progress(view, None, "running", {
+            "running": "正在核对原模型请求，最多等待两分钟。确认未执行后将切换备用模型，结果不明时不会重发。"
+        })
     pending = run.metadata.get("_xiaox_queued_request") or {}
     if (
         view["status"] in {"waiting_approval", "waiting_user", "queued", "running"}

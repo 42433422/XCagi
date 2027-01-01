@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -85,6 +86,11 @@ def retry_after_seconds(error: BaseException, default: float = _DEFAULT_COOLDOWN
 
 def is_throttled(error: BaseException) -> bool:
     return getattr(error, "status_code", None) == 429
+
+
+def quota_cooldown_key(key: str, user_id: int) -> str:
+    """Separate account quota feedback from shared capacity and credential pools."""
+    return "quota:" + hashlib.sha256(f"{user_id}:{key}".encode()).hexdigest()
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -206,6 +212,19 @@ class ConcurrencyController:
             db.rollback()
             logger.warning("model concurrency success record failed key=%s error=%s", key, exc)
 
+    def cooldown_remaining(self, db: Session, key: str) -> int:
+        if not self.enabled or time.monotonic() < self._skip_until:
+            return 0
+        try:
+            until = db.query(LlmModelConcurrency.cooldown_until).filter_by(model_key=key).scalar()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.warning("model cooldown lookup failed open")
+            return 0
+        return (
+            max(0, math.ceil((_aware(until) - datetime.now(UTC)).total_seconds())) if until else 0
+        )
+
     def current_limit(self, db: Session, key: str) -> int | None:
         row = db.query(LlmModelConcurrency).filter_by(model_key=key).one_or_none()
         return None if row is None else int(row.limit_value)
@@ -293,6 +312,7 @@ __all__ = [
     "ConcurrencyController",
     "Lease",
     "concurrency_key",
+    "quota_cooldown_key",
     "controller",
     "is_throttled",
     "retry_after_seconds",

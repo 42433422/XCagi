@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Collection
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,6 +20,8 @@ from xcagi_core import (
     feedback_outcome,
     feedback_rates,
     feedback_scores,
+    model_receipt_status,
+    model_routes_match,
     route_setup_unavailable,
 )
 
@@ -64,12 +66,14 @@ from app.domain.task_lifecycle.goal_review_models import (
 logger = logging.getLogger(__name__)
 _MAX_RECORD_BYTES = 1_048_576
 _MAX_HISTORY_BYTES = 8_388_608
+_ROUTE_COOLDOWN_SECONDS = 300
 
 
 class ModelQualityObservation(TypedDict):
     samples: int
     pass_rate: float | None
     observed: bool
+    cooling: NotRequired[bool]
 
 
 def _recorded_review(
@@ -189,6 +193,55 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     return None if observed is None else (route, observed)
 
 
+def _route_availability(key, call) -> bool | None:
+    """A health signal for a different task never releases or retries this request."""
+    if call.get("state") == "completed":
+        if call.get("model_identity_verified") is True and call.get("gateway_attempts_verified") is True:
+            return True
+        return None
+    diagnostic = call.get("diagnostic") or {}
+    if diagnostic.get("output_started") is not False or any(
+        call.get(k) for k in ("observed_model", "provider_response_id", "provider_response_digest")
+    ):
+        return None
+    kind, status = diagnostic.get("failure_kind"), diagnostic.get("http_status")
+    if (kind, status) == ("usage_unsettled", 409) and call.get("state") == "unknown":
+        return False
+    if (call.get("state") != "failed" or diagnostic.get("outcome") != "not_started"
+            or call.get("cost_units") != 0 or (call.get("usage") or {}).get("total_tokens") != 0):
+        return None
+    if (kind, status) in {("model_quota_exhausted", 429), ("model_plan_unavailable", 403)}:
+        return False
+    if (kind, status) == ("model_request_released", 409):
+        proof = call.get("reconciled_rejection")
+        if (call.get("gateway_receipt_state") == "failed" and isinstance(proof, dict)
+                and len(proof) == 3 and model_receipt_status(proof, key) == ("failed", True)):
+            return False
+    return None
+
+
+def _observe_routes(run, candidates, now, latest):
+    metadata = run.metadata
+    runtime = metadata.get("xiaox_runtime") or {}
+    config = runtime.get("runtime_config") or {}
+    routes = metadata.get("runtime_authorized_model_routes")
+    if (metadata.get("runtime_type") != "xiaox" or config.get("key_source") != "platform"
+            or not isinstance(routes, list) or not 1 <= len(routes) <= 3
+            or not model_routes_match(metadata, routes)):
+        return
+    for key, call in (runtime.get("model_requests") or {}).items():
+        route = call.get("route_identity")
+        started = call.get("started_at")
+        if (route not in candidates or route not in routes or call.get("purpose") != "execution"
+                or call.get("gateway_kind") != "market" or type(started) not in (float, int)
+                or not now - _ROUTE_COOLDOWN_SECONDS < started <= now):
+            continue
+        ready = _route_availability(key, call)
+        # A late receipt can update the SQL row long after a newer success.
+        if ready is not None and (route not in latest or (started, ready) > latest[route]):
+            latest[route] = (started, ready)
+
+
 def model_quality_feedback(
     repository: AgentRunRepository,
     *,
@@ -202,6 +255,7 @@ def model_quality_feedback(
 
     Empty observations cannot penalize a candidate. Pass rates are fractions in
     [0, 1], derived only from settled independent reviews of one execution route.
+    Availability is tracked separately, by request start time, never as a failed goal.
     The original authorization and capacity filters still apply.
     Historical snapshots above 1 MiB are unobserved; scan at most 8 MiB/0.5 s.
     """
@@ -218,6 +272,8 @@ def model_quality_feedback(
         or not samples
     ):
         return feedback_rates(samples)
+    latest: dict[str, tuple[float, bool]] = {}
+    now = time.time()
     try:
         with repository.transaction(read_only=True) as db:
             records = (
@@ -225,7 +281,7 @@ def model_quality_feedback(
                 .filter(
                     AgentRunRecord.user_id == user_id,
                     AgentRunRecord.intent == "xiaox.runtime",
-                    AgentRunRecord.status.in_(("completed", "blocked")),
+                    AgentRunRecord.status.in_(("completed", "blocked", "failed")),
                     func.length(AgentRunRecord.payload_json) <= _MAX_RECORD_BYTES,
                 )
                 .order_by(AgentRunRecord.updated_at.desc(), AgentRunRecord.run_id.desc())
@@ -253,6 +309,9 @@ def model_quality_feedback(
                         or mod_id_of_run(run) != mod_id
                     ):
                         continue
+                    _observe_routes(run, samples, now, latest)
+                    if run.status == "failed":
+                        continue
                     outcome = _run_outcome(run)
                 except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
                     continue  # Malformed historical evidence is unobserved, not a failed task.
@@ -260,8 +319,12 @@ def model_quality_feedback(
                     samples[outcome[0]].append(outcome[1])
     except SQLAlchemyError as exc:
         logger.warning("model goal feedback unavailable (%s)", type(exc).__name__)
-        samples = {key: [] for key in samples}
-    return feedback_rates(samples)
+        return feedback_rates({key: [] for key in samples})
+    observations = feedback_rates(samples)
+    for route, (_, ready) in latest.items():
+        if not ready:
+            observations[route]["cooling"] = True
+    return observations
 
 
 from dataclasses import dataclass, replace
@@ -285,6 +348,30 @@ class RoutingScope:
     repository: AgentRunRepository
     tenant_id: str
     mod_id: str
+
+
+def _available_candidates(router, request, candidates, observations):
+    """Preserve named selections and keep the original set if no healthy route fits."""
+    cooling = {key for key, row in observations.items() if row.get("cooling") is True}
+    if not cooling or len(candidates) == 1:
+        return candidates
+    preferred = router.route(request).model_name
+    available = []
+    for candidate in candidates:
+        route = candidate.route
+        if route.identity in cooling:
+            if preferred in (route.model, route.response_model) or route.model == f"{route.provider_id}/{preferred}":
+                return candidates
+            continue
+        if not router.fits_task_budget(request, route):
+            continue
+        if request.required_capabilities:
+            try:
+                candidate.require_capabilities(request.required_capabilities)
+            except RuntimePolicyError:
+                continue
+        available.append(candidate)
+    return available or candidates
 
 
 def account_task_routes(
@@ -422,6 +509,8 @@ def account_task_routes(
                     candidate.route.identity for candidate in candidates if candidate.route
                 ],
             )
+            if not diagnostic:
+                candidates = _available_candidates(router, routing_request, candidates, observations)
             quality_scores = feedback_scores(observations)
         select = router.select_qualified if diagnostic else router.select_authorized
         selected = select(

@@ -146,9 +146,49 @@ def record_host_exit(run: Any, metadata: dict[str, Any], reason: str) -> None:
     run.add_event(_HOST_EXIT, data=fact)
 
 
+def released_dispatch(metadata: dict[str, Any], key: str) -> bool:
+    """Original market release, no native output or business callbacks. Never invent turn/completed."""
+    prior = metadata.get("runtime_attempt") or {}
+    turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id")) or {}
+    requests = metadata.get("model_requests") or {}
+    call = requests.get(key) or {}
+    diagnostic = call.get("diagnostic") or {}
+    release = call.get("reconciled_rejection") or {}
+    if call.get("gateway_receipt_state") == "completed":
+        from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
+        from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED, verified_refusal
+
+        scope = PlatformModelReceiptScope(**call["receipt_scope"])
+        proven = (
+            release.get("code") == MODEL_QUOTA_EXHAUSTED and verified_refusal(scope, release, execution=True)
+            and diagnostic.get("failure_kind") == "model_quota_exhausted"
+        )
+    else:
+        proven = (
+            call.get("gateway_receipt_state") == "failed"
+            and release == {"client_request_id": key, "state": "failed", "retry_safe": True}
+            and release.get("retry_safe") is True and diagnostic.get("failure_kind") == "model_request_released"
+        )
+    return (
+        len(requests) == 1 and metadata.get("calls") == {} and not metadata.get("model_reconciliation_required")
+        and prior.get("host_exit") == "failed" and prior.get("host_attempt") == 1
+        and turn.get("generation") == prior.get("generation") and turn.get("state") == "interrupted"
+        and turn.get("items") == {} and call.get("portable_fallback") is True
+        and call.get("purpose") == "execution" and call.get("gateway_kind") == "market"
+        and proven and call.get("state") == "failed" and (call.get("receipt_scope") or {}).get("key_source") == "platform"
+        and diagnostic.get("output_started") is False and diagnostic.get("outcome") == "not_started"
+        and call.get("cost_units") == 0 and (call.get("usage") or {}).get("total_tokens") == 0
+        and not any(call.get(field) for field in ("observed_model", "provider_response_id", "provider_response_digest"))
+    )
+
+
 def require_settled_runtime_attempt(metadata: dict[str, Any]) -> None:
     """An unfinished native dispatch cannot be replayed from a later host start."""
     if native_attempt_unsettled(metadata):
+        key = metadata.get("released_model_attempt")
+        prior = metadata.get("runtime_attempt") or {}
+        if key and metadata.get("generation") == prior.get("generation", 0) + 1 and released_dispatch(metadata, key):
+            return
         from app.infrastructure.xiaox.binding import XiaoxBindingError
 
         raise XiaoxBindingError(
@@ -316,6 +356,9 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     expected = {key: copy.deepcopy(metadata.get(key)) for key in ("thread_id", "generation")}
     expected["runtime_attempt"] = copy.deepcopy(previous_metadata.get("runtime_attempt"))
     expected["turn_id"] = previous_metadata.get("turn_id")
+    if previous_metadata.get("released_model_attempt"):
+        for field in ("released_model_attempt", "model_requests", "calls", "model_reconciliation_required"):
+            expected[field] = previous_metadata.get(field)
     if prior is not None:
         expected["lifecycle"] = copy.deepcopy(prior)
     for event in incoming:

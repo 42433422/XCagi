@@ -748,6 +748,7 @@ def resume_ready_xiaox_runs(
     from app.infrastructure.xiaox.lifecycle import canonical_digest
     from app.infrastructure.xiaox.queued_runtime import (
         enqueue_resume,
+        model_route_recovery,
         resume_candidates,
         stage_resume_request,
     )
@@ -794,6 +795,10 @@ def resume_ready_xiaox_runs(
                     continue
             current = refresh_xiaox_receipts(candidate, repository=repository)
             binding = store.get(current.run_id)
+            if route := model_route_recovery(binding.run):
+                enqueue_resume(store, binding.run, None, released_route=route)
+                count += 1
+                continue
             if not projection_allowed(current) or binding.metadata.get("waiting_input"):
                 continue
             rows = store.receipt_snapshot(current.run_id)

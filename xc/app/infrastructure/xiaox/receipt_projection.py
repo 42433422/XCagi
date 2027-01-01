@@ -59,6 +59,43 @@ from app.infrastructure.xiaox.receipts import project_child_calls
 logger = logging.getLogger(__name__)
 
 
+def read_market_receipt(endpoint, key, headers, deadline, timeout):
+    """Read the host-bound ledger only. No redirect, provider URL or model POST."""
+    import httpx
+
+    with httpx.Client(
+        timeout=max(0.1, min(timeout, 3.0, deadline - time.monotonic())),
+        follow_redirects=False, trust_env=False,
+    ) as client:
+        with client.stream("GET", endpoint + key, headers=headers) as response:
+            response.raise_for_status()
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                raw.extend(chunk)
+                if len(raw) > 16_777_216 or time.monotonic() >= deadline:
+                    raise ValueError("Original model receipt exceeds its read budget")
+    return strict_json_loads(raw)
+
+
+def release_status(payload, key, call, route):
+    from app.infrastructure.llm.retry_policy import verified_refusal
+
+    # A stale processing row may also read "failed", without proof of release.
+    state, safe = model_receipt_status(payload, key)
+    diagnostic = call.get("diagnostic") or {}
+    if any(call.get(field) for field in ("observed_model", "provider_response_id", "provider_response_digest")):
+        return state, None
+    if (state == "failed" and safe and set(payload) == {"state", "client_request_id", "retry_safe"}
+            and diagnostic.get("failure_kind") == "usage_unsettled"
+            and diagnostic.get("http_status") == 409 and diagnostic.get("output_started") is False):
+        return state, payload
+    if state == "completed" and set(payload) == {"state", "client_request_id", "rejection"}:
+        rejection = payload["rejection"]
+        if isinstance(rejection, dict) and verified_refusal(route, rejection, execution=True):
+            return state, rejection
+    return state, None
+
+
 def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRun:
     """Read bounded original receipts; this path never sends a model or tool call.
 
@@ -73,7 +110,6 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
         ModelReservationError,
         PlatformModelReceiptScope,
     )
-    from app.infrastructure.llm.retry_policy import verified_refusal
     from app.infrastructure.xiaox.model_checkpoint import original_model_response
     from app.infrastructure.xiaox.model_gateway import (
         _ZERO_USAGE,
@@ -122,30 +158,8 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             store.update(run.run_id, claim)
             if claimed is None:
                 continue
-            with httpx.Client(
-                timeout=max(0.1, min(connection.timeout, 3.0, deadline - time.monotonic())),
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                with client.stream("GET", endpoint + key, headers=connection.headers()) as response:
-                    response.raise_for_status()
-                    raw = bytearray()
-                    for chunk in response.iter_bytes():
-                        raw.extend(chunk)
-                        if len(raw) > 16_777_216 or time.monotonic() >= deadline:
-                            raise ValueError("Original model receipt exceeds its read budget")
-            payload = strict_json_loads(raw)
-            gateway_state, retry_safe = model_receipt_status(payload, key)
-            # Only the original authenticated ledger can certify a released
-            # attempt. A stale processing row also reads "failed" without this flag.
-            diagnostic = claimed.get("diagnostic") or {}
-            released = (
-                gateway_state == "failed" and retry_safe
-                and set(payload) == {"state", "client_request_id", "retry_safe"}
-                and diagnostic.get("failure_kind") == "usage_unsettled"
-                and diagnostic.get("http_status") == 409 and diagnostic.get("output_started") is False
-                and not claimed.get("observed_model")
-            )
+            payload = read_market_receipt(endpoint, key, connection.headers(), deadline, connection.timeout)
+            gateway_state, released = release_status(payload, key, claimed, expected)
             if gateway_state != "completed" and not released:
                 if gateway_state in {
                     "processing",
@@ -182,16 +196,9 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                     expected_request=copy.deepcopy(call), **evidence,
                 )
 
-            rejection = payload if released else payload.get("rejection")
-            if isinstance(rejection, dict):
-                if (
-                    repair_inventory
-                    or call.get("provider_response_id")
-                    or call.get("provider_response_digest")
-                ):
-                    continue
-                if released or verified_refusal(expected, rejection, execution=True):
-                    finish(_ZERO_USAGE, reconciled_rejection=rejection)
+            if released or "rejection" in payload:
+                if released and not repair_inventory:
+                    finish(_ZERO_USAGE, reconciled_rejection=released)
                 continue
             terminal = original_model_response(
                 call, payload.get("response"), expected.response_model
@@ -329,6 +336,28 @@ def project_receipt_state(
     return projected
 
 
+def project_released_model(run: AgentRun) -> AgentRun | None:
+    """Project a settled, pre-output refusal before the same transaction queues the next route."""
+    from app.infrastructure.xiaox.queued_runtime import model_route_recovery, stage_resume_request
+
+    if not (candidate := model_route_recovery(run)):
+        return None
+    native = run.metadata[_KEY]
+    if not _binding_closed(native, run) or run.metadata.get("stream_interruption"):
+        return None
+    XiaoxBindingStore._validate_goal(run, native)
+    key, route = candidate
+    native["released_model_attempt"] = key
+    run.metadata.pop("non_retryable", None)
+    run.metadata.pop("recovery", None)
+    run.metadata["runtime_effective_model_route"] = route
+    run.add_event("runtime.model.switched", "原请求已确认未执行，使用已授权备用模型继续原任务",
+                  {"model_request_id": key, "to": route})
+    digest = canonical_digest({"model_request_id": key, "route": route})
+    stage_resume_request(run, "receipt_" + digest, digest, "released_model_receipt")
+    return run
+
+
 def valid_receipt_projection_update(
     run: AgentRun, previous: AgentRun, *, verified_child_recovery: bool = False
 ) -> bool:
@@ -368,7 +397,9 @@ def valid_receipt_projection_update(
     calls = (previous.metadata.get("xiaox_runtime") or {}).get("calls")
     if not isinstance(calls, dict) or any(not isinstance(call, dict) for call in calls.values()):
         return False
-    expected = project_receipt_state(
+    expected = project_released_model(copy.deepcopy(previous)) if (
+        previous.status == "blocked" and verified_child_recovery
+    ) else project_receipt_state(
         copy.deepcopy(previous),
         [{"call_id": call_id, **call} for call_id, call in calls.items()],
         verified_child_recovery=verified_child_recovery,
@@ -393,6 +424,11 @@ def valid_receipt_projection_update(
         snapshot["events"] = snapshot["events"][:boundary] + tail
         return snapshot
 
+    if previous.status == "blocked" and verified_child_recovery:
+        key = expected.metadata["runtime_current_request_key"]
+        expected.metadata["runtime_requests"][key]["created_at"] = (
+            run.metadata.get("runtime_requests", {}).get(key, {}).get("created_at")
+        )
     return evidence(run) == evidence(expected)
 
 
