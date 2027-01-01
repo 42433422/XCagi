@@ -784,7 +784,7 @@ def test_public_table_citations_separate_original_text_metadata_and_markdown():
     document["response_excerpt"] = "37 minutes"
     assert not _first_turn_errors(rows, output, item)
     fact = search["source_excerpt"]
-    for excerpt in ("Sensor guide", url, line, json.dumps(result["sources"][0])):
+    for excerpt in ("Sensor guide", "Sensor\n guide", url, line, json.dumps(result["sources"][0])):
         search["source_excerpt"] = excerpt
         [issue] = _first_turn_errors(rows, output, item)
         assert "原文摘录，child-read" in issue and "content" in issue and "答复摘录" not in issue
@@ -795,6 +795,28 @@ def test_public_table_citations_separate_original_text_metadata_and_markdown():
     search["source_excerpt"] = fact
     [issue] = _first_turn_errors(rows, output, item)
     assert "原文摘录" not in issue and "答复摘录，child-document、child-read" in issue
+
+
+def test_previous_read_citations_preserve_tokens_and_origin_across_paragraphs():
+    from app.domain.task_lifecycle.goal_review_models import GoalAssessment, read_citation_issue
+
+    step = {"child_run_id": "previous", "observed_at": "2026-11-22T10:00:01Z", "tool_id": "external_mcp",
+            "action": "read", "content": "Refresh interval:\r\n  37 minutes."}
+    request = {"input_data": {"previous_task": {"source_run_id": "original", "verified_steps": [step]}}}
+    output = "Outdoor sensors 每 37 分钟刷新。\n\n来源：https://docs.example.org/sensor"
+    excerpt = output.replace("\n", "")
+    item = goal("概括上次结果并附链接", kind="reply", evidence_ids=["response"])
+
+    def issue(answer=excerpt, source="Refresh interval: 37 minutes.", key="previous"):
+        item["read_citations"] = [{"evidence_id": key, "source_excerpt": source, "response_excerpt": answer}]
+        return read_citation_issue(GoalAssessment.model_validate(item), {"response"}, {}, set(), output, request)
+
+    assert not issue() and not issue(output.replace("\n\n", " "))
+    for before, after in (("37", "3 7"), ("37", "38"), ("Outdoor sensors", "Outdoorsensors"),
+                          ("刷新", "不刷新"), ("/sensor", "/other"), ("/sensor", "/sen\nsor")):
+        assert "答复摘录" in issue(excerpt.replace(before, after))
+    assert "原文摘录" in issue(source="Refresh interval: 37minutes.")
+    assert "证据绑定" in issue(key="unrelated")
 
 
 @pytest.mark.parametrize("state", ["blocked", "failed", "completed"])

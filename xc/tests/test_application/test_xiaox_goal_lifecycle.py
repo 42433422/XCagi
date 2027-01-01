@@ -111,7 +111,9 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     if lost_final:
         assert not state.model_requests, "lost SDK completion is not an independent goal review"
     else:
-        assert len(state.model_requests) == int(pre_receipt)
+        # Neither schema can infer this free-form answer from two tool receipts.
+        assert [req["task"] for req in state.model_requests] == ["verify_runtime_goal"]
+        assert (contract["scope"].get("completion_basis") == "receipts") is not pre_receipt
         assert parent.status == "completed" and result["runtime_completed"] is True
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     snapshot = reopened.receipt_snapshot(parent.run_id)

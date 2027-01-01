@@ -474,6 +474,14 @@ def _public_result(row):
     return None
 
 
+def _citation_text(text: str) -> str:
+    """Fold layout whitespace without joining words, numbers or URL fragments."""
+    parts = re.split(r"(https?://\S+)", " ".join(text.split()), flags=re.I)
+    # Paragraph spacing after a Chinese sentence terminator is optional.
+    parts[::2] = [re.sub(r"(?<=[。！？；]) ", "", part) for part in parts[::2]]
+    return "".join(parts)
+
+
 def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> str:
     """Check all host bindings before diagnosing any correctable excerpt errors."""
     citations = goal.read_citations
@@ -502,7 +510,7 @@ def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> 
                 return f"证据绑定，{key} 的实发参数、时点或回执正文未通过核验"
             contents[key] = data["content"]
             metadata_only[key] = {
-                value for src in data.get("sources") or () if isinstance(src, dict)
+                _citation_text(value) for src in data.get("sources") or () if isinstance(src, dict)
                 for value in (src.get("url"), src.get("file"), src.get("title")) if isinstance(value, str)
             }
             if row["action"] == "document":
@@ -520,19 +528,25 @@ def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> 
     if cited - contents.keys():
         return "证据绑定，引文引用了目标以外的回执"
     missing = sorted(contents.keys() - cited) if goal.kind == "read" else []
-    source = sorted({item.evidence_id for item in citations
-                     if not item.source_excerpt.strip() or item.source_excerpt not in contents[item.evidence_id]
-                     or item.source_excerpt.strip() in metadata_only.get(item.evidence_id, ())
-                     or re.fullmatch(r"https?://\S+", item.source_excerpt.strip(), re.I)})
-    reply = sorted({item.evidence_id for item in citations
-                    if not item.response_excerpt.strip() or item.response_excerpt not in output})
+    texts = {key: _citation_text(contents[key]) for key in cited}
+    response = _citation_text(output) if citations else ""
+    source, reply = set(), set()
+    for item in citations:
+        key = item.evidence_id
+        excerpt = _citation_text(item.source_excerpt)
+        if (not excerpt or excerpt not in texts[key] or excerpt in metadata_only.get(key, ())
+                or re.fullmatch(r"https?://\S+", excerpt, re.I)):
+            source.add(key)
+        answer = _citation_text(item.response_excerpt)
+        if not answer or answer not in response:
+            reply.add(key)
     issues = []
     if missing:
         issues.append("缺少引文，补齐 " + "、".join(missing))
     if source:
-        issues.append("原文摘录，" + "、".join(source) + " 仅可逐字摘自对应 content，不能抄 sources 或 JSON")
+        issues.append("原文摘录，" + "、".join(sorted(source)) + " 仅可逐字摘自对应 content，不能抄 sources 或 JSON")
     if reply:
-        issues.append("答复摘录，" + "、".join(reply) + " 须逐字摘自 response，保留 Markdown 标记或仅取标记内的连续短句")
+        issues.append("答复摘录，" + "、".join(sorted(reply)) + " 须逐字摘自 response，保留 Markdown 标记或仅取标记内的连续短句")
     return "。".join(issues)
 
 

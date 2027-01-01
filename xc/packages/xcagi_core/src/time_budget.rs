@@ -73,7 +73,7 @@ pub fn io_seconds(limit: f64, inherited: f64) -> f64 {
     }
 }
 
-pub const REVIEW_MAX_SECONDS: f64 = 90.0;
+pub const REVIEW_MAX_SECONDS: f64 = 150.0;
 
 #[cfg_attr(feature = "python", pyfunction)]
 pub fn verification_time_seconds(total_seconds: f64) -> f64 {
