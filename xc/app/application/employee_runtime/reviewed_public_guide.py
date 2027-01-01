@@ -20,6 +20,7 @@ class ReviewedGuideEvidence:
     tenant_id: str
     actor_id: str
     evidence_sha256: str
+    query_sha256: str
     tool_id: str = "support_public"
     action: str = "guide"
 
@@ -76,8 +77,16 @@ def verified_public_guide_evidence(
         return None
     if current is None or current != original:
         return None
+    from app.application.support_employee_origin import _canonical
+
     return ReviewedGuideEvidence(
-        run.run_id, call.call_id, step.step_id, tenant_id, actor_id, original
+        run.run_id,
+        call.call_id,
+        step.step_id,
+        tenant_id,
+        actor_id,
+        original,
+        _canonical(call.params["query"]),
     )
 
 
@@ -199,6 +208,33 @@ def _contract_digest(spec):
     ).hexdigest()
 
 
+def _current_grant(conn, employee, tool_id, version_id, spec):
+    """Check the recipient inside the same registry snapshot as the review event."""
+    from app.application.agent_tool_contracts import ToolLifecycleError, validate_input_schema
+    from app.application.agent_tool_lifecycle import _assert_invoke
+    from app.application.agent_tool_registry_store import _tool_row, _version_row
+
+    row = _tool_row(conn, employee, tool_id)
+    version = _version_row(conn, tool_id, version_id)
+    _assert_invoke(conn, employee, row, version)
+    grants = conn.execute(
+        """SELECT id FROM permissions WHERE tenant_id=? AND tool_id=?
+           AND subject_type='employee' AND subject_id=? AND effect='grant'
+           AND revoked_at IS NULL LIMIT 2""",
+        (employee.tenant_id, tool_id, employee.employee_id),
+    ).fetchall()
+    if (
+        len(grants) != 1
+        or row["scope"] != "employee"
+        or row["employee_id"] != employee.employee_id
+        or row["current_version_id"] != version_id
+        or version["tenant_id"] != employee.tenant_id
+        or json.loads(version["schema_json"]) != validate_input_schema(spec.input_schema)
+    ):
+        raise ToolLifecycleError("review_contract_mismatch", "原岗位、版本或参数契约不匹配", 409)
+    return grants[0]["id"]
+
+
 def _record_approved_public_guide_binding(
     actor,
     *,
@@ -215,15 +251,8 @@ def _record_approved_public_guide_binding(
     NOT create tools, grant permissions or publish versions. Those remain the
     original lifecycle operations. A new version requires a distinct review.
     """
-    from app.application.agent_tool_contracts import ToolLifecycleError, validate_input_schema
-    from app.application.agent_tool_lifecycle import _assert_invoke
-    from app.application.agent_tool_registry_store import (
-        _audit,
-        _connect,
-        _tool_row,
-        _tx,
-        _version_row,
-    )
+    from app.application.agent_tool_contracts import Actor, ToolLifecycleError
+    from app.application.agent_tool_registry_store import _audit, _connect, _tx
 
     if (
         actor.role != "admin"
@@ -233,7 +262,9 @@ def _record_approved_public_guide_binding(
         raise ToolLifecycleError("review_binding_denied", "未授权的只读技能绑定", 403)
     if (
         verified_origin.get("verified") is not True
+        or not recipient_employee_id
         or verified_origin.get("recipient_employee_id") != recipient_employee_id
+        or verified_origin.get("query_sha256") != evidence.query_sha256
         or not all(
             isinstance(verified_origin.get(k), str) and verified_origin[k]
             for k in ("origin_run_id", "correlation_id", "query_sha256")
@@ -246,23 +277,12 @@ def _record_approved_public_guide_binding(
     conn = _connect()
     try:
         with _tx(conn):
-            row = _tool_row(conn, actor, tool_id)
-            version = _version_row(conn, tool_id, version_id)
-            _assert_invoke(conn, actor, row, version)
-            if (
-                row["scope"] != "employee"
-                or not recipient_employee_id
-                or row["employee_id"] != recipient_employee_id
-                or row["current_version_id"] != version_id
-                or version["tenant_id"] != actor.tenant_id
-                or json.loads(version["schema_json"]) != validate_input_schema(spec.input_schema)
-            ):
-                raise ToolLifecycleError(
-                    "review_contract_mismatch", "原岗位、版本或参数契约不匹配", 409
-                )
+            recipient = Actor(actor.actor_id, "employee", recipient_employee_id, actor.tenant_id)
+            grant_id = _current_grant(conn, recipient, tool_id, version_id, spec)
             detail = {
                 "version_id": version_id,
-                "employee_id": row["employee_id"],
+                "employee_id": recipient_employee_id,
+                "grant_id": grant_id,
                 "source_run_id": evidence.source_run_id,
                 "source_call_id": evidence.source_call_id,
                 "source_step_id": evidence.source_step_id,
@@ -278,7 +298,7 @@ def _record_approved_public_guide_binding(
             )
             for event in prior:
                 saved = json.loads(event["detail_json"])
-                if saved.get("version_id") == version_id:
+                if saved.get("version_id") == version_id and saved.get("grant_id") == grant_id:
                     if saved == detail:
                         return {"kind": _BIND_EVENT, "detail": detail, "already_recorded": True}
                     raise ToolLifecycleError(
@@ -298,9 +318,8 @@ def resolve_approved_public_guide_binding(
     real executor must check its current scope again at invocation. No stored
     arguments, customer data or direct dispatch are returned by this function.
     """
-    from app.application.agent_tool_contracts import ToolLifecycleError, validate_input_schema
-    from app.application.agent_tool_lifecycle import _assert_invoke
-    from app.application.agent_tool_registry_store import _connect, _tool_row, _version_row
+    from app.application.agent_tool_contracts import ToolLifecycleError
+    from app.application.agent_tool_registry_store import _connect
 
     if actor.role != "employee" or not actor.employee_id or current_authorized_spec is None:
         return None
@@ -310,26 +329,16 @@ def resolve_approved_public_guide_binding(
     conn = _connect()
     try:
         conn.execute("BEGIN")
-        row = _tool_row(conn, actor, tool_id)
-        version = _version_row(conn, tool_id, version_id)
-        _assert_invoke(conn, actor, row, version)
-        if (
-            row["scope"] != "employee"
-            or row["employee_id"] != actor.employee_id
-            or row["current_version_id"] != version_id
-            or version["tenant_id"] != actor.tenant_id
-            or json.loads(version["schema_json"])
-            != validate_input_schema(current_authorized_spec.input_schema)
-        ):
-            return None
+        grant_id = _current_grant(conn, actor, tool_id, version_id, current_authorized_spec)
         events = conn.execute(
-            "SELECT detail_json FROM events WHERE tenant_id=? AND tool_id=? AND kind=? AND actor_role='admin' ORDER BY id DESC",
+            "SELECT id, detail_json FROM events WHERE tenant_id=? AND tool_id=? AND kind=? AND actor_role='admin' ORDER BY id DESC",
             (actor.tenant_id, tool_id, _BIND_EVENT),
         )
         for event in events:
             detail = json.loads(event["detail_json"])
             if (
                 detail.get("version_id") == version_id
+                and detail.get("grant_id") == grant_id
                 and detail.get("employee_id") == actor.employee_id
                 and detail.get("contract_digest") == digest
             ):
@@ -337,6 +346,7 @@ def resolve_approved_public_guide_binding(
                     "tool_id": "support_public",
                     "action": "guide",
                     "reviewed_tool_id": tool_id,
+                    "review_event_id": event["id"],
                     "version_id": version_id,
                     "contract_digest": digest,
                 }
@@ -415,9 +425,11 @@ def approve_public_guide_for_original_employee(
         tenant=evidence.tenant_id,
         turn_id=parent_context["turn_id"],
     )
-    if not actual or (actual.get("child_run_id"), actual.get("call_id")) != (
-        evidence.source_run_id,
-        evidence.source_call_id,
+    if (
+        not actual
+        or actual.get("child_run_id") != evidence.source_run_id
+        or actual.get("call_id") != evidence.source_call_id
+        or actual["data"].get("evidence_sha256") != evidence.evidence_sha256
     ):
         return None
     origin = read_verified_support_origin(
