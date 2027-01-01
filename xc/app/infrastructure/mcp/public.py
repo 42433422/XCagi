@@ -188,11 +188,12 @@ def _excerpt(text, terms, limit):
     """Keep short evidence intact. For long passages prefer a whole section or table row."""
     if len(text) <= limit:
         return text
-    best, focus, offset = (0, 0), 0, 0
+    best, focus, offset = (0, 0, True), 0, 0
     for line in text.splitlines(keepends=True):
         folded = line.casefold()
         matches = [term for term in terms if term in folded]
-        score = len(matches), sum(map(len, matches))
+        # At equal coverage prefer context over a heading repeating only the query.
+        score = len(matches), sum(map(len, matches)), folded.strip(" #*\t\r\n") != " ".join(matches)
         if score > best:
             best, focus = score, offset + folded.find(max(matches, key=len))
         offset += len(line)
