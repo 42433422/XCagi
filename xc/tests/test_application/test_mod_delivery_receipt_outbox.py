@@ -3,18 +3,18 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import Request
 
 from app.application import mod_delivery_receipt_outbox as outbox
 from app.application.private_mod_delivery_artifacts import DeliveryRemoteError
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @pytest.fixture
-def pending(tmp_path, monkeypatch):
+def pending(tmp_path, monkeypatch, trusted_actor):
+    # Keep the SDK's lazy imports bound to real owner resolution across test cases.
     monkeypatch.setattr(
         "app.infrastructure.mods.install_receipts.read_verified_install",
         lambda _: {
@@ -29,14 +29,6 @@ def pending(tmp_path, monkeypatch):
         lambda: "fixture-device-123456",
     )
     monkeypatch.setattr("app.build_identity.build_identity", lambda: {"git_sha": "a" * 40})
-    monkeypatch.setattr(
-        "app.infrastructure.auth.dependencies.get_logged_in_user",
-        lambda request: SimpleNamespace(id=1),
-    )
-    monkeypatch.setattr(
-        "app.application.tenant_workspace_prefs.resolve_workspace_owner_id",
-        lambda request, user: "tenant:1",
-    )
     outbox.record_installed_delivery(
         owner="tenant:1",
         ticket_id=9,
@@ -46,7 +38,7 @@ def pending(tmp_path, monkeypatch):
         package_sha256="b" * 64,
         receipt_token="fixture-grant-token-long",
     )
-    return Request({"type": "http", "headers": []}), tmp_path
+    return trusted_actor(user_id=1, tenant_id=1).request, tmp_path
 
 
 def _mock_remote_http(monkeypatch, handler):
@@ -300,12 +292,8 @@ async def test_unverified_server_runtime_stays_pending_until_verified(pending, m
 
 
 @pytest.mark.asyncio
-async def test_account_switch_does_not_report_other_owners_grant(pending, monkeypatch):
-    request, _ = pending
-    monkeypatch.setattr(
-        "app.application.tenant_workspace_prefs.resolve_workspace_owner_id",
-        lambda request, user: "tenant:2",
-    )
+async def test_account_switch_does_not_report_other_owners_grant(pending, monkeypatch, trusted_actor):
+    request = trusted_actor(user_id=2, tenant_id=2).request
 
     async def unexpected(*args, **kwargs):
         pytest.fail("another owner's receipt must not be sent")
@@ -696,7 +684,7 @@ async def test_install_waits_for_receipt_refresh_lock(pending, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("slow_position", [0, 1])
 async def test_bounded_retry_rotates_after_timeout_and_preserves_written_progress(
-    pending, monkeypatch, slow_position
+    pending, monkeypatch, slow_position, trusted_actor
 ):
     request, root = pending
     outbox.record_installed_delivery(
@@ -737,7 +725,8 @@ async def test_bounded_retry_rotates_after_timeout_and_preserves_written_progres
     assert json.loads(paths[slow_position].read_text())["installed_reported"] is False
 
     # Login resolves the account again. The cursor is recovered from its on-disk outbox.
-    second = await outbox.retry_delivery_receipts_for_session("renewed-session", "account-token")
+    renewed = trusted_actor(user_id=1, tenant_id=1)
+    second = await outbox.retry_delivery_receipts_for_session(renewed.session_id, "account-token")
     assert first["installed_reported"] + second["installed_reported"] == 1
     assert second["incomplete"] == 1
     assert sent.count(fast) == 1

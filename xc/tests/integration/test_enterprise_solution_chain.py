@@ -199,6 +199,8 @@ def test_one_original_order_from_contact_to_desktop(
     with state.actor.factory() as db:
         seed_rbac(db.get_bind(), logger=logging.getLogger(__name__))
     _platform_account(state)
+    # CRM opens app.db.SessionLocal directly. Its reads must use the same isolated actor DB.
+    monkeypatch.setattr("app.db.SessionLocal", state.actor.factory)
     state.review = lambda prompt: fixture_goal_review(prompt, kind="read")
     # Keep the production bridge, CSRF handshake and bearer client. Replace only
     # the socket transport so every request enters the real market ASGI stack.
@@ -218,9 +220,10 @@ def test_one_original_order_from_contact_to_desktop(
             raise httpx.ReadError("test disconnect after the receipt committed", request=request)
 
     def local_client(**options):
-        return original_client(
-            transport=transport, event_hooks={"response": [lose_first_receipt_response]}, **options
-        )
+        # The goal verifier supplies its own model transport; only market clients need the bridge.
+        if "transport" not in options:
+            options.update(transport=transport, event_hooks={"response": [lose_first_receipt_response]})
+        return original_client(**options)
 
     monkeypatch.setattr(
         host_api, "httpx", SimpleNamespace(AsyncClient=local_client, HTTPError=httpx.HTTPError)

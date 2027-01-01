@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import atexit
-import glob
 import hashlib
 import json
 import logging
+import os
+import pwd
 import shutil
 import struct
 import tempfile
 import time
-from threading import Lock
-import os
-import pwd
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any
+
+from app.utils.operational_errors import BOUNDARY_ERRORS
 
 
 def _real_home() -> str:
@@ -29,13 +31,64 @@ def _candidate_roots() -> list[Path]:
     env = os.environ.get("XCAGI_WECHAT_DB_ROOT", "").strip()
     if env and os.path.isdir(env):
         return [Path(env)]
-    pattern = os.path.join(
-        _real_home(),
-        "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/*/db_storage",
-    )
-    roots = [Path(p) for p in glob.glob(pattern) if os.path.isdir(p)]
-    roots.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return roots
+    base = Path(_real_home()) / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+    try:
+        roots = (p / "db_storage" for p in base.iterdir() if not p.name.startswith("."))
+        return sorted((p for p in roots if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)
+    except FileNotFoundError:
+        return []
+
+
+# As in experience_readback, a blocked macOS prompt keeps its slot without
+# delaying shutdown. Paths and results belong exclusively to the caller.
+_discovery_slot = Lock()
+
+
+def _discover(budget: float) -> list[Path]:
+    deadline = time.monotonic() + budget
+    pending: Future[list[Path]] = Future()
+
+    def scan():
+        try:
+            pending.set_result(_candidate_roots())
+        except BOUNDARY_ERRORS as exc:
+            pending.set_exception(exc)
+        finally:
+            _discovery_slot.release()
+
+    if budget <= 0 or not _discovery_slot.acquire(timeout=budget):
+        raise TimeoutError
+    try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        Thread(target=scan, daemon=True, name="wechat-directory").start()
+    except BOUNDARY_ERRORS:
+        _discovery_slot.release()
+        raise
+    return pending.result(timeout=max(0, deadline - time.monotonic()))
+
+
+def _directory_source():
+    from app.application.tool_execution_deadline import remaining_invocation_seconds
+
+    keys = _load_keys()
+    root = None
+    if keys:
+        budget = remaining_invocation_seconds(10) / 2  # Leave time to settle the original receipt.
+        try:
+            roots = _discover(budget)
+        except (PermissionError, TimeoutError) as exc:
+            denied = isinstance(exc, PermissionError)
+            detail = "访问被系统拒绝" if denied else "访问等待超时"
+            return None, {}, {
+                "ok": False, "items": [], "total": 0,
+                "code": "WECHAT_DIRECTORY_DENIED" if denied else "WECHAT_DIRECTORY_TIMEOUT",
+                "error": f"微信数据目录{detail}，未执行查询。请检查 macOS 的目录访问提示和应用授权。",
+            }
+        root = _resolve_root(keys, roots)
+    if not root:
+        return None, {}, {"ok": False, "error": "微信数据库或密钥未配置", "items": [], "total": 0}
+    return root, keys, None
 
 
 def _load_keys() -> dict[str, str]:
@@ -212,8 +265,8 @@ def _decode_text(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _resolve_root(keys: dict[str, str]) -> Path | None:
-    for root in _candidate_roots():
+def _resolve_root(keys: dict[str, str], roots: list[Path]) -> Path | None:
+    for root in roots:
         conn = _connect(root, "contact/contact.db", keys)
         if conn is None:
             continue
@@ -280,7 +333,7 @@ def _inbox_diagnostic_emit(counts: dict[str, Any]) -> None:
             "wechat_inbox_counts requested=%d matched=%d groups=%d sources=%d group_sources=%d rows=%d group_rows=%d nontext=%d empty=%d self=%d unknown_sender=%d incoming=%d group_age=%s source_failures=%d reason=%s",
             *signature,
         )
-    except Exception:  # Diagnostic failure must not affect message delivery.
+    except BOUNDARY_ERRORS:  # Diagnostic failure must not affect message delivery.
         return
 
 
@@ -305,11 +358,11 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
                            "rows_read", "group_rows_read", "nontext_filtered", "empty_filtered",
                            "self_filtered", "unknown_sender_seen", "incoming", "source_failures"), 0)
     counts.update(requested=len(contacts), newest_group_age_bucket="none", reason="no_source")
-    keys = _load_keys()
-    root = _resolve_root(keys) if keys else None
-    if not root or not keys:
+    root, keys, error = _directory_source()
+    if error:
+        counts["reason"] = error.get("code", "no_source")
         _inbox_diagnostic_emit(counts)
-        return {"ok": False, "error": "微信数据库或密钥未配置", "items": []}
+        return error
     matched = _match_contacts(contacts, root, keys)
     counts["matched"] = len(matched)
     counts["groups"] = sum("@chatroom" in row["talker"] for row in matched)
@@ -354,7 +407,7 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
                     for metadata_row in rows:
                         try:
                             newest_group_ts = max(newest_group_ts, int(metadata_row[2] or 0))
-                        except Exception:
+                        except BOUNDARY_ERRORS:
                             pass
                 history: list[tuple[int, int, str]] = []
                 parsed: list[dict[str, Any]] = []
@@ -403,7 +456,7 @@ def read_recent_incoming(contacts: list[str], limit: int = 30) -> dict[str, Any]
         counts.update(incoming=len(items), newest_group_age_bucket=_inbox_age_bucket(newest_group_ts, int(time.time())),
                       reason="incoming" if items else "no_source" if not counts["sources_available"] else "no_incoming")
         _inbox_diagnostic_emit(counts)
-    except Exception:  # Do not block existing delivery on diagnostic processing.
+    except BOUNDARY_ERRORS:  # Do not block existing delivery on diagnostic processing.
         pass
     return {"ok": True, "items": items}
 
@@ -451,10 +504,9 @@ def _display_name(
 
 def list_chats(limit: int = 100, include_hidden: bool = True, query: str = "") -> dict[str, Any]:
     """列出本机微信会话列表（好友与群聊），按最近会话时间倒序。"""
-    keys = _load_keys()
-    root = _resolve_root(keys) if keys else None
-    if not root or not keys:
-        return {"ok": False, "error": "微信数据库或密钥未配置", "items": [], "total": 0}
+    root, keys, error = _directory_source()
+    if error:
+        return error
     conn = _connect(root, "session/session.db", keys)
     if conn is None:
         return {"ok": False, "error": "无法打开微信会话库", "items": [], "total": 0}
@@ -503,10 +555,9 @@ def list_chats(limit: int = 100, include_hidden: bool = True, query: str = "") -
 
 def list_groups(limit: int = 100, query: str = "") -> dict[str, Any]:
     """列出本机微信全部群聊（含群名、成员数、未读数与最近会话时间）。"""
-    keys = _load_keys()
-    root = _resolve_root(keys) if keys else None
-    if not root or not keys:
-        return {"ok": False, "error": "微信数据库或密钥未配置", "items": [], "total": 0}
+    root, keys, error = _directory_source()
+    if error:
+        return error
     conn = _connect(root, "contact/contact.db", keys)
     if conn is None:
         return {"ok": False, "error": "无法打开微信联系人库", "items": [], "total": 0}

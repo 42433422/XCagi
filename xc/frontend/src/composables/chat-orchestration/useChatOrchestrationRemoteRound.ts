@@ -273,8 +273,8 @@ export function useChatOrchestrationRemoteRound(deps: ChatOrchestrationRemoteRou
       if (subscription) requestScope.onQueueObserved?.()
       return subscription
     }
-    const allowLocalCommands = !opts?.retryOf && !pendingRuntimeRunId(requestScope.messages, requestScope.sessionId)
-    const aiModBrief = allowLocalCommands && remoteMessages.length === 1 && !isAdminConsoleSpa() ? aiModBriefFromChat(primaryText) : ''
+    const allowLocalCommands = !isAdminConsoleSpa() && !opts?.retryOf && !pendingRuntimeRunId(requestScope.messages, requestScope.sessionId)
+    const aiModBrief = allowLocalCommands && remoteMessages.length === 1 ? aiModBriefFromChat(primaryText) : ''
 
     if (aiModBrief) {
       round.setLoading(true)
@@ -315,10 +315,8 @@ export function useChatOrchestrationRemoteRound(deps: ChatOrchestrationRemoteRou
       return
     }
 
-    /** 查产品类话术可不必等 /ai/chat 或连通性探测，直接走产品列表接口 */
-    /** 管理端（admin-console）无产品库业务，不走产品快路径，避免「查询…」话术被误判为产品检索 */
     const kwFast =
-      allowLocalCommands && remoteMessages.length === 1 && !isAdminConsoleSpa() && !resolveExcelAnalysisContextForRequest() && multimodalPendingCount.value === 0
+      allowLocalCommands && remoteMessages.length === 1 && !resolveExcelAnalysisContextForRequest() && multimodalPendingCount.value === 0
         ? extractLikelyProductQueryKeyword(primaryText)
         : null
 

@@ -46,6 +46,7 @@ from app.application.agent_orchestrator.unified_task import create_unified_task
 from app.application.capability_catalog import capability_contract, capability_search_scores
 from app.domain.office_draft import DRAFT, OFFICE_ACTION, draft_action, draft_proposal
 from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
+from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 from app.domain.workbook_write_contract import (
     WORKBOOK_READER,
     WORKBOOK_WRITE_REVIEW,
@@ -496,7 +497,11 @@ class XiaoxToolBridge:
             if not candidates:
                 return
 
+        plan_only = inline_only and binding.context.get(CONTEXT_KEY) == "plan"
+
         def within_scope(spec, actor):
+            if plan_only and not spec.is_read_only_call({}):
+                return False
             return (not inline_only or inline_contract_supported(spec)) and cls._allowed(
                 spec, binding, resolved_actor=actor if resolved_actor is None else resolved_actor
             )
@@ -577,7 +582,7 @@ class XiaoxToolBridge:
             if self._allowed(execute, binding, {"employee_id": row["employee_id"]})
         ]
         matches = rank_available_employees(query, employees)
-        return matches, execute if matches else None
+        return matches, execute if matches and binding.context.get(CONTEXT_KEY) != "plan" else None
 
     @staticmethod
     def _original_employee_call(binding: XiaoxBinding) -> dict[str, Any] | None:
@@ -906,10 +911,12 @@ class XiaoxToolBridge:
             self._remember_contracts(binding, published)
             next_step = ("选中后直接用 execute_action，传 tool_id、action、params，不必再 describe。"
                          "execute_read 仅支持首层列出的只读项。" if page else "没有匹配动作，不重复相同查询。")
-            if employee_page and not page:
+            if binding.context.get(CONTEXT_KEY) == "plan":
+                next_step = "本轮仅核查，按目录证据回答或继续只读查询，不派工、不试写。"
+            elif employee_page and not page:
                 next_step = ("按岗位和职责选择 employee_id，用 employee_execution_contract 提交 execute_action；"
                              + _EMPLOYEE_ASSIGNMENT_HINT + _assignment_root_hint(employee_page))
-            if offset == 0 and not staff_only:
+            if offset == 0 and not staff_only and binding.context.get(CONTEXT_KEY) != "plan":
                 from app.application.desktop_consent import device_guidance, local_input_session
 
                 hint = device_guidance(binding.context)
@@ -1239,7 +1246,6 @@ class XiaoxToolBridge:
 
         if advice := execution_advice(binding, spec, params):
             return advice
-        from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 
         blocked = deny_reason(
             binding.context.get(CONTEXT_KEY),

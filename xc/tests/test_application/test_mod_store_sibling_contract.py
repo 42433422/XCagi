@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.application import mod_delivery_receipt_outbox as outbox
 from scripts.dev.modstore_contract import contract_root
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_mod_delivery_receipt_outbox import pending as pending
 
 

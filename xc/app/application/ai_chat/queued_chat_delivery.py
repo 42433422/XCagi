@@ -574,7 +574,10 @@ def queued_chat_payload(
     from app.application.agent_runtime.chat import runtime_chat_payload
     from app.application.agent_runtime.gateway import public_runtime_result
 
-    payload = runtime_chat_payload(public_runtime_result(result), conversation_id=session)
+    payload = runtime_chat_payload(
+        public_runtime_result(result), conversation_id=session,
+        context=run.metadata.get("runtime_context"), message=getattr(run, "message", ""),
+    )
     key = (run.metadata.get("_xiaox_queued_request") or {}).get("request_key")
     if delivery := metered_delivery(repository, run, result, key):
         text, files = delivery

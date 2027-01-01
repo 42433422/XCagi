@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-import json
+import logging
 import re
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.application.agent_runtime.prompt_registry import get_prompt
 from app.domain.task_lifecycle.metric_answer import (
@@ -24,71 +24,59 @@ _OPEN_ANALYSIS_RE = re.compile(
 )
 
 
-def _capability_summary(context: Context) -> str:
-    """Project the live authorized tool/data-source inventory before foreground triage."""
+def _save_authorized_uploads(message: str, context: Context, media: list[dict], local: bool) -> dict | None:
+    """Only an exact local collection command authorizes writing the attached originals."""
+    from app.application import media_companion
+    from app.application.ai_chat.dialogue_memory import attach_execution_mode
+
+    command = message.strip()
+    if command in ("存视频", "保存视频", "收藏视频"):
+        kind, save = "video", media_companion.save_videos_from_message
+    elif command in ("存表情包", "保存表情包", "收藏表情包", "存图片", "保存图片", "收藏图片", "保存照片"):
+        kind, save = "image", media_companion.save_stickers_from_message
+    else:
+        return None
+    receipt = {"kind": kind, "requested": len(media), "saved": 0, "ok": False, "error": ""}
+    try:
+        if (
+            not local or context.get("_runtime_execution_mode", "execute") != "execute"
+            or attach_execution_mode(dict(context)) != "execute"
+        ):
+            receipt["error"] = "需要本机主管理员本人在执行模式下收藏原件。"
+        elif any(row.get("analysis_only") or row.get("kind") != kind for row in media):
+            receipt["error"] = "预览或混合附件不能作为同类原件收藏。"
+        else:
+            saved = save([row.get("data_url", "") for row in media], message, owner=media_companion.media_owner(context))
+            receipt.update(saved=len(saved), ok=len(saved) == len(media))
+            if not receipt["ok"]:
+                receipt["error"] = "部分或全部原件未保存，请核对类型、大小和数量。"
+    except (RuntimeError, *RECOVERABLE_ERRORS) as exc:
+        logging.getLogger(__name__).warning("media storage failed: %s", type(exc).__name__)
+        receipt.update(saved=None, error="无法确认原件保存结果，请核对原收藏记录。")
+    return receipt
+
+
+def _capability_summary(context: Context) -> _Inventory | None:
+    """Only advertise foreground actions. Runtime tool search owns full discovery."""
     from app.application.capability_catalog import authorized_tool_specs
 
     try:
         specs = authorized_tool_specs(context, include_aiopen=True)
     except (PermissionError, *RECOVERABLE_ERRORS):
-        return ""
-    if not specs:
-        return ""
-    by_tool: dict[str, list[tuple[str, Any]]] = {}
-    for (tool_id, action), spec in sorted(specs.items()):
-        by_tool.setdefault(tool_id, []).append((action, spec))
-    items: list[str] = []
+        return None
     modules = {}
-    for tool_id, actions in by_tool.items():
+    for (tool_id, action), spec in sorted(specs.items()):
         if tool_id.startswith("mod__"):
-            modules[tool_id] = {
-                name: [spec.description, (spec.input_schema or {}).get("required", [])]
+            modules.setdefault(tool_id, {})[action] = (
+                [spec.description, (spec.input_schema or {}).get("required", [])]
                 if spec.read_only and spec.risk == "low" else "enterprise"
-                for name, spec in actions
-            }
-            continue
-        desc = next(
-            (
-                str(spec.description or "").split("。")[0].split("；")[0].strip()
-                for _, spec in actions
-                if str(spec.description or "").strip()
-            ),
-            "",
-        )
-        action_labels: list[str] = []
-        for action, spec in actions[:8]:
-            if (tool_id, action) == ("business_db", "read"):
-                entities = (
-                    (spec.input_schema or {})
-                    .get("properties", {})
-                    .get("entity", {})
-                    .get("enum")
-                )
-                if isinstance(entities, list) and entities:
-                    action_labels.append(f"read[{','.join(str(e) for e in entities[:10])}]")
-                    continue
-            action_labels.append(action)
-        action_text = "/".join(action_labels)
-        if len(actions) > 8:
-            action_text += f"/+{len(actions) - 8}"
-        entry = f"{tool_id}({action_text})"
-        if desc:
-            entry += f":{desc[:24]}"
-        items.append(entry)
-    items.sort(key=lambda item: not item.startswith("internet_search("))
-    summary = "；".join(items)[:1800]
-    return _Inventory(summary, modules)
+            )
+    return _Inventory(("internet_search", "query") in specs, modules)
 
 
-class _Inventory(str):
-    """Keep the authorized module index separate from free-form descriptions."""
-
-    def __new__(cls, text, modules):
-        value = super().__new__(cls, text + ("。已授权模块索引：" + json.dumps(
-            modules, ensure_ascii=False, separators=(",", ":")
-        ) if modules else ""))
-        value.modules = modules
-        return value
+class _Inventory(NamedTuple):
+    web: bool
+    modules: dict[str, dict[str, Any]]
 
     def matching(self, text):
         text = text.casefold()

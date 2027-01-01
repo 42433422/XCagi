@@ -2,10 +2,14 @@ import { mount } from '@vue/test-utils'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { ref, h, KeepAlive, nextTick } from 'vue'
 import { setActivePinia, createPinia } from 'pinia'
+import { useAccountProfileStore } from '@/stores/accountProfile'
+import { extractLikelyProductQueryKeyword } from './useChatPersistence'
 
 const lastShipmentExecution = ref<Record<string, unknown> | null>(null)
 const addAndSaveMessage = vi.fn().mockResolvedValue(undefined)
 const executePrintTask = vi.fn()
+const handleModifyCommand = vi.fn()
+const requestChatByModeWithTimeout = vi.fn()
 const buildPrintSummaryMessage = vi.fn(() => '打印完成')
 const upsertTask = vi.fn()
 const agentRunsApiMock = vi.hoisted(() => ({
@@ -81,7 +85,7 @@ vi.mock('./useShipmentTask', async () => {
   return {
     useShipmentTask: () => ({
       lastShipmentExecution,
-      handleModifyCommand: vi.fn(),
+      handleModifyCommand,
       hydrateTaskOrderNumber: vi.fn(),
       enrichShipmentPreviewProducts: vi.fn(),
       getTaskTableColumns: vi.fn(() => []),
@@ -145,7 +149,7 @@ vi.mock('./useChatRequest', () => ({
     setLoadingProgress: vi.fn(),
     startWaitProgressTimer: vi.fn(),
     stopLoadingProgress: vi.fn(),
-    requestChatByModeWithTimeout: vi.fn(),
+    requestChatByModeWithTimeout,
     requestChatByModeBatchWithTimeout: vi.fn(),
     resolveChatTimeoutMs: () => 30_000,
   }),
@@ -213,6 +217,29 @@ describe('useChatOrchestration task/print', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+  })
+
+  it.each(['desktop', 'browser'])('lets signed-in %s 小X handle text and keeps explicit printing', async surface => {
+    vi.stubEnv('VITE_XCMAX_ADMIN_CONSOLE', '1')
+    if (surface === 'desktop') vi.stubGlobal('xcagiAdminControl', {})
+    const account = useAccountProfileStore()
+    account.$patch({ accountKind: 'admin', marketIsAdmin: true, localUserId: surface === 'desktop' ? 1 : null })
+    const { queueFirstAiTaskPrompt } = await import('@/constants/productFlow')
+    const first = '新手第一单，请创建演示出货单'
+    queueFirstAiTaskPrompt(first)
+    lastShipmentExecution.value = { filePath: '/tmp/doc.pdf', labelPaths: [] }
+    requestChatByModeWithTimeout.mockResolvedValue({ success: true, response: '已收到' })
+    const api = useChatOrchestration({ sessionId: ref('s') })
+    const prompts = [first, '修改数量为 5', '开始打印', '查询 5003A', '生成审批流模块']
+    for (const prompt of prompts) await api.sendMessage(prompt)
+    expect(requestChatByModeWithTimeout.mock.calls.map(([text]) => text)).toEqual(prompts)
+    expect(agentRunsApiMock.createRun).not.toHaveBeenCalled()
+    expect(handleModifyCommand).not.toHaveBeenCalled()
+    expect(extractLikelyProductQueryKeyword).not.toHaveBeenCalled()
+    expect(executePrintTask).not.toHaveBeenCalled()
+    await api.startPrintFromTaskCard()
+    expect(executePrintTask).toHaveBeenCalledOnce()
   })
 
   it('sendMessage start print without context replies hint', async () => {

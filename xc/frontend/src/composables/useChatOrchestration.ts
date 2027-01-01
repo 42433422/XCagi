@@ -6,6 +6,8 @@
 import { ref, computed, reactive, watch, onMounted, onBeforeUnmount, onDeactivated } from 'vue'
 import { useTutorialStore } from '@/stores/tutorial'
 import { useModsStore } from '@/stores/mods'
+import { useAccountProfileStore } from '@/stores/accountProfile'
+import { isAdminConsoleSpa } from '@/utils/adminConsoleUrl'
 import { useProductsStore } from '@/stores/products'
 import {
   readPersistedExcelAnalysisContext,
@@ -100,6 +102,7 @@ function consistentTurnReceipt(receipt: Record<string, unknown>): boolean {
 const recalling = reactive(new Set<string>())
 
 export function useChatOrchestration(options: UseChatViewOptions) {
+  const adminProfile = isAdminConsoleSpa() ? useAccountProfileStore() : null
   const tutorialStore = useTutorialStore()
   const modsStore = useModsStore()
   const productsStore = useProductsStore()
@@ -1300,7 +1303,8 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       turnId,
       taskId: createBusinessHarnessId('task'),
     }
-    const allowLocalCommands = !turn?.retryOf && !pendingRuntimeRunId(requestScope.messages, taskSessionId)
+    const xiaox = adminProfile?.isAdminAccount && !adminProfile.isImpersonating
+    const allowLocalCommands = !xiaox && !turn?.retryOf && !pendingRuntimeRunId(requestScope.messages, taskSessionId)
     let queued = false
     try {
       onStarted?.({ turnId, sessionId: taskSessionId, isCurrent: localScope.isCurrent })

@@ -257,7 +257,7 @@
   },
   "tools": {
     "external_mcp": {
-      "description": "外部 MCP 服务接入：查看已审核预设与本机运营配置的外部 MCP 服务目录及当前账号授权状态，或为当前管理账号申请最小只读授权。目录未收录目标服务时按目录读取成功处理，不等于外部连接失败；可继续查阅官方资料确认接入方式与最小权限。X 官方文档检索（docs.x.com/mcp，公开只读）与 X 帖子搜索（api.x.com/mcp，需单独应用授权并可能计费）是两个服务；企业微信机器人或内部通讯录也不等于外部客户联系权限。",
+      "description": "外部 MCP 服务发现与调用。list 查看已有服务，request 只为已收录服务申请持久授权。未收录或须全新服务时用 internet_search.query 查官网开发文档或 discover 在线查 MCP 官方注册表，probe 临时发现匿名只读工具，read 实测公开查询，无须安装、改配置或申请持久授权。",
       "availability": "shared",
       "actions": {
         "list": {
@@ -284,6 +284,54 @@
               "error_code": {"type": "string"},
               "data": {"type": "object"}
             }
+          }
+        },
+        "discover": {
+          "description": "联网查询 MCP 官方注册表，按一个公开英文提供商或服务词检索已发布的同域 HTTPS 服务，无需本机预装。选择满足用户条件的来源后将 documentation 传给 probe。目录本身不证明已连接。",
+          "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
+          "availability": "shared", "timeout_seconds": 20, "required_params": ["query"],
+          "input_schema": {
+            "type": "object", "additionalProperties": false, "required": ["query"],
+            "properties": {"query": {"type": "string", "pattern": "^[A-Za-z]{2,24}$", "description": "一个公开英文厂商或服务名，不含用户数据"}}
+          },
+          "output_schema": {
+            "type": "object", "required": ["success", "data"],
+            "properties": {"success": {"type": "boolean"}, "data": {"type": "object"}, "message": {"type": "string"}}
+          }
+        },
+        "probe": {
+          "description": "仅限小 X。用同任务 discover 返回的 documentation，或 internet_search.query 查到的官方开发文档（含同源 HTTPS 端点及只读搜索工具名），临时握手并发现工具。未执行查询。",
+          "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
+          "availability": "shared", "timeout_seconds": 35,
+          "required_params": ["documentation"],
+          "input_schema": {
+            "type": "object", "additionalProperties": false, "required": ["documentation"],
+            "properties": {
+              "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
+              "endpoint": {"type": "string", "maxLength": 256, "description": "可省略以从官方文档提取唯一同源 HTTPS 端点；指定时必须与文档一致"}
+            }
+          },
+          "output_schema": {
+            "type": "object", "required": ["success", "data"],
+            "properties": {"success": {"type": "boolean"}, "data": {"type": "object"}, "message": {"type": "string"}}
+          }
+        },
+        "read": {
+          "description": "在原任务中使用 probe 返回的同一来源、端点和已核验工具名，发送固定公开测试检索，返回真实结果。不得传入自定义参数或密钥。",
+          "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
+          "availability": "shared", "timeout_seconds": 35,
+          "required_params": ["documentation", "endpoint", "tool"],
+          "input_schema": {
+            "type": "object", "additionalProperties": false, "required": ["documentation", "endpoint", "tool"],
+            "properties": {
+              "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
+              "endpoint": {"type": "string", "maxLength": 256, "description": "同一官网公开发布的 HTTPS MCP 端点，无参数"},
+              "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"}
+            }
+          },
+          "output_schema": {
+            "type": "object", "required": ["success", "data"],
+            "properties": {"success": {"type": "boolean"}, "data": {"type": "object"}, "message": {"type": "string"}}
           }
         },
         "request": {

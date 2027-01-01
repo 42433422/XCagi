@@ -232,6 +232,38 @@ def test_history_refreshes_only_original_owned_run(
     assert len(repository.list_recent(user_id=None)) == (1 if mismatch == "missing" else 2)
 
 
+@pytest.mark.parametrize("lane", ["direct", "direct_read"])
+def test_direct_reply_is_not_a_completed_business_goal(store, turn_history, dialogue_db, monkeypatch, lane):
+    from app.application.agent_orchestrator.business_harness import ensure_terminal_business_result
+    from app.application.agent_orchestrator.chat_trace import _run_service
+
+    task = "独立查阅官方资料并取得只读回执"
+    assert memory.prepare_chat_turn(task, turn_history) is None
+    repo = SQLAlchemyAgentRunRepository(session_factory=dialogue_db)
+    direct = lane == "direct"
+    data = {"action": "chat_reply", "lane": lane}
+    if not direct:
+        data.update(module_run_id="original-read", module_tool="inventory", operation="query")
+    text = "无法独立完成" if direct else "已读取库存"
+    run = _run_service(repo).create(
+        {"success": True, "response": text, "data": data}, message=task,
+        runtime_context=turn_history, channel="compat_chat_stream_direct",
+    )
+    _bind_running_turn(monkeypatch, repo, run, turn_history)
+    stored = repo.get(run.run_id)
+    business = stored.final_output["business_result"]
+    assert stored.status == "completed" and business["success"] is (not direct)
+    assert business["status"] == ("reply_completed" if direct else "completed")
+    with tenant_scope(12):
+        receipt = _original_turn(store)["turn_receipt"]
+    assert receipt["status"] == "completed" and receipt["message"] == text
+    if direct:
+        assert receipt["reply_completed"] and receipt["business_completed"] is False
+        # Re-project a pre-fix receipt without trusting the old success bit.
+        business.update(status="completed", success=True)
+        assert ensure_terminal_business_result(stored)["success"] is False
+
+
 @pytest.mark.parametrize("reply_only", [True, False])
 @pytest.mark.parametrize("output", ["甲店 123\n乙店 456", "甲店 000\n乙店 456", "甲店 123", ""])
 def test_history_rechecks_completed_xiaox_reply(

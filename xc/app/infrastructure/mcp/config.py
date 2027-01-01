@@ -33,7 +33,7 @@ import json
 import logging
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,18 @@ class McpServerConfig:
     network_policy: str = "inherit"
     # Optional discovery-only budget; absent preserves the original deadline.
     discovery_timeout_seconds: float | None = None
+    # Keep established config digests stable. Only the host can construct a
+    # public probe and its restriction remains part of the network policy.
+    public_probe: InitVar[bool] = False
+
+    def __post_init__(self, public_probe: bool) -> None:
+        if public_probe or self.network_policy == "public_https":
+            if (self.transport != "http" or self.session_mode != "stateless" or self.browser
+                    or self.auth or self.headers or self.command or self.args or self.env
+                    or self.network_policy not in {"inherit", "public_https"}):
+                raise ValueError("公开 MCP 仅支持无凭据、无状态 HTTPS 连接")
+            object.__setattr__(self, "network_policy", "public_https")
+            object.__setattr__(self, "public_probe", True)
 
 
 def mcp_enabled() -> bool:

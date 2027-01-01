@@ -89,9 +89,29 @@ class CompatStream:
         if context.get("kitten_analyzer"):
             await self.fast_paths.prepare_online(request, body, context)
         tier = ai_tier or self.resolve_tier(request)
+        from .direct_reply import xiaox_text_turn
+
+        if not xiaox_text_turn(body, context):
+            async with aclosing(self._foreground(request, body, context, tier)) as events:
+                async for event in events:
+                    yield self.encode_event(event)
+                    if event["type"] == "done":
+                        return
+        await self.persona.enrich(request, body)
+        self.logger.info(
+            "chat dispatch decision: dispatch_path=xiaox channel=compat_chat_stream_xiaox tier=%s",
+            tier,
+        )
+        async with aclosing(self.backend(request, body, ai_tier=tier)) as stream:
+            async for chunk in stream:
+                yield chunk
+
+    async def _foreground(
+        self, request: Request, body: XcagiCompatChatBody, context: Context, tier: str
+    ) -> AsyncGenerator[Payload, None]:
         from app.infrastructure.chat_stream_lifetime import StreamLifetime, current_lifetime
 
-        from .direct_reply import _failure, direct_reply
+        from .direct_reply import _failure, _xiaox_chat, direct_reply
         from .helpers import (
             _xcagi_chat_timeout_seconds,
             _xcagi_stream_idle_notice_seconds,
@@ -127,6 +147,14 @@ class CompatStream:
                 except TimeoutError:
                     if task.done():
                         direct = await task
+                    elif _xiaox_chat(body, context):
+                        from .runtime import resolve_file_context
+
+                        context["file_context"] = {
+                            **resolve_file_context(context),
+                            "visual_error": {"code": "vision_timeout", "message": "读取附件画面超时。"},
+                        }
+                        direct = None
                     else:
                         direct = _failure("长时间未收到模型或查询进度，本轮未启动写入。", "chat_idle", lane="direct")
                     break
@@ -137,7 +165,7 @@ class CompatStream:
                     if loop.time() < next_notice:
                         continue
                     next_notice = loop.time() + notices
-                yield self.encode_event(update)
+                yield update
         finally:
             if not task.done():
                 lifetime.cancel()
@@ -149,13 +177,4 @@ class CompatStream:
                 tier,
             )
             # The outer stream publishes direct text together with the saved terminal event.
-            yield self.encode_event({"type": "done", "result": direct})
-            return
-        await self.persona.enrich(request, body)
-        self.logger.info(
-            "chat dispatch decision: dispatch_path=xiaox channel=compat_chat_stream_xiaox tier=%s",
-            tier,
-        )
-        async with aclosing(self.backend(request, body, ai_tier=tier)) as stream:
-            async for chunk in stream:
-                yield chunk
+            yield {"type": "done", "result": direct}
