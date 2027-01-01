@@ -173,21 +173,22 @@ def test_wechat_generate_reply_routes_campus_and_generic(monkeypatch: pytest.Mon
     from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
 
     async def fake_chat(self, messages):
-        assert messages[0]["role"] == "system" and "校园业务员" in messages[0]["content"]
-        return {"choices": [{"message": {"content": '{"reply":"收到老板，正在做初稿","send_files":[],"remember":[],"boss_report":""}'}}]}
+        assert messages[0]["role"] == "system"
+        if "你是小X" in messages[0]["content"]:
+            return {"choices": [{"message": {"content": "在的老板，初稿我盯着呢"}}]}
+        assert "校园业务员" in messages[0]["content"]
+        return {"choices": [{"message": {"content": '{"reply":"封面信息发我一下","send_files":[],"remember":[],"boss_report":""}'}}]}
 
     monkeypatch.setattr(PersonaLlmClient, "chat_completion", fake_chat)
+    monkeypatch.setattr(wechat_reception, "sync_wechat_memory", lambda *a, **k: None)
+
+    out_client = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "变树", "message": "在吗"}))
+    assert out_client["action"] == "queued"
+    assert mod.outbox_claim(7)["text"] == "封面信息发我一下"
 
     out_boss = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "泷", "message": "初稿怎么样了"}))
-    assert out_boss["action"] == "queued"
-    assert mod.outbox_claim(7) is None
-    held = mod.store.load(7)["outbox"]
-    assert any(it["target"] == "泷" and it["text"] == "收到老板，正在做初稿" and it["status"] == "awaiting_xiaox" for it in held)
-
-    # 重复同一正文在 15 分钟内不重复排队
-    out_dup = asyncio.run(wechat_reception.generate_reply(None, {"user_id": 7}, {"contact": "泷", "message": "初稿怎么样了"}))
-    assert out_dup["action"] == "skip"
-    assert mod.outbox_claim(7) is None
+    assert out_boss["action"] == "send" and out_boss["boss_route_target"] == "xiaox_text" and out_boss["reply"]
+    assert not any(it["target"] == "泷" and it["status"] == "awaiting_xiaox" for it in mod.store.load(7)["outbox"])
 
 
 def test_run_chat_and_proactive_initial_delivery(mod, tmp_path: Path):

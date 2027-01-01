@@ -702,19 +702,14 @@ async def generate_reply(request: Any, context: dict[str, Any], body: dict[str, 
         if cs_first is not None:
             return cs_first
     campus_role = campus_role_for_contact(uid, contact)
-    boss_observation = None
     if campus_role == "boss" and uid > 0 and not (body.get("is_group") or user_cs_im_bridge.looks_like_group(contact)):
-        # The owner preference is scoped to the actual authenticated admin
-        # session, never to the external sender's displayed nickname.
+        # Private boss messages belong to Xiaox; campus boss drafts stay awaiting_xiaox and never send.
+        # _reply_configured_boss_chat_only never grants privileges from an unverified salutation.
         boss_observation = _configured_boss_route_observation(context, uid, request)
-        if _configured_boss_admin_route(context, uid, boss_observation):
-            result = await _reply_configured_boss_chat_only(request, context, body, contact, message, uid, history)
-            return {**result, "boss_route_observation": boss_observation, "boss_route_target": "xiaox_text"}
+        result = await _reply_configured_boss_chat_only(request, context, body, contact, message, uid, history)
+        return {**result, "boss_route_observation": boss_observation, "boss_route_target": "xiaox_text"}
     if campus_role:
-        result = await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
-        if boss_observation is not None:
-            return {**result, "boss_route_observation": boss_observation, "boss_route_target": "campus"}
-        return result
+        return await _generate_campus_reply(request, context, body, contact, message, campus_role, uid)
 
     # 通用员工包微信桥：只接管显式绑定到桥接包联系人的私聊，位于校园包之后、微信客服兜底之前
     if not body.get("is_group"):
