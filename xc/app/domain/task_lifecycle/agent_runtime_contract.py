@@ -21,6 +21,7 @@ from app.domain.task_lifecycle.goal_review_models import (
     MAX_GOAL_REVIEW_ITEMS,
     goal_review_spans,
     obligation_review_errors,
+    read_evidence_ids,
     review_obligations,
     reviews_at_delivery,
     validate_inventory_contract,
@@ -375,26 +376,7 @@ def validate_goal_review(
     # contract as the original direct-read gate, only for read obligations.
     # Never let this weaker proof stand in for a write/receipt confirmation,
     # a bound operational objective, or independently verified artifact.
-    from app.domain.task_lifecycle.runtime_receipts import receipt_read_complete
-
-    read_rows = [
-        dict(row, child_run_id=row["evidence_id"], child_task_id=row["task_id"])
-        for row in evidence.values()
-    ]
-    read_evidence = {
-        row["child_run_id"]: evidence[row["child_run_id"]]
-        for row in read_rows
-        if row.get("read_only") is True
-        and isinstance(row["receipt"].get("tool_calls"), list)
-        and any(
-            isinstance(call, dict)
-            and call.get("status") == "completed"
-            and call.get("call_id") and call.get("step_id")
-            and all(call.get(field) == row.get(field) for field in ("tool_id", "action", "params"))
-            for call in row["receipt"]["tool_calls"]
-        )
-        and receipt_read_complete(row, peers=read_rows)
-    }
+    read_evidence = {key: evidence[key] for key in read_evidence_ids(snapshot["evidence"])}
     attempts: set[str] = set()
     if contract["scope"].get("completion_basis") == "receipts" and verified.keys() != evidence.keys():
         from app.domain.task_lifecycle.runtime_read_failures import terminal_read_failure
