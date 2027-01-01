@@ -442,6 +442,8 @@ async def campus_control(request: Any, context: dict[str, Any], body: dict[str, 
     if op == "set_flags":
         flags = {k: body[k] for k in ("auto_reply_enabled", "proactive_enabled") if k in body}
         return await asyncio.to_thread(mod.update_flags, uid, flags)
+    if op == "order_settled":
+        return await asyncio.to_thread(mod.set_order_settled, uid, bool(body.get("settled", True)))
     if op == "proactive_tick":
         llm = _campus_llm_caller(request, context, "proactive", uid)
         return await mod.proactive_tick(uid, llm, force=bool(body.get("force", True)))
