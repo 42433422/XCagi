@@ -1,17 +1,19 @@
-"""Read-only administrator projection of management work held on its original records."""
+"""Controlled administrator handoffs and host reports on their original records."""
 
 from __future__ import annotations
 
 import json
 from typing import cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from modstore_server.api.deps import require_admin
 from modstore_server.db.scheduler_ops import JobRun
 from modstore_server.duty_workforce_contracts import workforce_contract_map
 from modstore_server.models import IncidentClaim, IncidentEvent, get_session_factory
 from modstore_server.services.employee import handoff_digest
+from modstore_server.db.employee_ops import PendingBriefTask
+from modstore_server.management_brief_handoff import brief_detail, claim_brief, record_host_report
 
 router = APIRouter(dependencies=[Depends(require_admin)])
 
@@ -75,8 +77,13 @@ def list_handoffs(
                 job = f"employee_cron:{employee_id}"
                 query = query.filter((JobRun.job_id == job) | JobRun.job_id.startswith(job + ":"))
             ordinal = JobRun.id
+        elif kind == "brief":
+            query = db.query(PendingBriefTask.id).filter(PendingBriefTask.status == "awaiting_host")
+            ordinal = PendingBriefTask.id
+            if employee_id and employee_id != "top-architect":
+                return {"kind": kind, "records": []}
         else:
-            raise HTTPException(400, "kind 必须为 incident 或 cron")
+            raise HTTPException(400, "kind 必须为 incident、cron 或 brief")
         if before_id is not None:
             query = query.filter(ordinal < before_id)
         return {
@@ -149,6 +156,11 @@ def maintenance_handoff():
 @router.get("/duty-graph/handoffs/{kind}/{record_id}")
 def get_handoff(kind: str, record_id: int):
     with get_session_factory()() as db:
+        if kind == "brief":
+            row = db.get(PendingBriefTask, record_id)
+            if row is None:
+                raise HTTPException(404, "待办不存在")
+            return brief_detail(row)
         if kind == "incident":
             event = db.get(IncidentEvent, record_id)
             claim = db.get(IncidentClaim, record_id)
@@ -221,3 +233,16 @@ def get_handoff(kind: str, record_id: int):
                 ],
             }
         return {"source_record": source, "tasks": [_task_fields(item, source)]}
+
+
+@router.post("/duty-graph/handoffs/brief/{record_id}/host-report")
+def brief_host_report(record_id: int, body: dict = Body(...), actor=Depends(require_admin)):
+    """Record an authenticated report only; business verification stays on the original order."""
+    with get_session_factory()() as db:
+        return record_host_report(db, record_id, body, actor.id)
+
+
+@router.post("/duty-graph/handoffs/brief/{record_id}/claim")
+def brief_claim(record_id: int, body: dict = Body(...), actor=Depends(require_admin)):
+    with get_session_factory()() as db:
+        return claim_brief(db, record_id, body, actor.id)

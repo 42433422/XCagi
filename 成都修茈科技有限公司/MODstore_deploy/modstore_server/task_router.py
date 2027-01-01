@@ -19,6 +19,7 @@ class SubTask:
     input_data: Dict[str, Any] = field(default_factory=dict)
     depends_on: List[str] = field(default_factory=list)
     priority: int = 5
+    step_id: str = ""
 
 
 def _load_all_employee_profiles() -> List[Dict[str, Any]]:
@@ -31,7 +32,11 @@ def _load_all_employee_profiles() -> List[Dict[str, Any]]:
         sf = get_session_factory()
         profiles: List[Dict[str, Any]] = []
         with sf() as session:
-            rows = session.query(CatalogItem).filter(CatalogItem.artifact == "employee_pack").all()
+            rows = (
+                session.query(CatalogItem)
+                .filter(CatalogItem.artifact == "employee_pack")
+                .all()
+            )
             for row in rows:
                 profile: Dict[str, Any] = {
                     "id": str(row.pkg_id or ""),
@@ -47,17 +52,24 @@ def _load_all_employee_profiles() -> List[Dict[str, Any]]:
                         if p.exists():
                             with zipfile.ZipFile(p, "r") as z:
                                 if "manifest.json" in z.namelist():
-                                    mf = json.loads(z.read("manifest.json").decode("utf-8"))
+                                    mf = json.loads(
+                                        z.read("manifest.json").decode("utf-8")
+                                    )
                                     identity = mf.get("identity") or mf
                                     profile["domain"] = str(
-                                        identity.get("domain") or identity.get("industry") or ""
+                                        identity.get("domain")
+                                        or identity.get("industry")
+                                        or ""
                                     )
                                     profile["skills"] = [
-                                        str(s.get("name") or s) if isinstance(s, dict) else str(s)
+                                        str(s.get("name") or s)
+                                        if isinstance(s, dict)
+                                        else str(s)
                                         for s in (identity.get("skills") or [])
                                     ]
                                     profile["scope_globs"] = list(
-                                        (mf.get("workspace") or {}).get("scope_globs") or []
+                                        (mf.get("workspace") or {}).get("scope_globs")
+                                        or []
                                     )
                     except RECOVERABLE_ERRORS:
                         pass
@@ -94,17 +106,22 @@ def _build_router_prompt(task_description: str, employees: List[Dict[str, Any]])
 # 输出格式（严格 JSON，数组）
 返回 JSON 数组，每个元素格式：
 {{
+  "step_id": "<本任务内唯一的步骤ID，如 s1>",
   "employee_id": "<员工ID，必须从上方员工列表中选>",
   "task_brief": "<简明任务描述，≤200字>",
   "input_data": {{}},
-  "depends_on": ["<依赖的前序 employee_id，若无则 []>"],
+  "depends_on": ["<依赖的前序 step_id，若无则 []>"],
   "priority": <1-10，1最高>
 }}
 
 注意：
 - 只能使用 employee_id 来自上方列表的员工
-- depends_on 填写前序任务所使用的 employee_id（并行任务填 []）
+- depends_on 填写前序任务的 step_id；同一岗位多步时显式依赖该岗位前一步，不重复相同工作
 - 输出纯 JSON，不加代码块标记"""
+
+
+class InvalidPlan(ValueError):
+    """Planner returned an unsafe or incomplete graph; no steps may run."""
 
 
 def decompose_task(
@@ -114,21 +131,12 @@ def decompose_task(
     llm_model: str = "auto",
     max_subtasks: int = 8,
 ) -> List[SubTask]:
-    """将自然语言任务拆解为 SubTask 列表。
-
-    如果 LLM 调用失败，退回到单员工（daily-orchestrator）模式。
-    """
+    """无岗位或无步骤时沿用单员工入口；无效图由上层记录，不执行。"""
     employees = _load_all_employee_profiles()
+    fallback = SubTask(employee_id="daily-orchestrator", task_brief=task_description)
     if not employees:
         logger.warning("task_router: no employee profiles found, using fallback")
-        return [
-            SubTask(
-                employee_id="daily-orchestrator",
-                task_brief=task_description,
-                input_data={},
-                depends_on=[],
-            )
-        ]
+        return [fallback]
 
     prompt = _build_router_prompt(task_description, employees)
     raw_json = _call_llm(prompt, llm_provider=llm_provider, llm_model=llm_model)
@@ -139,36 +147,40 @@ def decompose_task(
         if not isinstance(items, list):
             raise ValueError("expected JSON array")
         valid_ids = {e["id"] for e in employees}
-        for item in items[:max_subtasks]:
+        if len(items) > max_subtasks:
+            raise InvalidPlan("subtask limit exceeded")
+        for item in items:
+            if not isinstance(item, dict):
+                raise InvalidPlan("invalid subtask")
             eid = str(item.get("employee_id") or "").strip()
             if not eid or eid not in valid_ids:
-                logger.warning("task_router: unknown employee, skipping")
-                continue
+                raise InvalidPlan("unknown employee in subtask graph")
+            deps = item.get("depends_on", [])
+            step = item.get("step_id", "")
+            if (
+                not isinstance(step, str)
+                or not isinstance(deps, list)
+                or not all(isinstance(d, str) and d.strip() for d in deps)
+            ):
+                raise InvalidPlan("invalid subtask dependencies")
+            if not isinstance(item.get("input_data", {}), dict):
+                raise InvalidPlan("invalid subtask input")
             subtasks.append(
                 SubTask(
                     employee_id=eid,
                     task_brief=str(item.get("task_brief") or task_description)[:500],
                     input_data=item.get("input_data") or {},
-                    depends_on=[
-                        str(d) for d in (item.get("depends_on") or []) if str(d) in valid_ids
-                    ],
+                    step_id=step.strip(),
+                    depends_on=[d.strip() for d in deps],
                     priority=int(item.get("priority") or 5),
                 )
             )
-    except RECOVERABLE_ERRORS:
-        logger.warning("task_router: LLM output parse failed")
+    except InvalidPlan:
+        raise
+    except RECOVERABLE_ERRORS as exc:
+        raise InvalidPlan("invalid planner response") from exc
 
-    if not subtasks:
-        subtasks = [
-            SubTask(
-                employee_id="daily-orchestrator",
-                task_brief=task_description,
-                input_data={},
-                depends_on=[],
-            )
-        ]
-
-    return subtasks
+    return subtasks or [fallback]
 
 
 def _call_llm(prompt: str, *, llm_provider: str, llm_model: str) -> str:
@@ -239,11 +251,14 @@ def route_and_dispatch(
 
     返回各子任务的执行结果列表。
     """
-    subtasks = decompose_task(
-        task_description,
-        llm_provider=llm_provider,
-        llm_model=llm_model,
-    )
+    try:
+        subtasks = decompose_task(
+            task_description,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+        )
+    except InvalidPlan as exc:
+        return dict(ok=False, error=str(exc), phase="planning", results=[], handoff_chain=[])
 
     from modstore_server.employee_orchestrator import dispatch_subtasks
 

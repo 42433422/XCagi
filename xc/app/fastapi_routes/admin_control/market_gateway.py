@@ -115,11 +115,12 @@ class MarketGateway:
         duty_command = method.upper() == "POST" and (
             route in {"/api/agent/butler/chat/analysis", "/api/admin/duty-graph/runs"}
             or re.fullmatch(r"/api/employees/[^/]+/execute", route) is not None
+            or re.fullmatch(r"/api/admin/duty-graph/handoffs/brief/[0-9]+/(?:claim|host-report)", route) is not None
         )
         duty_read = method.upper() == "GET" and (
             route in {_HANDOFFS, _HANDOFFS + "/maintenance"}
             or re.fullmatch(
-                r"/api/admin/duty-graph/(?:runs|handoffs/(?:cron|incident))/[0-9]+", route
+                r"/api/admin/duty-graph/(?:runs|handoffs/(?:cron|incident|brief))/[0-9]+", route
             )
             is not None
         )
@@ -329,6 +330,14 @@ class MarketGateway:
         ):
             api_path += "?" + request.url.query
         payload = await self._proxy(request, method, api_path, json_body=json_body)
+        brief_match = re.fullmatch(r"/api/admin/duty-graph/handoffs/brief/([0-9]{1,19})", api_path)
+        if method == "GET" and brief_match and isinstance(payload, dict):
+            from app.domain.management_brief import original_brief_order
+            from app.fastapi_routes.domains.agent.brief_handoff import preview_authorized
+
+            order = original_brief_order(payload, int(brief_match[1]))
+            can_accept = bool(order and not payload.get("host_claim") and not payload.get("host_report"))
+            return {**payload, "original_order": order, "can_accept": can_accept and await preview_authorized(request)}
         match = re.fullmatch(r"/api/admin/duty-graph/handoffs/cron/([0-9]{1,19})", api_path)
         if method == "GET" and match and isinstance(payload, dict):
             from app.application.admin_control.cron_handoff import original_cron_order

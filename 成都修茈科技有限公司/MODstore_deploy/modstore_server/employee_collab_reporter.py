@@ -299,7 +299,10 @@ def report_brief_task(*, task_id: int) -> Dict[str, Any]:
             if row is None:
                 return {"ok": False, "skipped": True, "error": "not_found"}
             status = str(row.status or "")
-            if status not in ("done", "failed"):
+            from modstore_server.brief_escalation import read_handoff
+
+            handoff = read_handoff(row)
+            if not handoff and status not in ("done", "failed"):
                 return {"ok": False, "skipped": True, "error": "not_terminal"}
             owner = str(row.owner_employee_id or "")
             brief = _excerpt(str(row.task_brief or ""), 600)
@@ -307,6 +310,17 @@ def report_brief_task(*, task_id: int) -> Dict[str, Any]:
         logger.error("collab reporter: load brief task failed")
         return {"ok": False, "skipped": True, "error": "query_failed"}
 
+    if handoff:
+        reason = ("执行结果待核对，禁止重放" if handoff["requires_reconciliation"]
+                  else "任务规划失败，尚未执行")
+        return _post_report(
+            dept_key=_dept_for_employee(owner),
+            sender_employee_id=owner,
+            report_key=f"brief|{task_id}|awaiting_host",
+            source="brief_task",
+            markdown=f"❌ 自治任务 #{task_id}：{reason}。已登记待小X转派顶级架构全栈，尚未受理。",
+            payload_extra={"task_id": int(task_id), "status": status, "management_handoff": handoff},
+        )
     icon = "✅" if status == "done" else "❌"
     md = f"{icon} **自治任务{('完成' if status == 'done' else '失败')}**\n\n任务：{brief}"
     return _post_report(
