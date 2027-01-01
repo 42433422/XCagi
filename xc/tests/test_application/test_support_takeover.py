@@ -48,12 +48,14 @@ def receive(runtime_entry, tmp_path, monkeypatch):
         "event": event,
     }
 
-    def send(mode="needs_help", new_event=False, group=False):
+    def send(mode="needs_help", new_event=False, group=False, message=None, **decision):
         if new_event:
             body["event"] = str(uuid4())
             body["message"] = "synthetic-private-text-" + body["event"]
             body["contact"] = "synthetic-" + body["event"]
         body["is_group"] = group
+        if message is not None:
+            body["message"] = message
 
         async def llm(*args):
             if mode == "empty":
@@ -72,6 +74,7 @@ def receive(runtime_entry, tmp_path, monkeypatch):
                     "should_reply": True,
                     "handoff": True,
                     "reply": "untrusted",
+                    **decision,
                 }
             )
 
@@ -79,6 +82,60 @@ def receive(runtime_entry, tmp_path, monkeypatch):
         return asyncio.run(routes.wechat_reception(body, request))
 
     return state, send, context
+
+
+@pytest.mark.parametrize(
+    "decision,topic,message",
+    [
+        ({"need": "order", "should_reply": False}, "order", None),
+        ({"need": "none", "business_question": "order"}, "order", None),
+        ({"need": "technical", "intent": "other", "handoff": False}, "technical", None),
+        ({"need": "ticket", "intent": "consult"}, "ticket", None),
+        ({"intent": "ticket", "need": "account", "public_topic": "account_login"}, "account", "合成订货单ZXF-723已扣费，权益页面没变化"),
+        ({"intent": "support", "need": "delivery", "public_topic": "installation_error"}, "delivery", "虚构订制件PK-903交付验收失败；安装包版本错"),
+        ({"intent": "support", "need": "technical", "public_topic": "general"}, "technical", "合成故障号CR-782，导出导致宿主退出，日志由客户保留"),
+    ],
+)
+def test_private_review_due_before_dispatch(receive, monkeypatch, tmp_path, decision, topic, message):
+    state, send, context = receive
+    with monkeypatch.context() as patch:
+        patch.setattr(origin, "take_over_support", lambda *_: asyncio.sleep(0, result="unavailable"))
+        result = send("needs_help" if message else "public_guide", message=message, summary=message or "synthetic-note", **decision)
+    (source,) = state.repository.list_recent()
+    assert source.metadata.get("support_topic") == topic
+    case = state.repository.get_task(
+        user_id=source.user_id, task_id=source.metadata["task_context"]["task_id"]
+    ).metadata["support_case"]
+    assert case == {
+        "origin": source.run_id,
+        "reason": "customer_scope_required",
+        "accepted": False,
+        "state": "review_due",
+    }
+    assert result["action"] == "skip" and "reply" not in result
+    assert "synthetic-" not in repr(source)
+    assert result["support_help_reason"] == topic
+    if message:
+        assert message not in repr(source)
+        assert not any(message in p.read_text() for p in tmp_path.glob("user-cs-im/*/state.json"))
+    assert state.repository.get_task(
+        user_id=source.user_id, task_id=source.metadata["task_context"]["task_id"], tenant_id="foreign"
+    ) is None
+    foreign = dict(context, tenant_id="foreign")
+    assert asyncio.run(origin.take_over_support(foreign, source.run_id)) == "unavailable"
+    assert send()["action"] == "skip"
+    assert len(state.repository.list_recent()) == 1
+    origin._review_cursor.clear()
+    asyncio.run(origin.recover_support_reviews(state.actor.request, context))
+    task = state.repository.get_task(user_id=source.user_id, task_id=source.metadata["task_context"]["task_id"])
+    child = state.repository.get(task.active_run_id)
+    assert task.attempt == 2 and child.metadata["runtime_allowed_actions"] == []
+    assert child.metadata["_xiaox_input_data"]["topic"] == topic
+    assert child.metadata["_xiaox_input_data"]["customer_binding"] == "unverified"
+    if message:
+        assert message not in repr(child)
+    state.drain(child.run_id)
+    assert not state.repository.get_task(user_id=source.user_id, task_id=task.task_id).metadata["support_case"]["accepted"]
 
 
 def test_same_task(receive):
@@ -92,6 +149,13 @@ def test_same_task(receive):
     task = source.metadata["task_context"]["task_id"]
     assert child.metadata["task_context"]["task_id"] == task
     assert child.metadata["runtime_allowed_actions"] == []
+    assert result["action"] == "skip" and "reply" not in result
+    assert child.metadata["_xiaox_input_data"] == {
+        "support_origin_id": source.run_id,
+        "reason": "customer_scope_required",
+        "customer_binding": "unverified",
+        "topic": "delivery",
+    }
     assert child.status == "queued"
     assert (
         state.repository.get_task(user_id=source.user_id, task_id=task).active_run_id
