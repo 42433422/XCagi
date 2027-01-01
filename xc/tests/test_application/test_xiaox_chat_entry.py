@@ -908,3 +908,57 @@ def test_followup_file_reference_is_bound_to_its_document_read(monkeypatch):
     assert "url" not in step and step["file"] == params["file"] and step["query"] == "expiry"
     for field in ("read_id", "file", "query", "document_arguments"):
         assert not history._public_data(_public_observation("document", {**data, field: "other"}, params=params))
+
+
+def test_followup_keeps_matching_table_and_original_link_after_a_long_announcement(monkeypatch):
+    from app.application.agent_runtime import conversation_attachments as history
+
+    dated = {"title": "News", "url": "https://docs.example.org/news"}
+    current = {"title": "Sensor intervals", "url": "https://docs.example.org/intervals"}
+    alternate = {"title": "Cache intervals", "url": "https://docs.example.org/cache"}
+    table = "Sensor intervals\n| Model | Outdoor | Indoor |\n|---|---|---|\n| Sensor | 17 minutes | 9 minutes |"
+    content = ("News\n## 2021-04-09\nOutdoor sensor interval is 41 minutes.\n" + "Older details.\n" * 160
+               + table + "\nSensor intervals\nOther units.\nCache intervals\nInvalidation after 42 minutes.")
+    data = {"query": "sensor interval outdoor", "content": content, "arguments": {"query": "sensor interval outdoor"},
+            "sources": [dated, current, alternate]}
+    call = _public_observation("read", data, params={"query": data["query"]})
+    previous = SimpleNamespace(run_id="origin", status="blocked", metadata={"xiaox_runtime": {}})
+    monkeypatch.setattr(history, "_previous_task", lambda _: (previous, [call]))
+    [step] = history.previous_task_input({})["previous_task"]["verified_steps"]
+    assert step["truncated"] and step["content"] == table and step["content"] in content
+    assert step["sources"] == [current, dated, alternate] and data["sources"][0] == dated
+    assert step["child_run_id"] == call["child_run_id"] and not step.get("source_ambiguous")
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_followup_marks_competing_or_unbound_sources_without_inventing_a_winner(duplicate):
+    from app.application.agent_runtime.conversation_attachments import _followup_excerpt
+
+    second = "Reference" if duplicate else "Manual"
+    sources = [{"title": "Reference", "url": "https://docs.example.org/a"},
+               {"title": second, "url": "https://docs.example.org/b"}]
+    text = f"Reference\nSensor interval: 17 minutes\n{second}\nSensor interval: 29 minutes"
+    step = {"query": "sensor interval", "sources": sources}
+    _followup_excerpt(step, {"content": text}, 2200)
+    assert step["source_ambiguous"] and step["content"] == text and step["sources"] == sources
+
+
+def test_followup_prefers_newer_equal_matches_and_marks_disjoint_passages():
+    from app.application.agent_runtime.conversation_attachments import _followup_excerpt
+
+    old = "Bulletin\n## 2024-03-09\nSensor interval: 49 minutes\n" + "Details.\n" * 300
+    latest = "Update\n## 2025-02-12\nSensor interval: 11 minutes"
+    sources = [{"title": "Bulletin", "url": "https://docs.example.org/news"},
+               {"title": "Update", "url": "https://docs.example.org/update"}]
+    step = {"query": "sensor interval", "sources": sources}
+    _followup_excerpt(step, {"content": old + latest}, 2200)
+    assert step["content"] == latest and step["sources"][0] == sources[1]
+    tie = {"query": "sensor interval", "sources": sources}
+    _followup_excerpt(tie, {"content": old.replace("2024-03-09", "2025-02-12") + latest}, 2200)
+    assert tie["source_ambiguous"] and "\n…\n" in tie["content"] and len(tie["content"]) <= 2200
+    mixed = {"query": "sensor interval", "sources": sources}
+    _followup_excerpt(mixed, {"content": old.replace("2024-03-09", "Notes") + latest}, 2200)
+    assert mixed["source_ambiguous"] and all(t in mixed["content"] for t in ("49 minutes", "11 minutes"))
+    page = {"query": None}
+    _followup_excerpt(page, {"content": old}, 1600)
+    assert page["truncated"] and page["content"] in old

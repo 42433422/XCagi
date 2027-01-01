@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -357,6 +358,67 @@ def _public_data(call):
     return data
 
 
+def _followup_excerpt(step: dict, data: dict, limit: int) -> None:
+    """Refocus the verified snippets without treating provider order as authority."""
+    from datetime import date
+
+    from app.infrastructure.mcp.public import _excerpt
+    from app.security.log_redaction import redact_log_text
+
+    text = redact_log_text(data["content"])
+    terms = tuple(dict.fromkeys((step.get("query") or "").casefold().split()))
+    step["content"] = text
+    if data.get("truncated") or len(text) > limit:
+        step["truncated"] = True
+    sources = step.get("sources") or []
+    if len(text) <= limit and len(sources) <= 1:
+        return
+    # _trial_evidence joins title + body for up to four hits. A URL may
+    # occur in several hits, while duplicate titles cannot identify a URL.
+    titles = [s["title"] for s in sources if s.get("title") and s.get("url")]
+    headings = [(m.start(), m[0]) for m in re.finditer(r"(?m)^[^\r\n]+", text) if m[0] in titles]
+    if (not headings or headings[0][0] or len(headings) > 4
+            or list(dict.fromkeys(label for _, label in headings)) != titles):
+        if len(sources) > 1:
+            step["source_ambiguous"] = True
+        step["content"] = _excerpt(text, terms, limit)
+        return
+
+    def score(passage):
+        # Prefer terms together on one line. Among comparable hits a table
+        # with its column labels outranks a dated announcement.
+        lines = passage.casefold().splitlines()
+        stamp = re.search(r"(?m)^[#* \t]*(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", "\n".join(lines[:4]))
+        try:
+            published = date(*map(int, stamp.groups())) if stamp else None
+        except ValueError:
+            published = None
+        header = next((lines[i - 1] for i, line in enumerate(lines)
+                       if i and line.startswith("|") and re.fullmatch(r"[| :\-]+", line)), "")
+        overlap = max(sum(term in line or term in lines[0] or term in header for term in terms) for line in lines)
+        return (overlap, bool(header) and bool(overlap)), published
+
+    sections = []
+    for i, (start, title) in enumerate(headings):
+        end = headings[i + 1][0] if i + 1 < len(headings) else len(text)
+        passage = text[start:end].rstrip()
+        sections.append((*score(passage), title, passage))
+    best = max(row[0] for row in sections)
+    # An undated source cannot establish recency. Retain it alongside
+    # equally relevant dated evidence, with ambiguity explicit to the model.
+    latest = max((d for rank, d, _, _ in sections if rank == best and d), default=None)
+    matches = [(title, passage) for rank, d, title, passage in sections if rank == best and d in (None, latest)]
+    if len(matches) > 1 or not best[0]:
+        step["source_ambiguous"] = True
+    if len(text) <= limit:
+        return
+    priority = [title for title, _ in matches]
+    step["sources"] = sorted(sources, key=lambda s: s.get("title") not in priority)
+    separator = "\n…\n"
+    budget = (limit - (len(matches) - 1) * len(separator)) // len(matches)
+    step["content"] = separator.join(_excerpt(passage, terms, budget) for _, passage in matches)
+
+
 def previous_task_input(context: dict) -> dict:
     """A historical observation for the model, never a new task or admission."""
     from app.infrastructure.mcp.public import _valid_url
@@ -391,7 +453,8 @@ def previous_task_input(context: dict) -> dict:
             if call["action"] in {"read", "probe"} and data:
                 step.update({k: data[k] for k in ("documentation", "endpoint", "tool", "sources") if k in data})
                 if call["action"] == "read":
-                    step.update(query=call["params"]["query"], content=redact_log_text(data["content"])[:2200])
+                    step["query"] = call["params"]["query"]
+                    _followup_excerpt(step, data, 2200)
                 else:
                     step["tools"] = [t["name"] for t in data["tools"]]
             elif call["action"] == "discover" and data:
@@ -401,7 +464,7 @@ def previous_task_input(context: dict) -> dict:
                                    for s in data.get("sources", [])[:2] if _valid_url(s.get("url"))]
             elif call["action"] == "document" and data:
                 step.update({k: data[k] for k in ("url", "file", "query", "tool") if k in data})
-                step["content"] = redact_log_text(data["content"])[:1600]
+                _followup_excerpt(step, data, 1600)
             summary["verified_steps"].append(step)
         return {"previous_task": summary} if calls or summary["unmet_goals"] or summary["incomplete_steps"] else {}
     except (KeyError, TypeError, ValueError, *RECOVERABLE_ERRORS):
