@@ -338,14 +338,17 @@ def preserve_run_evidence(
     settled_xiaox = bool(
         allow_verified_xiaox_recovery
         and previous.metadata.get("runtime_type") == "xiaox"
-        and previous.status in {"running", "waiting_user", "unknown"}
         and (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
         and not old.get("stream_interruption")
         and not run.metadata.get("recovery")
         and not run.metadata.get("non_retryable")
-        and (run.final_output.get("xiaox_result") or {}).get("exit_status")
-        == "continuation_pending"
-        and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
+        and (
+            previous.status == "blocked" and run.status == "queued"
+            and bool((run.metadata.get("xiaox_runtime") or {}).get("released_model_attempt"))
+            or previous.status in {"running", "waiting_user", "unknown"}
+            and (run.final_output.get("xiaox_result") or {}).get("exit_status") == "continuation_pending"
+            and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
+        )
     )
     if allow_verified_xiaox_recovery:
         from app.infrastructure.xiaox.receipt_projection import valid_receipt_projection_update

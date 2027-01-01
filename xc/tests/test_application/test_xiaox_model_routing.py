@@ -779,3 +779,41 @@ def test_unidentified_pending_setup_does_not_allow_old_certificate_to_run(
     journal.write_text(json.dumps(attempt))
     with _preserve_setup(account, journal):
         _assert_route_blocked(code)
+
+
+@pytest.mark.parametrize("restriction", ["none", "budget", "vision", "both", "pinned", "disabled", "named"])
+def test_new_tasks_avoid_cooling_route_without_changing_frozen_routes(account, monkeypatch, restriction):
+    primary, alternate, discovery = qualified_routes(account, monkeypatch)
+    original = _task_routes(qualify=False, routing_request=RoutingRequest("hello"))
+    assert original.route.identity == primary.route.identity
+    scope = routing.RoutingScope(Mock(), "tenant", "")
+    signals = {primary.route.identity: {"observed": False, "cooling": True}}
+    if restriction == "both":
+        signals[alternate.route.identity] = {"observed": False, "cooling": True}
+    feedback = Mock(return_value=signals)
+    monkeypatch.setattr(routing, "model_quality_feedback", feedback)
+    if restriction in {"pinned", "disabled"}:
+        _restrict_backup(monkeypatch, restriction, alternate)
+    elif restriction == "named":
+        monkeypatch.setenv("FHD_MODEL_SMALL", "team-model")
+        reset_model_router()
+    elif restriction == "budget":
+        monkeypatch.setattr(get_model_router(), "fits_task_budget", lambda _, r: r.identity == primary.route.identity)
+    elif restriction == "vision":
+        _vision_capabilities(monkeypatch, primary, primary, deny_others=True)
+    request = RoutingRequest("hello", required_capabilities=("vision",) if restriction == "vision" else (),
+                             cost_budget_units=10 if restriction == "budget" else None)
+    options = {"qualify": False, "routing_scope": scope, "routing_request": request}
+    selected = _task_routes(**options)
+    assert selected.route.identity == (alternate if restriction == "none" else primary).route.identity
+    if restriction == "none":
+        assert selected.authorized_fallbacks == ()
+    if restriction in {"pinned", "disabled"}:
+        feedback.assert_not_called()
+    feedback.reset_mock()
+    discovery.reset_mock()
+    resumed = _task_routes(previous=_route_snapshot(original), **options)
+    assert resumed.authorized_route_identities() == original.authorized_route_identities()
+    feedback.assert_not_called()
+    discovery.assert_not_called()
+    assert len(account.attempts) == 2

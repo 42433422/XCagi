@@ -492,3 +492,80 @@ def test_deep_historical_json_cannot_interrupt_current_route_selection(history):
         values["payload_json"] = '{"metadata": {"nested":' + "[" * 2000 + "0" + "]" * 2000 + "}}"
         db.add(AgentRunRecord(**values))
     assert history.feedback()["route-a"] == {"samples": 1, "pass_rate": 1.0, "observed": True}
+
+
+def _market_observation(history, started, *, kind="model_request_released", route="route-a"):
+    success = kind == "completed"
+    run = AgentRun(str(history.actor.user_id), "Public lookup", intent="xiaox.runtime",
+                   status="completed" if success else "blocked")
+    routes = ["route-a", "route-b"]
+    call = {"purpose": "execution", "gateway_kind": "market", "route_identity": route, "started_at": started}
+    if success:
+        call.update(state="completed", model_identity_verified=True, gateway_attempts_verified=True)
+    else:
+        status = {"model_quota_exhausted": 429, "model_plan_unavailable": 403}.get(kind, 409)
+        pending = kind == "usage_unsettled"
+        call.update(state="unknown" if pending else "failed",
+                    diagnostic={"failure_kind": kind, "http_status": status, "output_started": False,
+                                    "outcome": "unknown" if pending else "not_started"})
+        if not pending:
+            call.update(usage={"total_tokens": 0}, cost_units=0)
+        if kind == "model_request_released":
+            call.update(gateway_receipt_state="failed",
+                        reconciled_rejection={"state": "failed", "client_request_id": "request", "retry_safe": True})
+    run.metadata.update(
+        runtime_type="xiaox", runtime_context={"tenant_id": str(history.actor.tenant_id)},
+        runtime_authorized_model_routes=routes, runtime_route_identity=routes[0],
+        xiaox_runtime={"model_requests": {"request": call},
+                       "runtime_config": {"authorized_model_routes": routes, "route_identity": routes[0], "key_source": "platform"}},
+    )
+    return run, call
+
+
+@pytest.mark.parametrize("kind", ["usage_unsettled", "model_request_released", "model_quota_exhausted", "model_plan_unavailable"])
+def test_recent_provider_refusal_affects_availability_not_quality_or_replay(history, kind):
+    now = time.time()
+    task, _ = _market_observation(history, now - 10, kind=kind)
+    history.repository.save(task)
+    snapshot = history.repository.get(task.run_id).to_dict()
+    assert history.feedback()["route-a"] == {"samples": 0, "observed": False, "pass_rate": None, "cooling": True}
+    assert history.repository.get(task.run_id).to_dict() == snapshot
+    # SQL persistence order differs from request order when an old receipt arrives late.
+    history.repository.save(_market_observation(history, now - 5, kind="completed")[0])
+    history.repository.save(_market_observation(history, now - 15, kind=kind)[0])
+    assert "cooling" not in history.feedback()["route-a"]
+
+
+def test_other_scopes_and_unproven_signals_cannot_cool_an_authorized_route(history):
+    now = time.time()
+    for defect in ("expired", "future", "tenant", "mod", "owner", "byok", "changed", "wrong_id",
+                   "unsafe", "output", "billed", "verification", "arbitrary_failure"):
+        run, call = _market_observation(history, now - 10)
+        if defect == "expired":
+            call.update(started_at=now - 301, finished_at=now)
+        elif defect == "future":
+            call.update(started_at=now + 100)
+        elif defect == "tenant":
+            run.metadata["runtime_context"].update(tenant_id="another")
+        elif defect == "mod":
+            run.metadata["runtime_context"].update(_mod_authorization={"mod_id": "other"})
+        elif defect == "owner":
+            run.user_id = "other"
+        elif defect == "byok":
+            run.metadata["xiaox_runtime"]["runtime_config"]["key_source"] = "user_override"
+        elif defect == "changed":
+            run.metadata["runtime_authorized_model_routes"] = ["route-a"]
+        elif defect == "wrong_id":
+            call["reconciled_rejection"]["client_request_id"] = "another"
+        elif defect == "unsafe":
+            call["reconciled_rejection"]["retry_safe"] = False
+        elif defect == "output":
+            call["diagnostic"]["output_started"] = True
+        elif defect == "billed":
+            call["cost_units"] = 10
+        elif defect == "verification":
+            call["purpose"] = "verification"
+        else:
+            call["diagnostic"]["failure_kind"] = "model_response_invalid"
+        history.repository.save(run)
+    assert all("cooling" not in row for row in history.feedback().values())

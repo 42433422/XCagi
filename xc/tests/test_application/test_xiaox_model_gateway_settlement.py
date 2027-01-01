@@ -196,7 +196,8 @@ def market_gateway(gateway, monkeypatch):
         assert request.headers["x-xcmax-route-token"] == "snapshot-secret"
         request_id = request.headers["idempotency-key"]
         if len(calls) == 1 and control.get("first_refusal"):
-            return httpx.Response(403, json={"detail": control["first_refusal"]})
+            return httpx.Response(control.get("first_status", 403), headers=control.get("first_headers"),
+                                  json={"detail": control["first_refusal"]})
         if control["status"] != 200:
             extra = {"json": control["body"]} if control.get("body") else {}
             return httpx.Response(control["status"], **extra)
@@ -704,6 +705,98 @@ def test_subscription_switch_settles_only_backup(
         "failed",
         "completed",
     ]
+
+
+@pytest.mark.parametrize("circuit", [True, False])
+def test_only_open_route_circuit_can_move_before_local_admission(market_gateway, monkeypatch, circuit):
+    from app.domain.model_admission_errors import ModelCircuitOpenError, ModelConcurrencyLimitError
+    from app.infrastructure.llm import model_admission
+
+    client, store, calls, _, app, _ = market_gateway
+    primary = app.state.xiaox_model_route
+    backup = replace(primary, model="enterprise/alternate")
+    authorize_backup(app, store, backup=backup)
+
+    @contextmanager
+    def slot(target, **kwargs):
+        if target.model == primary.model:
+            raise (ModelCircuitOpenError if circuit else ModelConcurrencyLimitError)(600)
+        yield
+
+    monkeypatch.setattr(model_admission, "model_call_slot", slot)
+    result = post(client, model=primary.model)
+    if not circuit:
+        assert result.status_code == 429 and not calls
+        return
+    assert result.status_code == 200 and len(calls) == 1
+    assert _first_attempt(store)["model"] == backup.model
+    assert _first_attempt(store)["attempt"] == 1
+
+
+@pytest.mark.parametrize("receipt", ["released", "wrong", "unverified", "pending", "timeout", "extra", "quota", "held"])
+def test_market_switch_after_live_readback_requires_original_zero_usage(
+    market_gateway, immediate_model_retry, monkeypatch, receipt,
+):
+    client, store, calls, _, app, control = market_gateway
+    primary = app.state.xiaox_model_route
+    backup = replace(primary, model="enterprise/alternate")
+    authorize_backup(app, store, backup=backup)
+    control.update(first_status=409, first_refusal={"code": "CODEX_REQUEST_UNRESOLVED", "state": "settling"})
+    reads = []
+
+    def read(request):
+        key = calls[0].headers["idempotency-key"]
+        assert request.method == "GET" and request.url.path == "/api/llm/chat/requests/" + key
+        assert request.headers["authorization"] == "Bearer account-secret"
+        assert "x-xcmax-route-token" not in request.headers
+        reads.append(key)
+        if receipt == "timeout":
+            raise httpx.ReadTimeout("read")
+        payload = {
+            "state": "settling" if receipt == "pending" else "failed",
+            "client_request_id": "other" if receipt == "wrong" else key,
+            "retry_safe": receipt != "unverified",
+        }
+        if receipt in ("quota", "held"):
+            payload = {"state": "completed", "client_request_id": key, "rejection": {
+                "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED", "model": "local-agent", "provider": "enterprise",
+                "response_model": primary.response_model, "config_revision": "rev-1", "key_source": "platform",
+                "billing_status": "released" if receipt == "quota" else "held",
+            }}
+        if receipt == "extra":
+            payload["response"] = {"id": "partial"}
+        return httpx.Response(200, json=payload)
+
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(read), **kw))
+    result = post(client, model=primary.model)
+    first = _first_attempt(store)
+    assert len(reads) == 1 and first["portable_fallback"] is True
+    assert store.binding.metadata["first_failure"]["http_status"] == 409
+    if receipt not in ("released", "quota"):
+        assert len(calls) == 1 and result.status_code == 502
+        assert first["state"] == "unknown" and store.binding.metadata["model_reconciliation_required"]
+        return
+    assert result.status_code == 200 and len(calls) == 2
+    assert first["state"] == "failed" and first["usage"]["total_tokens"] == 0
+    if receipt == "released":
+        assert first["reconciled_rejection"]["client_request_id"] == reads[0]
+    else:
+        assert first["reconciled_rejection"]["billing_status"] == "released"
+    assert store.run.metadata["runtime_effective_model_route"] == backup.identity
+    assert store.run.metadata["ai_cost_units_total"] == 2 and not store.run.metadata["reserved_cost_units"]
+
+
+@pytest.mark.parametrize("scope", ["model", "account"])
+def test_only_pre_dispatch_model_cooldown_can_move_before_retry_after(market_gateway, immediate_model_retry, scope):
+    client, store, calls, _, app, control = market_gateway
+    primary = app.state.xiaox_model_route
+    authorize_backup(app, store, backup=replace(primary, model="enterprise/alternate"))
+    control.update(first_status=429, first_headers={"retry-after": "7200"}, first_refusal={
+        "code": "MODEL_CONCURRENCY_SATURATED", "scope": scope, "reason": "quota_cooldown", "dispatched": False,
+    })
+    result = post(client, model=primary.model)
+    assert (result.status_code, len(calls)) == ((200, 2) if scope == "model" else (429, 1))
 
 
 def _market_frames(payload, text):

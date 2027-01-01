@@ -382,6 +382,7 @@ def _claim(
                 "gateway_kind": route.gateway_kind,
                 "provider_id": route.provider_id,
                 "request_group": request_group or request_id,
+                "portable_fallback": prepared_body is not None and _portable_fallback_body(prepared_body),
                 "attempt": attempt,
                 "started_at": time.time(),
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
@@ -412,6 +413,9 @@ def _claim(
             # The SDK thread keeps its original logical model. Persist the
             # actual route so its later opaque history never goes back to the
             # previous provider after a successful switch or a host restart.
+            if expected_route_identity and expected_route_identity != identity:
+                run.add_event("runtime.model.switched", "已切换到原任务授权的备用模型。",
+                              {"from": expected_route_identity, "to": identity, "request_id": request_id})
             run.metadata["runtime_effective_model_route"] = identity
 
         update = partial(
@@ -844,13 +848,34 @@ async def forward_responses(request: Request):
         else:
             reserve_model_usage(usage_key=usage_key, usage_scope=scope, **params)
 
-    async def retry_route(delay: float) -> bool:
-        nonlocal route, body, request_phase
-        request_phase = "backoff"
-        if not await _wait_for_model_retry(request, delay):
-            return False
+    async def confirmed_release():
+        """One bounded read while the original coordinator still owns the request."""
+        from app.infrastructure.xiaox.receipt_projection import read_market_receipt, release_status
+
+        endpoint = receipt_endpoint(route.base_url)
+        headers = {"Authorization": "Bearer " + route.token(), "Accept": "application/json"}
+        until = min(deadline, time.monotonic() + 3.0)
+        try:
+            with anyio.move_on_after(max(0, until - time.monotonic())):
+                payload = await anyio.to_thread.run_sync(
+                    read_market_receipt, endpoint, request_id, headers, until, 3.0, abandon_on_cancel=True
+                )
+                live = await authenticate()
+                row = live.metadata["model_requests"][request_id]
+                if (row.get("state") == "reserved" and row.get("receipt_endpoint") == endpoint
+                        and row.get("route_identity") == route.identity and row.get("request_group") == request_group
+                        and row.get("diagnostic", {}).get("output_started") is False):
+                    _, proof = release_status(payload, request_id, row, route)
+                    if proof and proof.get("code") in (None, retry_policy.MODEL_QUOTA_EXHAUSTED):
+                        return proof
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            logger.warning("Original model receipt still unconfirmed (%s)", type(exc).__name__)
+        return None
+
+    def advance_route() -> bool:
+        nonlocal route, body
         if not attempts.advance(requested_body):
-            return True
+            return False
         route = routes[attempts.index]
         body = _prepare_body({**requested_body, "model": route.model}, route, tools)
         require_capabilities(route, body)
@@ -970,6 +995,8 @@ async def forward_responses(request: Request):
             claimed = reserved = network_started = finished = False
             platform_receipt = None
             slot_failure = None
+            release = None
+            scoped_cooldown = False
             while True:
                 # A local admission refusal precedes any model I/O or reservation.
                 # Reuse the request's deadline, scope and backoff; do not consume
@@ -998,6 +1025,17 @@ async def forward_responses(request: Request):
                     ))
                 except admission_errors as exc:
                     close_slot(exc)
+                    # The circuit is per route. Actor, tenant and global gates
+                    # keep their original backoff even if a backup is available.
+                    if isinstance(exc, ModelCircuitOpenError) and attempts.retryable("portable", requested_body):
+                        await record_event(
+                            "runtime.model.admission_denied", "当前模型熔断，检查已授权备选模型。",
+                            request_group=request_group, route_identity=attempts.identity,
+                            failure_kind=exc.code, retry_after_seconds=exc.retry_after,
+                            retryable=True, outcome="not_started",
+                        )
+                        if advance_route():
+                            continue
                     delay, will_retry = attempts.defer(
                         str(exc.retry_after), retry_delay, request_remaining, deadline
                     )
@@ -1104,7 +1142,7 @@ async def forward_responses(request: Request):
                     upstream_error = ""
                 market = route.gateway_kind == "market"
                 envelope = None
-                if market and upstream.status_code in {403, 422, 429}:
+                if market and upstream.status_code in {403, 409, 422, 429}:
                     try:
                         envelope = strict_json_loads(upstream.content)
                     except (ValueError, UnicodeDecodeError):
@@ -1115,9 +1153,22 @@ async def forward_responses(request: Request):
                 await record_failure(
                     slot_failure, upstream_error=upstream_error, rejection_code=rejection_code
                 )
+                detail = envelope.get("detail") if isinstance(envelope, dict) else None
+                if isinstance(detail, dict) and route.key_source == "platform":
+                    if (upstream.status_code == 409 and detail.get("code") == "CODEX_REQUEST_UNRESOLVED"
+                            and attempts.retryable("portable", requested_body)):
+                        release = await confirmed_release()
+                        if release:
+                            definite, retry = True, "portable"
+                    elif (upstream.status_code == 429 and detail.get("code") == "MODEL_CONCURRENCY_SATURATED"
+                          and detail.get("scope") == "model" and detail.get("reason") == "quota_cooldown"
+                          and detail.get("dispatched") is False):
+                        scoped_cooldown, retry = True, "portable"
             # Only settled, definitely unissued requests are eligible for replay.
             # A failed connect frees its slot before budgeting the next attempt.
-            await anyio.to_thread.run_sync(finish_usage, _ZERO_USAGE if definite else None, "failed")
+            await anyio.to_thread.run_sync(
+                partial(finish_usage, _ZERO_USAGE if definite else None, "failed", reconciled_rejection=release)
+            )
             finished = True
             after = upstream.headers.get("retry-after") if upstream is not None else None
             retry_after = (
@@ -1127,12 +1178,16 @@ async def forward_responses(request: Request):
             if attempts.retryable(retry, requested_body):
                 if upstream is None:
                     await close_attempt()
-                backoff = attempts.backoff(after, retry_delay, request_remaining, deadline)
+                # A model-scoped cooldown never permits an early retry of the
+                # same model. An independent authorized route has its own quota.
+                backoff = attempts.backoff(None if scoped_cooldown else after, retry_delay, request_remaining, deadline)
                 if backoff is not None:
                     if upstream is not None:
                         await close_attempt()
-                    if not await retry_route(backoff):
+                    request_phase = "backoff"
+                    if not await _wait_for_model_retry(request, backoff):
                         return Response(status_code=499)
+                    advance_route()
                     continue
                 if upstream is None:
                     raise HTTPException(

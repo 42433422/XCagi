@@ -67,6 +67,7 @@ class ResponsesTransport:
         self.direct = route.provider != "litellm"
         self.attempts = 0
         self.denied = False
+        self.observed = False
         self.source: Any = None
         self.client: Any = None
         self.headers: dict[str, str] = {}
@@ -79,6 +80,7 @@ class ResponsesTransport:
         self.stream_budget = StreamReceiptBudget()
 
     def observe(self, response: Any) -> None:
+        self.observed = True
         value = response.model_dump(mode="json", exclude_unset=True)
         self.stream_budget.consume(value)
         if isinstance(value.get("model"), str) and value["model"]:

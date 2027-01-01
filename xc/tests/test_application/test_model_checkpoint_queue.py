@@ -317,3 +317,141 @@ def test_damaged_recovery_count_and_terminal_evidence_fail_only_when_consulted()
     with pytest.raises(AttributeError, match="get"):
         record_checkpoint_rejection(parent, "id", call)
     assert parent.final_output["xiaox_result"] == {"pending_model_checkpoint": "id"}
+
+
+@pytest.mark.parametrize("outcome", ["failed", "quota"])
+def test_market_release_requeues_original_undelivered_turn(dynamic_chat_runtime, monkeypatch, outcome):
+    from fastapi.testclient import TestClient
+
+    from app.application.ai_chat.queued_chat_delivery import (
+        queued_delivery_result,
+        reconcile_pending_chat_replies,
+    )
+    from app.db.models import AIConversation
+    from app.infrastructure import xiaox
+    from app.infrastructure.xiaox.policy import resume_ready_xiaox_runs
+    from app.infrastructure.xiaox.queued_runtime import _latest_queued_turn, model_route_recovery
+    from app.infrastructure.xiaox.transport import XiaoxTransportError
+    from tests.fixtures.xiaox_http_runtime import use_model_transport
+    from tests.fixtures.xiaox_model_gateway import post
+    from tests.fixtures.xiaox_runtime import completed
+    from tests.test_application.test_xiaox_chat_delivery import (
+        chat_history,
+        delivery_receipt,
+        queue_chat,
+    )
+    from tests.test_application.test_xiaox_gateway_routes import _fallback_settings
+
+    state = dynamic_chat_runtime
+    route = replace(
+        state.settings.route, model="enterprise/local-agent", provider_id="enterprise",
+        gateway_kind="market", credential="fixture-session", route_token="fixture-route",
+        config_revision="rev-1", key_source="platform",
+    )
+    state.settings = replace(state.settings, route=route)
+    qualification = state.settings.qualification_file
+    qualification.write_text(json.dumps(synthetic_qualification(route, qualification.parent)))
+    backup = _fallback_settings(state)
+    state.settings = replace(state.settings, authorized_fallbacks=(backup,))
+    state.script = lambda *_: "库存表示当前持有的货物数量。"
+    state.inventory_kind = "reply"
+    state.review = lambda prompt: fixture_goal_review(prompt, kind="reply")
+    state.actor.context["ai_cost_budget_units"] = 10000
+    context, queued, ack = queue_chat(state, monkeypatch)
+    run_id = queued["run_id"]
+    sent = []
+
+    def unresolved(request):
+        sent.append(request.headers["idempotency-key"])
+        return httpx.Response(409, json={"detail": {"code": "CODEX_REQUEST_UNRESOLVED", "state": "settling"}})
+
+    async def interrupt(self, *args, **kwargs):
+        yield completed(thread_id="dynamic-chat-fixture")[0]
+        app = state.servers[-1]
+        use_model_transport(app, unresolved)
+        with TestClient(app) as client:
+            reply = post(client, auth_token=self.config.provider_token, model=route.model)
+        assert reply.status_code == 502
+        raise XiaoxTransportError("model_gateway_http_502", "provider error")
+
+    with monkeypatch.context() as worker:
+        worker.setattr(xiaox.XiaoxTransport, "stream_turn", interrupt)
+        worker.setattr(
+            "app.infrastructure.xiaox.receipt_projection.read_market_receipt",
+            lambda endpoint, key, *args: {"state": "settling", "client_request_id": key},
+        )
+        stopped = state.drain(run_id)
+    assert model_route_recovery(stopped, waiting=True) == (sent[0], backup.route.identity)
+    assert model_route_recovery(stopped) is None
+    assert queued_delivery_result(stopped, context["turn_id"]) == (None, False)
+    assert state.queue.get(run_id).state == "unknown"
+    assert len(sent) == 1
+    expired = copy.deepcopy(stopped)
+    expired.metadata["xiaox_runtime"]["model_requests"][sent[0]]["started_at"] -= 121
+    assert queued_delivery_result(expired, context["turn_id"])[0]["ok"] is False
+
+    def released(request):
+        assert request.method == "GET" and request.url.path.endswith("/" + sent[0])
+        if outcome == "quota":
+            return httpx.Response(200, json={
+                "state": "completed", "client_request_id": sent[0],
+                "rejection": {"code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED", "model": "local-agent",
+                              "provider": route.provider_id, "response_model": route.response_model,
+                              "key_source": route.key_source, "config_revision": route.config_revision,
+                              "billing_status": "released"},
+            })
+        return httpx.Response(200, json={"state": "failed", "client_request_id": sent[0], "retry_safe": True})
+
+    with monkeypatch.context() as scoped:
+        _mock_reads(scoped, released, connection=lambda owner: Connection(
+            route.base_url.removesuffix("/v1"), "fixture-session", None, 5
+        ))
+        settled = refresh_xiaox_receipts(stopped, repository=state.repository)
+    assert model_route_recovery(settled) == (sent[0], backup.route.identity)
+    original = settled.metadata["runtime_current_request_key"]
+    for defect in ("delivered", "expired", "cancelled", "route", "output", "calls", "budget", "proof", "portable"):
+        invalid = copy.deepcopy(settled)
+        meta = invalid.metadata
+        native = meta["xiaox_runtime"]
+        request = native["model_requests"][sent[0]]
+        if defect == "delivered":
+            meta["delivery_receipts"] = {original: {"state": "delivered"}}
+        elif defect == "expired":
+            native["execution_deadline_at"] = 1
+        elif defect == "cancelled":
+            invalid.status = "cancelled"
+        elif defect == "route":
+            meta["runtime_authorized_model_routes"].reverse()
+        elif defect == "output":
+            request["diagnostic"]["output_started"] = True
+        elif defect == "calls":
+            native["calls"] = {"write": {"state": "unknown"}}
+        elif defect == "budget":
+            meta["ai_cost_budget_remaining_units"] = 0
+        elif defect == "proof":
+            request["reconciled_rejection"]["retry_safe"] = False
+        else:
+            request["portable_fallback"] = False
+        assert model_route_recovery(invalid) is None, defect
+    with state.actor.factory() as db:
+        assert _latest_queued_turn(db, settled)
+        recent = db.query(AIConversation).order_by(AIConversation.id.desc()).first()
+        db.add(AIConversation(session_id=recent.session_id, user_id=recent.user_id, role="user", content="新问题"))
+        db.flush()
+        assert not _latest_queued_turn(db, settled)
+        db.rollback()
+    assert resume_ready_xiaox_runs(repository=state.repository) == 1
+    assert resume_ready_xiaox_runs(repository=state.repository) == 0
+    finished = state.drain(run_id)
+    assert finished.status == "completed", (finished.status, finished.error, finished.final_output)
+    assert finished.metadata["runtime_effective_model_route"] == backup.route.identity
+    assert state.queue.get(run_id).execution_count == 2
+    assert finished.metadata["xiaox_runtime"]["first_failure"] == stopped.metadata["xiaox_runtime"]["first_failure"]
+    assert finished.metadata["runtime_requests"][original] == stopped.metadata["runtime_requests"][original]
+    reconcile_pending_chat_replies(repository=state.repository)
+    delivered = state.repository.get(run_id)
+    assert delivery_receipt(delivered, context["turn_id"])["state"] == "delivered"
+    history = chat_history(state, context)
+    assert history["turn_receipt"]["status"] == "completed"
+    assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
+    assert history["turn_receipt"]["message"] == finished.final_output["xiaox_result"]["output"]

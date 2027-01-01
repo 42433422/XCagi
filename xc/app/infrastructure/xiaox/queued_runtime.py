@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -338,18 +339,109 @@ def recover_interrupted_queue_request(
         return result if repository.save_if_unchanged_in_session(db, returned, current) else None
 
 
+def model_route_recovery(run: AgentRun, *, waiting: bool = False) -> tuple[str, str] | None:
+    """Defer only a portable, first model turn with an authorized next route."""
+    from app.infrastructure.xiaox.lifecycle import released_dispatch
+
+    if run.status != "blocked" or run.tool_calls or run.steps:
+        return None
+    meta = run.metadata
+    native = meta.get("xiaox_runtime") or {}
+    if not isinstance(native, dict) or native.get("close_reason") != "reconciliation_required":
+        return None
+    try:
+        requests = native["model_requests"]
+        if len(requests) != 1 or native["calls"] or native["coordinator_active"] or native.get("waiting_input"):
+            return None
+        key, call = next(iter(requests.items()))
+        config = native["runtime_config"]
+        context = meta["runtime_context"]
+        original = runtime_request_key(context["turn_id"], run.user_id)
+        pending = meta["_xiaox_queued_request"]
+        result = run.final_output["xiaox_result"]
+        route = meta["runtime_route"]
+        routes = [route, *route["fallback_routes"]]
+        identities = [row["route_identity"] for row in routes]
+        if (
+            not context["turn_id"] or context.get("parent_run_id") or not context.get("conversation_id")
+            or native.get("released_model_attempt") or meta.get("stream_interruption")
+            or native["generation"] != native["runtime_attempt"]["generation"] or native["generation"] != 1
+            or original != meta["runtime_current_request_key"] or original != pending["request_key"]
+            or meta.get("delivery_receipts") or pending["state"] != "returned"
+            or pending["task"] != run.message or pending["input_data"] != meta["_xiaox_input_data"]
+            or pending["history"] != meta["_xiaox_history"] or pending.get("answer_to_waiting_input") is not False
+            or len(meta["runtime_requests"]) != 2
+            or meta["runtime_requests"][original].get("state") != "returned"
+            or meta["runtime_requests"][original].get("turn_id") != context["turn_id"]
+            or result.get("failure_kind") != "model_usage_unknown" or result.get("reconciliation_required") is not True
+            or native["first_failure"]["kind"] != "usage_unsettled"
+            or call.get("portable_fallback") is not True or call["purpose"] != "execution"
+            or call["gateway_kind"] != "market" or call["diagnostic"].get("output_started") is not False
+            or call["diagnostic"].get("http_status") != 409
+            or call["receipt_scope"]["key_source"] != "platform"
+            or any(row["gateway_kind"] != "market" or row["key_source"] != "platform" for row in routes[:2])
+            or len(identities) < 2 or len(set(identities)) != len(identities)
+            or identities != meta["runtime_authorized_model_routes"] or identities != config["authorized_model_routes"]
+            or identities[0] != call["route_identity"] or identities[0] != meta["runtime_effective_model_route"]
+            or time.time() >= min(call["started_at"] + 120, native["expires_at"], native["execution_deadline_at"])
+            or len(requests) >= config["max_model_calls"] or meta.get("ai_cost_budget_exceeded")
+            or ("ai_cost_budget_units" in meta and meta["ai_cost_budget_remaining_units"] <= 0)
+        ):
+            return None
+        validate_model_routes(run, identities)
+        if waiting and call["state"] == "unknown" and call["diagnostic"]["failure_kind"] == "usage_unsettled":
+            return key, identities[1]
+        if released_dispatch(native, key) and meta.get("reserved_cost_units") == 0:
+            return key, identities[1]
+    except (AttributeError, KeyError, TypeError, ValueError, XiaoxBindingError):
+        return None
+    return None
+
+
+def _latest_queued_turn(db: Session, run: AgentRun) -> bool:
+    """A new user turn or an already committed reply supersedes an automatic retry."""
+    from app.db.models.ai import AIConversation
+    from app.domain.conversation.message_visibility import public_messages
+    from app.domain.shared_services.conversation_service import (
+        lock_conversation_session,
+        queued_chat_binding,
+        read_chat_metadata,
+    )
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    context = run.metadata["runtime_context"]
+    try:
+        with tenant_scope(int(context["tenant_id"])):
+            session = lock_conversation_session(
+                db, session_id=context["conversation_id"], user_id=int(run.user_id),
+                expected_revision=context["_conversation_revision"],
+            )
+            latest = db.query(AIConversation).filter(
+                AIConversation.session_id == session.session_id, AIConversation.user_id == run.user_id,
+                public_messages(db),
+            ).order_by(AIConversation.id.desc()).first()
+    except (PermissionError, KeyError, TypeError, ValueError):
+        return False
+    if latest is None or latest.role != "assistant":
+        return False
+    metadata = read_chat_metadata(latest.conversation_metadata) or {}
+    binding = queued_chat_binding(metadata)
+    return bool(binding and binding[:2] == (context["turn_id"], run.run_id) and metadata["summary"].get("status") == "queued")
+
+
 def enqueue_resume(
     store: XiaoxBindingStore,
     parent: AgentRun,
-    mutation: Callable[[AgentRun, dict[str, Any]], None],
+    mutation: Callable[[AgentRun, dict[str, Any]], None] | None,
     *,
     receipt_continuation: bool = False,
     model_checkpoint: str | None = None,
+    released_route: tuple[str, str] | None = None,
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.db.models.agent import AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.control import SessionBook
+    from app.domain.task_lifecycle.control import SessionBook, remember
     from app.infrastructure.xiaox.receipt_projection import (
         stage_continuation_checkpoint,
         validate_synchronous_continuation_receipts,
@@ -365,6 +457,8 @@ def enqueue_resume(
     store._validate_authority(current, metadata)
     with repository.transaction() as db:
         execution = db.get(AgentTaskExecutionRecord, parent.run_id)
+        if released_route and (execution is None or model_route_recovery(current) != released_route):
+            raise XiaoxBindingError("binding_conflict", "原模型回执或预算已变化")
         if execution is not None:
             task = task_from_run(parent)
             if (execution.user_id, str(execution.tenant_id or ""), execution.task_id) != (
@@ -373,7 +467,22 @@ def enqueue_resume(
                 task.task_id,
             ):
                 raise XiaoxBindingError("owner_changed", "原执行队列不属于当前任务")
-            control = SessionBook(db).get("agent", str(execution.tenant_id or ""), parent.run_id)
+            book = SessionBook(db)
+            control = book.get("agent", task.tenant_id, parent.run_id, strict=bool(released_route))
+            if released_route:
+                if (
+                    execution.state != "unknown" or execution.last_error_code != "needs_verification"
+                    or execution.lease_owner or execution.lease_expires_at or control.get("effects")
+                    or not lock_queue_snapshot(db, parent.run_id, execution)
+                    or not _latest_queued_turn(db, current)
+                ):
+                    raise XiaoxBindingError("binding_conflict", "原执行权、业务效果或会话已变化")
+                now = utc_now_iso()
+                remember(control, at=now, source="unknown", target="failed", code="original_not_executed",
+                         actor="xiaox_receipt_reconciliation")
+                book.put("agent", task.tenant_id, parent.run_id, control)
+                execution.state, execution.last_error_code, execution.updated_at = "failed", "original_not_executed", now
+                db.flush()
             if (
                 execution.lease_owner
                 or execution.lease_expires_at
@@ -395,17 +504,23 @@ def enqueue_resume(
                     current, rows, model_checkpoint
                 ):
                     raise XiaoxBindingError("reconciliation_required", "原检查点尚无已核验响应")
-            elif result.get("retryable") is not True:
+            elif not released_route and result.get("retryable") is not True:
                 raise XiaoxBindingError("run_inactive", "原任务尚不满足安全续跑条件")
             # Explicit new request admission and the durable queue claim share
             # this CAS. Preserve all original goals, receipts and budget use;
             # existing pause/cancel, parent controls and unknown-effect guards
             # still apply below before the transaction can commit.
-            current.status = "running"
-            current.error = ""
-            current.add_event("run.resumed", "按用户新请求继续原 Xiaox 任务")
+            if released_route:
+                from app.infrastructure.xiaox.receipt_projection import project_released_model
+
+                if project_released_model(current) is None:
+                    raise XiaoxBindingError("binding_conflict", "原模型请求或预算已变化")
+            else:
+                current.status = "running"
+                current.error = ""
+                current.add_event("run.resumed", "按用户新请求继续原 Xiaox 任务")
         store._validate_control(current)
-        pending = current.metadata.get("_xiaox_queued_request") or {}
+        pending = parent.metadata.get("_xiaox_queued_request") or {}
         if metadata.get("coordinator_active"):
             raise XiaoxBindingError("binding_conflict", "原任务已有待执行或活动的运行请求")
         if pending.get("state") == "queued":
@@ -445,8 +560,13 @@ def enqueue_resume(
             # Commands share this run fence. Recheck after acquiring it, while
             # the original parent still supplies its resumable control state.
             store._validate_control(parent)
-        mutation(current, metadata)
-        if not repository.save_if_unchanged_in_session(db, current, expected):
+        if not released_route:
+            assert mutation is not None
+            mutation(current, metadata)
+        if not repository.save_if_unchanged_in_session(
+            db, current, expected, allow_verified_xiaox_recovery=bool(released_route),
+            require_uncontrolled=bool(released_route),
+        ):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
         if not first_admission:
             queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)
@@ -518,6 +638,16 @@ def _execute_queued_runtime(
         store._validate_authority(run, binding.metadata)
         store._validate_control(run)
         queue_worker_claim(run, pending, worker_turn, XiaoxBindingError)
+        if run.metadata["runtime_requests"][pending["request_key"]].get("source") == "released_model_receipt":
+            # A newer message can arrive while the requeued worker is waiting for a claim.
+            native = binding.metadata
+            original = native["model_requests"][native["released_model_attempt"]]
+            with claimed.transaction() as db:
+                if (
+                    time.time() >= min(original["started_at"] + 120, native["expires_at"], native["execution_deadline_at"])
+                    or run.metadata.get("delivery_receipts") or not _latest_queued_turn(db, run)
+                ):
+                    raise XiaoxBindingError("conversation_changed", "原模型回查窗口已结束或用户已进入下一轮")
         # Qualification may take several model round trips. Publish the real
         # lease before that wait, without admitting an SDK turn or a tool call.
         def report_claim(parent: AgentRun, current: dict[str, Any]) -> None:

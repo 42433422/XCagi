@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,12 +18,114 @@ from modstore_server import llm_client_requests as ledger
 from modstore_server import llm_responses as responses
 from modstore_server.db.llm_chat import LlmCallLog, LlmClientRequest
 from modstore_server.infrastructure import http_clients
+from modstore_server.llm_key_resolver import chat_route_token
 from tests.platform_model_support import isolated as isolated
 from tests.test_llm_client_requests import db as db
-from tests.test_openai_responses import COUNTERS, KEY, _request, _request_state
+from tests.test_openai_responses import COUNTERS, KEY, _request, _request_state, _set_vendor
 from tests.test_openai_responses import billed as billed
 
 DIGEST = hashlib.sha256(b"payload").hexdigest()
+
+_WINDOW = {
+    "type": "exceeded_current_quota_error",
+    "message": "You've reached your 5-hour usage limit. Your quota will reset when the current "
+    "5-hour window ends. To continue now, purchase extra usage or upgrade your plan: "
+    "https://www.kimi.com/settings/subscription?tab=quota",
+}
+
+
+def _wrapped_limit(**changes):
+    return "litellm.RateLimitError: RateLimitError: OpenAIException - " + json.dumps(
+        {"error": {**_WINDOW, **changes}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [{}, {**COUNTERS, "x-litellm-attempted-fallbacks": "1"}])
+async def test_unproven_quota_cools_only_new_requests_for_same_account_route(
+    billed, db, headers, caplog
+):
+    _set_vendor(billed, "moonshot")
+    billed.update(status=429, headers=headers, error_message=_wrapped_limit())
+    for _ in range(2):
+        with pytest.raises(HTTPException) as pending:
+            await billed["call"]()
+        assert pending.value.status_code == 409 and pending.value.detail["state"] == "settling"
+    assert await _request_state(db) == {"client_request_id": KEY, "state": "settling"}
+    assert "single_attempt=False" in caplog.text and "subscription?tab=quota" not in caplog.text
+    fresh = KEY + "-new"
+    with pytest.raises(HTTPException) as denied:
+        await billed["call"](key=fresh)
+    assert denied.value.status_code == 429 and int(denied.value.headers["Retry-After"]) > 0
+    assert denied.value.detail["code"] == "MODEL_CONCURRENCY_SATURATED"
+    assert denied.value.detail["scope"] == "model" and denied.value.detail["dispatched"] is False
+    assert denied.value.detail["reason"] == "quota_cooldown"
+    assert ledger.lookup(db, 7, fresh, 90) == "not_found"
+    assert len(billed["requests"]) == 1
+    billed["wallet"].preauthorize.assert_awaited_once()
+    billed["wallet"].release.assert_not_awaited()
+    billed["wallet"].settle.assert_not_awaited()
+    billed.update(status=200, headers=COUNTERS)
+    route = billed["route"]
+    token = chat_route_token(route, 8, runtime_contract=billed["contract"])
+    assert (await billed["call"](key=fresh, uid=8, token=token)).status_code == 200
+    billed["route"] = replace(route, key_source="user_override")
+    assert (await billed["call"](key=fresh)).status_code == 200
+    billed["route"] = replace(route, config_revision="revision-b")
+    assert (await billed["call"](key=KEY + "-revised")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,confirmed",
+    [
+        ({"error": {"message": _wrapped_limit()}}, True),
+        ({"error": {"message": _WINDOW["message"]}}, True),
+        ({"error": {**_WINDOW, "message": "Localized rejection"}}, True),
+        ({"error": {"message": _wrapped_limit(type="other")}}, False),
+        ({"error": {"message": _wrapped_limit(usage={"output_tokens": 2})}}, False),
+        ({"error": _WINDOW, "output": [{"type": "message"}]}, False),
+    ],
+)
+async def test_typed_quota_requires_no_generation_and_confirmed_release(
+    billed, db, body, confirmed
+):
+    _set_vendor(billed, "moonshot")
+    billed.update(status=429, headers=COUNTERS, error_body=body)
+    if confirmed:
+        result = await billed["call"]()
+        assert result.status_code == 429
+        receipt = await _request_state(db)
+        assert receipt["state"] == "completed"
+        assert receipt["rejection"]["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+        assert receipt["rejection"]["billing_status"] == "released"
+        billed["wallet"].release.assert_awaited_once()
+    else:
+        with pytest.raises(HTTPException) as error:
+            await billed["call"]()
+        assert error.value.status_code == 409 and error.value.detail["state"] == "settling"
+        billed["wallet"].release.assert_not_awaited()
+    billed["wallet"].settle.assert_not_awaited()
+    assert len(billed["requests"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cost", ["0.05", "unavailable", "0"])
+async def test_window_limit_conflicting_cost_or_missing_release_never_replays(billed, db, cost):
+    _set_vendor(billed, "moonshot")
+    billed.update(
+        status=429,
+        headers={**COUNTERS, "x-litellm-response-cost": cost},
+        error_message=_wrapped_limit(),
+    )
+    billed["wallet"].release.side_effect = TimeoutError("lost release receipt")
+    with pytest.raises(HTTPException) as error:
+        await billed["call"]()
+    assert error.value.status_code == 409
+    assert await _request_state(db) == {"client_request_id": KEY, "state": "settling"}
+    assert billed["wallet"].release.await_count == int(cost == "0")
+    billed["wallet"].settle.assert_not_awaited()
+    assert len(billed["requests"]) == 1
 
 
 def _hold_map(hold_no: str, request_id: str, status: str, amount: str = "0.05") -> dict:
