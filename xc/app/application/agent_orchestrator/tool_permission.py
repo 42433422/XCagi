@@ -221,6 +221,11 @@ def actor_tool_denial(
 
     try:
         actor = resolved_actor if resolved_actor is not None else agent_mod_scope._bound_actor(ctx)
+        if spec.tool_id == "external_mcp" and spec.action != "list":
+            from app.application.tools.mcp.input_grants import live_input_owner
+
+            if live_input_owner(ctx) is None:
+                return deny("external_mcp_owner_required", "仅允许当前管理账号本人执行。", contract=spec)
 
         def check_business(grant: str | None) -> str | None:
             from fastapi import HTTPException
