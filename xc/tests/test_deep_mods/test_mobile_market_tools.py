@@ -210,7 +210,13 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
             del bindings[other]
         contracts = [s for t in tools.values() for s in t["actions"].values()]
         assert sum(s["read_only"] for s in contracts) == 33
-        assert sum(not s["read_only"] and s["risk"] == "high" for s in contracts) == 17
+        screening = tools["mod__xcagi-crm"]["actions"]["create_lead_screening"]
+        assert screening["risk"] == "high" and not screening["read_only"]
+        assert set(screening["input_schema"]["required"]) == {
+            "industry", "source_run_id", "source_call_id",
+        }
+        assert ("mod__xcagi-crm", "create_lead_screening") not in specs  # no customer.edit
+        assert sum(not s["read_only"] and s["risk"] == "high" for s in contracts) == 18
         for tid, tool in tools.items():
             receipt = signed_runtime_mod.root / ".install-receipts" / tid[5:] / "receipt.json"
             before = receipt.read_bytes()
@@ -715,3 +721,45 @@ def test_business_write(host, mod_accounts, signed_runtime_mod, area):
         },
     )
     assert checked["status"] == "accepted"
+
+
+def test_lead_screening_requires_approval(host, mod_accounts, signed_runtime_mod):
+    from app.db.models import CrmLead
+
+    _, _, ctx = host
+    mid = "xcagi-crm"
+    with mod_accounts.sessions.begin() as db:
+        db.add(
+            Role(
+                name="seller",
+                permissions=[
+                    Permission(name=code, code=code) for code in ("customer.view", "customer.edit")
+                ],
+            )
+        )
+        db.get(User, 1).role = "seller"
+        db.query(Session).filter_by(user_id=1).one().entitled_mod_ids_json = json.dumps([mid])
+    ctx["_actor_authorization"] = bind_agent_actor_scope(session_id="mod-session-1", user_id="1")
+    set_session_entitlements(
+        market_user_id=101, market_username="SUNBIRD", entitled_client_mod_ids={mid}
+    )
+    source = Path(__file__).resolve().parents[2] / "mods/system" / mid
+    package, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
+    install(package)
+    action = "create_lead_screening"
+    tool_id = "mod__" + mid
+    spec = authorized_tool_specs(ctx)[tool_id, action]
+    assert not spec.read_only and spec.risk == "high"
+    payload = {
+        "tool_id": tool_id,
+        "action": action,
+        "params": {"industry": "农业", "source_run_id": "fixture", "source_call_id": "read"},
+    }
+    result = json.loads(
+        execute_registered_capability(payload, runtime_context=dict(ctx, turn_id=action))
+    )
+    assert result.get("execution_state") == "waiting_approval" and result.get(
+        "approval_request_id"
+    ), result
+    with mod_accounts.sessions.begin() as db:
+        assert db.query(CrmLead).count() == 0

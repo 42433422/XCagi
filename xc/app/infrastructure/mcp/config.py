@@ -260,6 +260,12 @@ def load_server_catalog_metadata(path: Path | None = None) -> dict[str, dict[str
             cleaned = [item.strip()[:40] for item in keywords if isinstance(item, str) and item.strip()]
             if cleaned:
                 meta["keywords"] = cleaned[:16]
+        if raw.get("documentation_only") is True:
+            meta["documentation_only"] = True
+        elif raw.get("documentation_only", False) is False:
+            actions = raw.get("lead_read_tools")
+            if isinstance(actions, list) and all(isinstance(a, str) and a for a in actions):
+                meta["lead_read_tools"] = actions
         result[str(name)] = meta
     return result
 

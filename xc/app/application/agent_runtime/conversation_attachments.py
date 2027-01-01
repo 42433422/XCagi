@@ -314,13 +314,19 @@ def _cited_predecessor(reply, context):
 
 def _historical_step(child, source, call):
     """Verify the original report against the unchanged SQL child, not a new tool schema."""
-    from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
-    from app.infrastructure.xiaox.receipts import _safe_output, _verified_step
-
     receipt = call.get("receipt") or {}
     if (receipt.get("verified") is not True or receipt.get("success") is not True
             or receipt.get("reconciliation_required") is True):
         return False
+    return matches_stored_step(child, source, call)
+
+
+def matches_stored_step(child, source, call):
+    """Check SQL identity and output binding after the caller checks the required receipt level."""
+    from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
+    from app.infrastructure.xiaox.receipts import _safe_output, _verified_step
+
+    receipt = call.get("receipt") or {}
     if (not child or child.status != "completed" or child.run_id != receipt.get("run_id")
             or child.updated_at != receipt.get("child_updated_at") or len(child.steps) != 1
             or len(child.tool_calls) != 1):

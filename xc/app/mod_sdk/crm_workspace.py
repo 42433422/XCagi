@@ -6,6 +6,7 @@ from fastapi import HTTPException, Request
 
 from app.application.crm_core import CrmCore, CrmError
 from app.application.crm_core.inputs import record_id, text_field
+from app.application.crm_core.screening import read_screening, screen_lead
 from app.application.customer_app_service import get_customer_app_service
 from app.application.facades.session_facade import get_auth_service
 from app.db.session import get_db
@@ -15,8 +16,19 @@ from app.infrastructure.tenant_scope import owned_tenant_scope
 from app.mod_sdk.runtime_frontend import authorized_install
 
 CRM_WORKSPACE_API_VERSION = 1
+CRM_LEAD_SCREENING_API_VERSION = 1
 
-__all__ = ["CRM_WORKSPACE_API_VERSION", "CrmCore", "CrmError", "actor_access", "crm_session", "update_customer"]
+__all__ = [
+    "CRM_WORKSPACE_API_VERSION",
+    "CRM_LEAD_SCREENING_API_VERSION",
+    "CrmCore",
+    "CrmError",
+    "actor_access",
+    "crm_session",
+    "update_customer",
+    "read_screening",
+    "screen_inquiry",
+]
 
 
 def actor_access(
@@ -43,6 +55,23 @@ def crm_session(tenant: int):
     """Use the shared business masters and keep scope active through commit."""
     with owned_tenant_scope(tenant), get_db() as db:
         yield db
+
+
+def screen_inquiry(request: Request, crm: CrmCore, industry: str, run_id: str, call_id: str):
+    from app.infrastructure.auth.agent_mod_scope import (
+        AgentModAuthorizationError,
+        bind_agent_actor_scope,
+    )
+
+    try:
+        actor = bind_agent_actor_scope(
+            session_id=session_id_from_request(request), user_id=str(get_logged_in_user(request).id)
+        )
+    except AgentModAuthorizationError as exc:
+        raise CrmError("无法核验当前询盘访问范围", 403) from exc
+    if actor["execution_tenant_id"] != str(crm.tenant_id):
+        raise CrmError("无法核验企业范围", 403)
+    return screen_lead(crm, actor, industry, run_id, call_id)
 
 
 def update_customer(request: Request, identity: int, payload: dict):

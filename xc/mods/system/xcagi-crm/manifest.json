@@ -1,9 +1,16 @@
 {
-  "ai_tools": {"mod__xcagi-crm": {"parameters": "fastapi", "permission": "customer.view", "actions": {"query_summary": {"method": "GET", "path": "summary", "risk": "low", "read_only": true}}}},
+  "ai_tools": {"mod__xcagi-crm": {"parameters": "fastapi", "permission": "customer.view", "actions": {
+    "query_summary": {"method": "GET", "path": "summary", "risk": "low", "read_only": true},
+    "create_lead_screening": {
+      "method": "POST", "path": "lead-screenings", "risk": "high", "read_only": false,
+      "description": "按行业用 external_mcp.list 查询渠道。仅从已核验的 lead_read_tools 原任务和调用编号筛选询盘，高意向转商机，不联系客户。",
+      "permissions": ["customer.edit"], "readback": "lead-screenings/{screening_id}"
+    }
+  }}},
   "id": "xcagi-crm",
   "name": "CRM 客户工作台",
   "mod_category": "system",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "成都修茈科技有限公司",
   "description": "跨行业客户管理系统。管理线索、客户、联系人、商机和跟进，按商机创建 ERP 报价。",
   "scope": "global",
@@ -11,7 +18,8 @@
   "primary": false,
   "dependencies": {
     "xcagi": ">=1.0.1.0",
-    "host:crm-workspace": "==1"
+    "host:crm-workspace": "==1",
+    "host:crm-lead-screening": "==1"
   },
   "backend": {
     "entry": "blueprints",

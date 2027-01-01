@@ -245,6 +245,7 @@ _HOST_WORKSPACE_APIS = {
     ),
     "host:hrm-workspace": ("app.mod_sdk.hrm_workspace", "HRM_WORKSPACE_API_VERSION"),
     "host:super-employee": ("app.mod_sdk.super_employee", "API_VERSION"),
+    "host:crm-lead-screening": ("app.mod_sdk.crm_workspace", "CRM_LEAD_SCREENING_API_VERSION"),
     "host:crm-workspace": ("app.mod_sdk.crm_workspace", "CRM_WORKSPACE_API_VERSION"),
     "host:fms-workspace": ("app.mod_sdk.fms_workspace", "FMS_WORKSPACE_API_VERSION"),
     "host:wms-workspace": ("app.mod_sdk.wms_workspace", "WMS_WORKSPACE_API_VERSION"),
