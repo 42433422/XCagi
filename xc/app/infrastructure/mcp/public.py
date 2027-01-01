@@ -259,14 +259,19 @@ def _trial_evidence(result, content, query):
         folded = body.casefold()
         if any(term in folded for term in terms):
             matched.add(url)
-        hits.setdefault((url, _excerpt(body, terms, 1600)), row["title"][:180])
+        hits.setdefault((url, body), row["title"][:180])
     if hits:
         # Keep provider order even across languages. Distinct passages on the
         # same page share a citation, not a snippet.
-        snippets, sources = [], {}
+        snippets, sources, remaining = [], {}, 6400
         for (url, body), title in hits.items():
             if matched and url not in matched:
                 continue
+            # Keep complete short hits, reserving space for the other passages.
+            available = remaining - (3 - len(snippets)) * 1000
+            if len(body) > min(3200, available):
+                body = _excerpt(body, terms, min(1600, available))
+            remaining -= len(body)
             sources.setdefault(url, {"title": title, "url": url})
             snippets.append(title + "\n" + body)
             if len(snippets) == 4:

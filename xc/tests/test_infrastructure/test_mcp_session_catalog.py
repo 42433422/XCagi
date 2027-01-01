@@ -649,6 +649,16 @@ def test_document_keeps_labels_and_columns_of_adjacent_tables():
     assert body.count("| Feature | Limit |") == 2
 
 
+def test_public_evidence_keeps_first_hit_answer_after_intro_within_shared_budget():
+    from app.infrastructure.mcp.public import _trial_evidence
+
+    rows = [{"title": str(i), "url": f"https://docs.vendor.com/{i}",
+             "content": "Archive retention default\n" + "background " * 170 + "\n21 days\n" + "details " * 110 + "."}
+            for i in range(4)]
+    body, refs = _trial_evidence({"structured_content": {"results": rows}}, "", "Archive retention default")
+    assert body.startswith("0\n" + rows[0]["content"]) and len(refs) == 4 and len(body) <= 6411
+
+
 def test_long_public_excerpt_keeps_section_and_table_columns_with_the_row():
     from app.infrastructure.mcp.public import _trial_evidence
 
