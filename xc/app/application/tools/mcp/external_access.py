@@ -702,11 +702,14 @@ def _trial_evidence(result, content, query):
         body = str(text)
         folded = body.casefold()
         matches = [term for term in terms if term in folded]
-        score = sum(map(len, matches))
+        score = sum(len(t) ** 2 * min(3, folded.count(t)) for t in matches)
         focus = folded.find(max(matches, key=len)) if matches else 0
         start = max(0, focus - 240)
         hits.append((score, source, body[start:start + 1050]))
     if hits:
-        best = sorted(hits, key=lambda hit: -hit[0])[:2]
+        # Preserve the provider's first relevant hit alongside the densest distinct excerpt.
+        first = next((hit for hit in hits if hit[0]), hits[0])
+        others = [hit for hit in hits if hit[1]["url"] != first[1]["url"]]
+        best = [first] + sorted(others, key=lambda hit: -hit[0])[:1]
         return "\n".join(s["title"] + "\n" + t for _, s, t in best), [s for _, s, _ in best]
     return content.strip()[:2400], []

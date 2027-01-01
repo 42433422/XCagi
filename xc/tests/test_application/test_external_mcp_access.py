@@ -596,3 +596,6 @@ def test_public_query_only_uses_original_short_terms_and_preserves_relevant_exce
     raw += f"</text></result><result><url>{url}</url><title>API</title><text>expirationTtl in seconds</text></result>"
     text, refs = _trial_evidence({}, raw, "expirationTtl")
     assert refs[0]["url"] == url and text.startswith("API\nexpirationTtl in seconds")
+    intro = raw.split("</result>")[0].replace("x" * 3000, "KV example") + "</result>"
+    text, refs = _trial_evidence({}, intro * 2 + raw, "KV expirationTtl")
+    assert len(refs) == 2 and refs[1]["url"] == url and "expirationTtl in seconds" in text
