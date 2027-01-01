@@ -243,6 +243,7 @@ def customer_delivery_evidence(
                 bucket[artifact] = min(bucket.get(artifact, moment), moment)
     pairs: dict[tuple[str, str, str, str, str], set[str]] = {}
     evidence = []
+    proofs: dict[tuple, list[tuple[str, datetime]]] = {}
     with get_session_factory()() as session:
         goal_evidence = {}
         verified_agreements = set()
@@ -316,6 +317,7 @@ def customer_delivery_evidence(
                 ):
                     continue
             pairs.setdefault((*exact, *artifact), set()).add(str(receipt.receipt_kind))
+            proofs.setdefault((*exact, *artifact), []).append((str(receipt.receipt_id), occurred))
             evidence.append((str(receipt.receipt_id), str(receipt.evidence_digest)))
         refunds = session.scalars(
             select(CustomerValueReceipt).where(
@@ -338,12 +340,24 @@ def customer_delivery_evidence(
         for key, kinds in pairs.items()
         if kinds == {"outcome", "acceptance"} and (key[1], key[2]) not in refunded
     }
+    paired_orders = {key[1:3] for key in pairs}
     accepted_targets = {exact if exact in targets else (*exact[:2], None) for exact in accepted}
     return {
         "missing_attribution": missing,
         "target_count": len(targets),
         "delivered_count": sum(bool(delivered.get(key)) for key in targets),
         "accepted_count": len(accepted_targets),
+        "refund_refs": sorted(
+            (digest([row.customer_ref, row.order_no]), row.receipt_id)
+            for row in refunds
+            if (row.customer_ref, row.order_no) in refunded
+            and (row.customer_ref, row.order_no) in paired_orders
+        ),
+        "accepted_proofs": {
+            key: sorted(rows)
+            for key, rows in proofs.items()
+            if key[:3] in accepted and pairs[key] == {"outcome", "acceptance"}
+        },
         "accepted_orders": {(key[1], key[2]) for key in accepted},
         "evidence_sha256": digest(
             {

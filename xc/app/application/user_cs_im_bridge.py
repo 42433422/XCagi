@@ -20,6 +20,11 @@ _CS_EMPLOYEE_ID = "user-customer-service-officer"
 _CS_MODULE: Any = None
 
 
+class EmptySupportDecision(RuntimeError):
+    """The decision-only model returned no visible response."""
+
+
+
 def _cs_module() -> Any:
     global _CS_MODULE
     if _CS_MODULE is not None:
@@ -138,7 +143,7 @@ def _wechat_llm_caller(request: Any) -> Callable[[str, str], Awaitable[str]]:
         choices = (res or {}).get("choices") or [] if isinstance(res, dict) else []
         text = str(((choices[0].get("message") or {}) if choices else {}).get("content") or "").strip()
         if not text:
-            raise RuntimeError("用户客服模型未返回文本")
+            raise EmptySupportDecision("用户客服模型未返回文本")
         return text
 
     return _call
@@ -168,6 +173,7 @@ async def reply_wechat(
         admit_support_employee_origin,
         bind_current_support_query,
         settle_support_employee_origin,
+        take_over_support,
     )
 
     origin = admit_support_employee_origin(request, context, received_event=received_event, message=message)
@@ -178,6 +184,7 @@ async def reply_wechat(
 
         async def employee_llm(system: str, prompt: str) -> str:
             nonlocal help_state, help_reason, reviewed_reuse, origin
+            help_state = "decision_pending"
             raw = await normal_llm(
                 system + "\n本轮仅可选择状态 reply_mode=chat|public_guide|business_inquiry|needs_help|wait_customer|refused。需要资料或缺能力就 handoff=true；"
                 "真实客服业务咨询（consult/support/demand）若无来源或执行回执必须由小X协助，不得假称已发包/将代发。"
@@ -190,6 +197,9 @@ async def reply_wechat(
             # Use structured employee intent as a request, never as authentication
             # or proof of completed work. The vendor package keeps original dedupe,
             # interval and final response transaction around this callback.
+            if not str(raw or "").strip():
+                raise EmptySupportDecision("用户客服模型未返回文本")
+            help_state = ""
             obj = _parse_employee_decision(raw)
             if obj is None or (is_grp and type(obj.get("should_reply")) is not bool):
                 help_state = "decision_unverified"
@@ -201,10 +211,28 @@ async def reply_wechat(
             if mode in {"wait_customer", "refused"}:
                 help_state = str(mode)
                 return json.dumps({"should_reply": True, "reply": "好的，按您安排。有需要再告诉我。", "intent": "chat", "handoff": False}, ensure_ascii=False)
+            # The signed IM core falls back to the incoming text for an empty
+            # handoff summary. Only project host-owned labels, never model prose.
+            def pending(kind: Any, answer: str, category: str = "support") -> str:
+                nonlocal help_reason
+                topics = {
+                    "account": "账号归属与权限", "delivery": "交付回执", "technical": "故障复现与诊断",
+                    "ticket": "工单进度", "complaint": "投诉处理记录", "price": "方案报价",
+                    "purchase": "购买入口与权益", "cooperation": "合作条件", "product": "产品能力",
+                    "requirements": "需求范围", "timeline": "交付工期", "business": "业务范围",
+                }
+                help_reason = kind if isinstance(kind, str) and kind in topics else "business"
+                return json.dumps({"should_reply": True, "reply": answer, "intent": category,
+                                   "handoff": True, "summary": "待核：" + topics[help_reason]}, ensure_ascii=False)
+
+            need = obj.get("need")
+            if not isinstance(need, str):
+                need = "business" if need is not None else ""
             if intent not in {"consult", "support", "demand"}:
                 if obj.get("handoff") is True or intent in {"ticket", "complaint"} or mode == "needs_help":
                     help_state = "customer_scope_required"
-                    return json.dumps({"should_reply": True, "reply": "这项需要在正式售后核对原企业账号和工单或交付回执，目前不能确认已处理。", "intent": "support", "handoff": True}, ensure_ascii=False)
+                    return pending(intent if intent in {"ticket", "complaint"} else need,
+                                   "这项需要在正式售后核对原企业账号和工单或交付回执，目前不能确认已处理。")
                 if intent == "chat" and mode == "chat":
                     # A model's chat label is NOT business evidence. The only
                     # releasable chat output is a host-owned non-action message.
@@ -218,17 +246,17 @@ async def reply_wechat(
                         reply = "目前没有核实到相关业务回执。您具体想确认哪一步？"
                     return json.dumps({"should_reply": True, "reply": reply, "intent": "chat", "handoff": False}, ensure_ascii=False)
                 return json.dumps({"should_reply": False, "reply": ""})
-            if obj.get("need") in {"account", "delivery", "technical"} and obj.get("public_topic") not in {"installation_error", "account_login"}:
+            if need in {"account", "delivery", "technical"}:
                 help_state = "customer_scope_required"
-                return json.dumps({"should_reply": True, "reply": "这项需要在正式售后核对企业账号、交付记录或故障回执，目前不能确认处理完成。", "intent": "support", "handoff": True}, ensure_ascii=False)
+                return pending(need, "这项需要在正式售后核对企业账号、交付记录或故障回执，目前不能确认处理完成。")
             # The public guide is an optional business capability, not the
             # universal owner of all customer questions. Do not manufacture a
             # verified installation outcome for pricing, purchasing, partnership
             # or an unclear business request. The original role keeps a pending
             # request and can ask one appropriate non-action clarifying question.
-            need = obj.get("need")
             public_requested = mode == "public_guide" or (need == "public_guide" and mode in {"needs_help", None})
-            if not public_requested or need in {"price", "purchase", "cooperation", "business"}:
+            if (not public_requested or need not in {"", "none", "public_guide"}
+                    or obj.get("business_question") not in (None, "", "none")):
                 help_state = "business_scope_required"
                 kind = obj.get("business_question")
                 if need in {"price", "purchase", "cooperation"}:
@@ -241,10 +269,9 @@ async def reply_wechat(
                     "product": "您想了解哪个产品或员工的能力？",
                     "timeline": "您希望什么时候开始、需要完成什么工作？",
                 }
-                reply = choices.get(kind) if isinstance(kind, str) else None
-                return json.dumps({"should_reply": True,
-                    "reply": reply or "您具体想确认哪项业务或服务？这项还需要核实。",
-                    "intent": intent, "handoff": True}, ensure_ascii=False)
+                if not isinstance(kind, str) or kind not in choices:
+                    kind = "business"
+                return pending(kind, choices.get(kind, "您具体想确认哪项业务或服务？这项还需要核实。"), intent)
             from app.application.support_runtime_help import request_public_support_help
             # Public handoff passes only a fixed host-owned topic; the original
             # model's message stays within its existing reception path.
@@ -255,6 +282,12 @@ async def reply_wechat(
                 topic = {"windows_x64":"download_windows", "mac_arm64":"download_mac_arm64",
                          "mac_x64":"download_mac_x64"}.get(obj.get("known_system"), topic)
             query = PUBLIC_SUPPORT_QUERIES[topic]
+
+            def public_reply(reply: str) -> str:
+                return json.dumps({"should_reply": True, "reply": reply, "intent": "support",
+                                   "handoff": not reviewed_reuse,
+                                   "summary": "" if reviewed_reuse else "待核：" + query}, ensure_ascii=False)
+
             try:
                 projected = bind_current_support_query(origin, context, query)
                 if projected is None:
@@ -302,8 +335,7 @@ async def reply_wechat(
                     reply = lead + suffix if len(lead + suffix) <= limit else lead
                     if question and len(reply + question) <= limit:
                         reply += question
-                    return json.dumps({"should_reply": True, "reply": reply, "intent": "support",
-                                       "handoff": not reviewed_reuse}, ensure_ascii=False)
+                    return public_reply(reply)
                 # A platform hint selects only an actually verified public installer.
                 installer = (release.get("installers") or {}).get(obj.get("known_system")) if row["source_url"].endswith("/download") else None
                 if installer and release.get("status") == "verified_public_download_manifest":
@@ -322,7 +354,7 @@ async def reply_wechat(
                             break
                         lead += part
                     reply = (lead or "已核实官方公开说明。") + suffix
-            return json.dumps({"should_reply": True, "reply": reply, "intent": "support", "handoff": not reviewed_reuse}, ensure_ascii=False)
+            return public_reply(reply)
 
         out = await _cs_module().handle_im_turn(
             uid,
@@ -335,11 +367,26 @@ async def reply_wechat(
             thread_key=label,
             max_chars=105 if is_grp else 135,
         )
-        settle_support_employee_origin(origin, context, out)
-    except Exception:  # noqa: BLE001 - 已接管但结果不明，不回退到另一个执行链
-        settle_support_employee_origin(origin, context, None)
+        settled = settle_support_employee_origin(origin, context, {**out, "_support_review": help_state})
+    except Exception as exc:  # noqa: BLE001 - 已接管但结果不明，不回退到另一个执行链
+        out = {"action": "skip", "reason": "客服处理异常，本轮不发送未核验回复"}
+        if help_state == "decision_pending" and isinstance(exc, (TimeoutError, EmptySupportDecision)):
+            help_state = "decision_timeout" if isinstance(exc, TimeoutError) else "decision_unavailable"
+        else:
+            help_state = "unknown"
+        if is_grp and help_state == "decision_unavailable":
+            # Without a decision we cannot tell whether this group message
+            # was even addressed to客服. Do not turn group noise into tickets.
+            help_state = "unknown"
+        settled = settle_support_employee_origin(origin, context, {"_support_review": help_state})
         logger.warning("用户客服微信原接待处理未核验")
-        return {"action": "skip", "reason": "客服处理异常，本轮不发送未核验回复"}
+    review = {}
+    if settled and help_state in ("customer_scope_required", "business_scope_required", "decision_timeout", "decision_unavailable"):
+        try:
+            review["support_review"] = await take_over_support(context, origin.run_id)
+        except Exception:
+            logger.warning("客服接管须核对原任务，禁止重放")
+            review["support_review"] = "reconcile"
     if out.get("action") == "reply" and str(out.get("reply") or "").strip():
         result = {"action": "reply", "reply": str(out["reply"]).strip(), "cs_employee": True}
         if help_state:
@@ -348,8 +395,8 @@ async def reply_wechat(
             result["support_reviewed_reuse"] = True
         if help_reason:
             result["support_help_reason"] = help_reason
-        return result
-    return {"action": "skip", "reason": str(out.get("reason") or "用户客服判断本轮无需回复")}
+        return {**result, **review}
+    return {"action": "skip", "reason": str(out.get("reason") or "用户客服判断本轮无需回复"), **review}
 
 
 async def reply_douyin(

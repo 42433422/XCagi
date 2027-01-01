@@ -182,7 +182,14 @@ async def wechat_outbox_claim(request: Request):
     _check_campus_desktop(request)
     if await reception_level(request) < 5:
         raise HTTPException(status_code=403, detail="自动回复需要 L5 或以上")
-    return await campus_outbox_claim(request_runtime_context(request))
+    from app.application.support_employee_origin import recover_support_reviews
+    context = request_runtime_context(request)
+    try:
+        await recover_support_reviews(request, context)
+    except Exception:  # noqa: BLE001 - keep original outbox available; never replay a message
+        import logging
+        logging.getLogger(__name__).warning("客服接管待核对原任务")
+    return await campus_outbox_claim(context)
 
 
 @router.post("/wechat-outbox/ack")

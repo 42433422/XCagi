@@ -15,6 +15,7 @@ from modstore_server.customer_delivery_quote_policy import (
     governed_quote_required,
     payment_locked,
     unexpired,
+    verified_delivery_amount,
 )
 from modstore_server.customer_delivery_workbench_start import persist_delivery_update
 from modstore_server.customer_service_api_helpers import (
@@ -108,24 +109,24 @@ async def update_custom_delivery_crm(
             raise HTTPException(422, "到账金额必须大于 0")
         if status in {"partial", "paid"} and not body.reference.strip():
             raise HTTPException(422, "收款状态不能只靠手工点选，请填写支付流水或线下凭证")
-        quote_amount = float(crm.get("quote", {}).get("amount") or 0)
+        quote = crm["quote"]
+        quote_amount = float(quote.get("amount") or 0)
         if status == "paid" and quote_amount > 0 and float(body.amount or 0) < quote_amount:
             raise HTTPException(409, "到账金额小于已确认报价，应记为部分收款")
-        if status == "paid" and custom_delivery_pricing_mode(evidence) == "post_delivery_addon":
-            order = find_matching_paid_order(
-                int(ticket.user_id),
-                expected_out_trade_no=body.reference.strip(),
-            )
-            if not isinstance(order, dict):
-                raise HTTPException(409, "交付后新增开发必须填写已支付的真实订单号")
-            if str(order.get("order_kind") or "") != "custom_delivery":
-                raise HTTPException(409, "该订单不是本定制交付的收款单")
+        addon = custom_delivery_pricing_mode(evidence) == "post_delivery_addon"
+        reference = body.reference.strip()
+        if addon and reference != (crm["payment"].get("reference") or ""):
+            # A manual intermediate state must not rebind the next reconciliation.
+            raise HTTPException(409, "收款单号与本工单不一致")
+        if addon and status == "paid":
+            order = find_matching_paid_order(int(ticket.user_id), expected_out_trade_no=reference)
             try:
-                paid_amount = float(order.get("total_amount") or 0)
-            except (TypeError, ValueError):
-                paid_amount = 0
-            if quote_amount > 0 and paid_amount < quote_amount:
-                raise HTTPException(409, "真实支付订单金额小于已确认报价")
+                actual = verified_delivery_amount(order, quote, ticket.user_id, reference)
+                currency = body.currency.strip().upper() or "CNY"
+                if actual != body.amount or currency != (quote.get("currency") or "CNY"):
+                    raise ValueError
+            except ValueError as exc:
+                raise HTTPException(409, "实收金额或币种与报价、登记不一致") from exc
         crm["payment"] = {
             "status": status,
             "amount_paid": body.amount or 0,

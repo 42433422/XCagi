@@ -52,7 +52,7 @@ UTC = timezone.utc  # noqa: UP017 - MODstore CI and production still support Pyt
 
 EVIDENCE_SCHEMA = "customer_value_evidence.v1"
 RECEIPT_KINDS = frozenset(
-    {"goal", "delivery", "first_use", "outcome", "acceptance", "reuse", "refund"}
+    {"goal", "delivery", "first_use", "outcome", "acceptance", "reuse", "refund", "order_cost"}
 )
 VERIFICATION_STATUSES = frozenset({"pending_evidence", "verified", "reversed"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -282,6 +282,11 @@ def append_customer_value_receipt(
             if not eligible:
                 raise ValueError(f"order is not verified production payment evidence: {reason}")
 
+    if receipt_kind == "order_cost":
+        from modstore_server.strategic_order_accounting import validate_order_cost
+
+        validate_order_cost(data, payment_order, order_no, customer_ref)
+
     occurred_at = _parse_datetime(data.get("occurred_at")) or (now or datetime.now(UTC))
     occurred_at = occurred_at.astimezone(UTC)
     sanitized_evidence = _sanitize_evidence(data.get("evidence") or {})
@@ -296,8 +301,8 @@ def append_customer_value_receipt(
         "acceptance_id": acceptance_id,
         "evidence_digest": evidence_digest,
     }
-    if native_refund:
-        # One native credit is one order-level receipt, independent of goal count.
+    if native_refund or receipt_kind == "order_cost":
+        # One native credit or settlement line can belong to only one order.
         identity = {"receipt_kind": receipt_kind, "source_event_id": source_event_id}
     receipt_id = "cvr_" + hashlib.sha256(_canonical_json(identity).encode("utf-8")).hexdigest()[:48]
 
@@ -372,6 +377,13 @@ def append_customer_value_receipt(
             .first()
         )
         if existing is not None:
+            if receipt_kind == "order_cost" and (
+                existing.evidence_digest != evidence_digest
+                or existing.order_no != order_no
+                or existing.customer_ref != customer_ref
+                or existing.customer_goal_id != goal_id
+            ):
+                raise ValueError("settlement line already attributed")
             if native_refund and existing.evidence_digest != evidence_digest:
                 raise ValueError("native refund identity conflicts with the original receipt")
             return {"ok": True, "created": False, "receipt_id": receipt_id}

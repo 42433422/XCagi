@@ -30,6 +30,14 @@ XCAGI 源码位于本仓 `xc/`，产品宪章见[仓库首页](../README.md)。W
 | 迁移与历史入口 | [MIGRATION_REGISTRY](docs/MIGRATION_REGISTRY.md) |
 | 更新内容 | [CHANGELOG](CHANGELOG.md) |
 
+## CRM 询盘筛选
+
+按目标行业调用 `external_mcp.list(query)`，只看 `matched_service_ids`。运营目录的 `documentation_only: true` 表示仅能查看文档。只有已授权的只读动作同时列入 `lead_read_tools` 才能提供询盘。目录不会授予客户联系权。
+
+原动作须接受 `industry` 并在结构化结果中给出 `record_id`、`industry`、`company`、`request`、`event`。可选 `inquiry_ref` 为客户询盘编号，同企业同业跨来源复用。拒绝联系时标明 `do_not_contact`，客户要求联系时标明 `contact_requested`。后者仍需独立触达授权。
+
+`mod__xcagi-crm.create_lead_screening` 只接收行业 `industry`、原任务 `source_run_id` 和调用 `source_call_id`，按高风险写入流程执行。按 `information`、`demo`、`quotation` 或 `purchase` 分为咨询、演示、报价或采购，仅后两类转商机。通过 `GET /api/mod/xcagi-crm/lead-screenings/{screening_id}` 核对来源、跟进和商机。
+
 ## 客来来模块
 
 企业客户端的“数据来源”入口现统一为“客来来”，主路径 `/kellai`，标题为“智能生态 / 客来来”。普通模块 `mods/tools/kellai` 随企业包交付，五个工作区为连接与账号、消息中心、联系人、数据接入、自动化。原 `/data-sources` 和 ERP Mod 旧链接保留查询参数与定位片段并转到新入口；内部导航键保持兼容已有角色和移动菜单。

@@ -59,6 +59,14 @@ def args():
     )
 
 
+@pytest.mark.parametrize("token", ["", "  "])
+def test_missing_market_permission_stops_before_lookup(monkeypatch, token):
+    m, options = load(), args()
+    options.market_token = token
+    monkeypatch.setattr(m, "_fetch_published_release", lambda *_: pytest.fail("unexpected lookup"))
+    assert m.run(options) == 2
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -262,7 +270,7 @@ def test_installer_pass_does_not_close_business_work_order(monkeypatch):
         "customer_confirmation",
         "foreign_tenant",
         "other_artifact",
-        "self_verified",
+        "self_verified", "approver_verified", "blank_verifier", "padded_executor",
         "wrong_amounts",
         "synthetic_source",
         "missing_source_kind",
@@ -292,8 +300,11 @@ def test_business_receipts_fail_closed_on_missing_or_mismatched_stage(drift):
         record["stages"]["approval"]["tenant_id"] = "other"
     elif drift == "other_artifact":
         record["stages"]["customer_confirmation"]["artifact_sha256"] = "3" * 64
-    elif drift == "self_verified":
-        record["stages"]["independent_reconciliation"]["verifier_id"] = "worker1"
+    elif drift in {"self_verified", "approver_verified", "blank_verifier", "padded_executor"}:
+        record["stages"]["independent_reconciliation"]["verifier_id"] = {
+            "approver_verified": "approver1", "blank_verifier": "  ",
+            "self_verified": "worker1", "padded_executor": " worker1 ",
+        }[drift]
     elif drift == "wrong_amounts":
         record["stages"]["independent_reconciliation"]["inventory_and_accounting"] = False
     elif drift == "synthetic_source":

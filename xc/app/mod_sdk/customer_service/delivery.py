@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.domain.shared_services.wechat_delivery import message_was_sent
-
 from .customer_service_ports import DeliveryServices, Environment, Payload, PipelineRepository
+from .messaging import send_once
 from .models import (
     DeliveryPaymentBody,
     DeliveryPlanBody,
@@ -96,7 +95,6 @@ class DeliveryHandlers:
         ensure_delivery_on_doc = self.services.ensure_delivery_on_doc
         get_desktop_automation_service = self.services.get_desktop_automation_service
         load_pipeline = self.records.load_pipeline
-        save_pipeline = self.records.save_pipeline
         uid = int(body.market_user_id)
         doc = ensure_delivery_on_doc(load_pipeline(uid, username=body.username))
         contact = _primary_contact_name(uid) or ""
@@ -105,22 +103,21 @@ class DeliveryHandlers:
         text = build_delivery_progress_message(
             doc, client_name=str(doc.get("username") or body.username or "")
         )
-        try:
-            send_result = get_desktop_automation_service().send_wechat_message(contact, text)
-        except self.environment.boundary_errors():
-            self.environment.logger().exception("customer service send failed")
-            return {"success": False, "error": "客服消息发送服务暂时不可用"}
-        ok = message_was_sent(send_result)
-        if ok:
-            delivery = dict(doc.get("delivery") or {})
-            delivery["last_progress_notice_at"] = self.environment.now()
-            doc["delivery"] = delivery
-            doc = save_pipeline(doc)
-        return {
-            "success": ok,
-            "data": {"message": text, "send_result": send_result},
-            "error": "" if ok else str(send_result.get("error") or "发送失败"),
-        }
+
+        def record_notice(current: Payload) -> None:
+            current.setdefault("delivery", {})["last_progress_notice_at"] = self.environment.now()
+
+        out = send_once(
+            self.records,
+            get_desktop_automation_service(),
+            uid,
+            body.username,
+            contact,
+            text,
+            purpose="progress",
+            on_sent=record_notice,
+        )
+        return {**out, "data": {"message": text, "send_result": out["data"]}}
 
     def user_cs_delivery_notify_software(self, body: PipelineBody) -> Payload:
         notify_software_delivery = self.services.notify_software_delivery

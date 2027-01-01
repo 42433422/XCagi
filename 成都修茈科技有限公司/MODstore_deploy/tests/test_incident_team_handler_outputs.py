@@ -410,7 +410,7 @@ def test_dispatch_persists_handler_outputs_and_team_ok(fresh_db, monkeypatch, co
                 db.commit()
         assert reconcile_pending_teams(event_id=event_id, fetcher=terminal_fetch)["changed"] == 0
         assert dispatch_incident_team(event_id)["ok"] is (terminal == "completed")
-        assert readback()[3] == count
+        assert readback()[3] == count + int(terminal == "completed")
 
 
 def test_real_async_para_return_keeps_parent_task_id(monkeypatch):

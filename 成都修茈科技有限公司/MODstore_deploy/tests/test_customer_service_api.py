@@ -1004,7 +1004,7 @@ def test_custom_delivery_requires_quality_acceptance_and_install_receipt(
             customer_service_delivery_payment_api,
             "find_matching_paid_order",
             lambda *_args, **_kwargs: {
-                "out_trade_no": "PAID-ADDON-PYTEST-001",
+                "out_trade_no": paid_reference,
                 "status": "paid",
                 "total_amount": "3000.00",
                 "order_kind": "custom_delivery",
@@ -1019,6 +1019,13 @@ def test_custom_delivery_requires_quality_acceptance_and_install_receipt(
             }
         )
         app.dependency_overrides[customer_service_api._get_current_user] = lambda: admin
+        # Same customer, amount and product kind are insufficient for a different order.
+        paid_reference = "PAID-ADDON-PYTEST-001"
+        mismatched = client.get(f"/api/customer-service/tickets/{addon_ticket_id}")
+        assert mismatched.status_code == 200, mismatched.text
+        assert mismatched.json()["custom_delivery"]["crm"]["payment"]["status"] == "unpaid"
+        assert mismatched.json()["custom_delivery"]["commerce_ready"] is False
+        paid_reference = checkout.json()["order_id"]
         reconciled = client.get(f"/api/customer-service/tickets/{addon_ticket_id}")
         assert reconciled.status_code == 200, reconciled.text
         paid = reconciled.json()

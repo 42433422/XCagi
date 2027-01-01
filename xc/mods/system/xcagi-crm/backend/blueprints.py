@@ -5,7 +5,15 @@ from typing import Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
-from app.mod_sdk.crm_workspace import CrmCore, CrmError, actor_access, crm_session, update_customer
+from app.mod_sdk.crm_workspace import (
+    CrmCore,
+    CrmError,
+    actor_access,
+    crm_session,
+    read_screening,
+    screen_inquiry,
+    update_customer,
+)
 
 Resource = Literal["leads", "customers", "contacts", "opportunities", "followups"]
 VIEW = "customer.view"
@@ -20,7 +28,9 @@ def workspace(request: Request, *permissions: str):
         with crm_session(tenant) as db:
             yield CrmCore(db, tenant), codes
     except CrmError as exc:
-        raise HTTPException(status_code=exc.status, detail=getattr(exc, "detail", str(exc))) from exc
+        raise HTTPException(
+            status_code=exc.status, detail=getattr(exc, "detail", str(exc))
+        ) from exc
 
 
 def register_fastapi_routes(app, mod_id: str) -> None:
@@ -36,6 +46,22 @@ def register_fastapi_routes(app, mod_id: str) -> None:
                 "data": crm.summary(),
                 "permissions": {"edit": EDIT in codes, "quote": {EDIT, QUOTE} <= codes},
             }
+
+    @router.post("/lead-screenings")
+    def screening(
+        request: Request,
+        industry: str = Query(min_length=1, max_length=80),
+        source_run_id: str = Query(min_length=1, max_length=160),
+        source_call_id: str = Query(min_length=1, max_length=160),
+    ):
+        with workspace(request, EDIT) as (crm, _):
+            data = screen_inquiry(request, crm, industry, source_run_id, source_call_id)
+            return {"success": True, "data": data}
+
+    @router.get("/lead-screenings/{screening_id}")
+    def screening_receipt(screening_id: str, request: Request):
+        with workspace(request) as (crm, _):
+            return {"success": True, "data": read_screening(crm, screening_id)}
 
     @router.get("/{resource}")
     def records(

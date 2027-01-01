@@ -425,15 +425,17 @@ async def test_failed_claim_transaction_does_not_dispatch_and_can_retry(paid_tic
 
 
 @pytest.mark.asyncio
-async def test_insufficient_original_payment_never_claims_and_valid_payment_can_retry(
-    paid_ticket, monkeypatch
-):
+@pytest.mark.parametrize(
+    "invalid",
+    [{"total_amount": v} for v in (99, 101, "NaN", "100.000000000000001")]
+    + [{"currency": "USD"}, {"user_id": -1}, {"out_trade_no": "another"}],
+)
+async def test_mismatched_payment_pauses_until_exact_retry(paid_ticket, monkeypatch, invalid):
     state = paid_ticket
-    amount = 99
 
     def matched(user_id, *, expected_out_trade_no):
         assert user_id == state.owner.id and expected_out_trade_no == state.order_no
-        return {"order_kind": "custom_delivery", "total_amount": str(amount)}
+        return {"order_kind": "custom_delivery", "total_amount": "100", **invalid}
 
     async def start(user_id, payload, *, session_id, **kwargs):
         state.calls.append(session_id)
@@ -444,7 +446,7 @@ async def test_insufficient_original_payment_never_claims_and_valid_payment_can_
     assert not await readback(state)
     evidence, audits = stored(state)
     assert "delivery_generation" not in evidence and audits == 0 and not state.calls
-    amount = 100
+    invalid = {}
     assert await readback(state)
     evidence, audits = stored(state)
     assert state.calls == [evidence["delivery_generation"]] and audits == 1
@@ -585,3 +587,17 @@ def test_pending_claim_freezes_commerce_identity_but_allows_other_crm_changes(
     assert evidence["crm"]["payment"] == before["crm"]["payment"]
     assert evidence["runs"][0]["session_id"] == evidence["delivery_generation"] == sid
     assert state.calls == [sid] and later_audits == audits == 1
+
+
+@pytest.mark.parametrize("status", ["unpaid", "partial", "paid"])
+def test_manual_state_cannot_rebind_checkout_reference(client, paid_ticket, status):
+    state = paid_ticket
+    admin = _make_user("reference_admin", admin=True)
+    before = stored(state)
+    with _as_user(admin):
+        result = client.post(
+            f"/api/customer-service/custom-deliveries/{state.ticket_id}/crm",
+            json={"section": "payment", "status": status, "amount": 100, "reference": "OTHER"},
+        )
+    assert result.status_code == 409
+    assert stored(state) == before

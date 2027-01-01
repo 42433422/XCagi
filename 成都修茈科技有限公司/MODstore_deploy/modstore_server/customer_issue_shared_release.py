@@ -252,6 +252,11 @@ def bind_shared_release(
             continue
         if not repair:
             continue
+        # The release proof can take time. Do not notify from a stale ticket snapshot.
+        original = ticket.evidence_json
+        db.refresh(ticket, with_for_update=True)
+        if ticket.status != "processing" or ticket.evidence_json != original:
+            raise HTTPException(409, "工单处理状态已变化，请重新获取发布目标")
         target = {
             **repair,
             "host_sha": host_sha,
@@ -276,6 +281,15 @@ def bind_shared_release(
         ticket.evidence_json = json_dumps(evidence)
         if private_prerequisite:
             enqueue_issue(db, ticket, revision=f"prerequisite-released:{target['fix_sha']}")
+        else:
+            from modstore_server.customer_service_api_helpers import append_original_assistant_message
+
+            append_original_assistant_message(
+                db, ticket,
+                f"工单 {ticket.ticket_no} 的修复已随版本 {target['version']} 提供。"
+                "请用该版本复测原问题，确认修复后再验收。如仍有问题，请在原工单反馈。",
+                now=datetime.now(UTC), origin="shared_release_available", actor={},
+            )
         db.flush()
         return target
     return None

@@ -62,10 +62,27 @@ def verified_public_guide_receipt(
     }
 
 
+def _foreign_scope(context: dict[str, Any]) -> bool:
+    # Reject delegated authority before projection, including on resumed calls.
+    return any(
+        context.get(key)
+        for key in (
+            "_credential_authorization",
+            "_mod_authorization",
+            "mod_id",
+            "active_mod_id",
+            "employee_id",
+        )
+    )
+
+
 def restore_public_support_gate(context: dict[str, Any], input_data: dict[str, Any]):
     """Restore the single read-only host gate from the actual D event and current ACL."""
     from app.application.capability_catalog import authorized_tool_specs
-    from app.application.support_employee_origin import read_current_support_origin
+    from app.application.support_employee_origin import (
+        PUBLIC_SUPPORT_QUERIES,
+        read_current_support_origin,
+    )
 
     origin_run_id = input_data.get("origin_run_id")
     correlation = input_data.get("correlation_id")
@@ -74,7 +91,7 @@ def restore_public_support_gate(context: dict[str, Any], input_data: dict[str, A
         isinstance(x, str) and x for x in (origin_run_id, correlation, query)
     ):
         raise ValueError("原公开客服协助任务契约缺失")
-    if context.get("_mod_authorization") or context.get("mod_id") or context.get("employee_id"):
+    if _foreign_scope(context) or query not in PUBLIC_SUPPORT_QUERIES.values():
         raise ValueError("原公开客服协助范围已变化")
     if str(context.get("turn_id") or "") != f"wechat-support-{correlation}":
         raise ValueError("原公开客服协助事件不一致")
@@ -107,7 +124,11 @@ def restore_public_support_gate(context: dict[str, Any], input_data: dict[str, A
     def gate(tool: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
         if (tool, action) != ("support_public", "guide") or params != {"query": query}:
             return {"ok": False, "reason": "仅当前原公开手册查询"}
-        if not actual_origin() or ("support_public", "guide") not in authorized_tool_specs(context):
+        if (
+            _foreign_scope(context)
+            or actual_origin() != proof
+            or authorized_tool_specs(context).get(("support_public", "guide")) != spec
+        ):
             return {"ok": False, "reason": "原接待或公开查询授权已失效"}
         return {"ok": True}
 
@@ -246,7 +267,7 @@ async def request_public_support_help(
         or context.get("_local_admin_request") is not True
         or not isinstance(context.get("_actor_authorization"), dict)
     ):
-        return {"state": "not_started", "reason": "host_identity_required"}
+        return {"state": "pending", "reason": "host_identity_required"}
     from app.application.support_employee_origin import PUBLIC_SUPPORT_QUERIES
 
     # This host-only handoff accepts no raw conversation, even if a normal
@@ -264,18 +285,22 @@ async def request_public_support_help(
             "tenant_id",
             "_actor_authorization",
             "_local_admin_request",
-            "workspace_root",
         )
         if k in context
     }
-    if context.get("_mod_authorization") or context.get("mod_id"):
-        return {"state": "not_started", "reason": "unsupported_host_scope"}
+    if _foreign_scope(context):
+        return {"state": "pending", "reason": "unsupported_host_scope"}
     correlation = _canonical(
         {"source": "wechat_public_support", "owner": owner, "tenant": tenant, "event": event}
     )
     if not origin_run_id or origin_correlation_id != correlation:
         return {"state": "not_started", "reason": "original_employee_origin_required"}
-    safe.update(turn_id=f"wechat-support-{correlation}", source="wechat_public_support")
+    # Bind the same host identity used by authenticated_runtime_context for
+    # child dispatch. Never carry a workspace supplied by the IM request.
+    from app.infrastructure.workspace import workspace_root
+
+    safe.update(turn_id=f"wechat-support-{correlation}", source="wechat_public_support",
+                workspace_root=str(workspace_root()))
     # The actual current D event, not an employee ID supplied by the model,
     # selects the existing approved role version. It needs no XiaoX planner.
     from app.application.employee_runtime.reviewed_public_guide import (
@@ -316,7 +341,7 @@ async def request_public_support_help(
     try:
         actions, gate = restore_public_support_gate(safe, input_data)
     except ValueError:
-        return {"state": "not_started", "reason": "public_support_gate_unavailable"}
+        return {"state": "pending", "reason": "public_support_gate_unavailable"}
 
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository

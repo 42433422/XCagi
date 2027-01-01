@@ -275,6 +275,34 @@ def _project_task(run: AgentRun, existing: AgentTask | None, *, dimensions=None)
         # payload deliberately omits full run evidence.
         "artifacts": [artifact.to_dict() for artifact in run.artifacts[:20]],
     }
+    if run.intent == "support.employee_origin" and run.metadata.get("support_review"):
+        reason = run.metadata["support_review"]
+        current.metadata["support_case"] = {
+            "origin": run.run_id, "reason": reason, "accepted": False,
+            "state": reason if reason in ("wait_customer", "refused") else "review_due",
+        }
+    elif isinstance(case := current.metadata.get("support_case"), dict) and case.get("state") in {
+        "review_due", "queued", "running", "waiting_user", "reconcile"
+    } and run.intent == "xiaox.runtime" and (
+        run.metadata.get("_xiaox_input_data") or {}
+    ).get("support_origin_id") == case.get("origin") and case.get("origin") and case.get("accepted") is False:
+        # Completion of the internal review is never customer acceptance.
+        state = run.status if run.status in {"queued", "running", "waiting_user"} else "reconcile"
+        if run.status == "completed" and not run.error and not current.metadata["reconciliation_required"]:
+            state = "awaiting_customer_binding"
+        current.metadata["support_case"] = {**case, "state": state}
+    case = current.metadata.get("support_case")
+    if isinstance(case, dict) and case.get("accepted") is False:
+        state = case.get("state")
+        if state not in {"wait_customer", "refused", "human", "accepted"}:
+            current.metadata["support_case_next_action"] = {
+                "action": "bind_verified_customer_ticket",
+                "required": ["support_tenant", "verified_customer_owner", "market_customer_id",
+                             "ticket_or_delivery_id", "original_event_attestation"],
+                "blocked_on": "customer_binding_unverified",
+                "instruction": "由获授权客服管理员核对原接待事件、企业账号和同一正式工单或交付记录，"
+                               "确认归属后绑定。未绑定客户不得查询私有工单、联系客户或关闭任务。",
+            }
     current.updated_at = run.updated_at
     return current
 

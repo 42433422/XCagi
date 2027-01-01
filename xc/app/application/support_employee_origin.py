@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -355,6 +356,11 @@ def settle_support_employee_origin(
             "handoff": bool(handoff),
         }
         run = copy.deepcopy(prev)
+        review = actual.get("_support_review")
+        if review in ("wait_customer", "refused", "decision_timeout", "decision_unavailable") or (
+            handoff and review in ("customer_scope_required", "business_scope_required")
+        ):
+            run.metadata["support_review"] = review
         run.status = "completed" if result["action"] != "unknown" else "failed"
         run.error = "" if result["action"] != "unknown" else "original_origin_result_unknown"
         run.final_output = {
@@ -459,3 +465,106 @@ def read_current_support_origin(
         }
     except Exception:  # noqa: BLE001 - fail closed at host evidence boundary
         return None
+
+
+async def take_over_support(context: dict, origin_id: str) -> str:
+    """Only a durable host decision may open a scoped, internal review, never an external action."""
+    from app.application.agent_runtime.gateway import run_runtime_task_async
+
+    scope, repo = _scope(context), _repo()
+    if not scope or repo is None or not origin_id:
+        return "unavailable"
+    run = repo.get(origin_id)
+    if not run:
+        return "unavailable"
+    source = run.metadata.get("support_origin") or {}
+    correlation = source.get("correlation_id")
+    reason = run.metadata.get("support_review")
+    if (not isinstance(correlation, str) or not re.fullmatch(r"[0-9a-f]{64}", correlation)
+            or not _descriptor(run, scope, correlation) or source.get("public_query_sha256")
+            or run.metadata.get("non_retryable") is not True
+            or reason not in ("customer_scope_required", "business_scope_required", "decision_timeout", "decision_unavailable")):
+        return "held"
+    result = run.final_output.get("support_origin_result") or {}
+    if reason in {"decision_timeout", "decision_unavailable"}:
+        if run.status != "failed" or run.error != "original_origin_result_unknown":
+            return "held"
+    elif run.status != "completed" or run.error or result.get("handoff") is not True:
+        return "held"
+    task_id = run.metadata["task_context"]["task_id"]
+    task = repo.get_task(user_id=scope["owner"], tenant_id=scope["tenant"], task_id=task_id)
+    if not task or task.archived_at or repo.latest_task_control(origin_id):
+        return "held"
+    evidence = {"support_origin_id": origin_id, "reason": reason, "customer_binding": "unverified"}
+    if task.active_run_id == origin_id:
+        case = task.metadata.get("support_case")
+        if (task.attempt != 1 or task.status != run.status
+                or case != {"origin": origin_id, "reason": reason, "accepted": False, "state": "review_due"}):
+            return "held"
+        safe = {k: context[k] for k in ("user_id", "actor_id", "tenant_id", "_actor_authorization",
+                                        "_local_admin_request", "workspace_root") if k in context}
+        safe.update(turn_id=f"support-review-{correlation}", task_attempt=2)
+        await run_runtime_task_async(
+            task="接手客服未解决事项，核对缺失证据，列出原单验收所需步骤。客户身份待核。",
+            system_prompt="仅内部复核，不代发、不重做原操作、不猜客户身份。未核实原客户验收前不得宣称业务已完成。",
+            runtime_context=safe, input_data=evidence, allowed_actions=[], completion_mode="reply",
+            start_queued=True, _task_id=task_id,
+        )
+        task = repo.get_task(user_id=scope["owner"], tenant_id=scope["tenant"], task_id=task_id)
+    current = repo.get(task.active_run_id) if task else None
+    if (not current or current.intent != "xiaox.runtime" or str(current.user_id) != scope["owner"]
+            or current.metadata.get("_xiaox_input_data") != evidence
+            or current.metadata.get("runtime_allowed_actions") != []
+            or current.metadata["task_context"]["task_id"] != task_id
+            or str(current.metadata["runtime_context"].get("tenant_id")) != scope["tenant"]
+            or repo.latest_task_control(current.run_id)):
+        return "reconcile"
+    return task.metadata["support_case"]["state"]
+
+
+def lock_support_review(repo, db, run, projected):
+    """Fence the handoff in the original run → task → queue transaction."""
+    evidence = run.metadata.get("_xiaox_input_data") or {}
+    origin_id = evidence.get("support_origin_id")
+    record = repo._lock_run_record(db, origin_id)
+    task = repo._lock_task_record(db, projected, create=False)
+    expected = {"origin": origin_id, "reason": evidence.get("reason"),
+                "accepted": False, "state": "review_due"}
+    if (not record or record.intent != INTENT or task.active_run_id != origin_id
+            or task.archived_at or task.attempt != 1 or projected.attempt != 2
+            or repo._latest_control_record(db, origin_id) or task.status != record.status
+            or json.loads(task.metadata_json).get("support_case") != expected
+            or run.metadata.get("runtime_allowed_actions") != [] or run.status != "queued"):
+        raise ValueError("客服原任务已变更，禁止重新派发")
+
+
+# Cursor is only for fair scanning, not authority or idempotency. A restart
+# begins again at the oldest row; SQL still owns whether a claim may occur.
+_review_cursor: OrderedDict[tuple[str, str], int] = OrderedDict()
+
+
+async def recover_support_reviews(request, context):
+    """Recover settled-but-not-enqueued reviews using the existing desktop claim pulse."""
+    from app.db.models.agent import AgentTaskRecord as Task
+
+    scope = _authorized_request(request, context)
+    if not scope or (repo := _repo()) is None:
+        return
+    key = (scope["owner"], scope["tenant"])
+    cursor = _review_cursor.get(key, 0)
+    with repo.transaction(read_only=True) as db:
+        candidates = db.query(Task.id, Task.active_run_id).filter_by(
+            user_id=scope["owner"], tenant_id=scope["tenant"], source=INTENT, attempt=1,
+            archived_at=None,
+        ).filter(Task.id > cursor, Task.metadata_json.contains('"review_due"')).order_by(Task.id).limit(4).all()
+    _review_cursor[key] = candidates[-1][0] if candidates else 0
+    _review_cursor.move_to_end(key)
+    while len(_review_cursor) > 64:
+        _review_cursor.popitem(last=False)
+    for _, origin_id in candidates:
+        try:
+            await take_over_support(context, origin_id)
+        except Exception:
+            # A blocked origin must not prevent later cases being reviewed.
+            # Its original pending state remains durable for subsequent scans.
+            continue

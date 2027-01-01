@@ -314,13 +314,19 @@ def _cited_predecessor(reply, context):
 
 def _historical_step(child, source, call):
     """Verify the original report against the unchanged SQL child, not a new tool schema."""
-    from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
-    from app.infrastructure.xiaox.receipts import _safe_output, _verified_step
-
     receipt = call.get("receipt") or {}
     if (receipt.get("verified") is not True or receipt.get("success") is not True
             or receipt.get("reconciliation_required") is True):
         return False
+    return matches_stored_step(child, source, call)
+
+
+def matches_stored_step(child, source, call):
+    """Check SQL identity and output binding after the caller checks the required receipt level."""
+    from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
+    from app.infrastructure.xiaox.receipts import _safe_output, _verified_step
+
+    receipt = call.get("receipt") or {}
     if (not child or child.status != "completed" or child.run_id != receipt.get("run_id")
             or child.updated_at != receipt.get("child_updated_at") or len(child.steps) != 1
             or len(child.tool_calls) != 1):
@@ -385,8 +391,7 @@ def _followup_excerpt(step: dict, data: dict, limit: int) -> None:
         return
 
     def score(passage):
-        # Prefer terms together on one line. Among comparable hits a table
-        # with its column labels outranks a dated announcement.
+        # Table labels contribute context, not a freshness bonus.
         lines = passage.casefold().splitlines()
         stamp = re.search(r"(?m)^[#* \t]*(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", "\n".join(lines[:4]))
         try:
@@ -396,7 +401,7 @@ def _followup_excerpt(step: dict, data: dict, limit: int) -> None:
         header = next((lines[i - 1] for i, line in enumerate(lines)
                        if i and line.startswith("|") and re.fullmatch(r"[| :\-]+", line)), "")
         overlap = max(sum(term in line or term in lines[0] or term in header for term in terms) for line in lines)
-        return (overlap, bool(header) and bool(overlap)), published
+        return overlap, published
 
     sections = []
     for i, (start, title) in enumerate(headings):
@@ -408,7 +413,11 @@ def _followup_excerpt(step: dict, data: dict, limit: int) -> None:
     # equally relevant dated evidence, with ambiguity explicit to the model.
     latest = max((d for rank, d, _, _ in sections if rank == best and d), default=None)
     matches = [(title, passage) for rank, d, title, passage in sections if rank == best and d in (None, latest)]
-    if len(matches) > 1 or not best[0]:
+    # After chronological selection, a topic-specific heading can
+    # disambiguate multiple sections even when their bodies match equally.
+    focused = [(title, passage) for title, passage in matches if any(t in title.casefold() for t in terms)]
+    matches = focused or matches
+    if len(matches) > 1 or not best:
         step["source_ambiguous"] = True
     if len(text) <= limit:
         return

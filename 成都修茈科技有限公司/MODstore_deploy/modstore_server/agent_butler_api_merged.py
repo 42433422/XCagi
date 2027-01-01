@@ -855,7 +855,9 @@ async def _semantic_solution_requirements(
     db,
     questions: list[str],
     preview: Callable[[str], None] | None = None,
-) -> tuple[str, tuple[int, ...], dict, tuple]:
+    *,
+    replies=None,
+) -> tuple[str, tuple[int, ...], dict, tuple | None]:
     """Reuse public consultation credentials, never give the planner execution tools."""
     from modstore_server.solution_budget import (
         DELIVERY_PREVIEW,
@@ -867,13 +869,14 @@ async def _semantic_solution_requirements(
         public_planning_catalog,
     )
     from modstore_server.solution_manifest import (
+        PlanClarification,
         semantic_planning_messages,
         streaming_workflow_intro,
     )
 
     catalog = public_planning_catalog(db)
     context = public_capability_context(db, questions, catalog=catalog)
-    messages = semantic_planning_messages(questions, capabilities=context)
+    messages = semantic_planning_messages(questions, capabilities=context, replies=replies)
     if preview is not None:
         messages[0]["content"] += DELIVERY_PREVIEW
 
@@ -907,18 +910,20 @@ async def _semantic_solution_requirements(
                     return priced_plan(
                         db, provider, model, questions, _public_final_answer(raw), catalog[0]
                     )
+                except PlanClarification as exc:
+                    if not replies or not any(str(exc)[:-1] == q[:-1] for q in replies.values()):
+                        raise
+                    retry = "\n该问题已经问过。请结合短答，只追问剩余缺项或完成方案。"
                 except (RuntimeError, ValueError):
-                    if attempt == 0:
-                        _require_public_model_retry_budget(monotonic() - started)
-                    if preview is not None:
-                        preview("")
-                    messages = [
-                        {
-                            **messages[0],
-                            "content": messages[0]["content"] + DELIVERY_RETRY,
-                        },
-                        *messages[1:],
-                    ]
+                    retry = DELIVERY_RETRY
+                if attempt == 0:
+                    _require_public_model_retry_budget(monotonic() - started)
+                if preview is not None:
+                    preview("")
+                messages = [
+                    {**messages[0], "content": messages[0]["content"] + retry},
+                    *messages[1:],
+                ]
     except TimeoutError as exc:
         raise _facade().HTTPException(504, "企业方案规划超时，请重试。") from exc
     except RECOVERABLE_ERRORS as exc:
@@ -981,7 +986,9 @@ async def _public_model_attempt(
     }
 
 
-async def _public_planned_answer(db, user_turns, include_terms, progress, on_delta, on_reset):
+async def _public_planned_answer(
+    db, user_turns, include_terms, progress, on_delta, on_reset, *, replies=None
+):
     from modstore_server.solution_advisor_catalog import CatalogLookupUnavailable
     from modstore_server.solution_manifest import (
         PlanClarification,
@@ -1012,14 +1019,10 @@ async def _public_planned_answer(db, user_turns, include_terms, progress, on_del
 
     try:
         progress("planning")
-        if on_delta is None:
-            requirements, summary, candidates, delivery = await _semantic_solution_requirements(
-                db, user_turns
-            )
-        else:
-            requirements, summary, candidates, delivery = await _semantic_solution_requirements(
-                db, user_turns, preview
-            )
+        requirements, summary, candidates, delivery = await _semantic_solution_requirements(
+            db, user_turns, preview if on_delta is not None else None, replies=replies
+        )
+        if on_delta is not None:
             preview(reviewed_workflow_intro(requirements, summary))
             # Flush the reviewed business recommendation before the synchronous
             # catalog and pricing queries. No product or price is published here.
@@ -1163,23 +1166,21 @@ async def _answer_corp_chat(body, db, authorization, progress, on_delta, on_rese
     )
     if body.page_id == "solutions" and partner_start is None:
         from modstore_server.solution_manifest import (
+            planning_clarifications,
             requests_enterprise_plan,
             requests_workflow,
         )
 
-        # Both explicit enterprise requests and the older workflow/Mod-list
-        # intent signals enter the same semantic planner. Never fall back to
-        # splitting the visitor's raw text into purported implementation steps.
-        planning_requested = bool(
-            recent
-            and (
-                requests_enterprise_plan(recent[-1], user_turns[:-1])
-                or requests_workflow(recent[-1])
-            )
-        )
-        if latest and latest.role == "user" and planning_requested:
+        replies = planning_clarifications(messages, user_turns)
+        current = recent[-1].strip() if recent and latest and latest.role == "user" else ""
+        responding = len(user_turns) - 1 in replies and not commerce_question
+        if current and (
+            requests_enterprise_plan(current, user_turns[:-1])
+            or requests_workflow(current)
+            or (responding and not current.endswith(("?", "？")))
+        ):
             return await _public_planned_answer(
-                db, user_turns, include_terms, progress, on_delta, on_reset
+                db, user_turns, include_terms, progress, on_delta, on_reset, replies=replies
             )
 
         # Compound software/implementation questions must not be hijacked by

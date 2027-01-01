@@ -102,6 +102,8 @@ def _operator_services() -> list[dict[str, Any]]:
             "provider": meta.get("provider") or "operator_config",
             "documentation": meta.get("documentation") or _DEFAULT_DOCUMENTATION,
             "scope": "operator_configured_read_only",
+            "documentation_only": meta.get("documentation_only", False),
+            "lead_read_tools": [name for name in names if name in meta.get("lead_read_tools", ())],
             "paid_calls": False,
             "account_access": True,
             "requires_owner_approval": True,
@@ -176,6 +178,12 @@ def valid_directory_observation(params: dict[str, Any] | None, data: object) -> 
         if any(
             not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]
             for tool in tools
+        ):
+            return False
+        if item.get("customer_contact_authorized", False) is not False:
+            return False
+        if "access_level" in item and item["access_level"] != _access_level(
+            item, data["owner_bound"] and data["mcp_enabled"]
         ):
             return False
         service_ids.append(service_id)
@@ -261,16 +269,28 @@ def _next_step(
     )
 
 
+def _access_level(service, enabled):
+    if service.get("scope") == "public_documentation_read_only" or service.get("documentation_only"):
+        return "documentation_only"
+    if (enabled and service["authorized"] and service.get("endpoint_configured") is True
+            and service["read_only_tools"]):
+        return "authorized_read_only"
+    return "unavailable"
+
+
 def list_external_mcp(
     context: dict[str, Any] | None, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """List reviewed and operator-configured MCP services with this owner's grant state."""
     base_services = _services()
     owner, grants = _grant_states(context, base_services)
-    services = [
-        {**service, "authorized": bool(grants.get(service["service_id"], False))}
-        for service in base_services
-    ]
+    enabled = mcp_enabled()
+    services = []
+    for service in base_services:
+        item = {**service, "authorized": bool(grants.get(service["service_id"]))}
+        item["access_level"] = _access_level(item, enabled and owner is not None)
+        item["customer_contact_authorized"] = False
+        services.append(item)
     query = _directory_query(params)
     needle = query.casefold()
     matched_ids = [
@@ -297,7 +317,7 @@ def list_external_mcp(
             "directory_read_ok": True,
             "connection_attempted": False,
             "connection_status": "not_attempted",
-            "mcp_enabled": mcp_enabled(),
+            "mcp_enabled": enabled,
             "owner_bound": owner is not None,
             "services": services,
             "authorized_tool_id": input_grants.TOOL_ID if grants.get(input_grants.PRESET) else "",

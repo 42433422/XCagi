@@ -41,7 +41,7 @@ class InstallObservation(BaseModel):
     artifact_id: str = Field(pattern=_ID.pattern)
     installed_version: str = Field(max_length=64, pattern=_VERSION.pattern)
     package_sha256: str = Field(pattern=_SHA.pattern)
-    stage: Literal["installed", "install_failed", "uninstalled"]
+    stage: Literal["file_received", "installed", "install_failed", "uninstalled", "directory_visible", "opened", "first_used"]
     observed_at: datetime
 
 
