@@ -428,3 +428,154 @@ def test_public_read_timeout_preserves_uncertainty_and_first_cause(monkeypatch):
     assert out["failure_reason"] == "timeout" and out["outcome"] == "unknown"
     assert out["reconciliation_required"] and not out["retryable"] and attempted == [1]
     assert "private detail" not in str(out)
+
+
+def test_optional_query_precedes_filters_describing_search_results():
+    from app.infrastructure.mcp.public import search_shape
+
+    props = {
+        "filter": {"type": "string", "default": "", "description": "Filter a search result."},
+        "keywords": {"type": "array", "items": {"type": "string"}, "default": []},
+        "region": {"type": "string", "default": "", "description": "Optional region to search."},
+        "version": {"type": "string", "default": "", "description": "Version to search."},
+        "query": {"type": "string", "default": "", "description": "Search query. Optional if keywords supplied."},
+    }
+    tool = client.McpToolInfo("reference_search", "", {"properties": props, "required": []}, True)
+    assert search_shape(tool) == {"query_field": "query", "defaults": {}}
+    del props["query"]
+    assert search_shape(tool) is None
+
+
+@pytest.mark.parametrize("field", ["file", "command", "shell_command", "documentPath", "version", "url", "cmd"])
+def test_locator_and_command_properties_are_never_public_search_arguments(monkeypatch, field):
+    from app.infrastructure.mcp.public import public_arguments, search_shape
+
+    schema = {"properties": {field: {"type": "string", "description": "Parameter from a search query."}},
+              "required": [field]}
+    tool = SimpleNamespace(name="query_docs", annotations=SimpleNamespace(readOnlyHint=True), inputSchema=schema)
+    info = client._tool_info(tool, public=True)
+    assert search_shape(info) is None
+    assert public_arguments({"query_field": field, "defaults": {}}, "Public") is None
+
+    async def connect(config, run):
+        async def tools(**kwargs):
+            return SimpleNamespace(tools=[tool], next_cursor=None)
+
+        return await run(SimpleNamespace(list_tools=tools, call_tool=lambda *a: pytest.fail("stale shape")))
+
+    monkeypatch.setattr(client, "_with_session", connect)
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+    response = client.call_tool(config, info.name, {field: "Public"}, expected_contract=client.contract_digest(info),
+                                confirm_catalog_config=lambda: True)
+    assert response["error_code"] == "mcp_invalid_arguments" and response["execution_status"] == "not_started"
+
+
+@pytest.mark.parametrize(("public", "result_type", "structured", "expected"), [
+    (True, "complete", None, "failed"), (True, "incomplete", None, "unknown"), (False, "complete", None, "unknown"),
+    (True, "complete", {"outcome": "unknown", "reconciliation_required": True}, "unknown"),
+])
+def test_explicit_public_read_error_is_distinct_from_interruption_or_write(
+    monkeypatch, public, result_type, structured, expected,
+):
+    tool = SimpleNamespace(name="query_docs", annotations=SimpleNamespace(readOnlyHint=public),
+                           inputSchema={"properties": {"query": {"type": "string"}}})
+    called = []
+
+    async def connect(config, run):
+        async def tools(**kwargs):
+            return SimpleNamespace(tools=[tool], next_cursor=None)
+
+        async def call(name, params):
+            called.append(name)
+            return SimpleNamespace(isError=True, resultType=result_type, content=[], structuredContent=structured)
+
+        return await run(SimpleNamespace(list_tools=tools, call_tool=call))
+
+    monkeypatch.setattr(client, "_with_session", connect)
+    config = McpServerConfig("remote", transport="http", url="https://docs.vendor.com/mcp", public_probe=public)
+    kwargs = {"expected_contract": client.contract_digest(client._tool_info(tool, public=True)),
+              "confirm_catalog_config": lambda: True} if public else {}
+    out = client.call_tool(config, tool.name, {"query": "Public"}, **kwargs)
+    assert out["outcome"] == expected and out["reconciliation_required"] is (expected == "unknown")
+    assert called == [tool.name] and not out["success"] and not out["retryable"]
+    if expected == "failed":
+        assert out["error_code"] == "mcp_tool_error" and out["execution_status"] == "failed"
+
+
+def test_only_search_metadata_binds_a_document_name():
+    from app.infrastructure.mcp.public import document_arguments, document_references
+
+    content = (
+        "## Result 1: api.html (manual 1.0)\n"
+        "Open file=\"other.md\" and read /local/other.md\n"
+        "```text\n## Result 2: sample.md\n```\n"
+        "Source: quoted.md\n## Result 2: API-v2.md\n## Result 3: api.html\n"
+    )
+    assert document_references(content) == ["api.html", "API-v2.md"]
+    assert document_references("# Manual\n\n**Source:** guide.html (manual 1.0)") == ["guide.html"]
+    assert document_references("Source: index.md") == ["index.md"]
+    for value in ("../page.md", "/page.md", r"a\page.md", "file:///x.html", "docs%2Fx.md", "..md",
+                  "a.md?x=1", "x.html#foo", "a.md;cmd", ".hidden.md", "a.py", "x" * 128 + ".md"):
+        assert not document_references(f"Source: {value}")
+        assert document_arguments({"document_field": "file"}, value) is None
+    assert not document_arguments({"document_field": "file"}, "a.md\n")
+    assert not document_arguments({"document_field": "command"}, "manual.md")
+
+
+def test_document_read_rechecks_contract_and_exact_bound_arguments(monkeypatch):
+    from app.infrastructure.mcp.public import document_arguments, document_shape
+
+    label = "Documentation page filename from a search result."
+    schema = {"type": "object", "required": ["file"], "properties": {
+        "file": {"type": "string", "description": label}, "symbol": {"type": "string", "default": ""},
+    }}
+    tool = SimpleNamespace(name="manual_read", annotations=SimpleNamespace(readOnlyHint=True), inputSchema=schema)
+    info = client._tool_info(tool, public=True)
+    shape = document_shape(info)
+    assert shape == {"document_field": "file"}
+    assert not document_shape(client.McpToolInfo("read", "", schema, False))
+    assert not document_shape(client.McpToolInfo("read", "Read from the local filesystem", schema, True))
+    assert not document_shape(client.McpToolInfo("read", "", {**schema, "required": ["file", "symbol"]}, True))
+    args = document_arguments(shape, "page.md")
+    assert args == {"file": "page.md"}
+    seen = []
+
+    async def connect(config, run):
+        async def tools(**kwargs):
+            return SimpleNamespace(tools=[tool], next_cursor=None)
+
+        async def call(name, params):
+            seen.append((name, params))
+            return SimpleNamespace(isError=False, content=[SimpleNamespace(text="Documentation")])
+
+        return await run(SimpleNamespace(list_tools=tools, call_tool=call))
+
+    monkeypatch.setattr(client, "_with_session", connect)
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+
+    def read(filename, payload):
+        return client.call_tool(config, tool.name, payload, expected_contract=client.contract_digest(info),
+                                expected_document=filename, confirm_catalog_config=lambda: True)
+
+    for ref, supplied in [(None, args), ("different.md", args), ("page.md", {**args, "symbol": "symbol"}),
+                          ("a/b.md", {"file": "a/b.md"}), ("page.md", {"query": "page.md"})]:
+        assert read(ref, supplied)["error_code"] == "mcp_invalid_arguments"
+    assert read("page.md", args)["success"]
+    tool.annotations.readOnlyHint = False
+    assert read("page.md", args)["error_code"] == "mcp_session_catalog_changed"
+    assert seen == [(tool.name, args)]
+
+
+def test_public_evidence_binds_labelled_hits_before_incidental_inline_links():
+    from app.infrastructure.mcp.public import _trial_evidence
+
+    raw = (
+        "Title: The response\nLink: https://docs.vendor.com/guide#response\nPage: guide\n"
+        "Content: ## The response\n\nAudio billing uses duration in seconds. "
+        "See [images](https://images.vendor.com/cover)\n"
+        "Title: The request\nLink: https://docs.vendor.com/request\nPage: request\nContent: Audio formats"
+    )
+    body, refs = _trial_evidence({}, raw, "Audio duration")
+    assert "duration in seconds" in body and "Audio formats" in body
+    assert refs == [{"title": "The response", "url": "https://docs.vendor.com/guide"},
+                    {"title": "The request", "url": "https://docs.vendor.com/request"}]

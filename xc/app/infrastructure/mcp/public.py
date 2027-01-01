@@ -180,6 +180,14 @@ def _trial_evidence(result, content, query):
                 if (match := re.match(r"\s*<url>([^<]+)</url>\s*<title>([^<]+)</title>\s*<text>(.*?)</text>",
                                       block, re.S))]
     if not rows:
+        # A provider's hit header owns its excerpt. Inline links inside the
+        # excerpt (e.g. image credits) are not search results.
+        rows = [{"title": hit[1], "url": hit[2], "text": hit[3]} for hit in re.finditer(
+            r"^Title:[ \t]*([^\r\n]{1,512})\r?\nLink:[ \t]*(\S{1,1024})[ \t]*\r?\n"
+            r"Page:[ \t]*[^\r\n]{1,1024}\r?\nContent:[ \t]*(.*?)(?=^Title:|\Z)",
+            content[:100000], re.M | re.S,
+        )]
+    if not rows:
         rows = [{"title": label, "url": url, "text": content[max(0, start - 200):start + 700]}
                 for match in re.finditer(r"\[([^\]\n]{1,180})\]\((https://[^\s()]{1,512})\)", content[:10000])
                 for label, url, start in [(*match.groups(), match.start())]]
@@ -215,7 +223,9 @@ def _field_id(name):
 def _text_field(name):
     return (isinstance(name, str) and bool(re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,62}", name))
             and not re.search(r"uri|url|endpoint|host|path|auth|credential|token|secret|passw|key(?!word)|"
-                              r"cookie|header|session|user|email|phone|account|tenant|identifier|id$", _field_id(name)))
+                              r"cookie|header|session|user|email|phone|account|tenant|identifier|id$|"
+                              r"file|command|cmd|shell|script|executable|directory|folder|locator|symbol|"
+                              r"filter|language|locale|version|module|product|intent|scope|namespace", _field_id(name)))
 
 
 def _safe_default(name, value):
@@ -230,24 +240,33 @@ def search_shape(tool):
         return None
     schema = tool.input_schema
     props, required = schema.get("properties"), schema.get("required", [])
-    if (not isinstance(props, dict) or not isinstance(required, list)
+    if (schema.get("type", "object") != "object" or not isinstance(props, dict) or not isinstance(required, list)
             or not all(isinstance(k, str) and isinstance(props.get(k), dict) for k in required)):
         return None
-    fields = [k for k, prop in props.items() if _text_field(k) and isinstance(prop, dict)
-              and not prop.get("format") and not prop.get("writeOnly")
-              and (prop.get("type") == "string" or prop.get("type") in (["string", "null"], ["null", "string"]))]
-    candidates = [k for k in fields if k in required] or fields
-    # A single text argument can be bound only with explicit search semantics.
-    search = re.compile(r"search|lookup|find|query|keyword|检索|搜索|查询", re.I)
-    explicit = [k for k in candidates if _field_id(k) == "q" or search.search(k)
-                or search.search(str(props[k].get("description", ""))[:240])]
-    if explicit:
-        candidates = explicit
-    elif not search.search(tool.name + " " + tool.description):
+    # An input's own role takes precedence over incidental mentions of a search
+    # in a file reference, an instruction, or the description of a filter.
+    fields = {}
+    for key, prop in props.items():
+        if (not _text_field(key) or not isinstance(prop, dict)
+                or any(k in prop for k in ("format", "enum", "const", "contentEncoding"))
+                or prop.get("writeOnly") or prop.get("readOnly")
+                or prop.get("type") not in ("string", ["string", "null"], ["null", "string"])):
+            continue
+        label = str(prop.get("description", ""))[:240]
+        if re.search(r"\b(?:file ?name|file path|shell|command|executable|url|uri|password|credential)s?\b|文件名|路径|命令", label, re.I):
+            continue
+        fields[key] = label
+    candidates = [k for k in fields if k in required] or list(fields)
+    named = [k for k in candidates if re.fullmatch(
+        r"q|query|keywords?|terms?|search(?:query|keywords?|terms?|text)?", _field_id(k)
+    )]
+    if not named:
+        named = [k for k in candidates if re.search(r"\b(?:search (?:terms?|text|query)|query string|keywords?)\b|检索词|搜索词|查询词", fields[k], re.I)]
+    if not named and re.search(r"search|lookup|find|query|keyword|检索|搜索|查询", tool.name, re.I):
+        named = [k for k in candidates if not fields[k] or _field_id(k) == "text"]
+    if len(named) != 1:
         return None
-    if len(candidates) != 1:
-        return None
-    field = candidates[0]
+    field = named[0]
     defaults = {k: props[k].get("default") for k in required if k != field}
     if not all(_safe_default(k, v) for k, v in defaults.items()):
         return None
@@ -255,12 +274,65 @@ def search_shape(tool):
 
 
 def public_arguments(shape, query):
+    if not isinstance(shape, dict) or "document_field" in shape:
+        return None
     field, defaults = shape.get("query_field"), shape.get("defaults")
-    if not _text_field(field) or not isinstance(defaults, dict) or field in defaults or not all(
-        _safe_default(k, v) for k, v in defaults.items()
-    ):
+    if (not isinstance(query, str) or not query.strip() or not _text_field(field)
+            or not isinstance(defaults, dict) or field in defaults
+            or not all(_safe_default(k, v) for k, v in defaults.items())):
         return None
     return {field: query, **defaults}
+
+
+_DOCUMENT_NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]*(?:[.][a-zA-Z0-9_-]+)*[.](?:html|md)"
+
+
+def document_shape(tool):
+    """Only a read-only, result-bound page reader, never a filesystem tool."""
+    schema = tool.input_schema
+    props = schema.get("properties")
+    prop = props.get("file") if isinstance(props, dict) else None
+    if (not tool.read_only or not re.fullmatch("[a-zA-Z0-9_.-]{1,100}", tool.name)
+            or schema.get("type", "object") != "object" or schema.get("required") != ["file"]
+            or not isinstance(prop, dict) or prop.get("type") != "string"
+            or any(k in prop for k in ("format", "enum", "const", "contentEncoding", "writeOnly", "readOnly"))):
+        return None
+    label = str(prop.get("description", ""))[:512].casefold()
+    role = f"{tool.name} {tool.description} {label}".casefold()
+    if (not re.search(r"(?:^|[_.-])(?:read|fetch|get)(?:[_.-]|$)", tool.name, re.I)
+            or not re.search(r"doc(?:umentation|ument|s)?(?: page)? file ?name|文档页?文件名", label)
+            or not re.search(r"search (?:results?|hits?)|搜索结果|检索结果", label)
+            or re.search(r"local|absolute|arbitrary|any (?:path|file)|file[ _-]?system|command|shell|本地|任意路径", role)):
+        return None
+    return {"document_field": "file"}
+
+
+def document_arguments(shape, filename):
+    if (not isinstance(shape, dict) or shape.get("document_field") != "file" or "query_field" in shape
+            or not isinstance(filename, str) or len(filename) > 128 or not re.fullmatch(_DOCUMENT_NAME, filename)):
+        return None
+    return {"file": filename}
+
+
+def document_references(content):
+    """Project only a search result heading or a page's source line, never inline instructions."""
+    if not isinstance(content, str):
+        return []
+    refs, fence = [], ""
+    for i, line in enumerate(content[:10000].splitlines()):
+        marker = line.lstrip()[:3]
+        if marker in {"```", "~~~"}:
+            fence = "" if fence == marker else fence or marker
+            continue
+        if fence or (i > 2 and not line.startswith("#")):
+            continue
+        match = re.fullmatch(
+            rf"(?:#{{1,6}} +Result +[1-9][0-9]{{0,2}}:|Source:|\*\*Source:\*\*) +({_DOCUMENT_NAME})"
+            r"(?: +\([a-zA-Z0-9_. -]{1,64}\))? *", line,
+        )
+        if match and len(match[1]) <= 128 and match[1] not in refs:
+            refs.append(match[1])
+    return refs[:10]
 
 
 def document_text(page, url, query):

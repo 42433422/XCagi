@@ -95,3 +95,31 @@ def test_dispatch_failure_reopens_with_original_stage(
         assert not worker_failure(child, original)
     child.metadata["worker_failure_event_id"] = "stale"
     assert not worker_failure(child, original)
+
+
+def test_only_bound_declined_reads_can_suggest_parameter_correction():
+    from app.domain.task_lifecycle.action_feedback import bound_tool_diagnostic, recovery_choices
+
+    action = {"tool_id": "catalog", "action": "query", "params": {"key": "value"}}
+    output = {"success": False, "execution_status": "not_started", "retryable": False,
+              "error_code": "catalog_invalid_key", "stage": "query", "parameter_correction": True}
+    step = {**action, "status": "failed", "output": output, "call_id": "call", "step_id": "step",
+            "metadata": {"error_code": output["error_code"]}}
+    receipt = {"status": "blocked", "success": False, "verified": False, "verification": {"accepted": False},
+               "run_id": "child", "task_id": "task", "tool_calls": [step]}
+    call = {**action, "state": "blocked", "child_run_id": "child", "child_task_id": "task",
+            "read_only": True, "receipt": receipt}
+    assert recovery_choices(call)["disposition"] == "replan_remaining"
+    for changed in (
+        {"read_only": False}, {"params": {}}, {"child_run_id": "another"},
+        {"receipt": {**receipt, "reconciliation_required": True}},
+        {"receipt": {**receipt, "pending_approval": True}},
+    ):
+        assert recovery_choices({**call, **changed})["allowed_actions"] == ["task_evidence"]
+    for changed in ({"parameter_correction": False}, {"http_status": 403}, {"execution_status": "unknown"},
+                    {"stage": "private text"}, {"retryable": True}):
+        step["output"] = {**output, **changed}
+        assert recovery_choices(call)["allowed_actions"] == ["task_evidence"]
+    for code in ("Invalid payload with private text", "invalid_" + "x" * 100, "bad_code\n"):
+        step.update(output={**output, "error_code": code}, metadata={"error_code": code})
+        assert not bound_tool_diagnostic(call, step)

@@ -854,7 +854,8 @@ def _public_read(action, data, params):
     return row
 
 
-@pytest.mark.parametrize("defect", ["", "scope", "time", "source", "excerpt", "reply", "query", "missing"])
+@pytest.mark.parametrize("defect", ["", "scope", "time", "source", "excerpt", "reply", "query", "missing",
+                                    "file_ok", "file_reader", "file_argument", "file_reference"])
 def test_read_evidence_bound_to_original_query_source_time_and_answer(verifier, defect):
     verifier.run.message = "查公开资料，读取原文说明重试次数。"
     verifier.output = "原文规定最多重试三次。"
@@ -875,7 +876,16 @@ def test_read_evidence_bound_to_original_query_source_time_and_answer(verifier, 
         data["sources"] = []
     if defect == "query":
         data["arguments"] = page["arguments"] = {"keywords": "test"}
-    verifier.rows = [_public_read("read", data, params), _public_read("document", page, {"url": source, "read_id": "task-read"})]
+    ref = {"url": source, "read_id": "task-read"}
+    if defect.startswith("file_"):
+        data["reader"] = {"name": "read_docs", "document_field": "file", "contract": "a" * 64}
+        data["sources"] = [{"file": "other.html" if defect == "file_reference" else "policy.html"}]
+        page.pop("url")
+        ref = {"file": "policy.html", "read_id": "task-read"}
+        page.update(file=ref["file"], reader={} if defect == "file_reader" else data["reader"],
+                    document_arguments={"file": "other.html" if defect == "file_argument" else ref["file"]})
+    verifier.rows = [_public_read("read", data, params), _public_read("document", page, ref)]
+    defect = "" if defect == "file_ok" else defect
     g = goal(verifier.run.message, evidence_ids=["child-document"])
     if defect != "missing":
         g["read_citations"] = [{

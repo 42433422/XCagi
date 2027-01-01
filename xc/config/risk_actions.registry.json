@@ -329,7 +329,7 @@
               "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
               "endpoint": {"type": "string", "maxLength": 256, "description": "同一官网公开发布的 HTTPS MCP 端点，无参数"},
               "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"},
-              "query": {"type": "string", "maxLength": 80, "description": "从本轮原文或明确关联的上轮同工具已核验检索词逐字选取 1 至 6 个公开英文技术词，用单个空格分隔，保留大小写。不得补写或翻译。"}
+              "query": {"type": "string", "maxLength": 80, "description": "从本轮原文或明确关联的上轮同一服务原题逐字选取 1 至 6 个公开技术词，每词 2 至 32 个纯英文字母，用单个空格分隔。略去数字、符号，保留大小写和单复数，不得补写或翻译。"}
             }
           },
           "output_schema": {
@@ -338,13 +338,15 @@
           }
         },
         "document": {
-          "description": "读取本任务 external_mcp.read 引用的原文。read_id 与 url 必须取自同一条已核验回执。只作资料核对，不得将返回链接当作新端点。",
+          "description": "读取本任务 external_mcp.read 引用的原文。read_id 与 url 或 file 必须取自同一条已核验回执。只作资料核对，不得将返回链接当作新端点。",
           "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
-          "availability": "shared", "timeout_seconds": 20, "required_params": ["read_id", "url"],
+          "availability": "shared", "timeout_seconds": 35, "required_params": ["read_id"],
           "input_schema": {
-            "type": "object", "additionalProperties": false, "required": ["read_id", "url"],
+            "type": "object", "additionalProperties": false, "required": ["read_id"],
+            "oneOf": [{"required": ["url"]}, {"required": ["file"]}],
             "properties": {
               "read_id": {"type": "string", "maxLength": 128, "description": "本任务 read 回执的 read_id"},
+              "file": {"type": "string", "maxLength": 128, "description": "仅传该次 sources 中的文档名，由同一远程服务只读获取，禁止路径。"},
               "url": {"type": "string", "maxLength": 512, "description": "从该 read 回执的 sources 逐字取 url"}
             }
           },

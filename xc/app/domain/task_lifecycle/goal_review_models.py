@@ -460,7 +460,10 @@ def _public_result(row):
         if not (datetime.fromisoformat(row["created_at"]) <= observed <= datetime.fromisoformat(receipt["child_updated_at"])):
             return None
         if row["action"] == "document":
-            return data if data["url"] == params["url"] and data["read_id"] == params["read_id"] else None
+            key = "file" if "file" in params else "url"
+            if key == "file" and (data.get("document_arguments") != {"file": params[key]} or not data.get("reader")):
+                return None
+            return data if params == {key: data[key], "read_id": data["read_id"]} and data[key] else None
         if (data["read_id"] == row["task_id"] and data["query"] and data["query_field"]
                 and all(data[k] == params[k] for k in ("query", "documentation", "endpoint", "tool"))
                 and data["query_field"] not in data["defaults"]
@@ -503,10 +506,11 @@ def read_citations_valid(goal, selected, evidence, read_ids, output, request):
             parent = next((r for k, r in evidence.items() if k in read_ids and r["task_id"] == data["read_id"]
                            and r["tool_id"] == row["tool_id"] and r["action"] == "read"), None)
             origin = _public_result(parent) if parent else None
-            if (not origin or not all(origin.get(k) == data.get(k) for k in (
+            key = "file" if "file" in row["params"] else "url"
+            if (not origin or (key == "file" and origin.get("reader") != data["reader"]) or not all(origin.get(k) == data.get(k) for k in (
                     "documentation", "endpoint", "tool", "contract", "query", "arguments", "query_field", "defaults"))
                     or origin.get("retrieved_at") != data.get("read_at")
-                    or not any(isinstance(s, dict) and s.get("url") == data["url"] for s in origin.get("sources") or ())):
+                    or not any(isinstance(s, dict) and s.get(key) == data[key] for s in origin.get("sources") or ())):
                 return False
     return True
 
