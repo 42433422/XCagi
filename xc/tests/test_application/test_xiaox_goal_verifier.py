@@ -710,3 +710,134 @@ def test_late_success_cannot_overwrite_an_older_unknown_execution_receipt(verifi
     original["receipt"]["verified"] = True
     assert receipt_state(original) == "unknown"
     assert verifier.classify(None)[0] == "blocked"
+
+
+def _contract_checked_read_row():
+    row = receipt("first")
+    schema = {
+        "type": "object",
+        "required": ["success", "data"],
+        "properties": {"success": {"type": "boolean"}, "data": {"type": "array"}},
+    }
+    check = {
+        "check_id": "output_schema",
+        "status": "passed",
+        "source": "host_tool_contract",
+        "evidence": {"schema_sha256": canonical_digest(schema), "business_fact_verified": False},
+    }
+    row.update(
+        tool_id="employee",
+        action="list",
+        params={},
+        fingerprint=canonical_digest({"tool_id": "employee", "action": "list", "params": {}}),
+    )
+    row["receipt"].update(
+        verified=False,
+        contract_checked=True,
+        execution_receipt_verified=True,
+        business_effect_verified=False,
+        message="原执行回执已核验，业务目标尚未独立核验",
+        verification={
+            "protocol": "xcagi.result-verification.v1",
+            "status": "not_required",
+            "accepted": True,
+            "steps": [{
+                "status": "not_required",
+                "accepted": True,
+                "code": "read_only_output_contract_checked",
+                "checks": [check],
+            }],
+        },
+        tool_calls=[{
+            "call_id": "call-emp-1",
+            "step_id": "step-emp-1",
+            "tool_id": "employee",
+            "action": "list",
+            "params": {},
+            "status": "completed",
+            "output": {
+                "success": True,
+                "message": "已发现 16 个员工",
+                "data": [{"name": f"员工{i}"} for i in range(16)],
+            },
+        }],
+    )
+    return row
+
+
+def test_contract_checked_read_receipt_proves_read_goal_without_verified_flag(verifier):
+    verifier.run.message = "你看看现在我有多少员工"
+    verifier.output = "你现在共有 16 个 AI 员工。"
+    _freeze_goals(verifier, "read")
+    verifier.rows = [_contract_checked_read_row()]
+    seen = {}
+
+    def observe(request):
+        payload = _review_payload(request)
+        seen.update(payload)
+        assert len(payload["evidence"]) == 1
+
+    verifier.observe_request = observe
+    report = _verify_goals(
+        verifier, goal("你看看现在我有多少员工", kind="read", evidence_ids=["child-first"])
+    )
+    item = seen["evidence"][0]
+    assert item["read_complete"] is True
+    assert item["receipt"]["verified"] is False
+    assert len(item["receipt"]["tool_calls"][0]["output"]["data"]) == 16
+    rules = "\n".join(seen["rules"])
+    assert "只有 completed 且 success=true、verified=true 的宿主原任务回执能证明完成" not in rules
+    assert report["status"] == "verified" and report["accepted"] is True, report["feedback"]
+    coverage = goal_report_coverage(
+        verifier.run.metadata["runtime_goal_contract"],
+        verifier.rows,
+        verifier.output,
+        [],
+        report,
+        file_evidence=None,
+    )
+    assert coverage["completed"] is True, coverage
+    status, result = verifier.classify(report)
+    assert status == "completed" and result["output"] == verifier.output
+
+
+def test_contract_checked_read_receipt_never_proves_write_goal(verifier):
+    verifier.run.message = "给员工添加一条备注"
+    verifier.output = "已添加备注。"
+    _freeze_goals(verifier, "write")
+    verifier.rows = [_contract_checked_read_row()]
+    report = _verify_goals(
+        verifier, goal("给员工添加一条备注", kind="write", evidence_ids=["child-first"])
+    )
+    assert report["accepted"] is False
+    assert any("缺少独立核验的原任务回执" in err for err in report["feedback"].splitlines())
+    assert verifier.classify(report)[0] != "completed"
+
+
+def test_review_evidence_view_read_complete_rejects_write_failed_and_unbound_rows():
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_evidence_snapshot
+
+    contract = build_goal_contract(AgentRun(user_id="71", message="查员工", run_id="p-read-flag"))
+    checked = _contract_checked_read_row()
+    write_row = receipt("second", read_only=False)
+    failed = _contract_checked_read_row()
+    failed.update(child_run_id="child-failed", child_task_id="task-failed")
+    failed["receipt"].update(run_id="child-failed", task_id="task-failed")
+    failed["state"], failed["receipt"]["status"] = "failed", "failed"
+    failed["receipt"]["success"] = False
+    unbound = copy.deepcopy(checked)
+    unbound.update(child_run_id="child-unbound", child_task_id="task-unbound")
+    unbound["receipt"].update(run_id="child-unbound", task_id="task-unbound")
+    unbound["receipt"]["tool_calls"] = []
+
+    rows = [checked, write_row, failed, unbound]
+    snapshot = goal_evidence_snapshot(contract, rows, "16 个员工", [])
+    view = _review_evidence_view(snapshot["evidence"])
+    flags = {item["evidence_id"]: item["read_complete"] for item in view}
+    assert flags == {
+        "child-first": True,
+        "child-second": False,
+        "child-failed": False,
+        "child-unbound": False,
+    }

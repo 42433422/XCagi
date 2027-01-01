@@ -22,7 +22,7 @@ from xcagi_core import (
 
 GOAL_REVIEW_BATCH_SIZE = 64
 MAX_GOAL_REVIEW_ITEMS = 4096
-VERIFIER_VERSION = 2
+VERIFIER_VERSION = 3
 INVENTORY_VERSION = 1
 INVENTORY_PROTOCOL = "xcmax.agent-goal-obligations.v1"
 REPAIRABLE_GOAL_REVIEW_ERRORS = (
@@ -411,11 +411,40 @@ def _review_result_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def read_evidence_ids(rows: list[dict[str, Any]]) -> set[str]:
+    """Host-admissible read receipts shared by reviewer view and goal gate."""
+    from app.domain.task_lifecycle.runtime_receipts import receipt_read_complete
+
+    read_rows = [
+        dict(row, child_run_id=row["evidence_id"], child_task_id=row["task_id"])
+        for row in rows
+        if isinstance(row.get("evidence_id"), str) and row.get("evidence_id")
+        and isinstance(row.get("task_id"), str) and row.get("task_id")
+        and isinstance(row.get("fingerprint"), str) and row.get("fingerprint")
+        and isinstance(row.get("receipt"), dict)
+    ]
+    return {
+        row["child_run_id"]
+        for row in read_rows
+        if row.get("read_only") is True
+        and isinstance(row["receipt"].get("tool_calls"), list)
+        and any(
+            isinstance(call, dict)
+            and call.get("status") == "completed"
+            and call.get("call_id") and call.get("step_id")
+            and all(call.get(field) == row.get(field) for field in ("tool_id", "action", "params"))
+            for call in row["receipt"]["tool_calls"]
+        )
+        and receipt_read_complete(row, peers=read_rows)
+    }
+
+
 def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Send outcome facts once; keep full receipts for host-side verification."""
     def fields(item: dict, *keys: str) -> dict:
         return {key: item.get(key) for key in keys}
 
+    read_ids = read_evidence_ids(rows)
     view = []
     for row in rows:
         receipt = row["receipt"]
@@ -445,7 +474,11 @@ def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for artifact in receipt.get("artifacts") or []
         ]
         keys = ("evidence_id", "tool_id", "action", "params", "read_only", "state")
-        view.append({key: row[key] for key in keys} | {"receipt": projected})
+        view.append({
+            **{key: row[key] for key in keys},
+            "read_complete": row["evidence_id"] in read_ids,
+            "receipt": projected,
+        })
     return view
 
 
