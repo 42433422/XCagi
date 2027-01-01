@@ -30,6 +30,25 @@ def _money(value: Any) -> Decimal:
     return result
 
 
+def verified_delivery_amount(order, quote, user_id, reference, *, versioned=False) -> float:
+    """Legacy lookups may omit identity fields, but must never contradict the lookup."""
+    if not isinstance(order, dict) or order.get("order_kind") != "custom_delivery":
+        raise ValueError("非定制交付订单")
+    amount = _money(order.get("total_amount"))
+    currency = str(quote.get("currency") or "CNY").upper()
+    if (
+        quote.get("status") != "accepted"
+        or str(order.get("user_id", None if versioned else user_id)) != str(user_id)
+        or order.get("out_trade_no", None if versioned else reference) != reference
+        or amount <= 0
+        or amount != amount.quantize(_CENT)
+        or amount != _money(quote.get("amount"))
+        or str(order.get("currency") or "CNY").upper() != currency
+    ):
+        raise ValueError("支付金额或币种与报价不符")
+    return float(amount)
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()

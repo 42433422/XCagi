@@ -78,17 +78,19 @@ _COST_FACTOR = Decimal("1.50")
 _BANDS = {"light": (3, 7), "complex": (7, 30)}
 
 
+def _valid_price(value):
+    return value is not None and Decimal(str(value)).is_finite() and value >= 0
+
+
+class DeliveryRateUnavailable(Exception):
+    """Valid scope, but no active cost basis for the development work."""
+
+
 def delivery_estimate(db, provider, model, effort):
     """Price a whole project once, not each step, package or staff member."""
-    from modstore_server.llm_billing import default_model_prices
     from modstore_server.models import AiModelPrice
 
-    if not isinstance(effort, dict) or set(effort) != {
-        "scope",
-        "days",
-        "input_k",
-        "output_k",
-    }:
+    if not isinstance(effort, dict) or set(effort) != {"scope", "days", "input_k", "output_k"}:
         return None
     scope = effort["scope"]
     if not isinstance(scope, str) or scope not in (*_BANDS, "standard"):
@@ -113,17 +115,10 @@ def delivery_estimate(db, provider, model, effort):
     if days[0] == days[1]:
         return None
     row = db.query(AiModelPrice).filter_by(provider=provider, model=model, enabled=True).first()
-    if (
-        row
-        and row.official_input_price_per_1k is not None
-        and row.official_output_price_per_1k is not None
-    ):
-        rates = row.official_input_price_per_1k, row.official_output_price_per_1k
-    else:
-        rates = default_model_prices(db)[:2]
+    rates = (row.official_input_price_per_1k, row.official_output_price_per_1k) if row else ()
+    if not rates or not all(_valid_price(rate) for rate in rates):
+        raise DeliveryRateUnavailable
     incoming, outgoing = (Decimal(str(rate)) for rate in rates)
-    if not all(x.is_finite() and x >= 0 for x in (incoming, outgoing)):
-        return None
     return tuple(
         ((_DAY_COST * day + incoming * sent + outgoing * received) * _COST_FACTOR).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -134,13 +129,16 @@ def delivery_estimate(db, provider, model, effort):
 
 def parse_delivery_plan(
     db, provider, model, questions: list[str], answer: str
-) -> tuple[str, tuple[int, ...], tuple[Decimal, Decimal]]:
+) -> tuple[str, tuple[int, ...], tuple[Decimal, Decimal] | None]:
     """Preserve the semantic plan validation before pricing the whole delivery."""
     from modstore_server.solution_manifest import parse_semantic_plan
 
     requirements, summary = parse_semantic_plan(questions, answer)
     effort = json.loads(answer).get("delivery")
-    delivery = delivery_estimate(db, provider, model, effort)
+    try:
+        delivery = delivery_estimate(db, provider, model, effort)
+    except DeliveryRateUnavailable:
+        return requirements, summary, None
     if delivery is None:
         raise ValueError("交付工作量区间无效")
     return requirements, summary, delivery
@@ -197,17 +195,20 @@ def _public_manifest_costs(
     if set(selected) != set(pins):
         raise CatalogLookupUnavailable("方案商品状态发生变化，小X需重新匹配目录")
     lines = ["\n**费用与预算（初步估算）**", ""]
-    subtotal = sum((row.price for row in selected.values()), Decimal(0))
+    priced = {key: row for key, row in selected.items() if _valid_price(row.price)}
+    subtotal = sum((Decimal(str(row.price)) for row in priced.values()), Decimal(0))
     standard = account_license_plan(STANDARD_PLAN_ID) or {}
     amount = standard.get("amount_cents")
     base = Decimal(amount) / 100 if type(amount) is int and amount >= 0 else None
     known = subtotal + (base or Decimal(0))
     minimum = known
     if base is not None:
-        lines.append(f"- 新购标准软件 {_yuan(base)}，软件和已匹配商品合计 {_yuan(known)}。")
+        lines.append(f"- 新购标准软件 {_yuan(base)}，软件和已核价商品合计 {_yuan(known)}。")
     else:
         lines.append("- 标准软件授权价格待核实。")
-    if delivery is not None and base is not None:
+    if delivery is None:
+        lines.append("- 交付费率待核实，暂不估算项目总价。")
+    elif base is not None and len(priced) == len(selected):
         low, high = delivery
         minimum += low
         manifest_items = [item for step in manifest["steps"] for item in step["items"]]
@@ -216,11 +217,13 @@ def _public_manifest_costs(
         )
         scope = "项目预估总价" if fully_priced else "软件与交付预估小计"
         lines.insert(2, f"- {scope}（新购）约 {_range(minimum, known + high)}。")
+        basis = "标准能力" if high == 0 else "预计工作量和有效开发费率"
+        lines.append(f"- 估算依据为标准授权和已核实标价，交付按{basis}计算。待核实项另计。")
         lines.append(
             f"- 定制交付预估 {_range(low, high)}。已有买断授权，扣除软件费后约 {_range(subtotal + low, subtotal + high)}。"
         )
     else:
-        lines.append("- 交付工作量待核实，暂不估算项目总价。")
+        lines.append("- 授权或商品价格尚未核实，暂不估算项目总价。")
     budget = _budget_amount(requirements)
     if budget is not None:
         comparison = "预估下限已超过预算。" if minimum > budget else "最终金额要等正式报价确认。"
@@ -228,10 +231,9 @@ def _public_manifest_costs(
     elif "预算" in requirements.split("\n" + _PLAN_STEPS + "\n", 1)[0]:
         lines.append("- 最新预算待核实。")
     product_lines = []
-    if selected:
+    if priced:
         example_names: list[str] = []
-        for pid in pins:
-            row = selected[pid]
+        for pid, row in priced.items():
             name = " ".join(pins[pid]["name"].split())
             if (
                 not name
@@ -246,11 +248,11 @@ def _public_manifest_costs(
             product_lines.append(f"- [{name}](/market/catalog/{row.id}) {_yuan(row.price)}")
         examples = "，包括" + "、".join(example_names) if example_names else ""
         lines.append(
-            f"- 商品标价合计 {_yuan(subtotal)}，共 {len(selected)} 件{examples}。报价前会核对您已购买的商品。"
+            f"- 商品标价合计 {_yuan(subtotal)}，共 {len(priced)} 件{examples}。报价前会核对您已购买的商品。"
         )
     else:
         lines.append("- 商品费用待核实。小X会先确认哪些环节可以用现有软件完成。")
-    lines.append("- 正式报价会核对授权和实施范围，上线后 AI 使用费另计。")
+    lines.append("- 仅按拟定范围初估，待您确认。正式报价前核对授权，上线后 AI 使用费另计。")
     if candidates is None and requirements.startswith(_PLAN_HEADER + "\n"):
         from modstore_server.solution_capabilities import public_planning_catalog
 

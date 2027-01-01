@@ -610,7 +610,13 @@ class SQLAlchemyAgentRunRepository(ExecutionStorage, _RunOperations):
             try:
                 with self.transaction() as db:
                     lock_subtask_parent(db, run)
-                    self._lock_task_record(db, task_from_run(run))
+                    projected = task_from_run(run)
+                    review = projected.task_id.startswith("wechat_support_origin_") and run.intent == "xiaox.runtime"
+                    if review:
+                        from app.application.support_employee_origin import lock_support_review
+                        lock_support_review(self, db, run, projected)
+                    else:
+                        self._lock_task_record(db, projected)
                     record = db.get(AgentRunRecord, run.run_id)
                     if record is not None:
                         current = self._record_to_run(record)

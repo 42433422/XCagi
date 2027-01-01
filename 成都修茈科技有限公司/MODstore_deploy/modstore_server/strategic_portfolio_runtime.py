@@ -831,12 +831,14 @@ def _business_outcome(
         amount_cents,
         classify_payment_order,
         parse_datetime,
+        provider_payment_breakdown,
     )
     from modstore_server.customer_value_payment_source import load_authoritative_payment_orders
     from modstore_server.strategic_customer_outcomes import (
         VERIFIED_DELIVERY_ATTRIBUTION,
         customer_delivery_evidence,
     )
+    from modstore_server.strategic_order_accounting import order_accounting
 
     start, now = window_start or _date(status["started_at"]), window_end or datetime.now(UTC)
     source = load_authoritative_payment_orders(max(1, (datetime.now(UTC) - start).days + 1))
@@ -847,20 +849,33 @@ def _business_outcome(
             "revenue_cents": None,
         }
     evidence = customer_delivery_evidence(status, start=start, end=now)
-    orders: dict[str, int] = {}
+    payments: dict[str, dict[str, Any]] = {}
+    observed: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
     for order in source.get("orders") or []:
         valid, _ = classify_payment_order(order, cutoff=start)
         order_no = str(order.get("out_trade_no") or order.get("order_no") or "")
         paid_at = parse_datetime(order.get("paid_at"))
         customer_ref = f"paid-user:{order.get('user_id')}"
+        if order_no in observed and observed[order_no] != order:
+            conflicts.add(order_no)
+        observed[order_no] = order
         if (
             valid
+            and order_no
+            and str(order.get("refund_status") or "").lower()
+            not in {"partial_refunded", "partially_refunded"}
+            and str(order.get("order_kind") or "").lower() != "wallet"
             and paid_at
             and paid_at <= now
             and str(order.get("currency") or "CNY") == "CNY"
             and (customer_ref, order_no) in evidence["accepted_orders"]
         ):
-            orders[order_no] = amount_cents(order)
+            payments[order_no] = order
+
+    if conflicts.intersection(payments) or provider_payment_breakdown(payments, now=now) is None:
+        return {"status": "unknown", "reason": "ambiguous_order_payment", "revenue_cents": None}
+    orders = {key: amount_cents(order) for key, order in payments.items()}
     missing = evidence["missing_attribution"]
     return {
         "status": "unknown" if missing else "verified",
@@ -868,6 +883,14 @@ def _business_outcome(
         "source": source.get("source_owner"),
         "revenue_cents": None if missing else sum(orders.values()),
         "verified_attributed_cents": sum(orders.values()),
+        "excluded_refunds": [
+            {"order_ref": ref, "receipt_id": receipt} for ref, receipt in evidence["refund_refs"]
+        ],
+        "order_accounting": (
+            None
+            if missing
+            else order_accounting(status, payments, evidence["accepted_proofs"], now)
+        ),
         "paid_order_count": len(orders),
         "order_refs_sha256": digest(
             {"orders": orders, "customer_evidence": evidence["evidence_sha256"]}

@@ -6,9 +6,8 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
-from app.domain.shared_services.wechat_delivery import message_was_sent
-
 from .customer_service_ports import ChangesServices, Environment, Payload, PipelineRepository
+from .messaging import send_once
 from .models import (
     ChangeRequestCreateBody,
     ChangeRequestNotifyBody,
@@ -156,16 +155,15 @@ class ChangesHandlers:
         doc = load_pipeline(uid, username=body.username)
         client = str(doc.get("username") or body.username or "")
         text = build_change_request_wechat_message(row, client_name=client)
-        try:
-            send_result = get_desktop_automation_service().send_wechat_message(contact, text)
-        except self.environment.boundary_errors():
-            self.environment.logger().exception("customer service send failed")
-            return {"success": False, "error": "客服消息发送服务暂时不可用"}
-        ok = message_was_sent(send_result)
-        if ok:
+        out = send_once(
+            self.records,
+            get_desktop_automation_service(),
+            uid,
+            body.username,
+            contact,
+            text,
+            purpose=f"change:{ticket_id}",
+        )
+        if out["success"] and not out["replayed"]:
             mark_change_request_wechat_notified(uid, ticket_id, username=body.username)
-        return {
-            "success": ok,
-            "data": {"message": text, "send_result": send_result},
-            "error": "" if ok else str(send_result.get("error") or "发送失败"),
-        }
+        return {**out, "data": {"message": text, "send_result": out["data"]}}

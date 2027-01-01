@@ -17,6 +17,20 @@ ISSUER = "APP_STORE_CONNECT_API_ISSUER_ID"
 
 
 @pytest.mark.parametrize("arch", ["arm64", "x64"])
+def test_notary_state_has_time_before_verification(arch):
+    workflow = yaml.safe_load((ROOT.parent / ".github/workflows/build-all-packages.yml").read_text())
+    job = workflow["jobs"][f"desktop-macos-{arch}"]
+    steps = job["steps"]
+    names = [s.get("name") for s in steps]
+    build = names.index("Build signed macOS installer")
+    state = names.index("Preserve original Apple submission state")
+    assert "timeout-minutes" in steps[build]
+    assert state == build + 1 < names.index("Verify the notarized DMG and embedded application")
+    assert steps[state]["if"] == "always()"
+    assert sum(s["timeout-minutes"] for s in steps[:state + 1]) < job["timeout-minutes"]
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x64"])
 def test_candidate_submits_both_artifacts_and_independently_verifies_the_stapled_dmg(
     arch, tmp_path
 ):

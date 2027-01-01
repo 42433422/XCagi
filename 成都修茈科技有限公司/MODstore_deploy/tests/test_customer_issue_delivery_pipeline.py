@@ -13,7 +13,7 @@ from modstore_server.customer_service_tools import json_dumps, json_loads
 pytestmark = pytest.mark.usefixtures("approved_support_assessment")
 
 
-def make_ticket(client, monkeypatch, *, private=False, schedule=False):
+def make_ticket(client, monkeypatch, *, private=False, schedule=False, accept_fixture=True):
     from modstore_server.api.deps import get_current_user
     from modstore_server.app import app
     from modstore_server.models import UserMod, get_session_factory
@@ -44,6 +44,8 @@ def make_ticket(client, monkeypatch, *, private=False, schedule=False):
     )
     assert response.status_code == 200, response.text
     ticket_id = response.json()["ticket_id"]
+    if not accept_fixture:
+        return user, ticket_id
     # Intake itself stays open until a person accepts. These fixtures start after that accept.
     from modstore_server.models_cs import CustomerServiceTicket
 
@@ -142,17 +144,48 @@ def test_shared_release_requires_real_worker_merge_ci_and_customer_action(client
     from modstore_server.models import get_session_factory
     from modstore_server.models_cs import CustomerServiceAction, CustomerServiceTicket
 
-    user, tid = make_ticket(client, monkeypatch)
+    from modstore_server.app import app
+    from tests.test_customer_ticket_human_ops import _as, _user
+
+    monkeypatch.setattr(app, "dependency_overrides", app.dependency_overrides.copy())
+    user, tid = make_ticket(client, monkeypatch, accept_fixture=False)
+    admin = _user(admin=True)
+    _as(admin)
+    path = f"/api/customer-service/tickets/{tid}"
+    for step, payload in (
+        ("assign", {"assignee_id": admin.id, "reason": "指派研发复核计算偏差"}),
+        ("accept", {"reason": "受理原始计算问题"}),
+        ("diagnose", {"reason": "已复现原流程计算偏差，确认软件缺陷"}),
+    ):
+        response = client.post(f"{path}/{step}", json=payload)
+        assert response.status_code == 200, response.text
+    _as(user)
     github_fixture(monkeypatch)
     with get_session_factory()() as db:
         ticket = db.get(CustomerServiceTicket, tid)
-        seed_repair(db, ticket)
+        sid = ticket.session_id
+        assert ticket.assigned_admin_id == admin.id
+        assert json.loads(ticket.evidence_json)["diagnoses"]
+        repair = seed_repair(db, ticket)
+        repair_id = repair.id
+        assert ticket.status == "processing"
+        assert db.query(CustomerServiceAction).filter_by(
+            ticket_id=tid, user_id=user.id, action_type="employee.dispatch", status="completed"
+        ).count() == 1
         assert (
             db.query(CustomerServiceAction)
             .filter_by(ticket_id=tid, action_type="issue.repair.result")
             .count()
             == 1
         )
+    from modstore_server import customer_issue_shared_release as shared
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(shared, "trusted_host_release", lambda sha: None)
+        waiting = client.get("/api/customer-service/issues/pending-runtime", params={"host_sha": "c" * 40})
+        assert not next(row for row in waiting.json()["items"] if row["id"] == tid)["ready"]
+        before = client.get(f"/api/customer-service/sessions/{sid}").json()
+        assert all("1.0.1" not in m["content"] for m in before["messages"])
     pending = client.get(
         "/api/customer-service/issues/pending-runtime", params={"host_sha": "c" * 40}
     )
@@ -160,6 +193,13 @@ def test_shared_release_requires_real_worker_merge_ci_and_customer_action(client
     item = next(row for row in pending.json()["items"] if row["id"] == tid)
     assert item["ready"] and item["verification_mode"] == "customer_confirmation"
     target = item["target"]
+    assert target["ticket_id"] == tid and target["change_request_id"] == repair_id
+    assert target["fix_sha"] == "b" * 40
+    assert item["state"] == "awaiting_customer_verification"
+    client.get("/api/customer-service/issues/pending-runtime", params={"host_sha": "c" * 40})
+    session = client.get(f"/api/customer-service/sessions/{sid}").json()
+    notices = [m for m in session["messages"] if m["role"] == "assistant" and target["version"] in m["content"]]
+    assert len(notices) == 1 and "复测" in notices[0]["content"], notices
     body = {
         key: target[key]
         for key in (
@@ -187,8 +227,13 @@ def test_shared_release_requires_real_worker_merge_ci_and_customer_action(client
         "customer_confirmed": True,
         "confirmation_note": "本人复测原问题已修复",
     }
+    _as(_user(admin=False))
+    assert client.post(endpoint, json=confirmed).status_code == 404
+    _as(user)
     complete = client.post(endpoint, json=confirmed)
     assert complete.status_code == 200, complete.text
+    assert client.post(endpoint, json=confirmed).json()["receipt"]["replayed"]
+    assert client.post(endpoint, json={**body, "receipt_id": "late"}).status_code == 409
     done = complete.json()["ticket"]
     assert done["status"] == "resolved" and "resolution" not in done["evidence"]
     with get_session_factory()() as db:

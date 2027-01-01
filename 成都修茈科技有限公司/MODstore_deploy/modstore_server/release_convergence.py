@@ -20,10 +20,10 @@ from sqlalchemy.orm import Session
 
 from modstore_server.db.delivery_commerce import UpdateInstallationReceipt
 from modstore_server.deploy_context import health_payload
-from modstore_server.models import UserPlan
 from modstore_server.standard_delivery_api import _purchased_plan_rows
 
 SCHEMA = "release-convergence/v1"
+DIGEST = re.compile(r"[0-9a-f]{64}")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -79,12 +79,24 @@ def _source(name: str, reported_sha: Any, expected_sha: str, **details: Any) -> 
     release_id = str(details.get("release_id") or "")
     if status == "matched" and expected_release_id and release_id != expected_release_id:
         status = "drifted" if release_id else "unavailable"
+    version = details.pop("expected_version", None)
+    if status == "matched" and version and details.get("product_version") != version:
+        status = "drifted" if details.get("product_version") else "unavailable"
+        details["reason"] = "product_version_mismatch"
+    for key in ("artifact_sha256", "admin_console_sha256"):
+        if key in details and not (
+            isinstance(details[key], str) and DIGEST.fullmatch(details[key])
+        ):
+            details[key] = ""
+            if status == "matched":
+                status, details["reason"] = "unavailable", f"invalid_{key}"
     return {"name": name, "status": status, "git_sha": git_sha, **details}
 
 
 def _remote_sources(
     expected_sha: str,
     expected_release_id: str,
+    version: str,
     *,
     json_fetcher: Callable[[str], dict[str, Any]],
     text_fetcher: Callable[[str], str],
@@ -92,7 +104,7 @@ def _remote_sources(
     configured = {
         "origin_main": os.environ.get(
             "XCMAX_ORIGIN_MAIN_API_URL",
-            "https://api.github.com/repos/xcagi/XCagi/commits/main",
+            "https://api.github.com/repos/42433422/XCagi/commits/main",
         ),
         "fhd_production": os.environ.get("XCMAX_FHD_HEALTH_URL", ""),
         "desktop_stable_manifest": os.environ.get(
@@ -107,21 +119,44 @@ def _remote_sources(
             continue
         try:
             payload = json_fetcher(url)
-            reported = payload.get("sha") if name == "origin_main" else payload.get("git_sha")
-            build = payload.get("build")
-            digest = (
-                build.get("artifact_sha256") if isinstance(build, dict) else None
-            ) or payload.get("artifact_sha256")
-            result.append(
-                _source(
-                    name,
-                    reported,
-                    expected_sha,
-                    release_id=str(payload.get("release_id") or ""),
-                    expected_release_id=("" if name == "origin_main" else expected_release_id),
-                    **({"artifact_sha256": str(digest or "")} if name == "fhd_production" else {}),
+            if name == "origin_main":
+                result.append(_source(name, payload.get("sha"), expected_sha))
+                continue
+            fields = {
+                "release_id": str(payload.get("release_id") or ""),
+                "expected_release_id": expected_release_id,
+                "expected_version": version,
+                "product_version": payload.get("version"),
+            }
+            if name == "fhd_production":
+                build, runtime = payload.get("build"), payload.get("runtime")
+                if not isinstance(build, dict) or not isinstance(runtime, dict):
+                    result.append(_source(name, "", expected_sha, reason="missing_health_identity"))
+                    continue
+                fields.update(
+                    product_version=build.get("product_version"),
+                    artifact_sha256=build.get("artifact_sha256"),
+                    admin_console_git_sha=_sha(build.get("admin_console_git_sha")),
+                    admin_console_sha256=build.get("admin_console_sha256"),
                 )
-            )
+            row = _source(name, payload.get("git_sha"), expected_sha, **fields)
+            if name == "fhd_production" and row["status"] == "matched":
+                ready = ("healthy",)
+                if (
+                    payload.get("status") not in ready
+                    or runtime.get("status") not in ready
+                    or runtime.get("blockers") != []
+                ):
+                    row.update(status="unavailable", reason="runtime_not_ready")
+                elif (
+                    build.get("git_sha") != expected_sha
+                    or build.get("release_id") != expected_release_id
+                    or row["admin_console_git_sha"] != expected_sha
+                ):
+                    row.update(status="drifted", reason="admin_build_mismatch")
+            if name == "desktop_stable_manifest" and payload.get("release_ready") is not True:
+                row.update(status="unavailable", reason="manifest_not_ready")
+            result.append(row)
         except (httpx.HTTPError, OSError, TypeError, ValueError) as exc:
             result.append(_source(name, "", expected_sha, reason=type(exc).__name__))
 
@@ -144,6 +179,7 @@ def _remote_sources(
                     identity.pop("git_sha"),
                     expected_sha,
                     expected_release_id=expected_release_id,
+                    expected_version=version,
                     **identity,
                 )
             )
@@ -153,14 +189,13 @@ def _remote_sources(
 
 
 def _installation_sources(
-    db: Session, expected_sha: str, *, now: datetime
+    db: Session, expected_sha: str, version: str, *, now: datetime
 ) -> tuple[list[dict[str, Any]], int]:
-    plans_by_user: dict[int, UserPlan] = {}
-    for license_type in ("permanent", "trial"):
-        for plan_row in _purchased_plan_rows(db, license_type):
-            plans_by_user.setdefault(int(plan_row.user_id), plan_row)
-    plans = list(plans_by_user.values())
-    user_ids = {int(plan_row.user_id) for plan_row in plans}
+    user_ids = {
+        int(row.user_id)
+        for kind in ("permanent", "trial")
+        for row in _purchased_plan_rows(db, kind)
+    }
     required_ids = {
         value.strip()
         for value in re.split(r"[\s,;]+", os.environ.get("XCMAX_REQUIRED_INSTALLATION_IDS", ""))
@@ -168,13 +203,8 @@ def _installation_sources(
     }
     if not user_ids and not required_ids:
         return [], 0
-    receipts = (
-        db.query(UpdateInstallationReceipt)
-        .order_by(
-            UpdateInstallationReceipt.reported_at.desc(),
-            UpdateInstallationReceipt.id.desc(),
-        )
-        .all()
+    receipts = db.query(UpdateInstallationReceipt).order_by(
+        UpdateInstallationReceipt.reported_at.desc(), UpdateInstallationReceipt.id.desc()
     )
     latest_by_device: dict[tuple[int, str], UpdateInstallationReceipt] = {}
     for receipt_row in receipts:
@@ -191,34 +221,35 @@ def _installation_sources(
         latest_by_device[key] = receipt_row
 
     sources: list[dict[str, Any]] = []
-    devices_by_user: dict[int, int] = {}
+    unreported = user_ids.copy()
     max_age_hours = max(1, int(os.environ.get("XCMAX_INSTALLATION_RECEIPT_MAX_AGE_HOURS", "24")))
     for (user_id, installation_id), receipt_row in latest_by_device.items():
         required = installation_id in required_ids
         if receipt_row.status == "revoked" and not required:
             continue
-        devices_by_user[user_id] = devices_by_user.get(user_id, 0) + 1
+        unreported.discard(user_id)
         reported_at = (
             receipt_row.reported_at.replace(tzinfo=UTC) if receipt_row.reported_at else None
         )
         fresh = bool(reported_at and now - timedelta(hours=max_age_hours) <= reported_at <= now)
-        installed_sha = (
-            receipt_row.installed_build_sha if receipt_row.status == "installed" and fresh else ""
-        )
-        reason = (
-            ""
-            if receipt_row.status == "installed" and fresh
-            else (
-                "installation_receipt_stale_or_device_offline"
-                if receipt_row.status == "installed"
-                else f"latest_receipt_{receipt_row.status}"
-            )
-        )
+        reason = ""
+        if receipt_row.status != "installed":
+            reason = f"latest_receipt_{receipt_row.status}"
+        elif (
+            receipt_row.channel != "stable"
+            or receipt_row.target_version != version
+            or _sha(receipt_row.target_build_sha) != expected_sha
+        ):
+            reason = "installation_target_mismatch"
+        elif not fresh:
+            reason = "installation_receipt_stale_or_device_offline"
         sources.append(
             _source(
                 _alias("device", installation_id),
-                installed_sha,
+                "" if reason else receipt_row.installed_build_sha,
                 expected_sha,
+                product_version=receipt_row.installed_version,
+                expected_version=version,
                 account_alias=_alias("account", user_id),
                 platform=str(receipt_row.platform or ""),
                 receipt_status=str(receipt_row.status or ""),
@@ -228,16 +259,15 @@ def _installation_sources(
                 reason=reason,
             )
         )
-    for user_id in sorted(user_ids):
-        if devices_by_user.get(user_id, 0) == 0:
-            sources.append(
-                _source(
-                    _alias("account", user_id),
-                    "",
-                    expected_sha,
-                    reason="active_purchased_account_has_no_installation_receipt",
-                )
+    for user_id in sorted(unreported):
+        sources.append(
+            _source(
+                _alias("account", user_id),
+                "",
+                expected_sha,
+                reason="active_purchased_account_has_no_installation_receipt",
             )
+        )
     reported_ids = {installation_id for _user_id, installation_id in latest_by_device}
     for installation_id in sorted(required_ids - reported_ids):
         sources.append(
@@ -260,19 +290,21 @@ def build_release_convergence(
     text_fetcher: Callable[[str], str] = _fetch_text,
 ) -> dict[str, Any]:
     release_sha = _sha(expected_sha or os.environ.get("XCMAX_RELEASE_SHA"))
-    if not release_sha:
+    version = os.environ.get("XCMAX_PRODUCT_VERSION", "").strip()
+    if not release_sha or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){2,3}", version):
         return {
             "schema": SCHEMA,
             "converged": False,
             "state": "unconfigured",
             "release_sha": "",
             "release_id": "",
-            "blockers": ["release_sha_not_configured"],
+            "blockers": [
+                "release_version_not_configured" if release_sha else "release_sha_not_configured"
+            ],
             "sources": [],
             "active_purchased_accounts": 0,
             "reported_installations": 0,
         }
-    version = str(os.environ.get("XCMAX_PRODUCT_VERSION") or "1.0.0.1").strip()
     release_id = f"xcagi-{version}-{release_sha}"
     local = health_payload()
     sources = [
@@ -282,13 +314,14 @@ def build_release_convergence(
             release_sha,
             release_id=str(local.get("release_id") or ""),
             expected_release_id=release_id,
-            artifact_sha256=str(local.get("artifact_sha256") or ""),
+            artifact_sha256=local.get("artifact_sha256"),
         )
     ]
     sources.extend(
         _remote_sources(
             release_sha,
             release_id,
+            version,
             json_fetcher=json_fetcher,
             text_fetcher=text_fetcher,
         )
@@ -303,7 +336,7 @@ def build_release_convergence(
             )
         )
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    installations, account_count = _installation_sources(db, release_sha, now=current)
+    installations, account_count = _installation_sources(db, release_sha, version, now=current)
     sources.extend(installations)
     blockers = [f"{row['name']}:{row['status']}" for row in sources if row["status"] != "matched"]
     converged = bool(sources) and not blockers

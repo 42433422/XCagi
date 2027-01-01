@@ -329,7 +329,7 @@ jobs:
             tuple=$(python3 scripts/release/ios_candidate_versions.py)
           fi
           IFS=$'\t' read -r marketing build <<< "$tuple"
-          [[ "$marketing" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]]
+          [[ "$marketing" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || exit 1
           printf 'IOS_MARKETING_VERSION=%s\nIOS_BUILD_NUMBER=%s\n' "$marketing" "$build" >> "$GITHUB_ENV"
       - id: flutter
         run: echo "version=$(cat mobile-flutter-poc/.flutter-version)" >> "$GITHUB_OUTPUT"
@@ -453,7 +453,7 @@ jobs:
           test -d "${apps[0]}"
           app="${apps[0]}"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "com.xiuci.xcagi.mobile.enterprise"
-          [[ "$IOS_MARKETING_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$IOS_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$IOS_MARKETING_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$IOS_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
           actual_marketing=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
           actual_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
           test "$actual_marketing" = "$IOS_MARKETING_VERSION"
@@ -744,23 +744,29 @@ jobs:
     name: macOS arm64
     needs: [frontend, candidate-version]
     runs-on: macos-latest
-    timeout-minutes: 90
+    # Bound setup and packaging separately so the Apple receipt survives a packaging timeout.
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: xcagi-vue-dist
           path: xc/templates/vue-dist
       - uses: actions/setup-python@v5
+        timeout-minutes: 10
         with:
           python-version: "3.11"
           cache: pip
       - uses: actions/setup-node@v4
+        timeout-minutes: 10
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: xc/frontend/package-lock.json
       - name: Import Developer ID certificate
+        timeout-minutes: 5
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -768,6 +774,7 @@ jobs:
           chmod +x scripts/package/import_mac_developer_id_p12.sh
           scripts/package/import_mac_developer_id_p12.sh
       - name: Build signed macOS installer
+        timeout-minutes: 135
         env:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -783,6 +790,15 @@ jobs:
           test -n "${CSC_NAME}" || { security find-identity -v -p codesigning || true; exit 1; }
           export CSC_NAME
           PYTHON=python3 bash scripts/package/build-installer.sh "${{ needs.candidate-version.outputs.version }}" enterprise
+      - name: Preserve original Apple submission state
+        timeout-minutes: 5
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcagi-macos-arm64-notarization-state
+          path: xc/release/xcagi-v${{ needs.candidate-version.outputs.version }}/enterprise/mac-arm64-notarization.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Verify the notarized DMG and embedded application
         run: |
           v="${{ needs.candidate-version.outputs.version }}"
@@ -804,14 +820,6 @@ jobs:
           shasum -a 256 "$base.dmg" "$base.zip" > "$output/SHA256SUMS"
           printf '%s\n' "$GITHUB_SHA" > "$output/source-commit.txt"
           printf 'version=%s\nrun_id=%s\nrun_attempt=%s\n' "$PRODUCT_VERSION" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$output/build-info.txt"
-      - name: Preserve original Apple submission state
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcagi-macos-arm64-notarization-state
-          path: xc/release/xcagi-v${{ needs.candidate-version.outputs.version }}/enterprise/mac-arm64-notarization.json
-          if-no-files-found: ignore
-          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: xcagi-desktop-macos-arm64-receipt
@@ -829,23 +837,29 @@ jobs:
     name: macOS x64
     needs: [frontend, candidate-version]
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    # Bound setup and packaging separately so the Apple receipt survives a packaging timeout.
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with:
           name: xcagi-vue-dist
           path: xc/templates/vue-dist
       - uses: actions/setup-python@v5
+        timeout-minutes: 10
         with:
           python-version: "3.11"
           cache: pip
       - uses: actions/setup-node@v4
+        timeout-minutes: 10
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: xc/frontend/package-lock.json
       - name: Import Developer ID certificate
+        timeout-minutes: 5
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
@@ -853,6 +867,7 @@ jobs:
           chmod +x scripts/package/import_mac_developer_id_p12.sh
           scripts/package/import_mac_developer_id_p12.sh
       - name: Build signed macOS installer
+        timeout-minutes: 135
         env:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -868,6 +883,15 @@ jobs:
           test -n "${CSC_NAME}" || { security find-identity -v -p codesigning || true; exit 1; }
           export CSC_NAME
           PYTHON=python3 bash scripts/package/build-installer.sh "${{ needs.candidate-version.outputs.version }}" enterprise
+      - name: Preserve original Apple submission state
+        timeout-minutes: 5
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcagi-macos-x64-notarization-state
+          path: xc/release/xcagi-v${{ needs.candidate-version.outputs.version }}/enterprise/mac-x64-notarization.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Verify the notarized DMG and embedded application
         run: |
           v="${{ needs.candidate-version.outputs.version }}"
@@ -889,14 +913,6 @@ jobs:
           shasum -a 256 "$base.dmg" "$base.zip" > "$output/SHA256SUMS"
           printf '%s\n' "$GITHUB_SHA" > "$output/source-commit.txt"
           printf 'version=%s\nrun_id=%s\nrun_attempt=%s\n' "$PRODUCT_VERSION" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$output/build-info.txt"
-      - name: Preserve original Apple submission state
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcagi-macos-x64-notarization-state
-          path: xc/release/xcagi-v${{ needs.candidate-version.outputs.version }}/enterprise/mac-x64-notarization.json
-          if-no-files-found: ignore
-          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: xcagi-desktop-macos-x64-receipt

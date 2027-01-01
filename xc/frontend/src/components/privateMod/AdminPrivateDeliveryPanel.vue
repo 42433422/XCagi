@@ -12,7 +12,7 @@
     <div class="admin-private-delivery__send" aria-label="直接发送定制员工">
       <div>
         <strong>直接发送定制员工</strong>
-        <p class="muted">仅显示该账号待发送、待核实或版本有变化的定制员工。已交付的员工可在下方查看回执。</p>
+        <p class="muted">仅显示该账号待发送、待核实或版本有变化的定制员工。账号授权与客户首次使用分开核对。</p>
       </div>
       <div v-if="listError" role="alert">{{ listError }}</div>
       <div v-else class="admin-private-delivery__send-row">
@@ -35,19 +35,19 @@
       </div>
       <div v-if="sendMessage" class="admin-private-delivery__send-ok" role="status">{{ sendMessage }}</div>
       <details v-if="!listError" :key="userId" class="admin-private-delivery__history">
-        <summary>已交付（{{ delivered.length }}）</summary>
+        <summary>账号授权已交付（{{ delivered.length }}）</summary>
         <p v-if="!delivered.length" class="muted">{{ loading ? '读取中…' : '该账号暂无已确认的交付回执。' }}</p>
         <article v-for="row in delivered" :key="row.mod_id">
           <strong>{{ row.name || row.mod_id }}</strong> · {{ versionLabel(row.version) }}
           <code>{{ row.mod_id }}</code>
-          <p>发送时间：{{ formatTime(row.sent_at) }} · 发送人：{{ row.sent_by || '—' }}</p>
+          <p>账号授权时间：{{ formatTime(row.sent_at) }} · 发送人：{{ row.sent_by || '—' }}</p>
           <p v-if="row.note">备注：{{ row.note }}</p>
           <small v-if="!installed.has(row.mod_id)">本机未安装，仍保留交付记录。</small>
           <small v-else-if="installed.get(row.mod_id)?.version !== row.version">本机版本不同，请在待发送列表核对版本后手动发送。</small>
         </article>
       </details>
       <details :key="'client-' + userId" class="admin-private-delivery__history">
-        <summary>客户电脑安装回传（{{ installReceipts.length }}）</summary>
+        <summary>客户电脑安装回传（{{ installReceipts.length }}）与首次使用</summary>
         <p class="muted">先登记此账号获准的精确签名员工包版本。登记不会安装、发送或公开包文件。</p>
         <div class="admin-private-delivery__send-row">
           <input
@@ -65,10 +65,16 @@
         <p v-if="authorizeMessage" role="status">{{ authorizeMessage }}</p>
         <p v-if="installReceiptError" role="alert">{{ installReceiptError }}</p>
         <p v-else-if="!installReceipts.length" class="muted">{{ loading ? '读取中…' : '暂无客户电脑回传，不代表已安装或未安装。' }}</p>
-        <p v-else class="muted">以下是已认证账号的客户端安装历史，非管理端发送记录。不代表所有电脑当前状态。</p>
+        <p v-else class="muted">按本账号和签名包汇总。客户端收件报告不能证明发送渠道，跨电脑历史不能证明当前安装或首次使用已验收。</p>
+        <p v-if="loading || installReceiptAfter || installReceiptError">回传记录不完整，验收进度未知。</p>
+        <p v-else-if="!progress.size">文件发送、安装回传、同账号目录可见、可打开、首次使用均未知。</p>
+        <section v-for="[key, steps] in progress" :key="key" aria-label="客户使用进度">
+          <strong>{{ key }}</strong>
+          <p v-for="(label, i) in milestones" :key="label">{{ label }}：{{ steps[i] ? installStageLabel(steps[i].stage) + '（待核验）' : '未知' }}</p>
+        </section>
         <article v-for="receipt in installReceipts" :key="receipt.receipt_id">
           <strong>{{ receipt.artifact_id }} · {{ versionLabel(receipt.installed_version) }}</strong>
-          <p>{{ installStageLabel(receipt.stage) }} · {{ installVerificationLabel() }}</p>
+          <p>{{ installStageLabel(receipt.stage) }} · 待核验（尚无独立安装证明）</p>
           <p>客户端观测：{{ formatTime(receipt.observed_at) }} · 服务端接收：{{ formatTime(receipt.received_at) }}</p>
           <code>SHA-256 {{ receipt.package_sha256 }}</code>
         </article>
@@ -141,13 +147,7 @@ import { xcmaxAdminApi } from '@/api/xcmaxAdmin'
 type TrackKey = 'modules' | 'business' | 'employees'
 type DeliveryEvent = { status?: string; status_label?: string; at?: string; note?: string }
 type Track = { status?: string; updated_at?: string; timeline?: DeliveryEvent[] }
-type Node = {
-  id: string
-  label?: string
-  status?: string
-  status_label?: string
-  timeline?: DeliveryEvent[]
-}
+type Node = Track & { id: string; label?: string; status_label?: string }
 type Project = {
   mod_id: string
   name: string
@@ -232,25 +232,32 @@ async function authorizeReceiptPackage() {
   }
 }
 const moreInstallLoading = ref(false)
+const milestones = ['文件发送', '安装回传', '同账号目录可见', '可打开', '首次使用']
+const stages = ['file_received', 'installed', 'directory_visible', 'opened', 'first_used']
 function installStageLabel(stage: string) {
-  return (
-    ({ installed: '客户端报告安装成功', install_failed: '客户端报告安装失败', uninstalled: '客户端报告卸载' } as Record<string, string>)[
-      stage
-    ] || '未知客户端状态'
-  )
+  return ['客户端报告收到文件', '客户端报告安装成功', '客户端报告目录可见', '客户端报告打开成功', '客户端报告首次使用成功'][stages.indexOf(stage)]
+    || (stage === 'uninstalled' ? '客户端报告卸载' : stage === 'install_failed' ? '客户端报告安装失败' : '未知客户端状态')
 }
-function installVerificationLabel() {
-  return '待核验（尚无独立安装证明）'
+const progress = computed(() => {
+  const packages = new Map<string, InstallReceipt[]>()
+  if (installReceiptAfter.value || installReceiptError.value || loading.value) return packages
+  for (const row of installReceipts.value) {
+    if (row.market_user_id !== props.userId || !row.artifact_id || !row.installed_version || !/^[a-f0-9]{64}$/.test(row.package_sha256)) continue
+    const key = [row.artifact_id, row.installed_version, row.package_sha256].join(' · ')
+    const steps: InstallReceipt[] = packages.get(key) || []
+    packages.set(key, steps)
+    const i = stages.indexOf(row.stage)
+    if (i <= 1) steps.splice(i === 0 ? 0 : 1)
+    const time = Date.parse(row.observed_at || '')
+    if (i < 0 || !Number.isFinite(time) || !Number.isFinite(Date.parse(row.received_at || ''))) continue
+    if (i === 1 && time < Date.parse(steps[0]?.observed_at || '')) steps.length = 0
+    if (i <= 1 || (steps[0] && time >= Date.parse(steps[i - 1]?.observed_at || ''))) steps[i] ??= row
+  }
+  return packages
+})
+type EmployeeOption = Pick<Receipt, 'version' | 'payload_sha256'> & {
+  id: string; name: string; sent?: boolean; sent_record?: Receipt | null
 }
-type EmployeeOption = {
-  payload_sha256?: string
-  id: string
-  name: string
-  version?: string
-  sent?: boolean
-  sent_record?: Receipt | null
-}
-
 const props = defineProps<{ userId: number | null; username?: string }>()
 const projects = ref<Project[]>([])
 const loading = ref(false)
@@ -509,7 +516,7 @@ async function sendEmployee() {
       receipt.version === emp.version && receipt.payload_sha256 === emp.payload_sha256
     ) {
       uncertain.value.delete(key)
-      sendMessage.value = `已发送「${emp.name}」给 ${props.username || `用户 ${uid}`}`
+      sendMessage.value = `已发送账号授权「${emp.name}」给 ${props.username || `用户 ${uid}`}`
     } else {
       sendError.value = '发送已受理，尚未核实该版本的交付回执，请刷新核对，勿重复发送。'
     }
@@ -575,9 +582,10 @@ watch(
   margin: 0;
   font-size: 12px;
 }
+.admin-private-delivery__send { margin-bottom: 12px; padding: 10px; }
+.admin-private-delivery__project { padding: 12px; }
+.admin-private-delivery__project,
 .admin-private-delivery__send {
-  margin-bottom: 12px;
-  padding: 10px;
   border: 1px solid #ead9b8;
   border-radius: 10px;
   background: #fff;
@@ -627,34 +635,21 @@ watch(
   display: grid;
   gap: 12px;
 }
-.admin-private-delivery__project {
-  padding: 12px;
-  border: 1px solid #ead9b8;
-  border-radius: 10px;
-  background: #fff;
-}
 .admin-private-delivery__project-head code {
   display: block;
   margin-top: 4px;
   color: #64748b;
   font-size: 11px;
 }
-.admin-private-delivery__overall {
-  padding: 4px 9px;
+.admin-private-delivery__overall { padding: 4px 9px; font-size: 12px; }
+.admin-private-delivery__node-status { padding: 2px 8px; font-size: 11px; }
+.admin-private-delivery__overall,
+.admin-private-delivery__node-status {
   border-radius: 999px;
   color: #166534;
   background: #dcfce7;
-  font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
-}
-.admin-private-delivery__overall[data-status='partial'] {
-  color: #92400e;
-  background: #fef3c7;
-}
-.admin-private-delivery__overall[data-status='rework'] {
-  color: #b91c1c;
-  background: #fee2e2;
 }
 .admin-private-delivery__tracks {
   display: grid;
@@ -696,6 +691,7 @@ watch(
   border-color: #fecaca;
   background: #fef2f2;
 }
+.admin-private-delivery__timeline li,
 .admin-private-delivery__node-head {
   display: flex;
   align-items: baseline;
@@ -703,15 +699,7 @@ watch(
   gap: 8px;
   font-size: 12px;
 }
-.admin-private-delivery__node-status {
-  padding: 2px 8px;
-  border-radius: 999px;
-  color: #166534;
-  background: #dcfce7;
-  font-size: 11px;
-  font-weight: 700;
-  white-space: nowrap;
-}
+.admin-private-delivery__overall[data-status='partial'],
 .admin-private-delivery__node-status[data-status='testing'],
 .admin-private-delivery__node-status[data-status='acceptance'] {
   color: #92400e;
@@ -721,6 +709,7 @@ watch(
   color: #475569;
   background: #e2e8f0;
 }
+.admin-private-delivery__overall[data-status='rework'],
 .admin-private-delivery__node-status[data-status='rework'] {
   color: #b91c1c;
   background: #fee2e2;
@@ -732,14 +721,7 @@ watch(
   font-size: 11px;
   line-height: 1.4;
 }
-.admin-private-delivery__timeline li {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  color: #334155;
-  font-size: 12px;
-}
+.admin-private-delivery__timeline li { color: #334155; }
 .admin-private-delivery__timeline small {
   color: #94a3b8;
   font-size: 10px;

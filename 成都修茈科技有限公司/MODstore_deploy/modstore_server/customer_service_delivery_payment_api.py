@@ -10,11 +10,11 @@ from sqlalchemy.orm import Session
 
 from modstore_server.api.deps import get_current_user, get_db
 from modstore_server.customer_delivery_quote_policy import (
-    _money,
     confirmed_quote,
     governed_payment_matches,
     governed_quote_required,
     unexpired,
+    verified_delivery_amount,
 )
 from modstore_server.customer_delivery_workbench_start import (
     _save_delivery_evidence,
@@ -69,44 +69,23 @@ async def reconcile_custom_delivery_payment(db: Session, ticket: CustomerService
         if versioned and not governed_payment_matches(evidence, quote, payment):
             return False
         return await recover_paid_delivery_start(db, ticket)
-    order_nos = [str(payment.get("reference") or "").strip()]
-    order_nos.extend(
-        str(row.get("order_no") or "").strip()
-        for row in reversed(evidence.get("payment_attempts") or [])
-        if isinstance(row, dict)
-    )
-    if versioned:
-        order_nos = [str(claim["order_no"])]
-    order_nos = list(dict.fromkeys(value for value in order_nos if value))
-    if not order_nos:
-        return False
-    order = None
-    order_no = ""
-    for candidate in order_nos:
-        matched = find_matching_paid_order(int(ticket.user_id), expected_out_trade_no=candidate)
-        if isinstance(matched, dict):
-            order, order_no = matched, candidate
-            break
-    if not isinstance(order, dict) or str(order.get("order_kind") or "") != "custom_delivery":
+    attempts = [] if versioned else evidence.get("payment_attempts") or []
+    references = [payment.get("reference")] + [
+        row.get("order_no") for row in reversed(attempts) if isinstance(row, dict)
+    ]
+    for order_no in dict.fromkeys(str(ref or "").strip() for ref in references):
+        if order_no:
+            order = find_matching_paid_order(int(ticket.user_id), expected_out_trade_no=order_no)
+            if isinstance(order, dict):
+                break
+    else:
         return False
     try:
-        paid_amount = float(order.get("total_amount") or 0)
-        quote_amount = float(crm["quote"].get("amount") or 0)
-    except (TypeError, ValueError):
+        paid_amount = verified_delivery_amount(
+            order, quote, ticket.user_id, order_no, versioned=versioned
+        )
+    except ValueError:
         return False
-    if quote_amount <= 0 or paid_amount < quote_amount:
-        return False
-    if versioned:
-        try:
-            if (
-                int(order.get("user_id") or 0) != int(ticket.user_id)
-                or str(order.get("out_trade_no") or "") != order_no
-                or _money(order.get("total_amount")) != _money(quote.get("amount"))
-                or str(order.get("currency") or "CNY").upper() != quote["currency"]
-            ):
-                return False
-        except (ValueError, TypeError):
-            return False
     now = datetime.now(UTC).isoformat()
     crm["payment"] = {
         **payment,

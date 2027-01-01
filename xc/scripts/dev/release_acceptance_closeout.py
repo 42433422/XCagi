@@ -103,36 +103,24 @@ def _business_receipts_complete(
         expected = "accepted" if name == "customer_confirmation" else "verified"
         if stage.get("status") != expected:
             return False
-    if (
-        not _valid_digest(stages["approval"].get("approved_action_sha256"))
-        or stages["approval"].get("approved_action_sha256")
-        != stages["execution"].get("approved_action_sha256")
-        or stages["artifact"].get("artifact_sha256") != record["artifact_sha256"]
-        or stages["customer_confirmation"].get("artifact_sha256") != record["artifact_sha256"]
-        or not stages["customer_confirmation"].get("confirmed_by")
-        or not stages["customer_confirmation"].get("confirmed_at")
-    ):
+    source, approval, execution, database, artifact, oracle, confirmation = map(stages.get, required)
+    executor = execution.get("executed_by")
+    actors = (approval.get("approved_by"), executor, oracle.get("verifier_id"))
+    customer = confirmation.get("confirmed_by")
+    if not all(isinstance(v, str) and v.strip() for v in (*actors, customer)):
         return False
-    # An installation verdict and a syntactically complete set of stages are
-    # not sufficient. Explicit source provenance, committed stock/accounting
-    # readbacks, downloadable XLSX and independent reconciliation are required.
-    # These fields are claims from the authenticated market endpoint: they do
-    # not replace its independent verification of originals and transactions.
-    source = stages["source"]
-    approval = stages["approval"]
-    execution = stages["execution"]
-    database = stages["database"]
-    artifact = stages["artifact"]
-    confirmation = stages["customer_confirmation"]
-    oracle = stages["independent_reconciliation"]
+    if len({v.strip() for v in actors}) != 3 or customer.strip() == executor.strip():
+        return False
+    # Check authorization and the independent readbacks against the original action.
+    action = approval.get("approved_action_sha256")
     if (
-        source.get("source_kind") != "authorized_customer_original"
+        not _valid_digest(action)
+        or action != execution.get("approved_action_sha256")
+        or artifact.get("artifact_sha256") != record["artifact_sha256"]
+        or confirmation.get("artifact_sha256") != record["artifact_sha256"]
+        or not confirmation.get("confirmed_at")
+        or source.get("source_kind") != "authorized_customer_original"
         or source.get("synthetic") is not False
-        or not isinstance(approval.get("approved_by"), str)
-        or not approval["approved_by"].strip()
-        or not isinstance(execution.get("executed_by"), str)
-        or not execution["executed_by"].strip()
-        or approval["approved_by"] == execution["executed_by"]
         or database.get("inventory_committed") is not True
         or database.get("finance_committed") is not True
         or database.get("readback_verified") is not True
@@ -140,19 +128,11 @@ def _business_receipts_complete(
         or not _valid_digest(database.get("finance_readback_sha256"))
         or artifact.get("format") != "xlsx"
         or artifact.get("download_hash_verified") is not True
-        or confirmation.get("confirmed_by") == execution.get("executed_by")
         or not _valid_digest(oracle.get("reconciliation_sha256"))
     ):
         return False
-    return (
-        bool(oracle.get("verifier_id"))
-        and oracle["verifier_id"] != execution.get("executed_by")
-        and oracle.get("original_to_database") is True
-        and oracle.get("database_to_artifact") is True
-        and oracle.get("inventory_and_accounting") is True
-        and oracle.get("approval_scope") is True
-    )
-
+    checks = ("original_to_database", "database_to_artifact", "inventory_and_accounting", "approval_scope")
+    return all(oracle.get(k) is True for k in checks)
 
 
 def _fetch_published_release(market_base: str) -> dict[str, Any]:
@@ -357,6 +337,10 @@ def _record_verdict_local(
     return True
 
 def run(args: argparse.Namespace) -> int:
+    token = getattr(args, "market_token", None)
+    if not isinstance(token, str) or not token.strip():
+        logger.error("authenticated receipt lookup requires --market-token")
+        return 2
     # Scheduled runs MUST consume the already-published pointer.  The working
     # tree catalog is only release intent and intentionally lacks linked_issues.
     if args.release_config:
@@ -387,8 +371,11 @@ def run(args: argparse.Namespace) -> int:
         return 1
 
     acceptance = _fetch_acceptance(
-        args.market_base, args.market_token, version, args.channel, build_sha
+        args.market_base, token, version, args.channel, build_sha
     )
+    if isinstance(acceptance, dict) and acceptance.get("_error") in (401, 403):
+        logger.error("market installation receipt read denied (HTTP %s)", acceptance["_error"])
+        return 1
     if not isinstance(acceptance, dict) or acceptance.get("_error"):
         logger.error("acceptance lookup failed")
         return 1
@@ -491,9 +478,6 @@ def main() -> None:
         raise SystemExit(2)
     if not args.repo or not args.market_base:
         logger.error("--repo and --market-base are required")
-        raise SystemExit(2)
-    if not args.market_token:
-        logger.error("authenticated receipt lookup requires --market-token")
         raise SystemExit(2)
     if args.apply and not args.token:
         logger.error("--apply requires --token")

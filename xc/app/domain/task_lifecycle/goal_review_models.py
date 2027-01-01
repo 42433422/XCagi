@@ -482,6 +482,41 @@ def _citation_text(text: str) -> str:
     return "".join(parts)
 
 
+def _citation_metadata(data):
+    return {
+        _citation_text(value) for src in [data, *(data.get("sources") or ())] if isinstance(src, dict)
+        for value in (src.get("url"), src.get("file"), src.get("title")) if isinstance(value, str)
+    }
+
+
+def _contains_excerpt(text, excerpt):
+    """Accept a contiguous quote only at intact numeric and URL boundaries."""
+    if not excerpt or excerpt not in text:
+        return False
+    links = [
+        (m.start(), m.start() + len(m[0].rstrip(".,;:!?)]}")))
+        for m in re.finditer(r"https?://[^\s<>\]【】（），；。“”]+", text, re.I)
+    ]
+    for occurrence in re.finditer(re.escape(excerpt), text):
+        start, end = occurrence.span()
+        if excerpt[0].isdecimal() and re.search(r"(?:\d[.,]?|[−+-])$", text[max(0, start - 2):start]):
+            continue
+        if excerpt[-1].isdecimal() and re.match(r"(?:[.,]?\d|[%％])", text[end:end + 2]):
+            continue
+        if not any(a < start < b or a < end < b for a, b in links):
+            return True
+    return False
+
+
+def _conflicting_quantities(original, reply):
+    """Compare only two isolated literals in identical units. Never infer a conversion."""
+    from decimal import Decimal
+
+    quantity = r"([+-]?\d+(?:\.\d+)?) ?([^\W\d_]+|[%％])"
+    left, right = re.fullmatch(quantity, original), re.fullmatch(quantity, reply)
+    return bool(left and right and left[2] == right[2] and Decimal(left[1]) != Decimal(right[1]))
+
+
 def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> str:
     """Check all host bindings before diagnosing any correctable excerpt errors."""
     citations = goal.read_citations
@@ -491,12 +526,14 @@ def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> 
         previous = inputs.get("previous_task") if isinstance(inputs, dict) else None
         if not isinstance(previous, dict) or not previous.get("source_run_id") or selected != {"response"}:
             return "证据绑定，缺少上一轮已核验的原任务"
-        contents = {
-            step["child_run_id"]: step["content"] for step in previous.get("verified_steps", ())
+        steps = {
+            step["child_run_id"]: step for step in previous.get("verified_steps", ())
             if isinstance(step, dict) and step.get("child_run_id") and step.get("observed_at")
             and isinstance(step.get("content"), str) and step.get("tool_id") == "external_mcp"
             and step.get("action") in ("read", "document")
         }
+        contents = {key: step["content"] for key, step in steps.items()}
+        metadata_only = {key: _citation_metadata(step) for key, step in steps.items()}
     elif goal.kind != "read" or goal.status != "satisfied":
         return "证据绑定，此目标不接受公开检索引文" if citations else ""
     else:
@@ -509,10 +546,7 @@ def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> 
             if not data or not isinstance(data.get("content"), str) or not data["content"].strip():
                 return f"证据绑定，{key} 的实发参数、时点或回执正文未通过核验"
             contents[key] = data["content"]
-            metadata_only[key] = {
-                _citation_text(value) for src in data.get("sources") or () if isinstance(src, dict)
-                for value in (src.get("url"), src.get("file"), src.get("title")) if isinstance(value, str)
-            }
+            metadata_only[key] = _citation_metadata(data)
             if row["action"] == "document":
                 parent = next((r for k, r in evidence.items() if k in read_ids and r["task_id"] == data["read_id"]
                                and r["tool_id"] == row["tool_id"] and r["action"] == "read"), None)
@@ -530,17 +564,21 @@ def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> 
     missing = sorted(contents.keys() - cited) if goal.kind == "read" else []
     texts = {key: _citation_text(contents[key]) for key in cited}
     response = _citation_text(output) if citations else ""
-    source, reply = set(), set()
+    source, reply, conflicts = set(), set(), set()
     for item in citations:
         key = item.evidence_id
         excerpt = _citation_text(item.source_excerpt)
-        if (not excerpt or excerpt not in texts[key] or excerpt in metadata_only.get(key, ())
+        if (not _contains_excerpt(texts[key], excerpt) or excerpt in metadata_only.get(key, ())
                 or re.fullmatch(r"https?://\S+", excerpt, re.I)):
             source.add(key)
         answer = _citation_text(item.response_excerpt)
-        if not answer or answer not in response:
+        if not _contains_excerpt(response, answer):
             reply.add(key)
+        elif key not in source and _conflicting_quantities(excerpt, answer):
+            conflicts.add(key)
     issues = []
+    if conflicts:
+        issues.append("同单位数值冲突，" + "、".join(sorted(conflicts)) + " 的原文和答复数值不一致")
     if missing:
         issues.append("缺少引文，补齐 " + "、".join(missing))
     if source:
