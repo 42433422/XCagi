@@ -287,6 +287,8 @@
 
 同版 Codex 的提供方校验、重试上限、调用身份和最近完整检查点规则用于模型网关与恢复。XCAGI 在 Rust 中同时检查账户授权的路由顺序、原始响应、子任务副作用与平台计费证据。资格文件锁、租户权限和账务提交仍由宿主管理。对照同版 Codex 的 RetryPolicy、ThreadActiveFlag 和 MCP 工具结果，Rust 内核统一恢复、审批与交付判断。XCAGI 保留子任务证据归属、同一会话的独立回读以及写入结果不明时的对账要求。预算结算沿用 Codex 先记用量再判断余量的顺序。XCAGI 以整数计费，恢复时核对原任务、回执与交付版本，避免重复结算。计划切换复用同版 Codex 的后代遍历方式，XCAGI 在 Rust 内核中检查父子依赖、资源占用和切换收益。OR-Tools 求解结果须通过原任务约束复核，选择计划不授予执行权限。
 
+公开 MCP 临时检索沿用 [MCP Python SDK 2.3.0](https://github.com/modelcontextprotocol/python-sdk)（MIT）和[官方注册表 v0.1](https://registry.modelcontextprotocol.io/docs) 的公开元数据。网络、解析和文档提取复用 xc/uv.lock 中的 httpx2 2.12.0（BSD-3-Clause）、dnspython 2.9.2（ISC）、lxml 6.1.3（BSD-3-Clause）。宿主限定管理账号和原任务，核对来源、只读契约及执行回执，不保存连接或凭据。
+
 ## 3. 历史术语及目标迁移
 
 | 历史名称/标识 | 规范归属与迁移原则 |

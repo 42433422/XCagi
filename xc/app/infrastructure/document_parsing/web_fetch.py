@@ -40,7 +40,43 @@ def _allow_private() -> bool:
     }
 
 
-def assert_public_http_url(url: str) -> str:
+def _public_dns_addresses(host: str) -> list[ipaddress.IPv4Address]:
+    """Resolve only a public hostname when the OS returns exclusively synthetic IPs."""
+    import dns.message
+    import httpx2
+    from email_validator import SPECIAL_USE_DOMAIN_NAMES
+
+    if ("." not in host or not host.rpartition(".")[2].isalpha()
+            or host.endswith(tuple("." + s for s in [
+                *SPECIAL_USE_DOMAIN_NAMES, "lan", "home", "localdomain", "internal", "corp", "example", "private",
+            ]))):
+        raise DocumentSourceError("只允许解析公共服务域名")
+    query = dns.message.make_query(host + ".", "A")
+    # Fixed HTTPS resolver, no ambient proxy or redirection. Never send a URL,
+    # device identity, credentials or the synthetic OS address to the resolver.
+    try:
+        with httpx2.Client(trust_env=False, timeout=4.0) as client, client.stream(
+            "POST", "https://8.8.8.8/dns-query", content=query.to_wire(),
+            headers={"Host": "dns.google", "Content-Type": "application/dns-message",
+                     "Accept": "application/dns-message", "Accept-Encoding": "identity"},
+            extensions={"sni_hostname": "dns.google"},
+        ) as response:
+            response.raise_for_status()
+            wire = bytearray()
+            for chunk in response.iter_raw():
+                wire.extend(chunk)
+                if len(wire) > 65535:
+                    raise DocumentSourceError("公共域名解析响应超限")
+        answer = dns.message.from_wire(bytes(wire))
+        if query.is_response(answer):
+            records = answer.resolve_chaining().answer
+            return [ipaddress.IPv4Address(record.address) for record in records or ()]
+    except (httpx2.HTTPError, dns.exception.DNSException, ValueError) as exc:
+        raise DocumentSourceError("公共域名解析失败") from exc
+    raise DocumentSourceError("公共域名解析响应不匹配")
+
+
+def assert_public_http_url(url: str, *, public_probe: bool = False) -> str:
     """Validate every resolved address and return the numeric connection target."""
     parsed = urlsplit(url)
     if (
@@ -55,10 +91,12 @@ def assert_public_http_url(url: str) -> str:
     except OSError as exc:
         raise DocumentSourceError(f"域名无法解析：{parsed.hostname}") from exc
     addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+    if public_probe and addresses and all(ip in ipaddress.ip_network("198.18.0.0/15") for ip in addresses):
+        addresses = _public_dns_addresses(parsed.hostname)
     if not addresses:
         raise DocumentSourceError(f"域名无法解析：{parsed.hostname}")
     # ipaddress considers deprecated IPv6 site-local addresses global (RFC 3879).
-    if not _allow_private() and any(
+    if (public_probe or not _allow_private()) and any(
         not ip.is_global
         or ip.is_multicast
         or ip.is_reserved

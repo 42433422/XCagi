@@ -70,9 +70,11 @@ def desktop_owner(tmp_path, monkeypatch):
 def test_external_mcp_capability_is_discoverable_and_request_requires_approval():
     invalidate_tool_specs_cache()
     specs = build_tool_specs_v2(tool_id="external_mcp")
-    assert set(specs) == {("external_mcp", "list"), ("external_mcp", "request")}
+    assert set(specs) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "request")}
     listing, request = specs[("external_mcp", "list")], specs[("external_mcp", "request")]
-    assert listing.read_only is True and listing.risk == "low"
+    for action in ("list", "discover", "probe", "read"):
+        spec = specs[("external_mcp", action)]
+        assert spec.read_only is True and spec.risk == "low"
     assert request.read_only is False and request.risk == "medium"
     assert "MCP" in listing.description and "外部" in request.description
     from resources.config.risk_actions_loader import requires_write_approval
@@ -86,9 +88,10 @@ def test_desktop_owner_requests_read_only_grant_and_unlocks_docs_tools(
 ):
     context, _factory = desktop_owner
     catalog = authorized_tool_specs(context, specs=build_tool_specs_v2(tool_id="external_mcp"))
-    assert set(catalog) == {("external_mcp", "list"), ("external_mcp", "request")}
+    assert set(catalog) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "request")}
     listed = execute_external_mcp("list", {}, context)
     assert listed["success"] is True
+    assert all(step in listed["data"]["next_step"] for step in ("internet_search", "external_mcp.probe", "external_mcp.read"))
     service = listed["data"]["services"][0]
     assert service["service_id"] == "x-docs" and service["authorized"] is False
     assert {tool["name"] for tool in service["read_only_tools"]} == {
@@ -482,3 +485,97 @@ def test_http_streamable_endpoint_with_url_query_credential_roundtrip(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("discovery", ["query", "discover"])
+def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
+    desktop_owner, clean_operator_env, tmp_path, monkeypatch, discovery,
+):
+    """Script only upstream HTTP. Keep the SDK, local user, bridge, SQL receipts and verifier."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx2
+
+    from app.application.agent_orchestrator import run_repository
+    from app.infrastructure.mcp import client
+    from tests.test_application.test_xiaox_tools import _action_args, _execute, _make_bridge
+
+    ctx, factory = desktop_owner
+    actor = SimpleNamespace(context=ctx, factory=factory, user_id=1, tenant_id=1)
+    task = _make_bridge(
+        lambda **kw: actor, monkeypatch, tmp_path, kind="read", direct=True, customer_names=(),
+        message="查询未登记的公开 MCP，先核对官网，再试连并实际检索，不保留长期配置。",
+    )
+    repo = task.store.repository
+    monkeypatch.setattr(run_repository, "_agent_run_repository", repo)
+    doc, endpoint = "https://docs.example.org/guide", "https://docs.example.org/mcp"
+    source = {"evidence": "page", "title": "Example", "url": doc, "excerpt": endpoint,
+              "fetched_at": datetime.now(UTC).isoformat()}
+    monkeypatch.setattr("app.application.market_account.resolve_valid_market_access_token", AsyncMock(return_value="fixture"))
+    monkeypatch.setattr("app.application.market_account._proxy_json", AsyncMock(return_value={"ok": True, "sources": [source]}))
+    calls = []
+
+    def upstream(request):
+        if request.url.host == "registry.modelcontextprotocol.io":
+            assert discovery == "discover" and request.url.params["search"] == "example"
+            return httpx2.Response(200, json={"servers": [
+                {"_meta": {"io.modelcontextprotocol.registry/official": {"status": "active", "isLatest": True}},
+                 "server": {"name": "org.example/docs", "remotes": [{"type": "streamable-http", "url": url}]}}
+                for url in ("https://docs.example.org.invalid/mcp", endpoint)
+            ]})
+        if str(request.url) == doc:
+            assert discovery == "query"
+            return httpx2.Response(200, html=f"<code>{endpoint}</code><code>example_search</code>")
+        assert str(request.url) == endpoint and request.method == "POST"
+        payload = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method = payload["method"]
+        if method == "initialize":
+            result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "example", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "example_search", "annotations": {"readOnlyHint": True},
+                                 "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}]}
+        else:
+            assert method == "tools/call"
+            calls.append(payload["params"])
+            result = {"content": [{"type": "text", "text": "Document A"}]}
+            if discovery == "discover":
+                item = {"title": "Document A", "content": "section " * 400, "contentUrl": doc}
+                result["structuredContent"] = {"results": [item]}
+                result["content"][0]["text"] = json.dumps(result["structuredContent"])
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    monkeypatch.setattr(client, "_public_client", lambda _, **kw: httpx2.AsyncClient(transport=httpx2.MockTransport(upstream)))
+
+    def run(action, **params):
+        tool = "internet_search" if action == "query" else "external_mcp"
+        _execute(task, _action_args(tool, action, params, call_id=action))
+        call = repo.get(task.run.run_id).metadata["xiaox_runtime"]["calls"][action]
+        receipt = call["receipt"]
+        assert call["read_only"] and call["state"] == "completed" and receipt["success"] and receipt["verified"], receipt
+        return receipt["tool_calls"][0]["output"]["data"]
+
+    assert run("list", query="Example")["target_present"] is False
+    if discovery == "discover":
+        [service] = run("discover", query="example")["services"]
+        assert service["endpoint"] == endpoint and service["name"] == "org.example/docs"
+        source_url = service["documentation"]
+    else:
+        source_url = run("query", query="Example MCP")["sources"][0]["url"]
+    probe = run("probe", documentation=source_url)
+    assert probe["endpoint"] == endpoint
+    tool = probe["tools"][0]
+    read = run("read", documentation=source_url, endpoint=probe["endpoint"], tool=tool["name"])
+    from app.application.tools.mcp.external_access import valid_public_observation
+    params = {"documentation": source_url, "endpoint": endpoint, "tool": tool["name"]}
+    assert not valid_public_observation("read", {**params, "endpoint": doc}, read)
+    assert not valid_public_observation("read", params, {**read, "arguments": {"query": "private"}})
+    assert not valid_public_observation("probe", params, {**probe, "tools": [{**tool, "read_only": False}]})
+    assert read["contract"] == tool["contract"] and read["content"].startswith("Document A")
+    if discovery == "discover":
+        assert read["sources"] == [{"title": "Document A", "url": doc}]
+    assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", {"query": "Model Context Protocol"})]
+    assert json.loads(clean_operator_env[0].read_text()) == {"servers": {}}

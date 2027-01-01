@@ -118,6 +118,7 @@ def test_goal_instructions_refuse_unavailable_file_and_credential_operations():
 
     instructions = goal_instructions(_INSTRUCTIONS)
     assert "没有对应能力时" in instructions
+    assert "按原目标和约束检索其他已授权路径" in instructions
     assert "不得用 desktop_automation 的观察、截图或界面点击去试探、顶替或假装完成" in instructions
     assert "不要默认先截图观察" in instructions
     assert "系统隐私权限和账户安全设置必须由用户本人" in instructions

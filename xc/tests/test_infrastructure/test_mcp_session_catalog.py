@@ -11,6 +11,181 @@ import pytest
 from app.infrastructure.mcp import client
 from app.infrastructure.mcp.config import McpServerConfig
 
+
+@pytest.mark.asyncio
+async def test_anonymous_probe_pins_ip_and_preserves_tls_identity(monkeypatch):
+    import httpx2
+
+    from app.infrastructure.document_parsing import web_fetch
+
+    url = "https://docs.vendor.com/mcp"
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setattr(web_fetch, "MAX_BYTES", 3)
+    calls = []
+
+    def resolve(host, *_a, **_k):
+        calls.append(host)
+        return [(2, 1, 6, "", ("93.184.216.34" if len(calls) == 1 else "127.0.0.1", 443))]
+
+    async def send(self, request):
+        assert request.url.host == "93.184.216.34" and request.url.path == "/mcp"
+        assert request.headers["host"] == request.extensions["sni_hostname"] == "docs.vendor.com"
+        assert not {"cookie", "authorization", "x-api-key"}.intersection(request.headers)
+        if request.method == "GET":
+            return httpx2.Response(307, headers={"Location": "/other"})
+        return httpx2.Response(200, stream=httpx2.ByteStream(b"ok"))
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+    async with client.public_http_client(url) as http:
+        hidden = {"Cookie": "secret", "Authorization": "secret", "X-API-Key": "secret"}
+        assert (await http.post(url, headers=hidden)).text == "ok"
+        with pytest.raises(client.McpClientError, match="限制"):
+            await http.post(url)
+        with pytest.raises(client.McpClientError, match="跳转"):
+            await http.get(url)
+        with pytest.raises(client.McpClientError, match="地址范围"):
+            await http.get("https://other.vendor.com/mcp")
+    assert calls == ["docs.vendor.com"]
+
+
+def test_public_probe_cannot_use_private_kb_override_or_mixed_answers(monkeypatch):
+    from app.infrastructure.document_parsing import web_fetch
+
+    for target in ["http://docs.vendor.com", "https://a@docs.vendor.com", "https://docs.vendor.com?k=v",
+                   "https://docs.vendor.com:8443", "https://docs.vendor.com/#anchor", "https://127.0.0.1/"]:
+        with pytest.raises(ValueError):
+            client.public_http_client(target)
+    monkeypatch.setenv("XCAGI_KB_ALLOW_PRIVATE_URLS", "1")
+    monkeypatch.setattr(web_fetch, "_public_dns_addresses", lambda host: pytest.fail(host))
+    for addrs in [["127.0.0.1"], ["198.18.0.7", "192.168.1.1"], ["93.184.216.34", "198.19.3.1"]]:
+        infos = [(2, 1, 6, "", (ip, 443)) for ip in addrs]
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, items=infos, **kw: items)
+        with pytest.raises(ValueError, match="内网"):
+            web_fetch.assert_public_http_url("https://docs.vendor.com", public_probe=True)
+
+
+def test_public_probe_revalidates_synthetic_dns_and_limits_wire_query(monkeypatch):
+    import dns.message
+    import dns.rrset
+    import httpx2
+
+    from app.infrastructure.document_parsing import web_fetch
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("198.18.0.8", 443))])
+    replies = iter(["93.184.216.34", "10.0.0.1"])
+
+    def resolve(self, request):
+        assert str(request.url) == "https://8.8.8.8/dns-query"
+        assert request.headers["host"] == request.extensions["sni_hostname"] == "dns.google"
+        query = dns.message.from_wire(request.read())
+        assert str(query.question[0]) == "docs.vendor.com. IN A"
+        response = dns.message.make_response(query)
+        response.answer.append(dns.rrset.from_text("docs.vendor.com.", 60, "IN", "A", next(replies)))
+        return httpx2.Response(200, stream=httpx2.ByteStream(response.to_wire()))
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", resolve)
+    for host in ("internal", "private.local", "gateway.lan"):
+        with pytest.raises(ValueError):
+            web_fetch.assert_public_http_url(f"https://{host}", public_probe=True)
+    url = "https://docs.vendor.com/path"
+    assert web_fetch.assert_public_http_url(url, public_probe=True) == "93.184.216.34"
+    with pytest.raises(ValueError, match="内网"):
+        web_fetch.assert_public_http_url(url, public_probe=True)
+
+
+def test_public_probe_only_explicit_non_destructive_tools_and_safe_failures(monkeypatch):
+    from dataclasses import replace
+
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+    for change in ({"session_mode": "persistent"}, {"headers": {"x": "x"}}, {"auth": {"secret": "x"}},
+                   {"transport": "stdio"}, {"command": "helper"}):
+        with pytest.raises(ValueError):
+            replace(config, **change)
+    tools = [SimpleNamespace(name=name, annotations=SimpleNamespace(**annotations)) for name, annotations in [
+        ("read", {"readOnlyHint": True}), ("unknown", {}), ("write", {"read_only_hint": False}),
+        ("unsafe", {"read_only_hint": True, "destructive_hint": True}),
+    ]]
+    monkeypatch.setattr(client, "_sync", lambda *_: (tools, ()))
+    assert [info.name for info in client.list_tools(config)] == ["read"]
+    assert client.call_tool(config, "read", {})["error_code"] == "mcp_catalog_required"
+
+    def fail(*args):
+        raise OSError("arbitrary private detail")
+
+    monkeypatch.setattr(client, "_sync", fail)
+    with pytest.raises(client.McpClientError, match="连接") as error:
+        client.list_tools(config)
+    assert "private" not in str(error.value)
+
+
+def test_public_document_only_returns_complete_text(monkeypatch):
+    import httpx2
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    types = iter(["text/html; charset=utf-8", "application/octet-stream"])
+
+    async def send(self, request):
+        return httpx2.Response(200, headers={"Content-Type": next(types)}, stream=httpx2.ByteStream(b"manual"))
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+    url = "https://docs.vendor.com/overview"
+    assert client.fetch_public_document(url) == "manual"
+    with pytest.raises(client.McpClientError, match="HTML"):
+        client.fetch_public_document(url)
+
+
+def test_registry_only_gets_public_provider_and_never_lifts_probe_constraints(monkeypatch):
+    import httpx2
+
+    url = "https://registry.modelcontextprotocol.io/v0.1/servers?search=microsoft&version=latest&limit=100"
+    for invalid in ("", "a", "microsoft learn", "a.b", "x&limit=1", "user@domain", "x" * 25, "©"):
+        with pytest.raises(client.McpClientError):
+            client.fetch_public_registry(invalid)
+    with pytest.raises(ValueError):
+        client.public_http_client(url)
+    for invalid_url in (url + "&auth=123", url.replace("registry.", "other."), url.replace("100", "999")):
+        with pytest.raises(client.McpClientError):
+            client._public_client(invalid_url, registry=True)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    replies = iter([b'{"servers":[],"metadata":{"count":0}}', b'{"servers":{}}', b" " * (1024 * 1024 + 1)])
+
+    async def send(self, request):
+        assert request.method == "GET" and request.url.copy_with(host=request.headers["host"]) == httpx2.URL(url)
+        return httpx2.Response(200, headers={"Content-Type": "application/json"}, stream=httpx2.ByteStream(next(replies)))
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+    assert client.fetch_public_registry("Microsoft") == {"servers": [], "metadata": {"count": 0}}
+    for error in ("清单", "限制"):
+        with pytest.raises(client.McpClientError, match=error):
+            client.fetch_public_registry("microsoft")
+
+
+@pytest.mark.asyncio
+async def test_public_session_rechecks_read_only_even_if_digest_matches():
+    tool = SimpleNamespace(name="search", annotations=SimpleNamespace(readOnlyHint=True, destructiveHint=True))
+
+    async def list_tools(**kwargs):
+        return SimpleNamespace(tools=[tool], next_cursor=None)
+
+    digest = client.contract_digest(client._tool_info(tool, public=True))
+    session = SimpleNamespace(list_tools=list_tools)
+    assert not await client._SessionCatalog(public=True).permits(session, "search", digest, lambda: True)
+
+
+def test_public_catalog_connection_failure_is_not_contract_change(monkeypatch):
+    async def unavailable(**kwargs):
+        raise TimeoutError
+
+    async def connect(config, run):
+        return await run(SimpleNamespace(list_tools=unavailable))
+
+    monkeypatch.setattr(client, "_with_session", connect)
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+    result = client.call_tool(config, "search", {}, expected_contract="known", confirm_catalog_config=lambda: True)
+    assert (result["error_code"], result["execution_status"]) == ("mcp_catalog_unavailable", "not_started")
+
+
 SERVER = """
 import asyncio
 from mcp.server.mcpserver import Context, MCPServer

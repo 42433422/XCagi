@@ -32,6 +32,7 @@ def test_new_chat_uses_fixed_executor_and_host_goal_admission(entry):
     assert invoke({"session_id": "original"})["runtime"] == "xiaox"
     execute.assert_called_once()
     assert execute.call_args.kwargs["completion_mode"] == "auto"
+    assert "external_mcp.probe" not in execute.call_args.kwargs["system_prompt"]
     assert "admit_goal" not in execute.call_args.kwargs
     assert "settings" not in execute.call_args.kwargs
 
@@ -47,6 +48,9 @@ def test_xiaox_never_classifies_text_before_agent_admission(entry, monkeypatch, 
     args = execute.call_args.kwargs
     assert args["task"] == text and args["history"] == history
     assert args["completion_mode"] == "auto" and args["start_queued"]
+    assert all(name in args["system_prompt"] for name in (
+        "internet_search.query", "external_mcp.discover", "external_mcp.probe", "external_mcp.read",
+    ))
 
 
 def test_new_chat_is_queued_while_a_resume_keeps_its_binding(entry):

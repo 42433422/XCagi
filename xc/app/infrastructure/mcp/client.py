@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -88,6 +89,78 @@ class McpClientError(RuntimeError):
         self.retryable = retryable
 
 
+_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
+
+
+def public_http_client(url: str):
+    return _public_client(url)
+
+
+def _public_client(url: str, *, registry: bool = False):
+    """Anonymous client pinned to the exact public URL, shared by docs and MCP."""
+    from urllib.parse import urlsplit
+
+    import httpx2
+    import idna
+
+    from app.infrastructure.document_parsing.web_fetch import MAX_BYTES, assert_public_http_url
+
+    parsed = urlsplit(url)
+    if registry and not re.fullmatch(re.escape(_REGISTRY) + r"\?search=[a-z]{2,24}&version=latest&limit=100", url):
+        raise McpClientError("只支持官方 MCP 目录的公开提供方检索")
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.port not in {443, None}
+            or parsed.username is not None or ("?" in url and not registry) or "#" in url or "\\" in url
+            or any(ord(ch) <= 32 for ch in url)):
+        raise ValueError("仅允许无凭证、无查询参数的 HTTPS 443 公开地址")
+    host = idna.encode(parsed.hostname, std3_rules=True).decode("ascii")
+    endpoint = httpx2.URL(url)
+    if endpoint.raw_host.decode("ascii") != host or "." not in host or not host.rpartition(".")[2].isalpha():
+        raise ValueError("请输入有效的公共服务域名")
+
+    class LimitedStream(httpx2.AsyncByteStream):
+        def __init__(self, source):
+            self.source = source
+
+        async def __aiter__(self):
+            nonlocal remaining
+            async for chunk in self.source:
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise McpClientError("公开服务返回内容超过读取限制")
+                yield chunk
+
+        async def aclose(self):
+            await self.source.aclose()
+
+    class PublicTransport(httpx2.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            nonlocal address
+            if request.url != endpoint or request.method not in ({"GET"} if registry else {"GET", "POST", "DELETE"}):
+                raise McpClientError("公开服务请求超出原始地址范围")
+            if address is None:
+                address = await asyncio.to_thread(assert_public_http_url, str(endpoint), public_probe=True)
+            headers = {key: value for key, value in request.headers.items() if key in {
+                "user-agent", "accept", "content-type", "content-length", "transfer-encoding",
+                "mcp-session-id", "mcp-method", "mcp-name", "mcp-protocol-version", "last-event-id",
+            }}
+            headers.update({"Host": host, "Accept-Encoding": "identity"})
+            pinned = httpx2.Request(
+                request.method, endpoint.copy_with(host=address), headers=headers, stream=request.stream,
+                extensions={"sni_hostname": host, "timeout": request.extensions.get("timeout", {})},
+            )
+            response = await super().handle_async_request(pinned)
+            if response.is_redirect or response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                await response.aclose()
+                raise McpClientError("公开服务不接受跳转或压缩响应")
+            response.stream = LimitedStream(response.stream)
+            return response
+
+    address, remaining = None, min(MAX_BYTES, 1024 * 1024) if registry else MAX_BYTES
+    return httpx2.AsyncClient(
+        transport=PublicTransport(trust_env=False), trust_env=False, follow_redirects=False, timeout=15.0,
+    )
+
+
 def _sync(coro_factory: Callable[[], Coroutine[Any, Any, T]], timeout: float) -> T:
     """在独立线程运行协程，避免与请求所在事件循环互相阻塞。"""
     timeout = remaining_invocation_seconds(timeout)
@@ -116,6 +189,48 @@ def _sync(coro_factory: Callable[[], Coroutine[Any, Any, T]], timeout: float) ->
     except FutureTimeout as exc:
         future.cancel()
         raise McpClientError("MCP 服务器响应超时", retryable=False) from exc
+
+
+def fetch_public_registry(query: str) -> dict:
+    if not isinstance(query, str) or not re.fullmatch("[A-Za-z]{2,24}", query):
+        raise McpClientError("请只提供公开服务提供方的英文简称")
+    url = f"{_REGISTRY}?search={query.lower()}&version=latest&limit=100"
+
+    async def read() -> dict:
+        async with _public_client(url, registry=True) as http:
+            response = await http.get(url)
+            response.raise_for_status()
+            if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json":
+                result = response.json()
+                if isinstance(result, dict) and isinstance(result.get("servers"), list):
+                    return result
+            raise McpClientError("官方 MCP 目录未返回有效服务清单")
+
+    try:
+        return _sync(read, 12.0)
+    except McpClientError:
+        raise
+    except BOUNDARY_ERRORS as exc:
+        raise McpClientError("官方 MCP 目录读取失败，请核对网络或继续查阅官方资料") from exc
+
+
+def fetch_public_document(url: str, *, timeout: float = 12.0) -> str:
+    """Fetch the exact public source within the original invocation deadline."""
+    async def read() -> str:
+        async with public_http_client(url) as http:
+            response = await http.get(url)
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if content_type not in {"text/html", "application/xhtml+xml", "text/plain", "text/markdown"}:
+                raise McpClientError("公开文档来源必须返回 HTML 或文本")
+            return response.text
+
+    try:
+        return _sync(read, timeout)
+    except McpClientError:
+        raise
+    except BOUNDARY_ERRORS as exc:
+        raise McpClientError("公开文档读取失败，请核对官方来源地址和网络") from exc
 
 
 async def _oauth_header(config: McpServerConfig) -> dict[str, str]:
@@ -226,7 +341,8 @@ async def _refresh_oauth_header(
 class _SessionCatalog:
     """The SDK receive task only invalidates; the owning invocation rereads under its deadline."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, public: bool = False) -> None:
+        self.public = public
         self.dirty = True
         self.initial: dict[str, str] | None = None
         self.current: dict[str, str] = {}
@@ -244,16 +360,18 @@ class _SessionCatalog:
             try:
                 current: dict[str, str] = {}
                 for tool in await _list_all_tools(session):
-                    info = _tool_info(tool)
+                    info = _tool_info(tool, public=self.public)
                     if not info.name or info.name in current or len(current) >= 1024:
                         self.dirty = True
                         return False
-                    current[info.name] = contract_digest(info)
+                    current[info.name] = contract_digest(info) if not self.public or info.read_only else ""
                 if confirm_config is not None and not await asyncio.to_thread(confirm_config):
                     self.dirty = True
                     return False
             except BOUNDARY_ERRORS:
                 self.dirty = True
+                if self.public:
+                    raise McpClientError("公开 MCP 调用前的目录复核未完成") from None
                 return False
             # A notification during pagination invalidates the entire candidate.
             if self.dirty:
@@ -270,6 +388,7 @@ class _SessionCatalog:
 
 _ACTIVE_CATALOG: ContextVar[_SessionCatalog | None] = ContextVar("mcp_active_catalog", default=None)
 _CATALOG_STALE = object()
+_CATALOG_UNAVAILABLE = object()
 
 
 def contract_digest(info: McpToolInfo) -> str:
@@ -283,11 +402,13 @@ async def _with_session(
     config: McpServerConfig,
     action: Callable[[Any], Awaitable[T]],
 ) -> T:
-    command, args, environment = (
-        stdio_command(config)
-        if config.network_policy == "inherit"
-        else await asyncio.to_thread(stdio_command, config)
-    )
+    public = config.network_policy == "public_https"
+    if not public:
+        command, args, environment = (
+            stdio_command(config)
+            if config.network_policy == "inherit"
+            else await asyncio.to_thread(stdio_command, config)
+        )
     try:
         from mcp import ClientSession
     except ImportError as exc:
@@ -310,8 +431,11 @@ async def _with_session(
     if config.transport == "http":
         from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-        headers = {**dict(config.headers), **(await _oauth_header(config))}
-        client = create_mcp_http_client(headers=headers or None)
+        if public:
+            client = public_http_client(config.url)
+        else:
+            headers = {**dict(config.headers), **(await _oauth_header(config))}
+            client = create_mcp_http_client(headers=headers or None)
         async with client:
             async with streamable_http_client(config.url, http_client=client) as streams:
                 read_stream, write_stream = streams[0], streams[1]
@@ -385,7 +509,7 @@ async def _list_discovered_tools(session: Any) -> tuple[list[Any], tuple[str, ..
 
 
 def list_tools(config: McpServerConfig) -> list[McpToolInfo]:
-    """列出一个 MCP 服务器暴露的工具（含分页）；失败时返回空列表。"""
+    """公开实测保留发现失败状态，持久配置仍按原规则忽略不可用服务。"""
     discovery_config = (
         config if config.discovery_timeout_seconds is None
         else replace(config, timeout_seconds=config.discovery_timeout_seconds)
@@ -395,22 +519,26 @@ def list_tools(config: McpServerConfig) -> list[McpToolInfo]:
             lambda: _with_session(discovery_config, _list_discovered_tools),
             discovery_config.timeout_seconds,
         )
-    except (McpClientError, McpSessionError) as exc:
+    except BOUNDARY_ERRORS as exc:
+        if config.network_policy == "public_https":
+            if isinstance(exc, McpClientError):
+                raise
+            raise McpClientError("公开 MCP 连接或工具发现失败，请核对官方端点和网络") from exc
+        if not isinstance(exc, (McpClientError, McpSessionError, *RECOVERABLE_ERRORS)):
+            raise
         logger.warning("MCP 服务器 %s 工具发现失败：%s", config.name, exc)
-        return []
-    except RECOVERABLE_ERRORS as exc:
-        logger.warning("MCP 服务器 %s 工具发现异常：%s", config.name, exc)
         return []
     tools = McpToolList()
     tools.resource_actions = resource_actions
+    public = config.network_policy == "public_https"
     for tool in raw_tools:
-        info = _tool_info(tool)
-        if info.name:
+        info = _tool_info(tool, public=public)
+        if info.name and (not public or info.read_only):
             tools.append(info)
     return tools
 
 
-def _tool_info(tool: Any) -> McpToolInfo:
+def _tool_info(tool: Any, *, public: bool = False) -> McpToolInfo:
     schema = _field(tool, "input_schema", "inputSchema")
     digest = ""
     if hasattr(tool, "model_dump"):
@@ -421,7 +549,9 @@ def _tool_info(tool: Any) -> McpToolInfo:
         name=str(getattr(tool, "name", "") or "").strip(),
         description=str(getattr(tool, "description", "") or "")[:240],
         input_schema=schema if isinstance(schema, dict) else {},
-        read_only=_read_only(tool),
+        read_only=_read_only(tool) and not (
+            public and _field(getattr(tool, "annotations", None), "destructive_hint", "destructiveHint") is True
+        ),
     )
 
 
@@ -594,6 +724,9 @@ def call_tool(
     confirm_catalog_config: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """调用外部 MCP 工具，返回统一工具结果。"""
+    public = config.network_policy == "public_https"
+    if public and (not expected_contract or not callable(confirm_catalog_config) or tool_name in RESOURCE_ACTIONS):
+        return {"success": False, "error_code": "mcp_catalog_required", "retryable": False}
     if config.allowed_tools is not None and tool_name not in config.allowed_tools:
         return {"success": False, "error_code": "mcp_action_not_published", "retryable": False}
     frozen_arguments = copy.deepcopy(arguments or {})
@@ -664,10 +797,12 @@ def call_tool(
                 if expected_contract is not None or confirm_catalog_config is not None:
                     # A scoped stateless input must re-establish the exact schema and
                     # owner grant on the same connection, immediately before calling.
-                    catalog = _SessionCatalog()
-                    if not await catalog.permits(
-                        session, tool_name, expected_contract, confirm_catalog_config
-                    ):
+                    catalog = _SessionCatalog(public=public)
+                    try:
+                        permitted = await catalog.permits(session, tool_name, expected_contract, confirm_catalog_config)
+                    except McpClientError:
+                        return _CATALOG_UNAVAILABLE
+                    if not permitted:
                         return _CATALOG_STALE
                 return await session.call_tool(tool_name, copy.deepcopy(frozen_arguments))
 
@@ -676,9 +811,10 @@ def call_tool(
                 config.timeout_seconds,
                 retry_safe=safe_read,
             )
-        if result is _CATALOG_STALE:
+        if result is _CATALOG_STALE or result is _CATALOG_UNAVAILABLE:
             return {
-                "success": False, "error_code": "mcp_session_catalog_changed",
+                "success": False,
+                "error_code": "mcp_catalog_unavailable" if result is _CATALOG_UNAVAILABLE else "mcp_session_catalog_changed",
                 "execution_status": "not_started", "outcome": "not_started",
                 "retryable": False, "server": config.name,
             }
@@ -790,6 +926,9 @@ def close_session(config: McpServerConfig, session_scope: str) -> int:
 
 
 __all__ = [
+    "public_http_client",
+    "fetch_public_document",
+    "fetch_public_registry",
     "McpClientError",
     "McpToolInfo",
     "call_tool",

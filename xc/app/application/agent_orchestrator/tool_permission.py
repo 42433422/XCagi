@@ -247,12 +247,17 @@ def actor_tool_denial(
                 from app.application.desktop_admin_gate import local_admin_request
 
                 local = bool(local_admin_request.get() or ctx.get("_local_admin_request") is True)
-            if tool_id in {MANAGED_INPUT_TOOL, "external_mcp"}:
+            # The local admin's mirrored ERP role has no dynamic tool.* rows.
+            # Public search still resolves the original market session and quota.
+            owner_search = (
+                (tool_id, action) == ("internet_search", "query") and spec.read_only
+                and spec.risk == "low" and not ctx.get("employee_id")
+            )
+            if owner_search or tool_id in {MANAGED_INPUT_TOOL, "external_mcp"}:
                 from app.application.tools.mcp.input_grants import live_input_owner
+                from app.node_role import company_platform_host
 
-                # 小X desktop local-admin sessions carry a sealed admin actor but the
-                # mirrored role has no dynamic tool.* permission row.
-                if live_input_owner(ctx) is not None:
+                if (not owner_search or not company_platform_host()) and live_input_owner(ctx) is not None:
                     return True
             if (
                 tool_id.startswith("mcp__")

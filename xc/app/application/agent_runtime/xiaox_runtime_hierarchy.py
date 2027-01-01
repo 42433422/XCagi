@@ -11,6 +11,7 @@ from app.application.agent_runtime.verification_budget import JOB_KEY, verificat
 from app.domain.task_lifecycle.agent_runtime_results import (
     hierarchy_goal_feedback,
     hierarchy_review_state,
+    receipt_read_complete,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified as _receipt_verified,
@@ -115,6 +116,10 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> dict[str
     return {
         "feedback": report.get("feedback") or "请仅补齐原目标的未完成事项。",
         "verification_job_id": job["job_id"],
+        "completed_read_actions": list(dict.fromkeys(
+            f"{row['tool_id']}.{row['action']}" for row in rows
+            if row.get("read_only") is True and receipt_read_complete(row, peers=rows)
+        ))[-12:],
         "remaining_goals": [goal for goal in goals if goal.get("status") == "unmet"],
         "completed_goal_ids": [
             goal["goal_id"]
@@ -124,5 +129,5 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> dict[str
         "violations": assessed.get("violations") or [],
         "uncovered_sources": assessed.get("uncovered_sources") or [],
         "decomposition_quality": decomposition_feedback(binding.run),
-        "constraints": "保留已完成回执；仅补齐缺口，不重做成功或未知写入；原权限、审批、预算继续生效。",
+        "constraints": "按原约束补齐缺口，保留已完成回执。只读动作摘要不代表目标完成或其他动作未执行。遇阻先核对回执、检索其他获准路径，不重做成功或未知写入；原权限、审批、预算继续生效。",
     }

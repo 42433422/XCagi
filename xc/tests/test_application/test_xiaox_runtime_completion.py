@@ -580,12 +580,18 @@ def _synthetic_read_row(tool, *, action="query", row_count=3, index=0):
     return row
 
 
-@pytest.mark.parametrize("first", ["no_receipt", "irrelevant", "failed", "unknown", "chat", "spent", "insufficient"])
+@pytest.mark.parametrize("first", ["no_receipt", "irrelevant", "directory", "failed", "unknown", "chat", "spent", "insufficient"])
 def test_receipt_turn_replans_from_observations_without_replaying(setup_runtime, first):
     invoke, _ = setup_runtime
-    store = _receipt_basis_store("核实上游发行说明并附对应来源", kind="reply" if first == "chat" else "read")
+    task = "自选公开 MCP，真实调用只读工具。排除预设，不改配置。" if first == "directory" else "核实上游发行说明并附对应来源"
+    store = _receipt_basis_store(task, kind="reply" if first == "chat" else "read")
     paid = first in {"irrelevant", "spent", "insufficient"}
-    if paid:
+    if first == "directory":
+        search = _synthetic_read_row("internet_search", index=1)
+        search.update(state="failed")
+        search["receipt"].update(status="failed", success=False, verified=False, tool_calls=[], verification={"accepted": False})
+        store.rows = [_synthetic_read_row("external_mcp", action="list"), search]
+    elif paid:
         store.rows = [_synthetic_read_row("products")]
         store.run.metadata.update(ai_cost_budget_units=67 if first == "insufficient" else 96, ai_cost_units_total=4)
         if first == "spent":
@@ -610,9 +616,19 @@ def test_receipt_turn_replans_from_observations_without_replaying(setup_runtime,
             return completed("一般性说明。" if first == "chat" else "暂时没有可核对的资料。")
         assert index == 1 and text is None and feedback
         assert store.rows == original
-        store.rows.append(_synthetic_read_row("internet_search", index=1))
+        if first == "directory":
+            assert json.loads(feedback)["completed_read_actions"] == ["external_mcp.list"]
+            store.rows.extend([
+                _synthetic_read_row("external_mcp", action="discover", index=2),
+                _synthetic_read_row("external_mcp", action="probe", index=3),
+                _synthetic_read_row("external_mcp", action="read", index=4),
+            ])
+        else:
+            if first == "failed":
+                assert not json.loads(feedback)["completed_read_actions"]
+            store.rows.append(_synthetic_read_row("internet_search", index=1))
         store.review_missing = False
-        return completed("已核对发行说明，见官方来源。")
+        return completed("已核对公开只读查询回执。" if first == "directory" else "已核对发行说明，见官方来源。")
 
     stream = Transport(store, script=observe)
     result = asyncio.run(invoke(store, stream, completion_mode="auto", runtime_config={"completion_basis": "receipts"}))
@@ -626,7 +642,7 @@ def test_receipt_turn_replans_from_observations_without_replaying(setup_runtime,
             assert "verification_budget" not in store.run.metadata["xiaox_runtime"]
     else:
         assert len(stream.inputs) == 2 and result["business_completed"], result
-        assert len(result["tool_calls"]) == len(original) + 1
+        assert len(result["tool_calls"]) == len(original) + (3 if first == "directory" else 1)
         if first == "irrelevant":
             budget = store.run.metadata["xiaox_runtime"]["verification_budget"]
             assert (budget["model_calls"], budget["max_model_calls"], budget["cost_units"]) == (1, 2, 32)
