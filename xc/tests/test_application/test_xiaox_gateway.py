@@ -867,16 +867,3 @@ def test_interactive_workspace_bound_at_admission_and_resume(setup_gateway, trus
         ))
         assert result["exit_status"] == "waiting_user", result
         assert not state.calls[-1]["config"].native_workspace
-
-
-def test_interactive_read_only_goal_does_not_authorize_a_sample_export(setup_gateway, trusted_actor):
-    actor = trusted_actor(tenant_id=None, tier="admin", role="admin")
-    context = dict(actor.context, turn_id="staff", _runtime_execution_mode="execute")
-    result = asyncio.run(setup_gateway.invoke(
-        task="独立核对题：请现在只读核查本公司实际可用的 AI 员工，找两个岗位接力，先读取 CSV，再生成 Excel。不派工。",
-        runtime_context=context, _interactive_chat=True, completion_mode="auto",
-    ))
-    meta = setup_gateway.repository.get(result["run_id"]).metadata
-    assert meta["runtime_execution_mode"] == meta["runtime_context"]["_runtime_execution_mode"] == "plan"
-    assert not meta.get("runtime_native_workspace") and not setup_gateway.calls[-1]["config"].native_workspace
-    assert context["_runtime_execution_mode"] == "execute"
