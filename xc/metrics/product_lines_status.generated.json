@@ -1,16 +1,54 @@
 {
   "schema": "xcagi.product_lines_status/v1",
-  "generated_at": "2026-12-30 18:05 UTC",
+  "generated_at": "2027-01-01 18:01 UTC",
   "generator": "xc/scripts/dev/product_lines_status.py",
   "config": "xc/config/product_lines.yaml",
   "policy": "本文件为生成物：版本/发布/覆盖率的数字全部取自各自权威源，禁止手改；三线状态呈现各端 Release Gate 结论，不合成任何自造评分。",
   "version": {
-    "product": "1.0.2.7",
+    "product": "1.0.2.8",
     "toolchain": "1.0.2",
     "source": "xc/VERSION.md"
   },
   "release": {
     "history": [
+      {
+        "kind": "release",
+        "publication_state": "candidate",
+        "publication_scope": "para-nightly",
+        "version": "1.0.2.8",
+        "date": "2027-01-02",
+        "title": "每日候选 1.0.2.8",
+        "channel": "候选构建",
+        "notes": [
+          "新增：管理端助手可在授权范围内发现并试用受支持的公开只读文档工具。",
+          "优化：外部工具目录支持按服务查找及独立授权和撤销。",
+          "优化：客服可在原任务内请求协助并复用已审核的公开指引。",
+          "优化：符合条件的本机管理端新对话减少不必要的流程确认，保留人工审批边界。",
+          "修复：改善客服模型回复格式兼容和公开指引验收。",
+          "修复：外部工具目录读取成功后不再被错误标为未核验。",
+          "修复：已核实的只读业务查询不再因不适用的写入验收条件被扣留。",
+          "修复：公开资料检索改善中文原词支持、来源核对及正文完整性。",
+          "修复：任务中断和后续追问保留原有已核实结果，并在授权范围内继续。",
+          "修复：微信接待在原会话短暂断线时可暂停并恢复，保留退出及撤权保护。",
+          "修复：已结单业务不再反复追问资料，改善连续未读文字的上下文处理。",
+          "修复：模块更新激活失败时尝试恢复原版本，并如实记录失败。",
+          "架构：管理端普通对话统一由原智能体决策，减少重复分流。",
+          "安全：安装验收支持限定用途的独立授权，继续核对管理权限。",
+          "交付：改善服务端发布核验对已迁移原生组件的兼容性。",
+          "待全端候选构建、签名回执和渠道读回。"
+        ],
+        "platforms": [
+          "Windows x64",
+          "macOS arm64/x64",
+          "Android",
+          "iOS",
+          "HarmonyOS"
+        ],
+        "provenance": {
+          "repository": "42433422/XCagi",
+          "integrated_main": "957326573f745fd0bb5a85f040943e186401e543"
+        }
+      },
       {
         "kind": "release",
         "publication_state": "candidate",
@@ -1117,17 +1155,17 @@
     ],
     "train": {
       "epoch": "1.0.0.0",
-      "product_version": "1.0.2.7",
-      "current": "1.0.2.7",
+      "product_version": "1.0.2.8",
+      "current": "1.0.2.8",
       "day_index": 2,
       "last_bump_at": "2026-08-18T00:04:28.127731+00:00"
     },
     "download": {
-      "history_generations": 38,
+      "history_generations": 39,
       "history_scope": "product_evolution_not_published_release_count",
-      "version_lock": "1.0.2.7",
-      "download_version": "1.0.2.7",
-      "marketing_version": "1.0.2.7",
+      "version_lock": "1.0.2.8",
+      "download_version": "1.0.2.8",
+      "marketing_version": "1.0.2.8",
       "android_version": "1.0.0.0",
       "release_ready": false,
       "channel_release_ready": null,
@@ -1139,9 +1177,9 @@
       ],
       "artifacts": {
         "enterprise": {
-          "win": "XCAGI-Enterprise-Setup-1.0.2.7-x64.exe",
-          "mac_arm64": "XCAGI-Enterprise-1.0.2.7-mac-arm64.dmg",
-          "mac_x64": "XCAGI-Enterprise-1.0.2.7-mac-x64.dmg",
+          "win": "XCAGI-Enterprise-Setup-1.0.2.8-x64.exe",
+          "mac_arm64": "XCAGI-Enterprise-1.0.2.8-mac-arm64.dmg",
+          "mac_x64": "XCAGI-Enterprise-1.0.2.8-mac-x64.dmg",
           "android": "XCAGI-Enterprise-Android-1.0.0.0.apk"
         }
       },
@@ -1316,7 +1354,7 @@
       "id": "release-not-closed",
       "level": "info",
       "source": "download_release.release_ready=false",
-      "detail": "1.0.2.7 源码发布意图未闭环；不否定同版本历史交付，当前各渠道需读回原制品证据"
+      "detail": "1.0.2.8 源码发布意图未闭环；不否定同版本历史交付，当前各渠道需读回原制品证据"
     }
   ],
   "drift_summary": {
