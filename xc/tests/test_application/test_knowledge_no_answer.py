@@ -15,28 +15,12 @@ from fastapi.testclient import TestClient
 
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_context as _ctx
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _REFUND = "退款政策：客户在签收后七天内可申请无理由退款，退款原路退回。" * 8
 _INVOICE = "开票规则：增值税专用发票需要客户提供税号、开户行和地址。" * 8
 _OOD = "红烧肉怎么做才好吃"
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
 
 
 def _seed(service: DatasetRagApplicationService) -> None:

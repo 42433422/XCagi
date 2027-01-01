@@ -14,17 +14,9 @@ import pytest
 
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _REFUND = "退货政策：签收后七天内可以申请无理由退货，审核通过后原路退回。" * 6
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
 
 
 def _ctx(tenant: str = "t1", *, permissions: frozenset[str] | None = None) -> DatasetAccessContext:

@@ -24,15 +24,7 @@ from app.application.dataset_rag_app_service import DatasetRagApplicationService
 from app.fastapi_routes.knowledge.access import _dataset_read_tenant_scope
 from app.fastapi_routes.knowledge.read_views import DatasetViews
 from app.fastapi_routes.knowledge.view_routes import DatasetViewRoutes
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
+from tests.fixtures.knowledge_queries import query_service as _service
 
 
 def _ctx(tenant: str = "t1", *, permissions: frozenset[str] | None = None) -> DatasetAccessContext:

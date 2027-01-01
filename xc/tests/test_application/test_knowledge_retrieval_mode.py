@@ -13,24 +13,8 @@ from app.fastapi_routes.knowledge.schemas import DatasetQueryRequest
 from app.infrastructure.rag import RetrievedChunk
 from app.infrastructure.rag.hybrid_retriever import HybridRetriever
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
+from tests.fixtures.knowledge_queries import query_context as _ctx
+from tests.fixtures.knowledge_queries import query_service as _service
 
 
 def _chunks() -> list[RetrievedChunk]:

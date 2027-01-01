@@ -16,18 +16,10 @@ from fastapi.testclient import TestClient
 
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _REFUND = "退款政策：签收后七天内可以申请退款，审核通过后原路退回。" * 12
 _INVOICE = "发票规则：支持开具电子发票，红冲需要提供原发票号码。" * 12
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
 
 
 def _ctx(

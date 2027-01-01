@@ -21,6 +21,7 @@ from app.application.dataset_rag.api_keys import DatasetApiKeyStore
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
 from app.fastapi_routes import knowledge_public
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _REFUND = "退货政策：签收后七天内可以申请无理由退货，审核通过后原路退回。" * 6
 _INVOICE = "发票规则：支持开具电子发票，红冲需要提供原发票号码。" * 6
@@ -82,15 +83,6 @@ def test_key_validation_performs_at_most_one_expensive_hash(tmp_path, monkeypatc
     verify.assert_not_called()
     assert store.resolve("kb_" + "a" * 16 + "_" + "b" * 48) is None
     verify.assert_called_once()
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
 
 
 def _ctx(*, permissions: frozenset[str] | None = None, tenant: str = "t1") -> DatasetAccessContext:
