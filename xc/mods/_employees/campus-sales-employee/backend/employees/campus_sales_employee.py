@@ -103,6 +103,10 @@ async def proactive_tick(user_id: int, llm: brain.LlmFn, force: bool = False) ->
     return await brain.proactive_tick(user_id, llm, force=force)
 
 
+def set_order_settled(user_id: int, settled: bool = True) -> dict[str, Any]:
+    return store.set_order_settled(int(user_id or 0), settled)
+
+
 def status_text(user_id: int) -> str:
     s = status_snapshot(user_id)
     files = [f["label"] for f in s["deliverables"]["files"]]
@@ -241,6 +245,9 @@ def run(payload: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str,
                 return {"ok": False, "error": "员工运行时未提供 call_llm"}
             out = await handle_wechat_turn(user_id, contact, role, str(payload.get("message")), payload.get("history") or [], llm)
             return {"ok": True, "output": out, "reply": str(out.get("reply") or ""), "status": status_snapshot(user_id)}
+        if op == "set_order_settled":
+            out = set_order_settled(user_id, bool(payload.get("settled", True)))
+            return {"ok": True, "output": out, "order_settled": out.get("order_settled")}
         if op == "proactive_tick":
             if llm is None:
                 return {"ok": False, "error": "员工运行时未提供 call_llm"}

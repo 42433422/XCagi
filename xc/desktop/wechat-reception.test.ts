@@ -123,3 +123,45 @@ describe('bounded idle identity recovery', () => {
     }
   })
 })
+
+describe('local inbox consecutive message batching', () => {
+  const item = (text: string, create_time: number, local_id: number) => ({
+    contact: '变树', text, create_time, local_id, is_group: false,
+  })
+
+  it('combines consecutive unread texts instead of only last emoji', async () => {
+    const { localInboxBatch } = await import('./wechat-reception')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const b = localInboxBatch([
+      item('新年快乐修辞科技', nowSec - 3, 98),
+      item('[捂脸][捂脸][捂脸]', nowSec, 99),
+    ])
+    expect(b).not.toBeNull()
+    expect(b!.text).toBe('新年快乐修辞科技\n[捂脸][捂脸][捂脸]')
+    expect(b!.raw.local_id).toBe(99)
+  })
+
+  it('excludes messages at or before processed cursor and skips old first-seen backlog', async () => {
+    const { localInboxBatch } = await import('./wechat-reception')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const prevTs = (nowSec - 4) * 1000
+    const b = localInboxBatch([
+      item('已处理过', nowSec - 5, 1),
+      item('新的第一句', nowSec - 2, 2),
+      item('新的第二句', nowSec, 3),
+    ], prevTs, nowSec * 1000)
+    expect(b!.text).toBe('新的第一句\n新的第二句')
+    expect(localInboxBatch([item('旧的祝福', nowSec - 7 * 3600, 1)], 0, nowSec * 1000)).toBeNull()
+  })
+
+  it('caps burst to latest four messages within ten minutes', async () => {
+    const { localInboxBatch } = await import('./wechat-reception')
+    const nowSec = Math.floor(Date.now() / 1000)
+    const items = [
+      item('很早的消息', nowSec - 1200, 0),
+      ...[1, 2, 3, 4, 5].map(i => item(`第${i}句`, nowSec - 6 + i, i)),
+    ]
+    const b = localInboxBatch(items, 0, nowSec * 1000)
+    expect(b!.text).toBe('第2句\n第3句\n第4句\n第5句')
+  })
+})

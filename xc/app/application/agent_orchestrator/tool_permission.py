@@ -254,6 +254,17 @@ def actor_tool_denial(
                 # mirrored role has no dynamic tool.* permission row.
                 if live_input_owner(ctx) is not None:
                     return True
+            if (
+                tool_id.startswith("mcp__")
+                and tool_id != MANAGED_INPUT_TOOL
+                and spec is not None
+                and spec.read_only
+                and spec.risk == "low"
+            ):
+                from app.application.tools.mcp.input_grants import live_input_allowed
+
+                if live_input_allowed(ctx, tool_id, spec.action):
+                    return True
             return bool(tool_session_granted(
                 ctx, tool_id, actor, local, agent_mod_scope.primary_admin, desktop_consent
             ))

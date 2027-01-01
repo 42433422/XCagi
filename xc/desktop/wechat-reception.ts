@@ -164,6 +164,17 @@ export function csGroupTargetMatch(title: string, cfg: CsImConfig): boolean {
   return cfg.wechat_group_keywords.some(k => k && low.includes(k.toLowerCase()))
 }
 
+export function localInboxBatch(items: Data[], prevTs = 0, now = Date.now()): { raw: Data; text: string } | null {
+  const valid = items
+    .map(item => ({ item, text: String(item.text || '').trim(), ct: Number(item.create_time || 0) }))
+    .filter(x => x.text.length > 0 && (prevTs ? (!x.ct || x.ct * 1000 > prevTs) : (!x.ct || now - x.ct * 1000 <= 6 * 60 * 60_000)))
+    .sort((a, b) => (a.ct - b.ct) || (Number(a.item.local_id || 0) - Number(b.item.local_id || 0)))
+  if (!valid.length) return null
+  const last = valid[valid.length - 1]
+  const batch = last.ct ? valid.filter(x => x.ct >= last.ct - 600).slice(-4) : valid.slice(-4)
+  return { raw: last.item, text: batch.map(x => x.text).join('\n') }
+}
+
 export function csShouldHandleChat(title: string, isGroup: boolean, cfg: CsImConfig, allow: string[]): boolean {
   if (csExcludedContact(title, cfg)) return false
   if (csIsExplicitContact(title, cfg)) return isGroup ? csGroupTargetMatch(title, cfg) : true
@@ -1051,16 +1062,22 @@ export function wechatReception(admin: WebContents, live: () => boolean, recover
     if (res.ok === false) return `本地库兜底暂不可用：${String(res.error || '未配置')}`
     const items = Array.isArray(res.items) ? res.items as Data[] : []
     if (!items.length) return null
-    const latestByContact = new Map<string, Data>()
+    const itemsByContact = new Map<string, Data[]>()
     for (const item of items) {
       const title = cleanTitle(String(item.contact || ''))
-      if (title) latestByContact.set(title, item)
+      if (!title) continue
+      const list = itemsByContact.get(title) || []
+      list.push(item)
+      itemsByContact.set(title, list)
     }
     const state = await readState()
     const now = Date.now()
-    for (const [title, raw] of latestByContact) {
-      const text = String(raw.text || '').trim()
-      if (!title || !text) continue
+    for (const [title, list] of itemsByContact) {
+      const batch = localInboxBatch(list, state.processed[title]?.ts || 0, now)
+      if (!batch) continue
+      const raw = batch.raw
+      const text = batch.text
+      if (!text) continue
       const isGroup = Boolean(raw.is_group)
       if (!csShouldHandleChat(title, isGroup, csCfg, allow)) continue
       const fp = ownerLink?.title === title && raw.local_id

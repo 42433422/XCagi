@@ -1,5 +1,7 @@
-"""Host SQL grant primitive for a single reviewed public MCP input preset.
+"""Host SQL grant primitive for reviewed MCP read-only presets.
 
+Each grant binds one preset (a built-in managed preset or a named server from local
+operator MCP config) to one owner identity and reviewed read-only action names.
 This is a narrow persistence contract, not a connection manager. The caller must
 first obtain an owner identity from the live authenticated management session.
 """
@@ -17,6 +19,8 @@ from app.db.models.ai_employee import AiEmployeeProfile
 PRESET = "x-docs"
 TOOL_ID = "mcp__aio_input_x_docs"
 TOOLS = frozenset({"search_x", "query_docs_filesystem_x"})
+SERVER_SERVICE_PREFIX = "mcp-server:"
+RESERVED_SERVER_PREFIX = "aio-input-"
 
 
 @dataclass(frozen=True)
@@ -45,10 +49,63 @@ class InputGrantConflict(ValueError):
     """CAS mismatch; reload and ask the same owner to approve the current proposal."""
 
 
-def _grant_row(db, owner: InputOwner):
+def server_service_id(server_name: str) -> str:
+    """Canonical service_id / grant preference key for one operator-configured server."""
+    return f"{SERVER_SERVICE_PREFIX}{server_name}"
+
+
+def is_reserved_server_name(server_name: str) -> bool:
+    """Operator config entries cannot claim built-in managed server identities."""
+    from app.application.tools.mcp.registry import tool_id_for
+
+    name = str(server_name or "")
+    return name.startswith(RESERVED_SERVER_PREFIX) or tool_id_for(name) == TOOL_ID
+
+
+def operator_service_allowed(server_name: str) -> bool:
+    """Whether a non-reserved operator server maps to a schema-valid service_id."""
+    name = str(server_name or "")
+    return bool(
+        name and name == name.strip() and len(server_service_id(name)) <= 128
+        and not is_reserved_server_name(name)
+    )
+
+
+def _operator_preset_entry(
+    *, tool_id: str | None = None, service_id: str | None = None,
+) -> tuple[str, str, frozenset[str]] | None:
+    from app.application.tools.mcp.registry import tool_id_for
+    from app.infrastructure.mcp.config import load_server_configs
+
+    for config in load_server_configs():
+        if not operator_service_allowed(config.name):
+            continue
+        resolved_tool = tool_id_for(config.name)
+        if tool_id is not None and resolved_tool != tool_id:
+            continue
+        service = server_service_id(config.name)
+        if service_id is not None and service != service_id:
+            continue
+        actions = frozenset(
+            name for name in config.read_only_tools
+            if config.allowed_tools is None or name in config.allowed_tools
+        )
+        return service, resolved_tool, actions
+    return None
+
+
+def allowed_actions_for(tool_id: str, preset: str = PRESET) -> frozenset[str]:
+    """Reviewed read-only action names currently permitted by this preset's config."""
+    if preset == PRESET:
+        return TOOLS if tool_id == TOOL_ID else frozenset()
+    entry = _operator_preset_entry(tool_id=tool_id, service_id=preset)
+    return entry[2] if entry is not None else frozenset()
+
+
+def _grant_row(db, owner: InputOwner, preset: str = PRESET):
     return db.scalar(select(UserPreference).where(
         UserPreference.user_id == owner.storage_owner(),
-        UserPreference.preference_key == PRESET,
+        UserPreference.preference_key == preset,
     ))
 
 
@@ -74,23 +131,26 @@ def _owns_employee(db, owner: InputOwner, employee_id: str) -> bool:
     )) is not None
 
 
-def read_grant(db, owner: InputOwner) -> InputGrant:
-    row = _grant_row(db, owner)
+def read_grant(db, owner: InputOwner, preset: str = PRESET) -> InputGrant:
+    row = _grant_row(db, owner, preset)
     return _parse(row.preference_value) if row is not None else InputGrant()
 
 
 def write_grant(
     db, owner: InputOwner, *, expected_revision: int, active: bool, employee_id: str,
+    preset: str = PRESET,
 ) -> InputGrant:
     """Persist a CAS decision; caller remains responsible for transaction commit."""
     if (
         type(expected_revision) is not int or expected_revision < 0
         or type(active) is not bool or not isinstance(employee_id, str)
         or employee_id != employee_id.strip() or len(employee_id) > 128
+        or not isinstance(preset, str) or not preset or preset != preset.strip()
+        or len(preset) > 200
         or (active and not _owns_employee(db, owner, employee_id))
     ):
         raise ValueError("invalid MCP input authorization")
-    row = _grant_row(db, owner)
+    row = _grant_row(db, owner, preset)
     prior = _parse(row.preference_value) if row is not None else InputGrant()
     if prior.revision != expected_revision:
         raise InputGrantConflict("MCP input authorization changed")
@@ -99,7 +159,7 @@ def write_grant(
     if row is None:
         try:
             with db.begin_nested():
-                db.add(UserPreference(user_id=owner.storage_owner(), preference_key=PRESET,
+                db.add(UserPreference(user_id=owner.storage_owner(), preference_key=preset,
                                       preference_value=value))
                 db.flush()
         except IntegrityError:
@@ -114,12 +174,15 @@ def write_grant(
     return next_grant
 
 
-def stored_input_allowed(db, owner: InputOwner, *, employee_id: str, tool_id: str, action: str) -> bool:
+def stored_input_allowed(
+    db, owner: InputOwner, *, employee_id: str, tool_id: str, action: str,
+    preset: str = PRESET,
+) -> bool:
     """Only a live active entitlement matches the same principal/employee/exact action."""
-    if tool_id != TOOL_ID or action not in TOOLS:
+    if action not in allowed_actions_for(tool_id, preset):
         return False
     try:
-        binding = read_grant(db, owner)
+        binding = read_grant(db, owner, preset=preset)
         return binding.active and binding.employee_id == employee_id and _owns_employee(db, owner, employee_id)
     except (ValueError, TypeError):
         return False
@@ -176,7 +239,9 @@ def live_input_owner(context: dict) -> InputOwner | None:
         return None
 
 
-def employee_declares_input(employee_id: str) -> bool:
+def employee_declares_input(
+    employee_id: str, tool_id: str = TOOL_ID, actions: frozenset[str] | None = None,
+) -> bool:
     """Require the existing employee pack's explicit approved capability declaration."""
     from app.application.agent_orchestrator.tool_permission import employee_tool_denial
     from app.application.employee_runtime.loader import (
@@ -186,12 +251,15 @@ def employee_declares_input(employee_id: str) -> bool:
     from app.application.employee_runtime.tool_scope import _explicit_allowlist
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
+    required = TOOLS if actions is None else actions
+    if not required:
+        return False
     try:
         pack = load_employee_pack_from_disk(employee_id)
         manifest = pack["manifest"]
         allowed = _explicit_allowlist(parse_employee_config_v2(manifest), manifest)
         return bool(allowed) and all(
-            not employee_tool_denial(allowed, TOOL_ID, action) for action in TOOLS
+            not employee_tool_denial(allowed, tool_id, action) for action in required
         )
     except (ValueError, TypeError, KeyError, *RECOVERABLE_ERRORS):
         return False
@@ -199,7 +267,14 @@ def employee_declares_input(employee_id: str) -> bool:
 
 def live_input_allowed(context: dict, tool_id: str, action: str) -> bool:
     """Shared discovery/dispatch gate; re-read the original SQL grant on every check."""
-    if tool_id != TOOL_ID or action not in TOOLS:
+    if tool_id == TOOL_ID:
+        preset, actions = PRESET, TOOLS
+    else:
+        entry = _operator_preset_entry(tool_id=tool_id)
+        if entry is None:
+            return False
+        preset, _, actions = entry
+    if action not in actions:
         return False
     owner = live_input_owner(context)
     if owner is None:
@@ -215,19 +290,21 @@ def live_input_allowed(context: dict, tool_id: str, action: str) -> bool:
             context["employee_tool_allowlist"], tool_id, action
         ):
             return False
-        if not employee_declares_input(employee):
+        if not employee_declares_input(employee, tool_id, actions):
             return False
     from app.db import HostSessionLocal
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     try:
         with HostSessionLocal() as db:
-            return stored_input_allowed(db, owner, employee_id=employee, tool_id=tool_id, action=action)
+            return stored_input_allowed(
+                db, owner, employee_id=employee, tool_id=tool_id, action=action, preset=preset,
+            )
     except RECOVERABLE_ERRORS:
         return False
 
 
-def any_active_input_grant() -> bool:
+def any_active_input_grant(preset: str = PRESET) -> bool:
     """Global public schema metadata may be discovered only after an explicit owner decision.
 
     No account metadata, credentials or authority enter the shared catalog.
@@ -245,7 +322,7 @@ def any_active_input_grant() -> bool:
         with HostSessionLocal() as db:
             values = db.scalars(select(UserPreference.preference_value).where(
                 UserPreference.user_id.startswith("identity:mcp-input:"),
-                UserPreference.preference_key == PRESET,
+                UserPreference.preference_key == preset,
             ))
             for value in values:
                 try:
@@ -258,8 +335,10 @@ def any_active_input_grant() -> bool:
     return False
 
 
-def managed_config():
-    """Only this fixed public endpoint and reviewed tool names, never request-supplied URLs."""
+def managed_config(preset: str = PRESET):
+    """Fixed public preset endpoint only; operator servers already load from operator config."""
     from app.infrastructure.mcp.config import _server_config, x_docs_input_proposal
 
+    if preset != PRESET:
+        return None
     return _server_config("aio-input-x-docs", x_docs_input_proposal()["config"])
