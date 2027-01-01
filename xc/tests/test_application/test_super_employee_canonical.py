@@ -483,6 +483,7 @@ def test_platform_scope_exception_never_admits_business_mutations_without_tenant
     registry = workflow_registry(core.context)
     approvals = _approval_required_actions(registry)
     assert approvals == {("super_employee", "execute"), ("employee", "execute")}
+    assert set(registry.get("external_mcp", {}).get("actions", {})) <= {"list"}
     employee_ids = registry["employee"]["actions"]["execute"]["input_schema"]["properties"][
         "employee_id"
     ]["enum"]

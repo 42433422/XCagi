@@ -15,6 +15,7 @@
 | guard_temp_scripts.py | `scripts/ci/guard_temp_scripts.py` | guard | no | stdlib |
 | verify_modstore_release_approval.py | `scripts/ci/verify_modstore_release_approval.py` | verify | no | stdlib |
 | verify_admin_console.py | `scripts/deploy/lib/verify_admin_console.py` | verify | no | stdlib |
+| verify_fhd_native.py | `scripts/deploy/lib/verify_fhd_native.py` | verify | no | stdlib |
 | verify_release_archive.py | `scripts/deploy/lib/verify_release_archive.py` | verify | no | stdlib |
 | audit_benchmark_ssot.py | `scripts/dev/audit_benchmark_ssot.py` | ssot | yes | stdlib |
 | check_budget.py | `scripts/dev/check_budget.py` | guard | no | stdlib |
@@ -22,7 +23,7 @@
 | check_footprint.py | `scripts/dev/check_footprint.py` | guard | no | stdlib |
 | check_layer_ratchet.py | `scripts/dev/check_layer_ratchet.py` | guard | no | stdlib |
 | check_mod_import_boundaries.py | `scripts/dev/check_mod_import_boundaries.py` | guard | no | stdlib |
-| check_net_deletion.py | `scripts/dev/check_net_deletion.py` | guard | yes | stdlib |
+| check_net_deletion.py | `scripts/dev/check_net_deletion.py` | guard | no | stdlib |
 | check_openapi_compat.py | `scripts/dev/check_openapi_compat.py` | guard | no | stdlib |
 | check_release_scope_evidence.py | `scripts/dev/check_release_scope_evidence.py` | guard | yes | stdlib |
 | check_requirements_lock.py | `scripts/dev/check_requirements_lock.py` | guard | no | stdlib |
@@ -81,4 +82,4 @@
 | verify_sales_contract_template_env.py | `scripts/verify_sales_contract_template_env.py` | verify | no | stdlib |
 | verify_six_line_event_rail.py | `scripts/verify_six_line_event_rail.py` | verify | no | stdlib |
 
-合计：20 已纳入 ssot / 54 已登记清单 / 0 新游离
+合计：19 已纳入 ssot / 56 已登记清单 / 0 新游离

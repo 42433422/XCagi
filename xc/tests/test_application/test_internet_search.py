@@ -10,6 +10,7 @@ from app.application.capability_catalog import authorized_tool_specs
 from app.application.tools.internet_search import answer_with_sources
 from app.application.tools.workflow_tools.dispatch import execute_registered_workflow_tool
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_external_mcp_access import desktop_owner as desktop_owner
 
 PAIR = ("internet_search", "query")
 ROW = {
@@ -43,6 +44,37 @@ def test_search_employee_scope_and_original_session(trusted_actor, upstream):
     token.assert_awaited_once_with(actor.session_id, allow_latest=False)
     assert proxy.await_args.kwargs["json_body"]["query"] == "Python pathlib"
     assert result["data"]["sources"][0]["url"] == ROW["url"]
+
+
+def test_desktop_mirrored_owner_uses_own_search_session(desktop_owner, upstream, monkeypatch):
+    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+    from app.db.models.user import Session
+
+    context, factory = desktop_owner
+    token, proxy = upstream
+    specs = build_tool_specs_v2(tool_id=PAIR[0])
+
+    def search(allowed, **override):
+        ctx = {**context, **override}
+        assert (PAIR in authorized_tool_specs(ctx, specs=specs)) is allowed
+        result = execute_registered_workflow_tool(*PAIR, {"query": "Python pathlib", "_runtime_context": ctx})
+        assert result["success"] is allowed
+
+    search(True)
+    search(False, _local_admin_request=False)
+    search(False, tenant_id=2)
+    search(False, actor_id="2")
+    search(False, employee_tool_allowlist=[])
+    search(False, employee_id="other")
+    search(False, mod_id="other")
+    with monkeypatch.context() as patch:
+        patch.setattr("app.application.desktop_admin_gate.is_desktop_runtime", lambda: False)
+        search(False)
+    with factory.begin() as db:
+        db.get(Session, context["_actor_authorization"]["session_row_id"]).market_is_admin = False
+    search(False)
+    token.assert_awaited_once_with("desktop-owner-session", allow_latest=False)
+    proxy.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

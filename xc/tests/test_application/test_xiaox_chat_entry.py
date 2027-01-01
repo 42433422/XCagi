@@ -32,8 +32,25 @@ def test_new_chat_uses_fixed_executor_and_host_goal_admission(entry):
     assert invoke({"session_id": "original"})["runtime"] == "xiaox"
     execute.assert_called_once()
     assert execute.call_args.kwargs["completion_mode"] == "auto"
+    assert "external_mcp.probe" not in execute.call_args.kwargs["system_prompt"]
     assert "admit_goal" not in execute.call_args.kwargs
     assert "settings" not in execute.call_args.kwargs
+
+
+@pytest.mark.parametrize("text", ["你好", "接着办", "怎么在本周交付？", "改个办法核实剩下的资料"])
+def test_xiaox_never_classifies_text_before_agent_admission(entry, monkeypatch, text):
+    _, execute, _ = entry
+    history = [{"role": "user", "content": "前一轮的范围保持不变"}]
+    monkeypatch.setattr(chat, "xiaox_admin", lambda _: True)
+    monkeypatch.setattr(chat, "_is_small_talk", Mock(side_effect=AssertionError("pre-classified")))
+    chat.run_runtime_chat(user_id="owner", message=text, context={"_chat_history_messages": history}, file_context={})
+    execute.assert_called_once()
+    args = execute.call_args.kwargs
+    assert args["task"] == text and args["history"] == history
+    assert args["completion_mode"] == "auto" and args["start_queued"]
+    assert all(name in args["system_prompt"] for name in (
+        "internet_search.query", "external_mcp.discover", "external_mcp.probe", "external_mcp.read",
+    ))
 
 
 def test_new_chat_is_queued_while_a_resume_keeps_its_binding(entry):
@@ -783,3 +800,29 @@ def test_goal_review_failure_shows_safe_reason_on_original_chat(kind, reason):
         {"failure_stage": "model"},
     ):
         assert chat.runtime_chat_payload({**result, **override})["response"] == generic
+
+
+def test_xiaox_media_display_requires_agent_choice_and_same_local_owner(monkeypatch, tmp_path):
+    import base64
+
+    from app.application import media_companion as media
+
+    monkeypatch.setattr("app.infrastructure.auth.agent_mod_scope.primary_admin", lambda ctx: ctx.get("admin"))
+    monkeypatch.setattr(media, "get_app_data_dir", lambda: str(tmp_path))
+    context = {"_local_admin_request": True, "tenant_id": "t", "user_id": "a", "admin": True}
+    context["_actor_authorization"] = {"market_authorization": {"session_owner_id": 41}}
+    url = "data:video/mp4;base64," + base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode()
+    assert media.save_videos_from_message([url], "保存视频", owner=media.media_owner(context))
+    result = {"ok": True, "execution_state": "completed", "output": "![视频](local:video)"}
+
+    def reply(ctx, message="发视频", **override):
+        return chat.runtime_chat_payload({**result, **override}, context=ctx, message=message)["response"]
+
+    assert url in reply(context)
+    assert url not in reply({**context, "user_id": "b"})
+    assert url not in reply({**context, "_actor_authorization": {"market_authorization": {"session_owner_id": 42}}})
+    assert url not in reply({**context, "admin": False})
+    assert url not in reply(context, "请解释视频格式")
+    assert url not in reply(context, output="已经回答")
+    assert url not in reply(context, execution_state="queued")
+    assert not media.latest_video()

@@ -8,6 +8,7 @@ from typing import Any, Literal
 from xcagi_core import dialogue_mode
 from xcagi_core import requested_mode_from_text as _requested_mode_from_text
 from xcagi_core import requests_plan_document as requests_plan_document
+from xcagi_core import requests_read_only_turn as requests_read_only_turn
 
 ExecutionMode = Literal["plan", "execute"]
 

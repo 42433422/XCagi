@@ -236,6 +236,10 @@ async def run_runtime_task_async(
         from app.domain.task_lifecycle import execution_mode
 
         mode = execution_mode.normalize_mode(context.get(execution_mode.CONTEXT_KEY))
+        # Tighten only the authenticated task copy, before sealing the request,
+        # workspace and queue. Never change the persisted conversation mode.
+        if _interactive_chat and execution_mode.requests_read_only_turn(task):
+            mode = context[execution_mode.CONTEXT_KEY] = "plan"
         actions = _actions(allowed_actions)
         employee_catalogue_bound = actions is not None
         failure_stage = "runtime_storage"

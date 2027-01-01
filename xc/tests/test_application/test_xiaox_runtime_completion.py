@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 
 import pytest
 
@@ -579,6 +580,75 @@ def _synthetic_read_row(tool, *, action="query", row_count=3, index=0):
     return row
 
 
+@pytest.mark.parametrize("first", ["no_receipt", "irrelevant", "directory", "failed", "unknown", "chat", "spent", "insufficient"])
+def test_receipt_turn_replans_from_observations_without_replaying(setup_runtime, first):
+    invoke, _ = setup_runtime
+    task = "自选公开 MCP，真实调用只读工具。排除预设，不改配置。" if first == "directory" else "核实上游发行说明并附对应来源"
+    store = _receipt_basis_store(task, kind="reply" if first == "chat" else "read")
+    paid = first in {"irrelevant", "spent", "insufficient"}
+    if first == "directory":
+        search = _synthetic_read_row("internet_search", index=1)
+        search.update(state="failed")
+        search["receipt"].update(status="failed", success=False, verified=False, tool_calls=[], verification={"accepted": False})
+        store.rows = [_synthetic_read_row("external_mcp", action="list"), search]
+    elif paid:
+        store.rows = [_synthetic_read_row("products")]
+        store.run.metadata.update(ai_cost_budget_units=67 if first == "insufficient" else 96, ai_cost_units_total=4)
+        if first == "spent":
+            store.run.metadata["xiaox_runtime"]["verification_budget"] = {
+                "version": 1, "model_calls": 1, "max_model_calls": 1,
+                "cost_units": 32, "per_call_cost_units": 32, "seconds": 0.0,
+            }
+    elif first in {"failed", "unknown"}:
+        row = _business_receipt(first)
+        row["receipt"]["verification"] = {"accepted": False}
+        store.rows = [row]
+    original = list(store.rows)
+    store.review_missing = True
+
+    def observe(index, text, feedback):
+        if not index:
+            if paid:
+                # Like the real model gateway, charge the first review before correction.
+                store.run.metadata["xiaox_runtime"]["model_requests"]["paid-review"] = {
+                    "purpose": "verification", "state": "completed",
+                }
+            return completed("一般性说明。" if first == "chat" else "暂时没有可核对的资料。")
+        assert index == 1 and text is None and feedback
+        assert store.rows == original
+        if first == "directory":
+            assert json.loads(feedback)["completed_read_actions"] == ["external_mcp.list"]
+            store.rows.extend([
+                _synthetic_read_row("external_mcp", action="discover", index=2),
+                _synthetic_read_row("external_mcp", action="probe", index=3),
+                _synthetic_read_row("external_mcp", action="read", index=4),
+            ])
+        else:
+            if first == "failed":
+                assert not json.loads(feedback)["completed_read_actions"]
+            store.rows.append(_synthetic_read_row("internet_search", index=1))
+        store.review_missing = False
+        return completed("已核对公开只读查询回执。" if first == "directory" else "已核对发行说明，见官方来源。")
+
+    stream = Transport(store, script=observe)
+    result = asyncio.run(invoke(store, stream, completion_mode="auto", runtime_config={"completion_basis": "receipts"}))
+    assert len(stream.started) == 1
+    if first in {"chat", "unknown", "spent", "insufficient"}:
+        assert len(stream.inputs) == 1 and not result["business_completed"]
+        assert result["ok"] is (first == "chat")
+        if first == "spent":
+            assert store.run.metadata["xiaox_runtime"]["verification_budget"]["max_model_calls"] == 1
+        if first == "insufficient":
+            assert "verification_budget" not in store.run.metadata["xiaox_runtime"]
+    else:
+        assert len(stream.inputs) == 2 and result["business_completed"], result
+        assert len(result["tool_calls"]) == len(original) + (3 if first == "directory" else 1)
+        if first == "irrelevant":
+            budget = store.run.metadata["xiaox_runtime"]["verification_budget"]
+            assert (budget["model_calls"], budget["max_model_calls"], budget["cost_units"]) == (1, 2, 32)
+            assert store.run.metadata["ai_cost_budget_units"] == 96
+
+
 @pytest.mark.parametrize("tools", [("products",), ("document_template", "dataset_rag", "products")])
 def test_unrelated_successful_reads_cannot_complete_original_goal(setup_runtime, tools):
     store = _receipt_basis_store("请查明官网下载的正式版本与对应下载地址", kind="read")
@@ -588,7 +658,11 @@ def test_unrelated_successful_reads_cannot_complete_original_goal(setup_runtime,
     store.review_missing = True
     reply = "已查到商品数据，但官网下载正式版本与地址均未确认。"
     result, transport = _run_receipt_task(setup_runtime, store, completed(reply))
-    assert len(transport.inputs) == 1  # no repeated business action on a review gap
+    assert len(transport.inputs) == 2  # one repair, then stop on unchanged receipts
+    repair = json.loads(transport.inputs[1])["repair_task"]
+    assert repair["original_request"] == store.run.message
+    assert repair["required_channel"] == "host_tools"
+    assert len(repair["preserved_receipts"]) == len(tools)
     assert result["ok"] is False and result["business_completed"] is False
     assert result["goal_coverage"]["completed"] is False
     assert len(result["tool_calls"]) == len(tools)

@@ -158,20 +158,19 @@ def run_tool_sync(action: str, params: dict[str, Any] | None, context: dict[str,
     if not 1 <= limit <= 500:
         return {"success": False, "message": "limit 需要是 1-500 的整数。"}
 
+    label = "聊天列表" if action == "chats" else "群聊名单"
     try:
         if action == "chats":
             include_hidden = params.get("include_hidden") is not False
             result = list_chats(limit=limit, include_hidden=include_hidden, query=query)
-            label = "聊天列表"
         else:
             result = list_groups(limit=limit, query=query)
-            label = "群聊名单"
     except Exception as exc:  # noqa: BLE001
         return {"success": False, "code": "WECHAT_DB_ERROR", "message": f"读取微信{label}失败：{exc}"}
     if not result.get("ok"):
+        code = result.get("code") or "WECHAT_DB_UNAVAILABLE"
         return {
-            "success": False,
-            "code": "WECHAT_DB_UNAVAILABLE",
+            "success": False, "code": code, "error_code": code.lower(), "retryable": False,
             "message": str(result.get("error") or "微信本地数据库不可用"),
         }
     items = result.get("items") or []

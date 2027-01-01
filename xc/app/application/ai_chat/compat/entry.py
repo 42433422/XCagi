@@ -269,8 +269,11 @@ def _prepare_compat_chat_body(request: Request, body: XcagiCompatChatBody) -> Xc
     from app.application.ai_chat.dialogue_memory import bind_chat_turn_context
 
     incoming = dict(body.context or {})
-    for key in ("_conversation_revision", "_conversation_input_fingerprint"):
+    for key in ("_conversation_revision", "_conversation_input_fingerprint", "media_save_receipt", "visual_error"):
         incoming.pop(key, None)
+    for key in ("file_context", "file_analysis"):
+        if isinstance(fields := incoming.get(key), dict):
+            incoming[key] = {k: v for k, v in fields.items() if k not in ("media_save_receipt", "visual_error")}
     context = _runtime_context_with_authenticated_actor(request, incoming)
     mode = resolve_chat_mode(body.mode, context)
     if not str(context.get("turn_id") or "").strip():

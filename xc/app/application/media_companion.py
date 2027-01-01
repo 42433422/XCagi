@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.utils.operational_errors import BOUNDARY_ERRORS
 from app.utils.path_io.path_utils import get_app_data_dir
 
 _IMAGE_DATA = re.compile(r"^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$", re.S)
@@ -41,29 +42,32 @@ _MAX_VIDEOS = 50
 _LOCK = threading.Lock()
 
 
-def _sticker_dir() -> Path:
-    path = Path(get_app_data_dir()) / "stickers"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def media_owner(context: dict[str, Any]) -> str:
+    """The host supplies the sealed owner, never a caller-provided directory."""
+    from app.infrastructure.auth.agent_mod_scope import primary_admin
+
+    if not primary_admin(context):
+        raise PermissionError("本机媒体需要当前管理员本人授权")
+    market = context["_actor_authorization"]["market_authorization"]
+    scope = [str(context["tenant_id"]), str(context["user_id"]), market["session_owner_id"]]
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
 
 
-def _index_path() -> Path:
-    return _sticker_dir() / "index.json"
+def _directory(video: bool, owner: str = "") -> Path:
+    root = Path(get_app_data_dir())
+    if owner:
+        if not re.fullmatch(r"[0-9a-f]{64}", owner):
+            raise PermissionError("无效的媒体归属")
+        root = root / "chat-media" / owner
+    return root / ("videos" if video else "stickers")
 
 
-def _load_index() -> list[dict[str, Any]]:
+def _load_index(directory: Path) -> list[dict[str, Any]]:
     try:
-        data = json.loads(_index_path().read_text(encoding="utf-8"))
+        data = json.loads((directory / "index.json").read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
     except (OSError, ValueError):
         return []
-
-
-def _save_index(entries: list[dict[str, Any]]) -> None:
-    path = _index_path()
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(entries[-_MAX_STICKERS:], ensure_ascii=False, indent=1), encoding="utf-8")
-    temp.replace(path)
 
 
 def detect_media_intent(
@@ -112,92 +116,6 @@ def _encode_image(raw: bytes, mime: str) -> str:
     return f"data:image/{mime};base64,{base64.b64encode(raw).decode()}"
 
 
-def save_sticker_images(data_urls: list[str], note: str = "") -> list[dict[str, Any]]:
-    saved: list[dict[str, Any]] = []
-    with _LOCK:
-        entries = _load_index()
-        directory = _sticker_dir()
-        for url in data_urls[:8]:
-            decoded = _decode_image(url)
-            if not decoded:
-                continue
-            raw, mime = decoded
-            digest = hashlib.sha256(raw).hexdigest()
-            ext = "jpg" if mime == "jpeg" else mime
-            filename = f"{digest[:20]}.{ext}"
-            path = directory / filename
-            if not path.exists():
-                path.write_bytes(raw)
-            entry = next((item for item in entries if item.get("id") == digest[:20]), None)
-            if entry is None:
-                entry = {
-                    "id": digest[:20],
-                    "file": filename,
-                    "mime": mime,
-                    "note": note[:120],
-                    "created_at": datetime.now(UTC).isoformat(),
-                }
-                entries.append(entry)
-            elif note and note[:120] not in str(entry.get("note") or ""):
-                entry["note"] = f"{entry.get('note', '')} {note}"[:120]
-            saved.append(entry)
-        entries = entries[-_MAX_STICKERS:]
-        _save_index(entries)
-        keep = {str(item.get("file")) for item in entries}
-        for old in directory.iterdir():
-            if old.is_file() and old.name != "index.json" and old.suffix != ".tmp" and old.name not in keep:
-                old.unlink(missing_ok=True)
-    return saved
-
-
-def latest_sticker(query: str = "") -> str | None:
-    needle = str(query or "").strip()
-    with _LOCK:
-        entries = _load_index()
-        for entry in reversed(entries):
-            if needle and needle not in str(entry.get("note") or "") and needle not in str(entry.get("id") or ""):
-                continue
-            path = _sticker_dir() / str(entry.get("file") or "")
-            if not path.is_file():
-                continue
-            raw = path.read_bytes()
-            if len(raw) > _MAX_STICKER_BYTES:
-                continue
-            mime = str(entry.get("mime") or "png")
-            return _encode_image(raw, mime)
-    return None
-
-
-def save_stickers_from_message(data_urls: list[str], message: str) -> list[dict[str, Any]]:
-    note = re.sub(r"^(?:帮我|请)?(?:存|保存|收藏|收下|留着)(?:一下)?(?:为|成|当)?(?:表情包?|表情)?", "", str(message or "")).strip()
-    return save_sticker_images(data_urls, note)
-
-
-def _video_dir() -> Path:
-    path = Path(get_app_data_dir()) / "videos"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def _video_index_path() -> Path:
-    return _video_dir() / "index.json"
-
-
-def _load_video_index() -> list[dict[str, Any]]:
-    try:
-        data = json.loads(_video_index_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
-
-
-def _save_video_index(entries: list[dict[str, Any]]) -> None:
-    path = _video_index_path()
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(entries[-_MAX_VIDEOS:], ensure_ascii=False, indent=1), encoding="utf-8")
-    temp.replace(path)
-
-
 def _decode_video(data_url: str) -> tuple[bytes, str] | None:
     if not isinstance(data_url, str):
         return None
@@ -213,18 +131,19 @@ def _decode_video(data_url: str) -> tuple[bytes, str] | None:
     return raw, match.group(1).lower()
 
 
-def save_videos(data_urls: list[str], note: str = "") -> list[dict[str, Any]]:
+def _save(data_urls: list[str], note: str, video: bool, owner: str) -> list[dict[str, Any]]:
     saved: list[dict[str, Any]] = []
     with _LOCK:
-        entries = _load_video_index()
-        directory = _video_dir()
-        for url in data_urls[:4]:
-            decoded = _decode_video(url)
+        directory = _directory(video, owner)
+        directory.mkdir(parents=True, exist_ok=True)
+        entries = _load_index(directory)
+        for url in data_urls[:4 if video else 8]:
+            decoded = _decode_video(url) if video else _decode_image(url)
             if not decoded:
                 continue
             raw, mime = decoded
             digest = hashlib.sha256(raw).hexdigest()
-            ext = "mov" if mime == "quicktime" else mime
+            ext = {"jpeg": "jpg", "quicktime": "mov"}.get(mime, mime)
             filename = f"{digest[:20]}.{ext}"
             path = directory / filename
             if not path.exists():
@@ -242,32 +161,81 @@ def save_videos(data_urls: list[str], note: str = "") -> list[dict[str, Any]]:
             elif note and note[:120] not in str(entry.get("note") or ""):
                 entry["note"] = f"{entry.get('note', '')} {note}"[:120]
             saved.append(entry)
-        entries = entries[-_MAX_VIDEOS:]
-        _save_video_index(entries)
+        limit = _MAX_VIDEOS if video else _MAX_STICKERS
+        evicted, entries = entries[:-limit], entries[-limit:]
+        temp = directory / "index.tmp"
+        temp.write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
+        temp.replace(directory / "index.json")
         keep = {str(item.get("file")) for item in entries}
-        for old in directory.iterdir():
-            if old.is_file() and old.name != "index.json" and old.suffix != ".tmp" and old.name not in keep:
-                old.unlink(missing_ok=True)
+        for item in evicted:
+            name = str(item.get("file") or "")
+            if name not in keep and re.fullmatch(r"[0-9a-f]{20}\.(?:jpg|png|gif|webp|mp4|mov|webm)", name):
+                (directory / name).unlink(missing_ok=True)
     return saved
 
 
-def latest_video() -> str | None:
+def save_sticker_images(data_urls: list[str], note: str = "") -> list[dict[str, Any]]:
+    return _save(data_urls, note, False, "")
+
+
+def save_videos(data_urls: list[str], note: str = "") -> list[dict[str, Any]]:
+    return _save(data_urls, note, True, "")
+
+
+def _latest(video: bool, query: str = "", owner: str = "") -> str | None:
+    needle = query.strip()
     with _LOCK:
-        for entry in reversed(_load_video_index()):
-            path = _video_dir() / str(entry.get("file") or "")
-            if not path.is_file():
+        directory = _directory(video, owner)
+        for entry in reversed(_load_index(directory)):
+            if needle and needle not in str(entry.get("note") or "") and needle not in str(entry.get("id") or ""):
+                continue
+            path = directory / str(entry.get("file") or "")
+            if path.parent != directory or path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_size > (_MAX_VIDEO_BYTES if video else _MAX_STICKER_BYTES):
                 continue
             raw = path.read_bytes()
-            if not raw or len(raw) > _MAX_VIDEO_BYTES:
+            if not raw or hashlib.sha256(raw).hexdigest()[:20] != entry.get("id"):
                 continue
-            mime = str(entry.get("mime") or "mp4")
+            mime = str(entry.get("mime") or ("mp4" if video else "png"))
+            if not video:
+                return _encode_image(raw, mime)
             return f"data:video/{mime};base64,{base64.b64encode(raw).decode()}"
     return None
 
 
-def save_videos_from_message(data_urls: list[str], message: str) -> list[dict[str, Any]]:
+def latest_sticker(query: str = "") -> str | None:
+    return _latest(False, query)
+
+
+def latest_video() -> str | None:
+    return _latest(True)
+
+
+def save_stickers_from_message(data_urls: list[str], message: str, *, owner: str = "") -> list[dict[str, Any]]:
+    note = re.sub(r"^(?:帮我|请)?(?:存|保存|收藏|收下|留着)(?:一下)?(?:为|成|当)?(?:表情包?|表情)?", "", str(message or "")).strip()
+    return _save(data_urls, note, False, owner)
+
+
+def save_videos_from_message(data_urls: list[str], message: str, *, owner: str = "") -> list[dict[str, Any]]:
     note = re.sub(r"^(?:帮我|请)?(?:存|保存|收藏|收下|留着)(?:一下)?(?:为|成|当)?(?:视频|短片|影片)?", "", str(message or "")).strip()
-    return save_videos(data_urls, note)
+    return _save(data_urls, note, True, owner)
+
+
+def render_saved_media(reply: str, context: dict[str, Any], message: str) -> str:
+    """Resolve the agent's local display choice only for the original, authorized requester."""
+    target = {"![表情包](local:sticker)": False, "![视频](local:video)": True}.get(reply.strip())
+    if target is None:
+        return reply
+    label = "视频" if target else "表情包"
+    command = _VIDEO_SEND if target else _IMAGE_SEND
+    if context.get("_local_admin_request") is not True or not command.fullmatch(message.strip()):
+        return "未展示本机收藏。请在本机对话中明确指定要查看的收藏。"
+    try:
+        data = _latest(target, owner=media_owner(context))
+    except OSError:
+        return "当前无法读取本机收藏。"
+    return f"![{label}]({data})" if data else f"当前账号未找到可显示的{label}。"
 
 
 def _fetch_image_data_url(url: str) -> str | None:
@@ -361,7 +329,7 @@ def generate_images(context: dict[str, Any], prompt: str) -> tuple[list[str], st
                 "_runtime_context": context,
             },
         )
-    except Exception as exc:  # 工具层可能因授权或供应商状态抛出，交给调用方转成聊天回复
+    except BOUNDARY_ERRORS as exc:  # 工具层可能因授权或供应商状态抛出，交给调用方转成聊天回复
         return [], type(exc).__name__
     if not isinstance(result, dict) or not result.get("success"):
         return [], str((result or {}).get("error") or (result or {}).get("message") or "生成失败")[:80]
