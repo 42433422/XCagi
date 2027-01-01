@@ -421,6 +421,15 @@ async def test_stream_answers_directly_without_invoking_the_runtime(monkeypatch)
     assert events[-1]["result"]["execution_state"] == "completed"
 
 
+async def test_execution_request_cannot_finish_with_generic_reply(monkeypatch):
+    model = _patch_answer(monkeypatch, '{"action":"reply","reply":"通用说明。"}')
+    stream, backend = _stream(None)
+    body = _body("现在请按方案执行。核对上个月的到货记录。")
+    assert [item async for item in stream.run(Mock(), body, ai_tier="standard")] == [b"backend"]
+    assert backend.calls == 1
+    model.assert_not_awaited()
+
+
 async def test_stream_falls_back_to_the_runtime(monkeypatch):
     monkeypatch.setattr(
         "app.application.ai_chat.compat.direct_reply.direct_reply",

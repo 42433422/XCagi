@@ -564,23 +564,15 @@ class XiaoxToolBridge:
     ) -> tuple[list[dict[str, Any]], ToolActionSpecV2 | None]:
         """Find installed staff through the existing catalog and bound run scope."""
         from app.application.capability_catalog import available_employees, rank_available_employees
+        from app.application.employee_runtime.loader import EmployeeDirectoryUnavailable
 
-        allowed = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
-        if allowed is not None and not {"employee.list", "employee.execute"} <= set(allowed):
-            return [], None
+        self.authorized_action_spec(binding, {"tool_id": "employee", "action": "list"}, describe=True)
+        execute = self.authorized_action_spec(binding, {"tool_id": "employee", "action": "execute"}, describe=True)
         try:
-            _, execute = [
-                self.authorized_action_spec(binding, {"tool_id": "employee", "action": action}, describe=True)
-                for action in ("list", "execute")
-            ]
-        except XiaoxBindingError as exc:
-            if exc.code in {"permission_denied", "capability_not_found"}:
-                return [], None
-            raise
-        employees = [
-            row for row in available_employees(binding.context, include_execution_facts=bool(query))
-            if self._allowed(execute, binding, {"employee_id": row["employee_id"]})
-        ]
+            roster = available_employees(binding.context, include_execution_facts=bool(query), require_receipt=True)
+        except EmployeeDirectoryUnavailable as exc:
+            raise XiaoxBindingError("capability_catalog_unavailable", "无法确认员工目录") from exc
+        employees = [row for row in roster if self._allowed(execute, binding, {"employee_id": row["employee_id"]})]
         matches = rank_available_employees(query, employees)
         return matches, execute if matches and binding.context.get(CONTEXT_KEY) != "plan" else None
 
@@ -907,7 +899,17 @@ class XiaoxToolBridge:
                 raise XiaoxBindingError("invalid_arguments", "能力检索起点必须为非负整数")
             matches = [] if staff_only else list(self.visible_actions(binding, words, exact_lookup=True))
             query = " ".join(words)
-            employees, employee_spec = self._discover_employees(binding, query)
+            try:
+                employees, employee_spec = self._discover_employees(binding, query)
+                employee_total = len(employees)
+            except XiaoxBindingError as exc:
+                if exc.code not in DISCOVERY_ERRORS:
+                    raise
+                if staff_only:
+                    return tool_refusal(exc.code, "未取得可用员工目录，人数未知", employee_total=None, employees=[])
+                allowed = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
+                excluded = allowed is not None and {"employee.list", "employee.execute"}.isdisjoint(allowed)
+                employees, employee_spec, employee_total = [], None, 0 if excluded else None
             end = offset + limit
             # These are display-only rows from this run's renderer. Describe and
             # _execute resolve exclusive authority from the server tool catalog.
@@ -973,7 +975,7 @@ class XiaoxToolBridge:
                 "total": len(matches),
                 "next_offset": end if end < len(matches) else None,
                 "employees": employee_rows,
-                "employee_total": len(employees),
+                "employee_total": employee_total,
                 "employee_next_offset": end if end < len(employees) else None,
                 **({"employee_execution_contract": employee_contract} if employee_contract else {}),
                 "desktop_navigation": navigation[offset:end],

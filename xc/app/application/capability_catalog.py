@@ -258,7 +258,7 @@ def authorized_tool_specs(
 
 
 def available_employees(
-    context: dict[str, Any], *, include_execution_facts: bool = True
+    context: dict[str, Any], *, include_execution_facts: bool = True, require_receipt: bool = False
 ) -> list[dict[str, Any]]:
     from pathlib import Path
 
@@ -281,11 +281,16 @@ def available_employees(
     platform = employee_admin(context, _bound_actor(context))
     registry = workflow_registry(context)
     employee_actions = (registry.get("employee") or {}).get("actions") or {}
-    if "list" not in employee_actions or actor_tool_denial("employee", "list", context):
+    if any(
+        action not in employee_actions or actor_tool_denial("employee", action, context)
+        for action in ("list", "execute")
+    ):
+        if require_receipt:
+            from app.application.employee_runtime.loader import EmployeeDirectoryUnavailable
+
+            raise EmployeeDirectoryUnavailable("无可核验的员工目录授权")
         return []
     directory = build_employee_directory(include_management=True, include_admin=bool(platform))
-    if "execute" not in employee_actions or actor_tool_denial("employee", "execute", context):
-        return []
     selected_ids = employee_actions["execute"]["input_schema"]["properties"]["employee_id"].get(
         "enum"
     )

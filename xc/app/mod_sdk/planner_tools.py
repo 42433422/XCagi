@@ -233,7 +233,7 @@ def list_planner_tools_registry_detail(
     try:
         from app.application.capability_catalog import available_employees
 
-        employees = available_employees(dict(runtime_context or {}))
+        employees = available_employees(dict(runtime_context or {}), require_receipt=True)
         employee_status = {
             "registered_tool_count": len(employees),
             "employee_pack_tools": employees,

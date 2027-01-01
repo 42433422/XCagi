@@ -12,97 +12,47 @@ Python 运行时的员工（如导入的对话型专家）一并纳入目录；�
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
-from app.application.employee_runtime.loader import candidate_pack_ids, list_installed_pack_records
+from app.application.employee_runtime.config_v2_adapter import _mapping, _text
+from app.application.employee_runtime.loader import EmployeeDirectoryUnavailable, candidate_pack_ids
+from app.application.employee_runtime.loader import (
+    read_installed_pack_records as list_installed_pack_records,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-logger = logging.getLogger(__name__)
 
+def _roster_areas() -> tuple[dict[str, str], dict[str, str]]:
+    from app.mod_sdk.duty_roster import load_duty_roster_document
 
-def _roster_area_labels() -> dict[str, str]:
-    """编制区域 key → 中文部门名（仅用于展示分组，不参与可见性）。"""
+    labels, members = {}, {}
     try:
-        from app.mod_sdk.duty_roster import load_duty_roster_document
-
-        doc = load_duty_roster_document()
+        areas = _mapping(load_duty_roster_document(), "areas")
     except RECOVERABLE_ERRORS:
-        return {}
-    areas = doc.get("areas") if isinstance(doc, dict) else {}
-    if not isinstance(areas, dict):
-        return {}
-    labels: dict[str, str] = {}
-    for key, block in areas.items():
-        if isinstance(block, dict) and str(block.get("label") or "").strip():
-            labels[str(key)] = str(block["label"]).strip()
-    return labels
-
-
-def _roster_area_for_employee(pack_id: str) -> str:
-    try:
-        from app.mod_sdk.duty_roster import load_duty_roster_document
-
-        doc = load_duty_roster_document()
-    except RECOVERABLE_ERRORS:
-        return ""
-    areas = doc.get("areas") if isinstance(doc, dict) else {}
-    if not isinstance(areas, dict):
-        return ""
+        return labels, members
     for key, block in areas.items():
         if not isinstance(block, dict):
             continue
-        ids = block.get("ids")
-        if isinstance(ids, list) and pack_id in {str(x).strip() for x in ids}:
-            return str(key)
-    return ""
+        if label := _text(block.get("label")):
+            labels[str(key)] = label
+        if isinstance(ids := block.get("ids"), list):
+            for employee in ids:
+                members.setdefault(str(employee).strip(), str(key))
+    return labels, members
 
 
-def _manifest_identity(manifest: dict[str, Any]) -> dict[str, Any]:
-    cfg = manifest.get("employee_config_v2")
-    if not isinstance(cfg, dict):
-        return {}
-    identity = cfg.get("identity")
-    return identity if isinstance(identity, dict) else {}
-
-
-def _display_label(manifest: dict[str, Any], pack_id: str) -> str:
-    raw_employee = manifest.get("employee")
-    employee = raw_employee if isinstance(raw_employee, dict) else {}
-    identity = _manifest_identity(manifest)
-    for raw in (
-        employee.get("label"),
-        identity.get("name"),
-        manifest.get("name"),
-    ):
-        text = str(raw or "").strip()
-        if text:
-            return text
-    return pack_id
-
-
-def _description(manifest: dict[str, Any]) -> str:
-    identity = _manifest_identity(manifest)
-    for raw in (manifest.get("description"), identity.get("description")):
-        text = str(raw or "").strip()
-        if text:
-            return text[:240]
-    return ""
-
-
-def _has_explicit_system_prompt(manifest: dict[str, Any]) -> bool:
-    """员工是否显式声明了系统提示词（仅提示词型员工的判定依据）。"""
-    cfg = manifest.get("employee_config_v2")
-    if not isinstance(cfg, dict):
-        return False
-    cognition = cfg.get("cognition")
-    if not isinstance(cognition, dict):
-        return False
-    agent = cognition.get("agent")
-    if not isinstance(agent, dict):
-        return False
-    return bool(str(agent.get("system_prompt") or "").strip())
+def _employee_fields(pack_id, manifest, identity, areas):
+    labels, members = areas
+    area = _text(identity.get("area")) or members.get(pack_id, "")
+    label = _text(_mapping(manifest, "employee").get("label")) or _text(identity.get("name"))
+    return {
+        "pack_id": pack_id,
+        "label": label or _text(manifest.get("name")) or pack_id,
+        "description": (_text(manifest.get("description")) or _text(identity.get("description")))[:240],
+        "area": area,
+        "department": labels.get(area, ""),
+    }
 
 
 def _management_skills(records: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
@@ -154,52 +104,46 @@ def build_employee_directory(
     from app.mod_sdk.employee_ssot import load_enterprise_employees, normalize_enterprise_layer_id
     from app.mod_sdk.employee_tool_registry import build_employee_tools_status
 
-    status = build_employee_tools_status()
-    tools = {
-        str(row.get("pack_id") or ""): row
-        for row in status.get("employee_pack_tools") or []
-        if isinstance(row, dict) and row.get("pack_id")
-    }
-    records = {
-        str(row.get("pack_id") or ""): row
-        for row in list_installed_pack_records()
-        if isinstance(row, dict) and row.get("pack_id")
-    }
+    try:
+        status = build_employee_tools_status()
+    except OSError as exc:
+        raise EmployeeDirectoryUnavailable("员工工具目录读取失败") from exc
+    rows = _mapping(status).get("employee_pack_tools")
+    if (
+        not isinstance(rows, list) or status.get("success") is False or status.get("ok") is False
+        or any(status.get(key, len(rows)) != len(rows) for key in ("installed_employee_pack_count", "registered_tool_count"))
+        or any(not _text(_mapping(row).get("pack_id")) for row in rows)
+    ):
+        raise EmployeeDirectoryUnavailable("员工目录缺少有效回执")
+    tools = {str(row["pack_id"]): row for row in rows}
+    records = {str(row["pack_id"]): row for row in list_installed_pack_records() if _mapping(row).get("pack_id")}
     management = all_planned_duty_employee_ids()
     skills = _management_skills(records) if management and include_admin else {}
-    area_labels = _roster_area_labels()
+    areas = _roster_areas()
     enterprise_roster = load_enterprise_employees()
 
     employees: list[dict[str, Any]] = []
     for pack_id, tool in tools.items():
-        if not pack_id:
-            continue
         if not (include_admin or include_management) and any(
             candidate in management or EMPLOYEE_TOOLS.get(candidate)
             for candidate in candidate_pack_ids(pack_id)
         ):
             continue
-        manifest = records.get(pack_id, {}).get("manifest")
-        manifest = manifest if isinstance(manifest, dict) else {}
+        manifest = _mapping(records, pack_id, "manifest")
         runtime_ok = bool(tool.get("runtime_ok"))
         handlers = list(tool.get("handlers") or [])
         prompt_only = (
             include_prompt_only
             and not runtime_ok
             and "direct_python" not in handlers
-            and _has_explicit_system_prompt(manifest)
+            and _text(_mapping(manifest, "employee_config_v2", "cognition", "agent").get("system_prompt")) != ""
         )
         if not runtime_ok and not prompt_only:
             continue
-        identity = _manifest_identity(manifest)
-        area = str(identity.get("area") or "").strip() or _roster_area_for_employee(pack_id)
+        identity = _mapping(manifest, "employee_config_v2", "identity")
         employees.append(
             {
-                "pack_id": pack_id,
-                "label": _display_label(manifest, pack_id),
-                "description": _description(manifest),
-                "area": area,
-                "department": area_labels.get(area, ""),
+                **_employee_fields(pack_id, manifest, identity, areas),
                 "enterprise_layer": (
                     normalize_enterprise_layer_id(manifest.get("enterprise_layer"))
                     or normalize_enterprise_layer_id(identity.get("enterprise_layer"))
@@ -273,21 +217,16 @@ def company_duty_directory(
         except RECOVERABLE_ERRORS:
             continue
     skills = _management_skills(packs)
-    areas = _roster_area_labels()
+    areas = _roster_areas()
     rows = {}
     for employee_id, pack in packs.items():
         manifest = pack["manifest"]
-        identity = _manifest_identity(manifest)
-        area = str(identity.get("area") or "").strip() or _roster_area_for_employee(employee_id)
+        identity = _mapping(manifest, "employee_config_v2", "identity")
         handlers = loader.manifest_actions_handlers(manifest)
         rows[employee_id] = (
             pack,
             {
-                "pack_id": employee_id,
-                "label": _display_label(manifest, employee_id),
-                "description": _description(manifest),
-                "area": area,
-                "department": areas.get(area, ""),
+                **_employee_fields(employee_id, manifest, identity, areas),
                 "enterprise_layer": "",
                 "runtime_ok": True,
                 "prompt_only": False,
@@ -323,19 +262,22 @@ def employee_directory_admin(request: Any, user: Any) -> bool:
 
 def visible_employee_directory(request: Any, *, include_admin: bool) -> list[dict[str, Any]]:
     """复用 Mod 已有签名、账号归属与私有授权检查，不把全局员工包推定为租户资产。"""
+    from fastapi import HTTPException
+
     from app.mod_sdk.runtime_frontend import visible_mod_rows
 
+    try:
+        records = list_installed_pack_records()
+        directory = build_employee_directory(include_prompt_only=True, include_admin=include_admin)
+    except EmployeeDirectoryUnavailable as exc:
+        raise HTTPException(503, "员工目录读取失败，无法确认人数") from exc
     manifests = [
         {**record["manifest"], "id": record["pack_id"]}
-        for record in list_installed_pack_records()
+        for record in records
         if record.get("pack_id") and isinstance(record.get("manifest"), dict)
     ]
     allowed = {str(row["id"]) for row in visible_mod_rows(request, manifests)}
-    rows = {
-        row["pack_id"]: row
-        for row in build_employee_directory(include_prompt_only=True, include_admin=include_admin)
-        if row["pack_id"] in allowed
-    }
+    rows = {row["pack_id"]: row for row in directory if row["pack_id"] in allowed}
     if include_admin:
         from app.application.agent_orchestrator.runtime_context import request_runtime_context
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
