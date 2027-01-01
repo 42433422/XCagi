@@ -432,7 +432,15 @@ def execute_external_mcp(
     )
 
 
-_QUERY_RULE = "query 只用原题 1–6 个公开英文词，每词 2–32 个字母，单空格分隔，总长不超过 80。"
+_QUERY_RULE = "query 逐字取原题 1–6 个公开技术词，每词 2–8 个汉字或 2–32 个英文字母，单空格分隔，总长不超过 80，汉字合计最多 20。"
+
+
+_HAN = r"[\u3400-\u4dbf\u4e00-\u9fff]"
+_PRIVATE_SPAN = re.compile(
+    r"(?:密码|口令|令牌|验证码|私人|私有|机密|内部|客户|姓名|联系人|账号|账户名|电话|手机|邮箱|地址|"
+    r"(?:密钥|凭证|用户名)\s*(?:为|是|[:：=])|(?:https?|file)://|(?:token|password|secret)\s*(?:is\b|[:=]))"
+    r"[^，。！？；、\n]*", re.I,
+)
 
 
 def _query_issue(message: str, query: object, previous: str = "", issued=()) -> tuple[str, str] | None:
@@ -448,14 +456,17 @@ def _query_issue(message: str, query: object, previous: str = "", issued=()) -> 
     terms = query.split(" ")
     if len(terms) > 6:
         return "query_count", f"query 有 {len(terms)} 个词，请删减到 6 个以内，优先保留关键术语。"
+    if len(re.findall(_HAN, query)) > 20:
+        return "query_length", "请缩短中文检索词。" + _QUERY_RULE
     for pos, term in enumerate(terms, 1):
-        if not re.fullmatch(r"[A-Za-z]{2,32}", term):
+        if not re.fullmatch(_HAN + r"{2,8}|[A-Za-z]{2,32}", term):
             return "query_format", f"query 第 {pos} 词格式不符，请略去数字、符号或不合规词。" + _QUERY_RULE
-    if query in {message.strip(), previous.strip()}:
+    if any("".join(terms) == "".join(raw.split()) for raw in (message, previous)):
         return "query_whole_message", "query 不得发送整条消息，请仅选必要的公开技术词。"
     allowed = {word for phrase in issued for word in phrase.split()}
     for text in (message, previous):
-        clean = re.sub(r"<redacted[^>]*>", " ", redact_log_text(text))
+        clean = _PRIVATE_SPAN.sub(" ", re.sub(r"<redacted[^>]*>", " ", redact_log_text(text)))
+        allowed.update(t for t in terms if re.fullmatch(_HAN + r"{2,8}", t) and t in clean)
         allowed.update(re.findall(r"(?<![A-Za-z0-9_@./+=-])[A-Za-z]{2,32}(?![A-Za-z0-9_@/+=-]|\.[A-Za-z])", clean))
     for pos, term in enumerate(terms, 1):
         if term not in allowed:
@@ -494,6 +505,11 @@ def _trial_calls(context: dict, action: str, params: dict) -> tuple[list[dict], 
         prior, previous = linked_public_scope(run, params)
         if not prior and not previous:
             return [], ("source_unavailable", "source_run_id 未绑定上轮同一来源的有效回执。核对原任务 ID、来源、端点、工具，必要时重新发现并握手。")
+    if action == "read" and isinstance(params.get("query"), str) and re.search(_HAN, params["query"]):
+        from app.application.agent_runtime.conversation_attachments import _public_research_only
+
+        if not _public_research_only(run):
+            return [], ("query_private_context", "含业务操作或附件的任务不可外发中文原词，请单独提出公开资料查询。")
     issued = [c["params"]["query"] for c in prior if c["action"] == "read"]
     if action == "read" and (issue := _query_issue(run.message, params.get("query"), previous, issued)):
         return [], issue
@@ -713,7 +729,7 @@ def _public_trial(action: str, params: dict, context: dict) -> dict:
     elif action == "probe":
         if not any(source.get("url") == doc for obs in _observations(calls, "internet_search", "query")
                    for source in obs.get("sources", ())):
-            return fail("source_missing", "先用 internet_search.query 查官方开发文档，使用原任务返回的来源页。")
+            return fail("source_missing", "该地址不在本任务的来源回执中。请用 discover 查询公开厂商标识，取同一条记录的 documentation 和 endpoint，或用官网明确发布工具名与端点的来源。业务资料页、猜测地址不能作为发布证明。")
         try:
             published = _published_names(doc)
         except client.McpClientError as exc:

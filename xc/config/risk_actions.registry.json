@@ -318,7 +318,7 @@
           }
         },
         "read": {
-          "description": "在原任务中使用 probe 返回的同一来源、端点和已核验工具名，按原题检索公开资料。仅发送必要的公开英文词，禁止私有数据、凭据及整段对话。",
+          "description": "在原任务中使用 probe 返回的同一来源、端点和已核验工具名，按原题检索公开资料。仅发送必要的中英文公开技术词，禁止私有数据、凭据及整段对话。",
           "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
           "availability": "shared", "timeout_seconds": 35,
           "required_params": ["documentation", "endpoint", "tool", "query"],
@@ -329,7 +329,7 @@
               "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
               "endpoint": {"type": "string", "maxLength": 256, "description": "同一官网公开发布的 HTTPS MCP 端点，无参数"},
               "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"},
-              "query": {"type": "string", "maxLength": 80, "description": "从本轮原文或明确关联的上轮同一服务原题逐字选取 1 至 6 个公开技术词，每词 2 至 32 个纯英文字母，用单个空格分隔。略去数字、符号，保留大小写和单复数，不得补写或翻译。"}
+              "query": {"type": "string", "maxLength": 80, "description": "从本轮原文或明确关联的上轮同一服务原题逐字选取 1 至 6 个公开技术词，每词 2 至 8 个汉字或 2 至 32 个英文字母，用单个空格分隔，汉字合计最多 20。略去数字、符号，保留大小写和单复数，不得补写或翻译。"}
             }
           },
           "output_schema": {

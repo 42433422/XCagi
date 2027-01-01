@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
+import ssl
 from urllib.parse import urlsplit
 
 
@@ -30,10 +32,25 @@ def public_error(exc, stage):
     """Expose an actionable category without forwarding untrusted response bodies."""
     import httpx2
 
+    from app.infrastructure.document_parsing.errors import DocumentSourceError
+
     while isinstance(exc, BaseExceptionGroup):
         exc = exc.exceptions[0]
     if isinstance(exc, McpClientError) and exc.reason:
         return exc
+    if isinstance(exc, DocumentSourceError):
+        # The public resolver deliberately hides network details from its
+        # caller. Only a temporary lookup error can justify re-resolving.
+        cause = exc.__cause__
+        temporary = (
+            isinstance(cause, (httpx2.TimeoutException, httpx2.NetworkError, TimeoutError, ConnectionError))
+            and not isinstance(cause.__cause__, ssl.SSLError)
+            or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+        )
+        if temporary:
+            return McpClientError("公共域名解析暂不可用，尚未连接目标；可在预算内重试原来源。",
+                                  retryable=True, reason=f"{stage}_dns_unavailable")
+        return McpClientError("地址未通过公共域名校验；请核实官方发布的公开来源。", reason=f"{stage}_address_unverified")
     status = exc.response.status_code if isinstance(exc, httpx2.HTTPStatusError) else 0
     transient = status in {408, 425, 429} or status >= 500 or isinstance(exc, (OSError, httpx2.TransportError))
     if status == 429:
@@ -167,6 +184,46 @@ def _same_origin(doc, endpoint) -> bool:
             and urlsplit(doc).netloc == urlsplit(endpoint).netloc)
 
 
+def _excerpt(text, terms, limit):
+    """Keep short evidence intact. For long passages prefer a whole section or table row."""
+    if len(text) <= limit:
+        return text
+    best, focus, offset = (0, 0), 0, 0
+    for line in text.splitlines(keepends=True):
+        folded = line.casefold()
+        matches = [term for term in terms if term in folded]
+        score = len(matches), sum(map(len, matches))
+        if score > best:
+            best, focus = score, offset + folded.find(max(matches, key=len))
+        offset += len(line)
+    start = min(max(0, focus - limit // 3), len(text) - limit)
+    labels = []
+    if start:
+        start = max(start, text.find("\n", start, focus) + 1)
+        # A value without its section and column labels is ambiguous.
+        section = text.rfind("\n#", 0, start)
+        if section >= 0 or text.startswith("#"):
+            label = text[section + 1:start].split("\n", 1)[0]
+            if len(label) < limit // 10:
+                labels.append(label)
+        if text.startswith("|", start):
+            table = text.rfind("\n\n", 0, start)
+            header = text[table + 2 if table >= 0 else 0:start].split("\n", 2)
+            if (len(header) == 3 and header[0].startswith("|") and re.fullmatch(r"[| :\-]+", header[1])
+                    and len(header[0]) + len(header[1]) < limit // 8):
+                labels.extend(header[:2])
+    heading = "\n".join(labels) + "\n…\n" if labels else ""
+    if start and heading and start + limit >= len(text):
+        start = len(text) - limit + len(heading)
+        start = max(start, text.find("\n", start, focus) + 1)
+    end = start + limit - len(heading)
+    if end < len(text):
+        edge = text.rfind("\n", max(focus, end - limit // 3), end)
+        if edge > focus:
+            end = edge
+    return heading + text[start:end]
+
+
 def _trial_evidence(result, content, query):
     """Preserve a complete, attributable item even when the SDK also emitted a long JSON text block."""
     from app.infrastructure.web_search.service import _result_url
@@ -191,29 +248,31 @@ def _trial_evidence(result, content, query):
         rows = [{"title": label, "url": url, "text": content[max(0, start - 200):start + 700]}
                 for match in re.finditer(r"\[([^\]\n]{1,180})\]\((https://[^\s()]{1,512})\)", content[:10000])
                 for label, url, start in [(*match.groups(), match.start())]]
-    terms = query.casefold().split()
-    hits = []
+    terms = tuple(dict.fromkeys(query.casefold().split()))
+    hits, matched = {}, set()
     for row in rows[:20]:
         url = (_result_url(row, "contentUrl") or _result_url(row, "url")).partition("#")[0]
         # A citation can authorize just a GET for its original page, never an MCP connection.
         if len(url) > 512 or not _valid_url(url) or not isinstance(row.get("title"), str) or not row["title"].strip():
             continue
-        source = {"title": row["title"][:180], "url": url}
-        text = row.get("content") or row.get("text") or ""
-        body = str(text)
+        body = str(row.get("content") or row.get("text") or "").strip()
         folded = body.casefold()
-        matches = [term for term in terms if term in folded]
-        score = sum(len(t) ** 2 * min(3, folded.count(t)) for t in matches)
-        focus = folded.find(max(matches, key=len)) if matches else 0
-        start = max(0, focus - 240)
-        hits.append((score, source, body[start:start + 1050]))
+        if any(term in folded for term in terms):
+            matched.add(url)
+        hits.setdefault((url, _excerpt(body, terms, 1600)), row["title"][:180])
     if hits:
-        # Preserve the provider's first relevant hit alongside the densest distinct excerpt.
-        first = next((hit for hit in hits if hit[0]), hits[0])
-        others = [hit for hit in hits if hit[1]["url"] != first[1]["url"]]
-        best = [first] + sorted(others, key=lambda hit: -hit[0])[:1]
-        return "\n".join(s["title"] + "\n" + t for _, s, t in best), [s for _, s, _ in best]
-    return content.strip()[:2400], []
+        # Keep provider order even across languages. Distinct passages on the
+        # same page share a citation, not a snippet.
+        snippets, sources = [], {}
+        for (url, body), title in hits.items():
+            if matched and url not in matched:
+                continue
+            sources.setdefault(url, {"title": title, "url": url})
+            snippets.append(title + "\n" + body)
+            if len(snippets) == 4:
+                break
+        return "\n".join(snippets), list(sources.values())
+    return _excerpt(content.strip(), terms, 6000), []
 
 
 def _field_id(name):
@@ -336,11 +395,26 @@ def document_references(content):
 
 
 def document_text(page, url, query):
+    from lxml import etree, html
+
     from app.infrastructure.document_parsing.web_fetch import extract_html_text
 
-    text, title = extract_html_text(page, url=url)
-    folded = text.casefold()
-    terms = sorted(query.casefold().split(), key=len, reverse=True)
-    focus = next((folded.index(term) for term in terms if term in folded), 0)
-    start = max(0, focus - 640)
-    return title[:180], text[start:start + 3000], start > 0 or len(text) > 3000
+    page_title = ""
+    if "<table" in page.casefold():
+        # Isolated heading wrappers are often discarded as navigation by
+        # article extractors. Keep their order with the tables they label.
+        tree = html.fromstring(page)
+        sections = tree.xpath("//main[.//table]") or tree.xpath("//article[.//table]")
+        if len(sections) == 1:
+            article = sections[0]
+            for node in article.xpath(".//nav|.//script|.//style|.//svg|.//button|.//*[@hidden]|.//*[@aria-hidden='true']"):
+                node.drop_tree()
+            etree.strip_tags(article, "div", "section", "span")
+            article.tag = "article"
+            article.attrib.clear()
+            page_title = (tree.findtext(".//head/title") or "").strip()
+            root = html.fromstring("<html><body></body></html>")
+            root.find("body").append(article)
+            page = html.tostring(root, encoding="unicode")
+    text, title = extract_html_text(page, url=url, markdown=True)
+    return (page_title or title)[:180], _excerpt(text, query.casefold().split(), 7600), len(text) > 7600

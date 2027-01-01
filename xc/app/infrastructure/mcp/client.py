@@ -126,22 +126,31 @@ def _sync(coro_factory: Callable[[], Coroutine[Any, Any, T]], timeout: float) ->
 
 
 def fetch_public_registry(query: str) -> dict:
+    from app.infrastructure.document_parsing.errors import DocumentSourceError
+
     if not registry_query(query):
         raise McpClientError("提供方须为 3–24 位公开英文标识", reason="invalid_query")
     url = f"{_REGISTRY}?search={query.lower()}&version=latest&limit=100"
 
     async def read() -> dict:
-        async with _public_client(url, registry=True) as http:
-            response = await http.get(url)
-            response.raise_for_status()
-            if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json":
-                result = response.json()
-                if isinstance(result, dict) and isinstance(result.get("servers"), list):
-                    return result
-            raise McpClientError("官方 MCP 目录未返回有效服务清单")
+        try:
+            async with _public_client(url, registry=True) as http:
+                response = await http.get(url)
+        except DocumentSourceError as exc:
+            error = public_error(exc, "registry")
+            logger.warning("MCP registry lookup: %s (%s)", error.reason, type(exc.__cause__).__name__)
+            raise error from exc
+        response.raise_for_status()
+        if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json":
+            result = response.json()
+            if isinstance(result, dict) and isinstance(result.get("servers"), list):
+                return result
+        raise McpClientError("官方 MCP 目录未返回有效服务清单", reason="registry_invalid_response")
 
     try:
-        return _sync(read, 12.0)
+        # Discovery is a credential-free GET. A failed lookup or connect
+        # gets one fresh attempt within the same deadline, never a tool replay.
+        return _run_with_reconnect(read, 12.0, retry_safe=True)
     except McpClientError:
         raise
     except BOUNDARY_ERRORS as exc:

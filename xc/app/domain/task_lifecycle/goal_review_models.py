@@ -474,45 +474,66 @@ def _public_result(row):
     return None
 
 
-def read_citations_valid(goal, selected, evidence, read_ids, output, request):
-    if goal.kind == "reply" and goal.status == "satisfied" and goal.read_citations:
+def read_citation_issue(goal, selected, evidence, read_ids, output, request) -> str:
+    """Check all host bindings before diagnosing any correctable excerpt errors."""
+    citations = goal.read_citations
+    metadata_only = {}
+    if goal.kind == "reply" and goal.status == "satisfied" and citations:
         inputs = request.get("input_data")
         previous = inputs.get("previous_task") if isinstance(inputs, dict) else None
-        if not isinstance(previous, dict) or not previous.get("source_run_id"):
-            return False
-        prior = {
+        if not isinstance(previous, dict) or not previous.get("source_run_id") or selected != {"response"}:
+            return "证据绑定，缺少上一轮已核验的原任务"
+        contents = {
             step["child_run_id"]: step["content"] for step in previous.get("verified_steps", ())
             if isinstance(step, dict) and step.get("child_run_id") and step.get("observed_at")
             and isinstance(step.get("content"), str) and step.get("tool_id") == "external_mcp"
             and step.get("action") in ("read", "document")
         }
-        return selected == {"response"} and all(
-            cite.source_excerpt in prior.get(cite.evidence_id, "") and cite.response_excerpt in output
-            for cite in goal.read_citations
-        )
-    retrievals = {k: evidence[k] for k in selected & evidence.keys()
-                  if evidence[k]["tool_id"] == "external_mcp" and evidence[k]["action"] in {"read", "document"}}
-    if goal.kind != "read" or goal.status != "satisfied":
-        return not goal.read_citations
-    if set(retrievals) != {cite.evidence_id for cite in goal.read_citations}:
-        return False
-    for cite in goal.read_citations:
-        row = retrievals[cite.evidence_id]
-        data = _public_result(row) if cite.evidence_id in read_ids else None
-        if (not data or not isinstance(data.get("content"), str) or cite.source_excerpt not in data["content"]
-                or cite.response_excerpt not in output):
-            return False
-        if row["action"] == "document":
-            parent = next((r for k, r in evidence.items() if k in read_ids and r["task_id"] == data["read_id"]
-                           and r["tool_id"] == row["tool_id"] and r["action"] == "read"), None)
-            origin = _public_result(parent) if parent else None
-            key = "file" if "file" in row["params"] else "url"
-            if (not origin or (key == "file" and origin.get("reader") != data["reader"]) or not all(origin.get(k) == data.get(k) for k in (
-                    "documentation", "endpoint", "tool", "contract", "query", "arguments", "query_field", "defaults"))
-                    or origin.get("retrieved_at") != data.get("read_at")
-                    or not any(isinstance(s, dict) and s.get(key) == data[key] for s in origin.get("sources") or ())):
-                return False
-    return True
+    elif goal.kind != "read" or goal.status != "satisfied":
+        return "证据绑定，此目标不接受公开检索引文" if citations else ""
+    else:
+        contents = {}
+        for key in sorted(selected & evidence.keys()):
+            row = evidence[key]
+            if row["tool_id"] != "external_mcp" or row["action"] not in {"read", "document"}:
+                continue
+            data = _public_result(row) if key in read_ids else None
+            if not data or not isinstance(data.get("content"), str) or not data["content"].strip():
+                return f"证据绑定，{key} 的实发参数、时点或回执正文未通过核验"
+            contents[key] = data["content"]
+            metadata_only[key] = {
+                value for src in data.get("sources") or () if isinstance(src, dict)
+                for value in (src.get("url"), src.get("file"), src.get("title")) if isinstance(value, str)
+            }
+            if row["action"] == "document":
+                parent = next((r for k, r in evidence.items() if k in read_ids and r["task_id"] == data["read_id"]
+                               and r["tool_id"] == row["tool_id"] and r["action"] == "read"), None)
+                origin = _public_result(parent) if parent else None
+                field = "file" if "file" in row["params"] else "url"
+                if (not origin or (field == "file" and origin.get("reader") != data["reader"])
+                        or not all(origin.get(k) == data.get(k) for k in (
+                            "documentation", "endpoint", "tool", "contract", "query", "arguments", "query_field", "defaults"))
+                        or origin.get("retrieved_at") != data.get("read_at")
+                        or not any(isinstance(s, dict) and s.get(field) == data[field] for s in origin.get("sources") or ())):
+                    return f"证据绑定，{key} 与原检索的来源、参数或时间不一致"
+    cited = {item.evidence_id for item in citations}
+    if cited - contents.keys():
+        return "证据绑定，引文引用了目标以外的回执"
+    missing = sorted(contents.keys() - cited) if goal.kind == "read" else []
+    source = sorted({item.evidence_id for item in citations
+                     if not item.source_excerpt.strip() or item.source_excerpt not in contents[item.evidence_id]
+                     or item.source_excerpt.strip() in metadata_only.get(item.evidence_id, ())
+                     or re.fullmatch(r"https?://\S+", item.source_excerpt.strip(), re.I)})
+    reply = sorted({item.evidence_id for item in citations
+                    if not item.response_excerpt.strip() or item.response_excerpt not in output})
+    issues = []
+    if missing:
+        issues.append("缺少引文，补齐 " + "、".join(missing))
+    if source:
+        issues.append("原文摘录，" + "、".join(source) + " 仅可逐字摘自对应 content，不能抄 sources 或 JSON")
+    if reply:
+        issues.append("答复摘录，" + "、".join(reply) + " 须逐字摘自 response，保留 Markdown 标记或仅取标记内的连续短句")
+    return "。".join(issues)
 
 
 def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

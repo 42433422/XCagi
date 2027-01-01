@@ -892,7 +892,10 @@ def test_read_evidence_bound_to_original_query_source_time_and_answer(verifier, 
             "evidence_id": "child-document", "source_excerpt": "two" if defect == "excerpt" else "three retries",
             "response_excerpt": "重试两次" if defect == "reply" else "重试三次",
         }]
-    report = _verify_goals(verifier, g)
+    attempts = 2 if defect in ("excerpt", "reply", "missing") else 1
+    verifier.replies = [response(review(g)) for _ in range(attempts)]
+    report = verifier.verify()
+    assert len(verifier.requests) == attempts
     assert report["accepted"] is (not defect), report
     assert goal_report_coverage(verifier.run.metadata["runtime_goal_contract"], verifier.rows,
                                 verifier.output, [], report)["completed"] is (not defect)

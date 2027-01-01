@@ -152,17 +152,31 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     return reserve
 
 
-def execution_headroom(metadata: dict[str, Any]) -> dict[str, int]:
-    """Read the same physical call ledger and review reserve as gateway admission."""
+def _remaining_requests(metadata: dict[str, Any]) -> int | None:
     from app.infrastructure.llm.model_admission import model_call_ceiling
 
     limit = (metadata.get("runtime_config") or {}).get("max_model_calls")
     if type(limit) is not int:
+        return None
+    return max(0, min(limit, model_call_ceiling()) - len(metadata.get("model_requests") or {}))
+
+
+def review_headroom(metadata: dict[str, Any]) -> int | None:
+    """Only reject known exhaustion. Gateway admission still checks the live ledger."""
+    remaining = _remaining_requests(metadata)
+    if remaining is None or not metadata.get("verification_budget"):
+        return remaining
+    return min(remaining, verification_reserve(metadata)[0])
+
+
+def execution_headroom(metadata: dict[str, Any]) -> dict[str, int]:
+    """Read the same physical call ledger and review reserve as gateway admission."""
+    remaining = _remaining_requests(metadata)
+    if remaining is None:
         return {}
     reserved, _ = verification_reserve(metadata)
-    used = len(metadata.get("model_requests") or {})
     return {
-        "execution_calls_left": max(0, min(limit, model_call_ceiling()) - used - reserved),
+        "execution_calls_left": max(0, remaining - reserved),
         "verification_calls_reserved": reserved,
     }
 

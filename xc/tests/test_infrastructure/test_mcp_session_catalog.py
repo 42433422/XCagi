@@ -579,3 +579,82 @@ def test_public_evidence_binds_labelled_hits_before_incidental_inline_links():
     assert "duration in seconds" in body and "Audio formats" in body
     assert refs == [{"title": "The response", "url": "https://docs.vendor.com/guide"},
                     {"title": "The request", "url": "https://docs.vendor.com/request"}]
+
+
+@pytest.mark.parametrize("next_answer", ["public", "blocked", "timeout"])
+def test_registry_transient_resolver_failure_rechecks_public_scope_and_never_retries_policy(monkeypatch, next_answer):
+    import httpx2
+
+    attempts, requests = [], []
+
+    def addresses(*args, **kwargs):
+        attempts.append(1)
+        value = "timeout" if len(attempts) == 1 else next_answer
+        ip = {"public": "93.184.216.34", "blocked": "127.0.0.1", "timeout": "198.18.0.9"}[value]
+        return [(2, 1, 6, "", (ip, 443))]
+
+    def resolver(self, request):
+        raise httpx2.ReadTimeout("private resolver details")
+
+    async def send(self, request):
+        requests.append(request.url.host)
+        return httpx2.Response(200, headers={"Content-Type": "application/json"},
+                               stream=httpx2.ByteStream(b'{"servers":[]}'))
+
+    monkeypatch.setattr(socket, "getaddrinfo", addresses)
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", resolver)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send)
+    if next_answer == "public":
+        assert client.fetch_public_registry("Example") == {"servers": []}
+        assert requests == ["93.184.216.34"]
+    else:
+        with pytest.raises(client.McpClientError) as exc:
+            client.fetch_public_registry("Example")
+        timed_out = next_answer == "timeout"
+        assert exc.value.reason == ("registry_dns_unavailable" if timed_out else "registry_address_unverified")
+        assert exc.value.retryable is timed_out and not requests and "private" not in str(exc.value)
+    assert len(attempts) == 2
+
+
+def test_multilingual_search_preserves_distinct_passages_in_order_on_one_page():
+    from app.infrastructure.mcp.public import _trial_evidence
+
+    url = "https://docs.vendor.com/manual"
+    source = {"title": "Manual", "contentUrl": url + "#settings"}
+    rows = [{**source, "content": text} for text in (
+        "Account settings. " * 300, "Default period is twelve hours.", "Default period is twelve hours.",
+        "Other restrictions.", "Last included.", "Excluded beyond evidence budget.",
+    )]
+    body, refs = _trial_evidence({"structured_content": {"results": rows}}, "", "默认 保留期限")
+    assert refs == [{"url": url, "title": "Manual"}]
+    assert body.index("Account") < body.index("twelve hours") < body.index("Other restrictions")
+    assert body.count("twelve hours") == 1 and "Last included" in body and "Excluded" not in body
+    assert len(body) <= 7200
+
+
+@pytest.mark.filterwarnings("default:SOCKS support in urllib3 requires:urllib3.exceptions.DependencyWarning")
+def test_document_keeps_labels_and_columns_of_adjacent_tables():
+    from app.infrastructure.mcp.public import document_text
+
+    def table(name, limit):
+        return (f"<div><h2>{name}</h2></div><div><table><thead><tr><th>Feature</th><th>Limit</th>"
+                f"</tr></thead><tbody><tr><td>Key size</td><td>{limit} bytes</td></tr></tbody></table></div>")
+
+    page = ("<html><head><title>Manual</title></head><body><main><h1>Limits</h1>"
+            + table("Standard Tier", 16) + table("Beta Tier", 8) + "<p>" + "other facts " * 90
+            + "maximum quota</p></main></body></html>")
+    title, body, clipped = document_text(page, "https://docs.vendor.com/manual", "maximum key size")
+    assert title == "Manual" and not clipped
+    assert body.index("Standard Tier") < body.index("16 bytes") < body.index("Beta Tier") < body.index("8 bytes")
+    assert body.count("| Feature | Limit |") == 2
+
+
+def test_long_public_excerpt_keeps_section_and_table_columns_with_the_row():
+    from app.infrastructure.mcp.public import _trial_evidence
+
+    markup = ("# Guide\n\n## Standard tier\n\n| Item | Limit |\n|---|---|\n" + "| Other | 2 |\n" * 400
+              + "| Request capacity | 12 units |\n" + "| Other | 2 |\n" * 400)
+    rows = [{"title": "Usage", "contentUrl": "https://docs.vendor.com/manual", "content": markup}]
+    body, _ = _trial_evidence({"structured_content": {"results": rows}}, "", "Request capacity")
+    assert len(body) <= 1610 and "## Standard tier" in body and "| Item | Limit |" in body
+    assert "| Request capacity | 12 units |" in body

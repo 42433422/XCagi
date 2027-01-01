@@ -55,7 +55,12 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified,
     verified_receipt_artifacts,
 )
-from app.domain.task_lifecycle.goal_review_models import GoalReview
+from app.domain.task_lifecycle.goal_file_evidence import _verified_evidence
+from app.domain.task_lifecycle.goal_review_models import (
+    GoalReview,
+    preserves_source_bindings,
+    review_judgments,
+)
 from app.domain.task_lifecycle.verification_schedule import readable_review_source
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
@@ -234,8 +239,79 @@ def current_review_inputs(
         return False
 
 
+_SOURCE_FIELDS = ["goal_id", "source_id", "source"]
+
+
+def _evidence_repairs(review, defects, snapshot=None):
+    """Limit a correction to the exact defective bindings, never a different receipt or judgment."""
+    from app.domain.task_lifecycle.runtime_read_failures import (
+        _declined_read,
+        terminal_read_failure,
+    )
+
+    targets = {}
+    verified = _verified_evidence(snapshot) if snapshot else {}
+    rows = {row["evidence_id"]: row for row in snapshot["evidence"]} if snapshot else {}
+    for error in defects:
+        for goal in review["goals"]:
+            key = goal["goal_id"]
+            if goal["status"] != "satisfied":
+                continue
+            prefix = f"目标 {key} 的公开查询范围、实发参数、时点或原文与答复引文无法对应。"
+            if goal["kind"] == "read" and error.startswith(tuple(
+                prefix + reason for reason in ("缺少引文，", "原文摘录，", "答复摘录，")
+            )):
+                targets[key] = "read_citations"
+                break
+            if goal["kind"] == "constraint" and error.startswith(f"约束 {key} 的核验无效。"):
+                ids = set(goal["evidence_ids"]) - {"response"}
+                rejected = ids - verified.keys()
+                if snapshot and (
+                    not rejected or not ids & verified.keys()
+                    or any(rows.get(k, {}).get("read_only") is not True for k in ids)
+                ):
+                    return {}
+                if snapshot:
+                    for k in rejected:
+                        row = dict(rows[k], child_run_id=k, child_task_id=rows[k]["task_id"])
+                        if not (_declined_read(row) or row["state"] == "failed" and terminal_read_failure([row])):
+                            return {}
+                targets[key] = "evidence_ids"
+                break
+        else:
+            return {}
+    return targets
+
+
+def review_repair_fields(review, defects, snapshot=None):
+    if defects and all(error.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for error in defects):
+        return _SOURCE_FIELDS.copy()
+    return sorted(set(_evidence_repairs(review, defects, snapshot).values()))
+
+
+def preserves_review(context, review, snapshot, sources):
+    previous, wire = context["review"], context["wire"]
+    if wire["allowed_fields"] == _SOURCE_FIELDS:
+        return (review_judgments(review) == review_judgments(previous)
+                and preserves_source_bindings(previous, review, sources))
+    targets = _evidence_repairs(previous, wire["errors"], snapshot)
+    if not targets or len(previous["goals"]) != len(review["goals"]):
+        return False
+    expected = copy.deepcopy(previous)
+    for old, new in zip(expected["goals"], review["goals"], strict=True):
+        field = targets.get(old["goal_id"])
+        if field == "evidence_ids":
+            # A constraint can discard only failed reads. Keep every verified ID.
+            keep = set(old[field]) & (_verified_evidence(snapshot).keys() | {"response"})
+            if set(new[field]) != keep or len(new[field]) != len(keep):
+                return False
+        if field:
+            old[field] = new[field]
+    return expected == review
+
+
 def review_repair_checkpoint(
-    input_identity: dict[str, Any], review: dict[str, Any], wire: dict[str, Any]
+    input_identity: dict[str, Any], review: dict[str, Any], wire: dict[str, Any], *, source_batch=None
 ) -> dict[str, Any]:
     """Bind the original judgment and correction prompt before the second request."""
     context = copy.deepcopy(
@@ -244,13 +320,14 @@ def review_repair_checkpoint(
             "verifier_version": VERIFIER_VERSION,
             "review": review,
             "wire": wire,
+            **({"batch_digest": canonical_digest(source_batch)} if source_batch is not None else {}),
         }
     )
     return {**context, "digest": canonical_digest(context)}
 
 
 def restore_review_repair(
-    run: Any, replay_response: dict[str, Any] | None, input_identity: dict[str, Any]
+    run: Any, replay_response: dict[str, Any] | None, input_identity: dict[str, Any], *, source_batch=None
 ) -> dict[str, Any] | None:
     """A replay keeps the same restrictions as its original metered correction."""
     job = run.metadata.get(JOB_KEY) or {}
@@ -265,7 +342,9 @@ def restore_review_repair(
     if (
         not isinstance(context, dict)
         or any(value != context for value in contexts[1:])
-        or set(context) != {"input", "verifier_version", "review", "wire", "digest"}
+        or set(context) - {"batch_digest"} != {"input", "verifier_version", "review", "wire", "digest"}
+        or ("batch_digest" in context) != (source_batch is not None)
+        or source_batch is not None and context["batch_digest"] != canonical_digest(source_batch)
         or context["input"] != input_identity
         or context["verifier_version"] != VERIFIER_VERSION
         or context["digest"]
@@ -283,17 +362,15 @@ def restore_review_repair(
     if (
         not isinstance(wire, dict)
         or set(wire) != {"review", "errors", "allowed_fields"}
-        or wire["allowed_fields"] != ["goal_id", "source_id", "source"]
         or not isinstance(wire["review"], dict)
         or not isinstance(wire["review"].get("goals"), list)
         or len(wire["review"]["goals"]) != len(context["review"]["goals"])
         or not all(isinstance(goal, dict) for goal in wire["review"]["goals"])
         or not isinstance(wire["errors"], list)
         or not wire["errors"]
-        or not all(
-            isinstance(error, str) and error.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS)
-            for error in wire["errors"]
-        )
+        or not all(isinstance(error, str) for error in wire["errors"])
+        or not wire["allowed_fields"]
+        or wire["allowed_fields"] != review_repair_fields(normalized, wire["errors"])
     ):
         raise ValueError("Original source repair prompt is invalid")
     return copy.deepcopy(context)
@@ -517,6 +594,8 @@ def save_verification_progress(
         for key in ("review_repair", "review_segments"):
             if isinstance(progress.get(key), dict):
                 job[key] = copy.deepcopy(progress[key])
+        if progress.get("state") == "batch_completed":
+            job.pop("review_repair", None)
         job["observed_at"] = time.time()
 
     store.update(run_id, save)
