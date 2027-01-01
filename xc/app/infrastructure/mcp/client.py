@@ -46,8 +46,12 @@ from app.infrastructure.mcp.public import (
     _REGISTRY,
     McpClientError,
     _public_client,
+    document_arguments,
+    document_shape,
+    public_arguments,
     public_error,
     registry_query,
+    search_shape,
 )
 from app.infrastructure.mcp.stdio_policy import stdio_command
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
@@ -284,6 +288,7 @@ class _SessionCatalog:
     async def permits(
         self, session: Any, name: str, expected: str | None,
         confirm_config: Callable[[], bool] | None = None, arguments: dict | None = None,
+        expected_document: str | None = None,
     ) -> bool:
         if self.dirty:
             self.dirty = False
@@ -299,8 +304,15 @@ class _SessionCatalog:
                             validate_schema_object,
                         )
 
-                        if contract_digest(info) == expected and not validate_schema_object(info.input_schema, dict(arguments))[0]:
-                            raise McpClientError("检索参数不符合工具契约", reason="invalid_arguments")
+                        if contract_digest(info) == expected:
+                            if expected_document is not None:
+                                authorized = document_arguments(document_shape(info), expected_document)
+                            else:
+                                shape = search_shape(info)
+                                authorized = shape and public_arguments(shape, arguments.get(shape["query_field"]))
+                            if (not authorized or arguments != authorized
+                                    or not validate_schema_object(info.input_schema, dict(arguments))[0]):
+                                raise McpClientError("检索参数不符合工具契约", reason="invalid_arguments")
                     current[info.name] = contract_digest(info) if not self.public or info.read_only else ""
                 if confirm_config is not None and not await asyncio.to_thread(confirm_config):
                     self.dirty = True
@@ -664,10 +676,14 @@ def call_tool(
     session_scope: str | None = None,
     expected_session_id: str | None = None,
     expected_contract: str | None = None,
+    expected_document: str | None = None,
     confirm_catalog_config: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """调用外部 MCP 工具，返回统一工具结果。"""
     public = config.network_policy == "public_https"
+    if not public and expected_document is not None:
+        return {"success": False, "error_code": "mcp_invalid_arguments", "retryable": False,
+                "execution_status": "not_started", "outcome": "not_started"}
     if public and (not expected_contract or not callable(confirm_catalog_config) or tool_name in RESOURCE_ACTIONS):
         return {"success": False, "error_code": "mcp_catalog_required", "retryable": False}
     if config.allowed_tools is not None and tool_name not in config.allowed_tools:
@@ -744,6 +760,7 @@ def call_tool(
                     try:
                         permitted = await catalog.permits(
                             session, tool_name, expected_contract, confirm_catalog_config, frozen_arguments,
+                            expected_document,
                         )
                     except McpClientError as exc:
                         if exc.reason == "invalid_arguments":
@@ -770,6 +787,12 @@ def call_tool(
             }
         error_code = _result_error(result, tool_name)
         structured = _field(result, "structured_content", "structuredContent")
+        # Only an explicit, complete rejection from a live-verified anonymous
+        # read settles the outcome. A disconnect or a write may have effects.
+        if (public and error_code == "mcp_tool_error"
+                and not execution_result_outcome_unknown({"data": structured}, include_execution=True)):
+            uncertain = {"outcome": "failed", "execution_status": "failed", "retryable": False,
+                         "reconciliation_required": False}
         if not error_code and tool_name in {"mcp_read_resource", "mcp_get_prompt"}:
             try:
                 structured = _project_text_result(tool_name, result, frozen_arguments)

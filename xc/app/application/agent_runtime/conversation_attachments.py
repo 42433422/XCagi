@@ -337,23 +337,19 @@ def _historical_step(child, source, call):
 
 
 def _public_data(call):
-    from app.application.tools.mcp.external_access import _observations
+    from app.application.tools.mcp.external_access import _observations, valid_public_observation
 
     if call.get("tool_id") not in {"external_mcp", "internet_search"}:
         return {}
     data = next(_observations([call], call["tool_id"], call["action"]), {})
-    if data and call["action"] in {"read", "document"}:
+    if data and call["action"] == "document":
+        return data if valid_public_observation("document", call["params"], data) else {}
+    if data and call["action"] == "read":
         from app.infrastructure.mcp.public import public_arguments
 
-        params = call["params"]
-        if call["action"] == "read":
-            query = params.get("query")
-            if data.get("read_id") and data["read_id"] != call["child_task_id"]:
-                return {}
-        else:
-            query = data.get("query")
-            if not data.get("read_id") or data["read_id"] != params.get("read_id"):
-                return {}
+        query = call["params"].get("query")
+        if data.get("read_id") and data["read_id"] != call["child_task_id"]:
+            return {}
         expected = public_arguments(data, query) if data.get("read_id") else {"query": query}
         if (not query or not expected or data.get("arguments") != expected
                 or data.get("query", query) != query):
@@ -404,64 +400,114 @@ def previous_task_input(context: dict) -> dict:
                 step["sources"] = [{"url": s["url"], "title": redact_log_text(s.get("title") or "")[:140]}
                                    for s in data.get("sources", [])[:2] if _valid_url(s.get("url"))]
             elif call["action"] == "document" and data:
-                step.update(url=data["url"], query=data["query"], tool=data["tool"],
-                            content=redact_log_text(data["content"])[:1600])
+                step.update({k: data[k] for k in ("url", "file", "query", "tool") if k in data})
+                step["content"] = redact_log_text(data["content"])[:1600]
             summary["verified_steps"].append(step)
         return {"previous_task": summary} if calls or summary["unmet_goals"] or summary["incomplete_steps"] else {}
     except (KeyError, TypeError, ValueError, *RECOVERABLE_ERRORS):
         return {}
 
 
-def linked_public_calls(run: AgentRun, params: dict) -> list[dict]:
-    """Recheck the exact previous turn at dispatch. Never replay a business action."""
+def _public_research_only(run: AgentRun) -> bool:
+    """Mixed business and research tasks cannot lend their original message."""
+    request = run.metadata["runtime_goal_contract"]["request"]
+    return (
+        not request.get("attachments")
+        and not set(request.get("input_data") or {}) - {"previous_task"}
+        and all(
+            call.get("read_only") is True and (
+                call["tool_id"] in {"external_mcp", "internet_search"}
+                or (call["tool_id"], call["action"]) == ("tasks", "query")
+            )
+            for call in run.metadata.get("xiaox_runtime", {}).get("calls", {}).values()
+        )
+    )
+
+
+def _active_public_tool(call: dict, data: dict, params: dict) -> bool:
     from datetime import UTC, datetime
 
+    from app.application.tools.mcp.external_access import valid_public_observation
     from app.application.tools.mcp.registry import _CACHE_TTL_SECONDS
 
-    context = run.metadata["runtime_context"]
+    observed = datetime.fromisoformat(call["receipt"]["child_updated_at"])
+    return bool(
+        observed.tzinfo and 0 <= (datetime.now(UTC) - observed).total_seconds() <= _CACHE_TTL_SECONDS
+        and valid_public_observation("probe", params, data)
+        and any(t["name"] == params["tool"] for t in data["tools"])
+    )
+
+
+def linked_public_scope(run: AgentRun, params: dict) -> tuple[list[dict], str]:
+    """Recheck the SQL turn. The message is for local term validation only."""
     frozen = (run.metadata.get("_xiaox_input_data") or {}).get("previous_task") or {}
     if not params.get("source_run_id") or frozen.get("source_run_id") != params["source_run_id"]:
-        return []
-    prior = _previous_task(context)
+        return [], ""
+    prior = _previous_task(run.metadata["runtime_context"])
     if not prior:
-        return []
+        return [], ""
     source, calls = prior
     if (source.run_id != params["source_run_id"] or source.created_at >= run.created_at
             or source.user_id != run.user_id):
-        return []
+        return [], ""
+    steps = {step["child_run_id"]: step for step in frozen.get("verified_steps", [])}
+    target = params.get("documentation"), params.get("endpoint")
     selected = []
-    for call in calls:
+    previous = ""
+    current_probe = None
+    if "tool" in params:
+        if not _public_research_only(source) or not _public_research_only(run):
+            return [], ""
+        # The latest handshake on this endpoint supersedes the previous tool list.
+        runtime = run.metadata.get("xiaox_runtime", {})
+        for call in reversed(runtime.get("calls", {}).values()):
+            if call["action"] != "probe" or call.get("generation") != runtime["generation"]:
+                continue
+            data = _public_data(call)
+            if (data.get("documentation"), data.get("endpoint")) == target:
+                current_probe = _active_public_tool(call, data, params)
+                if not current_probe:
+                    return [], ""
+                break
+    for call in reversed(calls):
+        step = steps.get(call["child_run_id"])
+        if not step or (step["tool_id"], step["action"]) != (call["tool_id"], call["action"]):
+            continue
         data = _public_data(call)
         if not data:
             continue
         action = call["action"]
-        if action == "query":
-            if "tool" in params or not any(s["url"] == params.get("documentation") for s in data["sources"]):
-                continue
-        elif action == "discover":
-            if "tool" in params or not any(s["documentation"] == params.get("documentation") and
-                       ("endpoint" not in params or s["endpoint"] == params["endpoint"]) for s in data["services"]):
-                continue
-        elif action in {"read", "probe"}:
-            if (data["documentation"], data["endpoint"]) != (params.get("documentation"), params.get("endpoint")):
-                continue
-            if action == "read":
-                query = call["params"].get("query")
-                if data["tool"] == params.get("tool") and any(
-                    step.get("child_run_id") == call["child_run_id"] and step.get("query") == query
-                    and step.get("endpoint") == data["endpoint"] and step.get("tool") == data["tool"]
-                    for step in frozen.get("verified_steps", [])
-                ):
-                    selected.append(call)
-                continue
-            if params.get("tool") not in {t["name"] for t in data["tools"]}:
-                continue
-        else:
+        if "tool" not in params:
+            # A published URL can be rechecked by probe. It never authorizes tools/call.
+            if (
+                action == "query" and any(s["url"] == target[0] for s in data["sources"])
+                or action == "discover" and any(
+                    s["documentation"] == target[0] and (not target[1] or s["endpoint"] == target[1])
+                    for s in data["services"]
+                )
+            ):
+                selected.append(call)
             continue
-        at = datetime.fromisoformat(call["receipt"]["child_updated_at"])
-        if at.tzinfo and 0 <= (datetime.now(UTC) - at).total_seconds() <= _CACHE_TTL_SECONDS:
-            selected.append(call)
-    return selected
+        if action not in {"probe", "read"} or any(
+            (row.get("documentation"), row.get("endpoint")) != target for row in (data, step)
+        ):
+            continue
+        if action == "read":
+            if (step.get("query") == call["params"].get("query")
+                    and step.get("tool") == data["tool"] == params["tool"]):
+                selected.append(call)
+        elif step.get("tools") == [t["name"] for t in data["tools"]]:
+            if current_probe is None:
+                current_probe = _active_public_tool(call, data, params)
+                if current_probe:
+                    selected.append(call)
+            if current_probe:
+                previous = source.message
+    return list(reversed(selected)), previous
+
+
+def linked_public_calls(run: AgentRun, params: dict) -> list[dict]:
+    return linked_public_scope(run, params)[0]
 
 
 def conversation_upload_context(

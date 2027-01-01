@@ -558,14 +558,21 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
                 }}
             result = {"tools": [{"name": "example_search", "annotations": {"readOnlyHint": True},
                                  "inputSchema": schema}]}
+            if discovery == "discover":
+                result["tools"].append({"name": "read_docs", "annotations": {"readOnlyHint": True},
+                    "inputSchema": {"type": "object", "required": ["file"], "properties": {
+                        "file": {"type": "string", "description": "Documentation page filename from a search result."}}}})
         else:
             assert method == "tools/call"
             calls.append(payload["params"])
             result = {"content": [{"type": "text", "text": "Document A"}]}
-            if discovery == "discover":
+            if payload["params"]["name"] == "read_docs":
+                assert payload["params"]["arguments"] == {"file": "info.html"}
+                result["content"][0]["text"] = "The original public document"
+            elif discovery == "discover":
                 item = {"title": "Document A", "content": "section " * 400, "contentUrl": doc}
                 result["structuredContent"] = {"results": [item]}
-                result["content"][0]["text"] = json.dumps(result["structuredContent"])
+                result["content"][0]["text"] = "Source: info.html"
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
 
     monkeypatch.setattr(client, "_public_client", lambda _, **kw: httpx2.AsyncClient(transport=httpx2.MockTransport(upstream)))
@@ -588,6 +595,29 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     probe = run("probe", documentation=source_url)
     assert probe["endpoint"] == endpoint
     tool = probe["tools"][0]
+    from tests.test_application.test_xiaox_tools import _describe_action, _reopen_sql_store
+
+    token = task.grant.mcp_token
+    args = _action_args("external_mcp", "read", {
+        "documentation": source_url, "endpoint": endpoint, "tool": tool["name"], "query": "Workers KV 1",
+    }, call_id="invalid-query")
+    args["schema_digest"] = _describe_action(task.bridge, token, args)["capability"]["schema_digest"]
+    denied = task.bridge.invoke(token, "execute_action", args, model_view=True)
+    assert not calls and denied["status"] == "blocked" and not denied["success"] and not denied["verified"]
+    assert denied["error_code"] == "external_mcp_query_format" and denied["stage"] == "read"
+    assert "第 3 词" in denied["next_step"] and "Workers KV 1" not in denied["next_step"]
+    feedback = denied["feedback"]
+    assert feedback["disposition"] == "replan_remaining" and "execute_action" in feedback["allowed_actions"]
+    assert feedback["authority_recheck_required"] and not feedback["replay_original_call"]
+    repeat = task.bridge.invoke(token, "execute_action", {**args, "call_id": "same-query"}, model_view=True)
+    assert repeat["duplicate_suppressed"] and repeat["next_step"] == denied["next_step"] and not calls
+    saved = _reopen_sql_store(task).get(task.run.run_id).metadata
+    assert "same-query" not in saved["calls"]
+    assert saved["first_failure"] == {
+        "stage": "tool", "phase": "read", "kind": "external_mcp_query_format",
+        "call_id": "invalid-query", "retryable": False,
+    }
+    assert saved["calls"]["invalid-query"]["receipt"]["verification"]["accepted"] is False
     terms = ("Workers KV expirationTtl", "cacheTtl")
     expected = [{"searchQuery": q, "limit": 5} if discovery == "discover" else {"query": q} for q in terms]
     reads = []
@@ -603,12 +633,21 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     assert not valid_public_observation("probe", params, {**probe, "tools": [{**tool, "read_only": False}]})
     assert read["contract"] == tool["contract"] and read["content"].startswith("Document A")
     if discovery == "discover":
-        assert read["sources"] == [{"title": "Document A", "url": doc}]
+        assert read["sources"] == [{"title": "Document A", "url": doc}, {"title": "info.html", "file": "info.html"}]
         page = run("document", read_id=reads[0]["read_id"], url=doc)
         assert page["read_id"] == reads[0]["read_id"] and page["query"] == terms[0]
         assert "Original reference" in page["content"] and page["read_at"] == reads[0]["retrieved_at"]
         assert not valid_public_observation("document", {"read_id": reads[1]["read_id"], "url": doc}, page)
     assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", args) for args in expected]
+    if discovery == "discover":
+        page = run("document", key="ref", read_id=reads[0]["read_id"], file="info.html")
+        assert page["reader"]["name"] == "read_docs" and page["document_arguments"] == {"file": "info.html"}
+        assert page["content"] == "The original public document"
+        assert calls.pop()["name"] == "read_docs"
+        ref = {"read_id": reads[0]["read_id"], "file": "info.html"}
+        for defect in ({"content": "Source: other.html"}, {"document_arguments": {"file": "other.html"}},
+                       {"reader": {"document_field": "file"}}, {"url": doc}):
+            assert not valid_public_observation("document", ref, {**page, **defect})
     assert json.loads(clean_operator_env[0].read_text()) == {"servers": {}}
 
     # Lose the parent response after successful reads. Only the preceding SQL turn can supply evidence.
@@ -677,12 +716,12 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
 
 
 def test_public_query_only_uses_original_short_terms_and_preserves_relevant_excerpt():
-    from app.application.tools.mcp.external_access import _public_query, _trial_evidence
+    from app.application.tools.mcp.external_access import _query_issue, _trial_evidence
 
     task = "用公开文档查 Workers KV expirationTtl，password=PrivateValue，用户 mail@example.org"
-    assert _public_query(task, "Workers KV expirationTtl")
+    assert _query_issue(task, "Workers KV expirationTtl") is None
     for invalid in ("", None, "Model Context Protocol", task, "mail", "PrivateValue", "Workers KV other"):
-        assert not _public_query(task, invalid)
+        assert _query_issue(task, invalid)
     url = "https://docs.example.org/reference"
     raw = "<result><url>https://docs.example.org/intro</url><title>Intro</title><text>" + "x" * 3000
     raw += f"</text></result><result><url>{url}</url><title>API</title><text>expirationTtl in seconds</text></result>"
@@ -703,7 +742,7 @@ def test_public_directory_absence_rejection_and_publication_gap_are_distinct(des
               "receipt": {"verified": True, "success": True, "tool_calls": [{
                   "tool_id": "internet_search", "action": "query", "status": "completed",
                   "output": {"success": True, "data": {"sources": [{"url": url}]}}}]}}]
-    monkeypatch.setattr(access, "_trial_calls", lambda *args: calls)
+    monkeypatch.setattr(access, "_trial_calls", lambda *args: (calls, None))
     monkeypatch.setattr(client, "list_tools", lambda *args: pytest.fail("unproven endpoint"))
     monkeypatch.setattr(client, "fetch_public_registry", lambda *_: pytest.fail("rejected search must be local"))
     assert list_external_mcp(ctx, {"query": "Qt"})["data"]["discover_query"] is None
@@ -723,3 +762,19 @@ def test_public_directory_absence_rejection_and_publication_gap_are_distinct(des
     assert endpoint["error_code"] == "external_mcp_endpoint_as_source"
     substituted = execute_external_mcp("document", {"read_id": "other", "url": url}, ctx)
     assert substituted["error_code"] == "external_mcp_citation_required"
+
+def test_query_faults_point_to_the_argument_without_echoing_private_terms():
+    from app.application.tools.mcp.external_access import _query_issue
+
+    original = "Verify the default message lock duration for Service Bus queues. password=HiddenWord"
+    for value, code in (
+        ("", "required"), ("x" * 81, "length"), ("Service  Bus", "spacing"),
+        ("Service Bus queues default message lock duration", "count"),
+        ("Service Bus 1", "format"), ("Service Bus queue", "scope"),
+        ("Service Bus HiddenWord", "scope"), ("Service Bus redacted", "scope"),
+    ):
+        reason, detail = _query_issue("finish the previous task", value, original)
+        assert reason == "query_" + code and "HiddenWord" not in detail and "query" in detail
+    assert _query_issue("finish", "Service Bus queues lock duration default", original) is None
+    assert _query_issue("finish", "Service Bus", issued=["Service Bus"]) is None
+    assert _query_issue("finish", "Service Bus", "Service Bus")[0] == "query_whole_message"

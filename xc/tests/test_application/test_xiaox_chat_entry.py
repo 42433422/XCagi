@@ -826,3 +826,85 @@ def test_xiaox_media_display_requires_agent_choice_and_same_local_owner(monkeypa
     assert url not in reply(context, output="已经回答")
     assert url not in reply(context, execution_state="queued")
     assert not media.latest_video()
+
+
+def _public_observation(action, data, *, params=None, old=False):
+    from datetime import UTC, datetime, timedelta
+
+    at = datetime.now(UTC) - timedelta(seconds=600 if old else 0)
+    tool = "internet_search" if action == "query" else "external_mcp"
+    return {
+        "child_run_id": action, "generation": 1, "tool_id": tool, "action": action, "read_only": True,
+        "state": "completed", "params": params or {},
+        "receipt": {"verified": True, "success": True, "child_updated_at": at.isoformat(), "tool_calls": [{
+            "tool_id": tool, "action": action, "status": "completed", "output": {"success": True, "data": data},
+        }]},
+    }
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_followup_bound_to_public_probe_even_without_successful_read(monkeypatch, expired):
+    from app.application.agent_runtime import conversation_attachments as history
+    from app.application.tools.mcp.external_access import _query_issue
+
+    origin = {"documentation": "https://docs.example.org/dev", "endpoint": "https://docs.example.org/mcp"}
+    publication = _public_observation("query", {"sources": [{"url": origin["documentation"]}]}, old=True)
+
+    def handshake(name, old=False):
+        tool = {"name": name, "read_only": True, "query_field": "query", "defaults": {}, "contract": "a" * 64}
+        return _public_observation("probe", dict(origin, source="anonymous_mcp", connected=True,
+                                                 method="tools/list", tools=[tool]), old=old)
+
+    probe = handshake("search", expired)
+    blocked = {"tool_id": "external_mcp", "action": "read", "read_only": True, "state": "blocked",
+               "params": {"query": "Invented"}}
+    old_calls = {"query": publication, "probe": probe, "read": blocked}
+    metadata = {"runtime_goal_contract": {"request": {}}}
+    source = SimpleNamespace(user_id="1", run_id="prior", status="blocked", created_at=1,
+                             message="Check default lock duration for public queues. password=Private",
+                             metadata=dict(metadata, xiaox_runtime={"calls": old_calls}))
+    monkeypatch.setattr(history, "_previous_task", lambda _: (source, [publication, probe]))
+    evidence = history.previous_task_input({})
+    assert "Private" not in str(evidence) and "Invented" not in str(evidence)
+    calls = {}
+    run = SimpleNamespace(user_id="1", created_at=2, message="Finish that task",
+                          metadata=dict(metadata, runtime_context={}, _xiaox_input_data=evidence,
+                                        xiaox_runtime={"generation": 1, "calls": calls}))
+    params = dict(origin, source_run_id="prior", tool="search", query="queues lock duration")
+    scope = history.linked_public_scope
+    for change in ({"source_run_id": ""}, {"source_run_id": "older"}, {"tool": "other"},
+                   {"documentation": "https://docs.example.org/news"}, {"endpoint": "https://docs.example.org/new"}):
+        assert scope(run, {**params, **change}) == ([], "")
+    if expired:
+        assert scope(run, params) == ([], "")
+        assert scope(run, dict(origin, source_run_id="prior")) == ([publication], "")
+        calls["renewed"] = handshake("replacement")
+        assert scope(run, params) == ([], "")
+        params["tool"] = "replacement"
+    prior, previous = scope(run, params)
+    assert prior == ([] if expired else [probe]) and previous == source.message
+    assert _query_issue(run.message, params["query"], previous) is None
+    assert all(_query_issue(run.message, word, previous) for word in ("Private", "Invented", "queue"))
+    calls["business"] = {"tool_id": "orders", "action": "query", "read_only": True}
+    assert scope(run, params) == ([], "")
+    old_calls["business"] = calls.pop("business")
+    assert scope(run, params) == ([], "")
+    old_calls.pop("business")
+    evidence["previous_task"]["verified_steps"].pop()
+    assert scope(run, params) == ([], "")
+
+
+def test_followup_file_reference_is_bound_to_its_document_read(monkeypatch):
+    from app.application.agent_runtime import conversation_attachments as history
+
+    params = {"read_id": "verified-read", "file": "guide.html"}
+    data = dict(params, tool="lookup", query="expiry", arguments={"query": "expiry"},
+                source="public_document", retrieved_at="now", read_at="then", reader={"document_field": "file", "name": "read_docs", "contract": "a" * 64},
+                document_arguments={"file": params["file"]}, query_field="query", defaults={}, content="Original excerpt")
+    document = _public_observation("document", data, params=params)
+    previous = SimpleNamespace(run_id="origin", status="completed", metadata={"xiaox_runtime": {}})
+    monkeypatch.setattr(history, "_previous_task", lambda _: (previous, [document]))
+    [step] = history.previous_task_input({})["previous_task"]["verified_steps"]
+    assert "url" not in step and step["file"] == params["file"] and step["query"] == "expiry"
+    for field in ("read_id", "file", "query", "document_arguments"):
+        assert not history._public_data(_public_observation("document", {**data, field: "other"}, params=params))

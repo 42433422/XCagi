@@ -834,6 +834,13 @@ class XiaoxToolBridge:
             if model_view:
                 from app.application.agent_runtime.verification_budget import execution_headroom
 
+                feedback = observed.get("feedback") or {}
+                if isinstance(feedback, dict) and feedback.get("parameter_correction") is True:
+                    observed = {
+                        "error_code": feedback["error_code"], "stage": feedback["failure_stage"],
+                        **observed,
+                        "next_step": feedback["reason"] + " 原调用未执行。请按提示修正参数，使用新的 call_id，勿原样重放。",
+                    }
                 budget = execution_headroom(binding.metadata)
                 if budget and budget["execution_calls_left"] <= 5:
                     return {

@@ -756,11 +756,15 @@ def apply_record_call(
         if (call["state"] in {"failed", "blocked", "unknown"} and "first_failure" not in metadata
                 and not receipt.get("pending_approval") and not receipt.get("needs_user_input")):
             steps = receipt.get("tool_calls") or []
-            failure = next((step.get("output") for step in steps if isinstance(step, dict)
-                            and step.get("status") == "failed"), None)
+            step = next((item for item in steps if isinstance(item, dict) and item.get("status") == "failed"), {})
+            failure = step.get("output")
             if call["state"] == "unknown" or isinstance(failure, dict):
+                from app.domain.task_lifecycle.action_feedback import bound_tool_diagnostic
+
+                detail = bound_tool_diagnostic(call, step) if call["state"] != "unknown" else {}
                 metadata["first_failure"] = {
-                    "stage": "tool", "kind": f"tool_{call['state']}", "call_id": call_id,
+                    "stage": "tool", "kind": detail.get("error_code", f"tool_{call['state']}"), "call_id": call_id,
+                    **({"phase": detail["failure_stage"]} if detail else {}),
                     "retryable": (call["state"] != "unknown" and call.get("read_only") is True
                                   and (failure or {}).get("retryable") is True),
                 }

@@ -1,10 +1,15 @@
 """Bounded diagnostics and recovery choices for an existing host call."""
 
+import re
 from typing import Any
 
 from xcagi_core import receipt_recovery_choices
 
-from app.domain.task_lifecycle.results import execution_result_proven_not_executed
+from app.domain.task_lifecycle.results import (
+    execution_result_outcome_unknown,
+    execution_result_proven_not_executed,
+)
+from app.domain.task_lifecycle.runtime_read_failures import _declined_read
 from app.domain.task_lifecycle.runtime_receipts import receipt_state, receipt_verified
 
 
@@ -68,18 +73,45 @@ def worker_failure(child: Any, call: dict[str, Any]) -> dict[str, str]:
     return {"error_code": code, "failure_stage": stage, **kind}
 
 
+def bound_tool_diagnostic(call: dict, step: dict) -> dict[str, str]:
+    """Only machine codes from the matching action may enter first-fault metadata."""
+    output = step.get("output")
+    if (step.get("status") != "failed" or not isinstance(output, dict) or output.get("success") is not False
+            or any(call.get(k) != step.get(k) for k in ("tool_id", "action", "params"))):
+        return {}
+    code, stage, metadata = output.get("error_code"), output.get("stage"), step.get("metadata")
+    if (
+        not isinstance(metadata, dict) or code != metadata.get("error_code")
+        or not isinstance(code, str) or len(code) > 80 or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+", code)
+        or not isinstance(stage, str) or stage != call.get("action") or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", stage)
+    ):
+        return {}
+    return {"error_code": code, "failure_stage": stage}
+
+
 def recovery_choices(call: dict[str, Any]) -> dict[str, Any]:
     receipt = call.get("receipt") or {}
     state = receipt_state(call)
-    disposition, actions = receipt_recovery_choices(
-        state, receipt_verified(call), receipt, call.get("read_only") is True,
-        execution_result_proven_not_executed,
-    )
     records = receipt.get("tool_calls") or []
     latest = records[-1] if records and isinstance(records[-1], dict) else {}
-    details = latest.get("metadata") or {}
+    details = latest["metadata"] if isinstance(latest.get("metadata"), dict) else {}
     stage = receipt.get("failure_stage")
-    diagnostic = {}
+    diagnostic: dict[str, Any] = bound_tool_diagnostic(call, latest) if state in ("blocked", "failed") else {}
+    read_only = call.get("read_only") is True
+    output = latest.get("output") or {}
+    # The child stays blocked. Only the original host's explicit, bound
+    # pre-dispatch rejection can invite a new, separately authorized read.
+    correctable = (
+        not stage and read_only and bool(diagnostic) and output.get("parameter_correction") is True
+        and output.get("retryable") is False and not output.get("http_status") and _declined_read(call)
+        and not execution_result_outcome_unknown(output, include_execution=True)
+    )
+    disposition, actions = receipt_recovery_choices(
+        output["execution_status"] if correctable else state, receipt_verified(call), receipt, read_only,
+        execution_result_proven_not_executed,
+    )
+    if correctable:
+        diagnostic["parameter_correction"] = True
     if stage in ("dispatch", "execution_unknown", "receipt_readback"):
         diagnostic = {"failure_stage": stage, **failure_classification(receipt.get("failure_kind"))}
     return {
