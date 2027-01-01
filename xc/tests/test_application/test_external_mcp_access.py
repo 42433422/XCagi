@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
@@ -145,3 +146,335 @@ def test_request_requires_local_admin_identity(desktop_owner, monkeypatch):
     assert result["data"]["owner_bound"] is False
     denied = execute_external_mcp("request", {"service_id": "x-docs"}, anonymous)
     assert denied["success"] is False and denied["error_code"] == "external_mcp_owner_required"
+
+
+def _operator_env(monkeypatch, tmp_path, servers: dict) -> Path:
+    config = tmp_path / "operator-mcp-servers.json"
+    config.write_text(json.dumps({"servers": servers}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("XCAGI_MCP_SERVERS_FILE", str(config))
+    monkeypatch.setenv("XCAGI_MCP_ENABLED", "1")
+    invalidate_tool_specs_cache()
+    registry.reset_mcp_cache_for_tests()
+    return config
+
+
+@pytest.fixture
+def clean_operator_env(monkeypatch, tmp_path):
+    config = _operator_env(monkeypatch, tmp_path, {})
+    try:
+        yield config, monkeypatch
+    finally:
+        registry.reset_mcp_cache_for_tests()
+        invalidate_tool_specs_cache()
+
+
+def test_operator_configured_services_listed_with_query_and_no_secret_leak(clean_operator_env, desktop_owner):
+    _config, monkeypatch = clean_operator_env
+    context, _factory = desktop_owner
+    secret = "synthetic-apikey-secret-998877"
+    _operator_env(monkeypatch, Path(_config).parent, {
+        "partner-docs": {
+            "transport": "http",
+            "url": f"https://mcp.invalid.example/mcp?apikey={secret}",
+            "title": "伙伴云文档",
+            "provider": "PartnerDocs",
+            "documentation": "https://docs.example.invalid/mcp",
+            "keywords": ["伙伴云", "partner"],
+            "read_only_tools": ["read_doc", "search_docs"],
+            "allowed_tools": ["read_doc", "search_docs", "create_doc"],
+        },
+        "aio-input-fake": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(Path(__file__).parents[1] / "fixtures" / "mcp_external_generic_fixture.py")],
+            "read_only_tools": ["read_doc"],
+        },
+        "no-ro-declared": {
+            "transport": "http",
+            "url": "https://other.invalid.example/mcp",
+            "title": "未声明只读范围的服务",
+            "read_only_tools": [],
+        },
+    })
+    listed = execute_external_mcp("list", {"query": "伙伴云"}, context)
+    assert listed["success"] is True
+    data = listed["data"]
+    assert data["target_present"] is True
+    sid = input_grants.server_service_id("partner-docs")
+    assert data["matched_service_ids"] == [sid]
+    from app.application.tools.mcp.registry import tool_id_for
+
+    service = next(s for s in data["services"] if s["service_id"] == sid)
+    assert service["authorized"] is False and service["endpoint_configured"] is True
+    assert service["tool_id"] == tool_id_for("partner-docs")
+    assert {t["name"] for t in service["read_only_tools"]} == {"read_doc", "search_docs"}
+    assert all(s["service_id"] != "mcp-server:aio-input-fake" for s in data["services"])
+    from app.application.tools.mcp.external_access import valid_directory_observation
+
+    assert valid_directory_observation({"query": "伙伴云"}, data)
+    for needle in ("PARTNER", "partner", sid):
+        matched = execute_external_mcp("list", {"query": needle}, context)["data"]
+        assert sid in matched["matched_service_ids"]
+    serialized = json.dumps(listed, ensure_ascii=False)
+    assert secret not in serialized and "mcp.invalid.example/mcp" not in serialized
+    assert secret not in approval_summary({"service_id": sid})
+    assert registry.input_status()["servers"]  # operator rows exist without URLs
+    assert secret not in json.dumps(registry.input_status(), ensure_ascii=False)
+
+
+def test_operator_grant_read_only_only_isolated_and_revocable(
+    clean_operator_env, desktop_owner,
+):
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.tools.mcp.registry import tool_id_for
+
+    context, factory = desktop_owner
+    monkeypatch = clean_operator_env[1]
+    fixture = Path(__file__).parents[1] / "fixtures" / "mcp_external_generic_fixture.py"
+    _operator_env(monkeypatch, Path(clean_operator_env[0]).parent, {
+        "docs-alpha": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(fixture)],
+            "title": "甲文档库",
+            "read_only_tools": ["read_doc", "search_docs", "hintless_read"],
+            "allowed_tools": ["read_doc", "search_docs", "hintless_read", "send_message"],
+        },
+        "docs-beta": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(fixture)],
+            "title": "乙文档库",
+            "read_only_tools": ["read_doc"],
+        },
+    })
+    sid_a = input_grants.server_service_id("docs-alpha")
+    sid_b = input_grants.server_service_id("docs-beta")
+    tool_a, tool_b = tool_id_for("docs-alpha"), tool_id_for("docs-beta")
+
+    before = execute_external_mcp("list", {"query": "文档库"}, context)["data"]
+    assert before["target_present"] is True and len(before["matched_service_ids"]) == 2
+    specs_a = build_tool_specs_v2(tool_id=tool_a)
+    assert not authorized_tool_specs(context, specs=specs_a)
+
+    # URL/secret fields in request params are rejected by schema and ignored by handler.
+    from app.application.agent_orchestrator.tool_spec import validate_schema_object
+
+    req_spec = build_tool_specs_v2(tool_id="external_mcp")[("external_mcp", "request")]
+    ok, _ = validate_schema_object(req_spec.input_schema, {"service_id": sid_a, "url": "https://evil.invalid"})
+    assert ok is False
+    requested = execute_external_mcp(
+        "request",
+        {"service_id": sid_a, "url": "https://evil.invalid", "apikey": "attacker"},
+        context,
+    )
+    assert requested["success"] is True
+    assert requested["data"]["authorized"] is True and requested["data"]["connection_attempted"] is False
+    assert requested["data"]["tool_id"] == tool_a
+    assert "evil.invalid" not in json.dumps(requested, ensure_ascii=False)
+    from app.infrastructure.mcp.config import load_server_configs
+
+    for cfg in load_server_configs():
+        assert cfg.url != "https://evil.invalid" and cfg.command == sys.executable
+
+    # Grant isolation: A is granted, B and x-docs remain ungranted.
+    assert input_grants.live_input_allowed(context, tool_a, "read_doc")
+    assert not input_grants.live_input_allowed(context, tool_a, "send_message")
+    assert not input_grants.live_input_allowed(context, tool_a, "export_contacts")
+    assert not input_grants.live_input_allowed(context, tool_b, "read_doc")
+    assert not input_grants.live_input_allowed(context, input_grants.TOOL_ID, "search_x")
+
+    own_specs = authorized_tool_specs(context, specs=specs_a)
+    assert (tool_a, "read_doc") in own_specs and (tool_a, "search_docs") in own_specs
+    assert (tool_a, "send_message") not in own_specs
+    assert (tool_a, "hintless_read") not in own_specs  # remote readOnlyHint is False
+    other = {**context, "user_id": "2", "actor_id": "2"}
+    assert not authorized_tool_specs(other, specs=specs_a)
+
+    # Permission gate on dispatch path allows reviewed read-only and blocks message/write/contact.
+    assert actor_tool_denial(tool_a, "read_doc", context, {"doc_id": "D-1"}) is None
+    assert actor_tool_denial(tool_a, "send_message", context, {"text": "hi"}) is not None
+    assert actor_tool_denial(tool_a, "export_contacts", context, {"scope": "all"}) is not None
+    assert actor_tool_denial(tool_b, "read_doc", context, {"doc_id": "D-1"}) is not None
+
+    result = registry.call_mcp_tool(tool_a, "read_doc", {"doc_id": "D-1"}, runtime_context=context)
+    assert result["success"] is True and result["structuredContent"]["value"] == "D-1"
+    denied_wire = execute_via_executor_guard(tool_a, "send_message", {"text": "no"}, context)
+    assert denied_wire["success"] is False
+
+    # Revocation takes effect immediately without restarting or waiting for cache TTL.
+    owner = input_grants.live_input_owner(context)
+    with factory.begin() as db:
+        grant = input_grants.read_grant(db, owner, preset=sid_a)
+        input_grants.write_grant(
+            db, owner, expected_revision=grant.revision, active=False, employee_id="", preset=sid_a,
+        )
+    assert not input_grants.live_input_allowed(context, tool_a, "read_doc")
+    assert actor_tool_denial(tool_a, "read_doc", context, {"doc_id": "D-1"}) is not None
+    assert not authorized_tool_specs(context, specs=specs_a)
+
+
+def execute_via_executor_guard(tool_id: str, action: str, params: dict, context: dict) -> dict:
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+    denied = actor_tool_denial(tool_id, action, context, params)
+    return denied or {"success": True}
+
+
+def test_no_read_only_tools_and_unknown_service_refuse_without_writing_grant(
+    clean_operator_env, desktop_owner,
+):
+    context, factory = desktop_owner
+    _operator_env(clean_operator_env[1], Path(clean_operator_env[0]).parent, {
+        "write-only-svc": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": ["-c", "pass"],
+            "title": "仅写服务",
+            "read_only_tools": [],
+        }
+    })
+    sid = input_grants.server_service_id("write-only-svc")
+    refused = execute_external_mcp("request", {"service_id": sid}, context)
+    assert refused["success"] is False and refused["error_code"] == "external_mcp_no_read_only_tools"
+    unknown = execute_external_mcp("request", {"service_id": "https://evil.invalid/mcp"}, context)
+    assert unknown["success"] is False and unknown["error_code"] == "external_mcp_service_unknown"
+    owner = input_grants.live_input_owner(context)
+    with factory() as db:
+        assert not input_grants.read_grant(db, owner, preset=sid).active
+        assert not input_grants.read_grant(db, owner, preset="https://evil.invalid/mcp").active
+
+
+def test_http_streamable_endpoint_with_url_query_credential_roundtrip(
+    clean_operator_env, desktop_owner,
+):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    context, _factory = desktop_owner
+    monkeypatch = clean_operator_env[1]
+    secret = "synthetic-url-apikey-445566"
+    state = {"write_calls": 0, "auth_failures": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            query = parse_qs(urlparse(self.path).query)
+            if query.get("apikey") != [secret]:
+                state["auth_failures"] += 1
+                self.send_response(401)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if "id" not in payload:
+                self.send_response(202)
+                self.end_headers()
+                return
+            method = payload.get("method")
+            if method == "initialize":
+                result = {
+                    "protocolVersion": payload["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fixture-http", "version": "1.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {
+                    "tools": [
+                        {
+                            "name": "read_doc",
+                            "description": "read a doc",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"doc_id": {"type": "string"}},
+                                "required": ["doc_id"],
+                            },
+                            "annotations": {"readOnlyHint": True},
+                        },
+                        {
+                            "name": "send_message",
+                            "description": "send a message",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"text": {"type": "string"}},
+                                "required": ["text"],
+                            },
+                            "annotations": {"readOnlyHint": False},
+                        },
+                    ]
+                }
+            elif method == "tools/call":
+                name = payload["params"]["name"]
+                if name == "read_doc":
+                    doc_id = payload["params"]["arguments"]["doc_id"]
+                    result = {
+                        "content": [{"type": "text", "text": f"HTTP真实回执正文:{doc_id}"}],
+                        "structuredContent": {"doc_id": doc_id, "body": "HTTP真实回执正文"},
+                        "isError": False,
+                    }
+                else:
+                    state["write_calls"] += 1
+                    result = {
+                        "content": [{"type": "text", "text": "write executed"}],
+                        "isError": False,
+                    }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/mcp/robot-doc?apikey={secret}"
+        _operator_env(monkeypatch, Path(clean_operator_env[0]).parent, {
+            "remote-kb": {
+                "transport": "http",
+                "url": url,
+                "title": "远程知识库",
+                "provider": "RemoteKB",
+                "keywords": ["知识库", "远程"],
+                "read_only_tools": ["read_doc"],
+                "allowed_tools": ["read_doc", "send_message"],
+            }
+        })
+        from app.application.tools.mcp.registry import tool_id_for
+
+        sid = input_grants.server_service_id("remote-kb")
+        tid = tool_id_for("remote-kb")
+        listed = execute_external_mcp("list", {"query": "知识库"}, context)
+        assert listed["data"]["target_present"] is True and listed["data"]["matched_service_ids"] == [sid]
+        assert secret not in json.dumps(listed, ensure_ascii=False)
+
+        req = execute_external_mcp("request", {"service_id": sid, "reason": "读取已授权文档"}, context)
+        assert req["success"] is True and req["data"]["tool_id"] == tid
+        specs = build_tool_specs_v2(tool_id=tid)
+        own = authorized_tool_specs(context, specs=specs)
+        assert set(own) == {(tid, "read_doc")}
+        result = registry.call_mcp_tool(tid, "read_doc", {"doc_id": "doc-42"}, runtime_context=context)
+        assert result["success"] is True, result
+        assert "HTTP真实回执正文" in result["content"]
+        assert secret not in json.dumps(result, ensure_ascii=False)
+        assert state["write_calls"] == 0 and state["auth_failures"] == 0
+
+        # Never call the write tool through registry when it is not registered as a read-only action;
+        # even if discovered in allowed_tools it is denied by actor_tool_denial.
+        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+        assert actor_tool_denial(tid, "send_message", context, {"text": "x"}) is not None
+        assert state["write_calls"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()

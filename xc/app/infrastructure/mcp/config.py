@@ -35,6 +35,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +217,41 @@ def load_server_configs(path: Path | None = None) -> list[McpServerConfig]:
     return configs
 
 
+def load_server_catalog_metadata(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Public display metadata from local operator config; never returns URL/headers/env/auth."""
+    if not mcp_enabled():
+        return {}
+    target = path or default_config_path()
+    if not target.is_file():
+        return {}
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    raw_servers = payload.get("servers") if isinstance(payload, dict) else None
+    if not isinstance(raw_servers, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for name, raw in raw_servers.items():
+        if not isinstance(raw, dict):
+            continue
+        meta: dict[str, Any] = {}
+        for key, limit in (("title", 80), ("provider", 80), ("description", 240)):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                meta[key] = value.strip()[:limit]
+        doc = raw.get("documentation")
+        if isinstance(doc, str) and doc.strip().startswith(("https://", "http://")):
+            meta["documentation"] = doc.strip()[:300]
+        keywords = raw.get("keywords")
+        if isinstance(keywords, list):
+            cleaned = [item.strip()[:40] for item in keywords if isinstance(item, str) and item.strip()]
+            if cleaned:
+                meta["keywords"] = cleaned[:16]
+        result[str(name)] = meta
+    return result
+
+
 def x_docs_input_proposal() -> dict:
     """Reviewed public documentation-only preset, not an installed connection.
 
@@ -244,6 +280,7 @@ def x_docs_input_proposal() -> dict:
 __all__ = [
     "McpServerConfig",
     "default_config_path",
+    "load_server_catalog_metadata",
     "load_server_configs",
     "mcp_enabled",
 ]

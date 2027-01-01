@@ -257,11 +257,11 @@
   },
   "tools": {
     "external_mcp": {
-      "description": "外部 MCP 服务接入：查看已审核的公开只读服务与当前账号授权状态，或为当前管理账号申请最小只读授权。X 官方文档检索（docs.x.com/mcp，公开只读）与 X 帖子搜索（api.x.com/mcp，需单独应用授权并可能计费）是两个服务；企业微信机器人或内部通讯录也不等于外部客户联系权限。",
+      "description": "外部 MCP 服务接入：查看已审核预设与本机运营配置的外部 MCP 服务目录及当前账号授权状态，或为当前管理账号申请最小只读授权。目录未收录目标服务时按目录读取成功处理，不等于外部连接失败；可继续查阅官方资料确认接入方式与最小权限。X 官方文档检索（docs.x.com/mcp，公开只读）与 X 帖子搜索（api.x.com/mcp，需单独应用授权并可能计费）是两个服务；企业微信机器人或内部通讯录也不等于外部客户联系权限。",
       "availability": "shared",
       "actions": {
         "list": {
-          "description": "列出可连接的外部 MCP 服务、只读工具与当前账号授权状态，不发起外部连接。",
+          "description": "列出可连接的外部 MCP 服务（内置预设与本机 mcp_servers.json 配置的服务）、只读工具与当前账号授权状态，不发起外部连接，也不回显端点 URL 或密钥。可用 query 按名称、提供方、关键词或 service_id 核对目标服务是否在目录中。",
           "risk": "low",
           "result_semantics": "observation",
           "read_only": true,
@@ -271,7 +271,9 @@
           "input_schema": {
             "type": "object",
             "additionalProperties": false,
-            "properties": {}
+            "properties": {
+              "query": {"type": "string", "maxLength": 80, "description": "要核对的目标服务名称或关键词，例如 企业微信"}
+            }
           },
           "output_schema": {
             "type": "object",
@@ -285,7 +287,7 @@
           }
         },
         "request": {
-          "description": "为当前管理账号申请已审核的外部 MCP 公开只读服务授权（仅 X 官方开发文档只读检索，不含 X 帖子搜索、发帖、客户联系或付费调用）。获批后原任务自动继续。",
+          "description": "为当前管理账号申请 external_mcp.list 目录中某个外部 MCP 服务的最小只读授权（仅限本地已声明且服务端确认为只读的工具，不含消息外发、写入、客户联系或付费调用）。service_id 原样取目录返回值；URL、密钥等只能由管理员预先配置在本机 MCP 配置文件中，本动作不接收 URL 或密钥。获批后原任务继续，以真实工具回执确认结果。",
           "risk": "medium",
           "read_only": false,
           "idempotent": true,
@@ -298,7 +300,7 @@
             "additionalProperties": false,
             "required": ["service_id"],
             "properties": {
-              "service_id": {"type": "string", "enum": ["x-docs"]},
+              "service_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "external_mcp.list 返回的目标服务 service_id"},
               "reason": {"type": "string", "maxLength": 200}
             }
           },
