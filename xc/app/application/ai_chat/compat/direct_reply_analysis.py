@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import ast
-import json
 import re
 import unicodedata
 from decimal import ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
-from typing import Any
+from typing import Any, NamedTuple
 
 from app.application.agent_runtime.prompt_registry import get_prompt
 from app.domain.task_lifecycle.metric_answer import (
@@ -24,71 +23,27 @@ _OPEN_ANALYSIS_RE = re.compile(
 )
 
 
-def _capability_summary(context: Context) -> str:
-    """Project the live authorized tool/data-source inventory before foreground triage."""
+def _capability_summary(context: Context) -> _Inventory | None:
+    """Only advertise foreground actions. Runtime tool search owns full discovery."""
     from app.application.capability_catalog import authorized_tool_specs
 
     try:
         specs = authorized_tool_specs(context, include_aiopen=True)
     except (PermissionError, *RECOVERABLE_ERRORS):
-        return ""
-    if not specs:
-        return ""
-    by_tool: dict[str, list[tuple[str, Any]]] = {}
-    for (tool_id, action), spec in sorted(specs.items()):
-        by_tool.setdefault(tool_id, []).append((action, spec))
-    items: list[str] = []
+        return None
     modules = {}
-    for tool_id, actions in by_tool.items():
+    for (tool_id, action), spec in sorted(specs.items()):
         if tool_id.startswith("mod__"):
-            modules[tool_id] = {
-                name: [spec.description, (spec.input_schema or {}).get("required", [])]
+            modules.setdefault(tool_id, {})[action] = (
+                [spec.description, (spec.input_schema or {}).get("required", [])]
                 if spec.read_only and spec.risk == "low" else "enterprise"
-                for name, spec in actions
-            }
-            continue
-        desc = next(
-            (
-                str(spec.description or "").split("。")[0].split("；")[0].strip()
-                for _, spec in actions
-                if str(spec.description or "").strip()
-            ),
-            "",
-        )
-        action_labels: list[str] = []
-        for action, spec in actions[:8]:
-            if (tool_id, action) == ("business_db", "read"):
-                entities = (
-                    (spec.input_schema or {})
-                    .get("properties", {})
-                    .get("entity", {})
-                    .get("enum")
-                )
-                if isinstance(entities, list) and entities:
-                    action_labels.append(f"read[{','.join(str(e) for e in entities[:10])}]")
-                    continue
-            action_labels.append(action)
-        action_text = "/".join(action_labels)
-        if len(actions) > 8:
-            action_text += f"/+{len(actions) - 8}"
-        entry = f"{tool_id}({action_text})"
-        if desc:
-            entry += f":{desc[:24]}"
-        items.append(entry)
-    items.sort(key=lambda item: not item.startswith("internet_search("))
-    summary = "；".join(items)[:1800]
-    return _Inventory(summary, modules)
+            )
+    return _Inventory(("internet_search", "query") in specs, modules)
 
 
-class _Inventory(str):
-    """Keep the authorized module index separate from free-form descriptions."""
-
-    def __new__(cls, text, modules):
-        value = super().__new__(cls, text + ("。已授权模块索引：" + json.dumps(
-            modules, ensure_ascii=False, separators=(",", ":")
-        ) if modules else ""))
-        value.modules = modules
-        return value
+class _Inventory(NamedTuple):
+    web: bool
+    modules: dict[str, dict[str, Any]]
 
     def matching(self, text):
         text = text.casefold()

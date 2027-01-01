@@ -409,6 +409,18 @@ def _verified_task_admissions(run: Any) -> list[dict[str, Any]]:
     return admissions
 
 
+def direct_chat_reply(run: Any) -> bool:
+    """Identify a host-recorded text reply, excluding direct reads and action receipts."""
+    if getattr(run, "intent", "") != "chat_reply" or run.metadata.get("trace_mode") != "post_execution":
+        return False
+    payload = _mapping(run.final_output.get("chat_payload"))
+    data = _mapping(payload.get("data"))
+    return (
+        payload.get("runtime") != "xiaox" and data.get("action") == "chat_reply" and data.get("lane") == "direct"
+        and not (run.steps or run.tool_calls or run.artifacts or run.final_output.get("xiaox_result"))
+    )
+
+
 def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     """Attach a bounded, user-readable terminal result to a completed run."""
     status = _text(getattr(run, "status", ""), limit=32)
@@ -417,15 +429,12 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     status = "completed" if status in SUCCEEDED_STATES else status
     final_output = dict(_mapping(getattr(run, "final_output", None)))
     runtime_key = next(
-        (
-            key
-            for key in ("xiaox_result", "chat_payload")
-            if isinstance(value := final_output.get(key), dict) and value.get("runtime") == "xiaox"
-        ),
-        "",
+        (key for key in ("xiaox_result", "chat_payload") if _mapping(final_output.get(key)).get("runtime") == "xiaox"),
+        None,
     )
-    runtime_result = final_output.get(runtime_key) if runtime_key else None
-    reply_only = runtime_result is not None and runtime_result.get("business_completed") is not True
+    runtime_result = final_output[runtime_key] if runtime_key else {}
+    reply_only = bool(runtime_result) and runtime_result.get("business_completed") is not True
+    direct = direct_chat_reply(run)
     terminal_catalog = _catalog_summary(run)
     if terminal_catalog:
         status = "failed"  # Workflow completion is not success of a rejected/historical save.
@@ -433,10 +442,11 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     existing = final_output.get("business_result")
     if (
         not terminal_catalog
-        and runtime_result is None
+        and not runtime_result
         and not admissions
         and isinstance(existing, dict)
         and existing.get("protocol") == BUSINESS_HARNESS_PROTOCOL
+        and not (direct and existing.get("status") == "completed")
     ):
         return dict(existing)
     payloads = _iter_result_payloads(run)
@@ -468,7 +478,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     ) or str(getattr(run, "error", "") or "") == UNEXECUTED_ORDER_ERROR
     if unexecuted:
         status = "failed"
-    if runtime_result is not None and runtime_result.get("ok") is True and status != "completed":
+    if runtime_key and runtime_result.get("ok") is True and status != "completed":
         runtime_result = dict(runtime_result)
         withhold_runtime_output(
             runtime_result, status=status, error=public_run_error(run) or "业务结果未通过核验"
@@ -485,7 +495,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         summary = "任务已登记并通过原账本核验；子任务的业务结果尚未确认。"
     else:
         summary = terminal_catalog or _result_summary(run, payloads)
-    if runtime_result is not None and reply_only and not pending and status == "completed":
+    if (reply_only or direct) and not pending and status == "completed":
         # Completing a reply or some verified actions cannot prove the user's
         # whole business goal. The reply and business projections stay distinct.
         result_status = "reply_completed"
@@ -495,7 +505,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         ):
             result_status = "unknown"
             summary = "已有调用的结果尚待核对，请勿重复提交业务操作"
-        elif runtime_result.get("ok", runtime_result.get("success")) is not True:
+        elif runtime_result and runtime_result.get("ok", runtime_result.get("success")) is not True:
             result_status = _text(runtime_result.get("execution_state"), limit=32) or "failed"
             if result_status == "completed":
                 result_status = "goal_verification_required"
@@ -532,7 +542,7 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         },
         "projection_key": f"{BUSINESS_HARNESS_PROTOCOL}:{identity['run_id']}:{result_status}",
     }
-    if runtime_result is not None:
+    if runtime_result or direct:
         result.update(
             business_completed=result["success"]
             and runtime_result.get("business_completed") is True,

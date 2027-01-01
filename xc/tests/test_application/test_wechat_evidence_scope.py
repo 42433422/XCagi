@@ -175,3 +175,33 @@ def test_actual_authorized_read_receipt_and_original_goal_gate(
     if followup:
         assert not final["goal_coverage"]["completed"]
         assert store.run.status != "completed"
+
+
+@pytest.mark.parametrize("action", ["chats", "groups"])
+def test_directory_access_wait_ends_before_worker_and_never_resumes_read(monkeypatch, action):
+    from threading import Event
+    from time import monotonic
+    from unittest.mock import Mock
+
+    from app.application import wechat_local_db as db
+    from app.application.tool_execution_deadline import invocation_deadline
+
+    monkeypatch.setattr("app.utils.deployment.is_desktop_mode", lambda: True)
+    monkeypatch.setattr(db, "_load_keys", lambda: {"synthetic": "fixture"})
+    monkeypatch.setattr(db, "_resolve_root", lambda *_: pytest.fail("must not start a late read"))
+    release = Event()
+    scan = Mock(side_effect=lambda: release.wait(5))
+    monkeypatch.setattr(db, "_candidate_roots", scan)
+    try:
+        with invocation_deadline(monotonic() + 0.5):
+            result = run_tool_sync(action, {"q": "合成"}, {"user_id": "synthetic-owner"})
+        with pytest.raises(TimeoutError):
+            db._discover(0.05)
+    finally:
+        release.set()
+    scan.assert_called_once()
+    assert result["error_code"] == "wechat_directory_timeout" and not result["retryable"]
+    assert not execution_result_requires_reconciliation(result)
+    monkeypatch.setattr(db, "_candidate_roots", Mock(side_effect=PermissionError))
+    denied = run_tool_sync(action, {}, {"user_id": "synthetic-owner"})
+    assert denied["error_code"] == "wechat_directory_denied" and not denied["success"]

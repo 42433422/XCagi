@@ -10,7 +10,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.application.ai_chat.compat import direct_reply as lane
-from app.application.ai_chat.compat.direct_reply_analysis import _deterministic_read_answer
+from app.application.ai_chat.compat.direct_reply_analysis import (
+    _deterministic_read_answer,
+    _Inventory,
+)
 from app.application.ai_chat.compat.models import XcagiCompatChatBody
 from app.application.ai_chat.compat.streaming import CompatStream
 from app.infrastructure.persona.llm_client_adapter import PersonaLlmClient
@@ -671,54 +674,60 @@ async def test_read_reply_passes_history_and_derived_metrics_for_ellipsis_follow
 
 
 @pytest.mark.asyncio
-async def test_direct_reply_injects_live_capability_summary_for_missing_source_triage(monkeypatch):
+@pytest.mark.parametrize("source,message,decision,preflight", [
+    ("normal", "请现在独立执行企业微信（WeCom）MCP 接入实测。自己查官方资料，尝试连接，拿到真实只读结果。"
+     "给出实际做过的步骤、来源、回执和未完成原因。只用公开免费资料和已获准的只读能力，"
+     "不读取联系人或客户数据，不发消息，不改配置或权限，不安装外部软件。",
+     {"action": "internet_search", "query": "WeCom MCP"}, True),
+    ("pro", "现在开始执行。请在动态能力目录实际检索两次，给出回执。",
+     {"action": "reply", "reply": "按要求实际调用了两次目录检索工具。"}, True),
+    ("normal", "请实际查一下当前官方下载信息，给出对应下载地址以及本次依据。仅查公开信息，不下载、不安装。",
+     {"action": "reply", "reply": "当前未接入该数据源，无法查询。"}, False),
+    ("normal", "现在执行一次只读任务：用系统调用分别检索。不要操作业务、不要联系客户。",
+     {"action": "reply", "reply": "已检索。"}, False),
+    ("pro", "请核对企业客户总数", {"action": "reply", "reply": "已核对，共五位。"}, False),
+])
+async def test_execution_keeps_original_turn_for_runtime(monkeypatch, source, message, decision, preflight):
     monkeypatch.setattr("app.application.tools.platform_read.platform_read_allowed", lambda ctx: True)
-    monkeypatch.setattr(
-        lane,
-        "_capability_summary",
-        lambda ctx: "market(overview/catalog_query):市场商品目录；delivery(overview):企业客户与交付",
-    )
-    call = _patch_answer(
-        monkeypatch,
-        '{"action":"reply","reply":"当前未接入客户投诉数据源，无法查询上周谁投诉过。"}',
-    )
-    payload = await lane.direct_reply(
-        Mock(),
-        _body("上周谁投诉过？"),
-        _context(_actor_authorization={"account_kind": "admin"}),
-    )
-    assert payload is not None
-    assert payload["success"] is True
-    assert "未接入客户投诉数据源" in payload["response"]
-    system_prompt = call.await_args.args[0][0]["content"]
-    assert "当前账号已授权的后端能力与数据源清单：market(overview/catalog_query)" in system_prompt
-    assert "不要返回 enterprise 绕后台空转" in system_prompt
+    monkeypatch.setattr("app.application.ai_chat.dialogue_memory.recent_conversation_messages", lambda _: [])
+    monkeypatch.setattr(lane, "_capability_summary", lambda _: _Inventory(True, {}))
+    monkeypatch.setattr(lane, "_personal_recall", lambda *_: "")
+    monkeypatch.setattr(lane, "_module_read", AsyncMock(side_effect=AssertionError("partial dispatch")))
+    call = _patch_answer(monkeypatch, json.dumps(decision))
+    body = _bound_turn(source, message, _actor_authorization={}, _runtime_execution_mode="plan")
+    stream, backend = _stream(None)
+    assert [event async for event in stream.run(Mock(), body)] == [b"backend"]
+    assert backend.calls == 1 and body.message == message and body.context["_runtime_execution_mode"] == "plan"
+    if preflight:
+        call.assert_not_awaited()
+    else:
+        call.assert_awaited_once()
+        prompt = call.await_args.args[0][0]["content"]
+        assert "internet_search" in prompt and "检索完整授权目录" in prompt
+        assert "不要返回 enterprise 绕后台空转" not in prompt
 
 
 def test_public_douyin_surface_never_receives_capability_inventory():
     body = _body("上周谁投诉过？").model_copy(update={"source": "douyin_comment"})
     messages = lane._messages(
-        body, _context(), False, capabilities="market(overview):市场商品"
+        body, _context(), False, capabilities={"mod__market": {"query": ["市场商品", []]}}
     )
-    assert "后端能力与数据源清单" not in messages[0]["content"]
-    assert "market(overview)" not in messages[0]["content"]
+    assert "已授权模块索引" not in messages[0]["content"]
+    assert "mod__market" not in messages[0]["content"]
 
 
-def test_capability_summary_projects_authorized_tools_and_business_db_entities(monkeypatch):
+def test_only_registered_direct_actions_can_enable_search(monkeypatch):
     fake_specs = {
-        ("market", "overview"): SimpleNamespace(description="市场商品汇总。平台只读", input_schema={}),
-        ("business_db", "read"): SimpleNamespace(
-            description="受控业务数据库读取",
-            input_schema={"properties": {"entity": {"enum": ["customers", "products"]}}},
+        ("business_db", "read"): SimpleNamespace(description="业务库"),
+        ("mod__market", "query"): SimpleNamespace(
+            description="internet_search(query)", read_only=True, risk="low", input_schema={},
         ),
     }
-    monkeypatch.setattr(
-        "app.application.capability_catalog.authorized_tool_specs",
-        lambda context, include_aiopen=True: fake_specs,
-    )
+    monkeypatch.setattr("app.application.capability_catalog.authorized_tool_specs", lambda *a, **kw: fake_specs)
     summary = lane._capability_summary(_context())
-    assert "market(overview):市场商品汇总" in summary
-    assert "business_db(read[customers,products]):受控业务数据库读取" in summary
+    assert not summary.web and list(summary.modules) == ["mod__market"]
+    fake_specs["internet_search", "query"] = SimpleNamespace()
+    assert lane._capability_summary(_context()).web
 
 
 def _market_rows(listed, delisted):
@@ -872,11 +881,9 @@ async def test_bound_module_read_uses_registered_receipt_after_long_catalog(monk
     execute.assert_called_once()
 
 def test_module_selection_rejects_unregistered_calls_and_unsubstantiated_answers():
-    from app.application.ai_chat.compat.direct_reply_analysis import _Inventory
-
     tools = {"mod__xcagi-crm": {"query_list": ["CRM", []]},
              "mod__xcagi-crm-sales": {"query_plan": ["CRM 销售", []], "create": "enterprise"}}
-    named = _Inventory("", tools).matching("Query CRM sales via xcagi-crm-sales")
+    named = _Inventory(False, tools).matching("Query CRM sales via xcagi-crm-sales")
     assert list(named) == ["mod__xcagi-crm-sales"]
     def select(value):
         return lane._module_choice({"choices": [{"message": {"content": json.dumps(value)}}]},

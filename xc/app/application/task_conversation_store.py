@@ -227,11 +227,12 @@ def _stored_turn_view(context: dict[str, Any], turn_id: str) -> dict[str, Any] |
             and result.get("ok") is True and result.get("execution_state") == "completed"
             and isinstance(result.get("output"), str) and result["output"].strip()
         )
+        direct = run.status == "completed" and business_harness.direct_chat_reply(run)
         receipt = _step_results(run, outputs)
         if isinstance(business_result, dict):
             # Only the chat view distinguishes a completed reply from an unverified business goal.
             if (
-                completed_reply and result.get("reply_completed") is True
+                (direct or (completed_reply and result.get("reply_completed") is True))
                 and business_result.get("protocol") == "xcagi.business-harness.v1"
                 and business_result.get("status") == "reply_completed"
                 and business_result.get("reply_completed") is True
@@ -271,6 +272,8 @@ def _stored_turn_view(context: dict[str, Any], turn_id: str) -> dict[str, Any] |
 
         if isinstance(result, dict) and _reply_changed(result):
             return view  # The task summary can contain the same changed reply.
+        if direct:
+            view.update(reply_completed=True, business_completed=False)
         if completed_reply:
             # Task summaries are bounded. Rebuild the reply through the live chat projection.
             from app.application.agent_runtime.chat import runtime_chat_payload
