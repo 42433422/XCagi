@@ -640,3 +640,67 @@ def complexity_report(message="执行企业任务", *, tools=()):
         "persistent_goal": {"requested": False, "evidence": []},
         "confidence": 0.9,
     }
+
+
+def assert_reviewed_followup(task, context, evidence):
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_runtime.conversation_attachments import previous_task_input
+    from app.application.agent_runtime.goal_verification_batches import _review_report
+    from app.application.agent_runtime.goal_verifier import _finish_report
+    from app.application.ai_chat.chat_evidence import _prepare_history
+    from app.application.ai_chat.conversation_history import persist_chat_turn
+    from app.application.task_conversation_store import TaskConversationStore
+    from app.domain.shared_services.conversation_service import ConversationService
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        build_goal_contract,
+        canonical_digest,
+        goal_evidence_snapshot,
+        goal_report_coverage,
+        goal_review_spans,
+    )
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    previous = evidence["previous_task"]
+    selected = next(s for s in previous["verified_steps"] if s["action"] == "read")
+    run = AgentRun(user_id="1", message="上次查到什么？", status="running")
+    run.metadata.update(runtime_context=context, _xiaox_input_data=evidence,
+                        runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    original = build_goal_contract(run, review_at_delivery=True)
+    run.metadata.update(runtime_type="xiaox", runtime_goal_contract=original, runtime_goal_digest=original["digest"])
+    task.store.repository.save(run)
+    task.store.create(run.run_id)
+    reply = task.store.close(run.run_id, "completed").run
+    reply.status = "completed"
+    output = "Document A"
+    reply.final_output = {"xiaox_result": {"output": output}}
+    contract = reply.metadata["runtime_goal_contract"]
+    report = _review_report(goal_evidence_snapshot(contract, [], output, []), None, 1, "")
+    item = goal(reply.message, kind="reply", evidence_ids=["response"])
+    item["read_citations"] = [{"evidence_id": selected["child_run_id"], "source_excerpt": output,
+                                "response_excerpt": output}]
+    report.update(mode="reply", accepted=True, status="verified", review=review(item))
+    spans = goal_review_spans(contract)
+    item["source_span_ids"] = ids = [s["span_id"] for s in spans]
+    report["source_coverage"] = {
+        "version": 1, "manifest_digest": canonical_digest(spans), "required_span_ids": ids,
+        "covered_span_ids": ids, "batch_count": 1, "semantic_obligations_reviewed_by": "independent_model",
+    }
+    report = _finish_report(report)
+    coverage = goal_report_coverage(contract, [], output, [], report)
+    assert coverage["completed"], coverage
+    reply.metadata["runtime_goal_verification"] = report
+    task.store.repository.save(reply)
+    with tenant_scope(1):
+        ack = persist_chat_turn("1", reply.message, context,
+                                {"success": True, "response": output, "run_id": reply.run_id},
+                                store=ConversationService())
+        assert ack["status"] == "saved"
+        history = _prepare_history(TaskConversationStore(), context, context["session_id"], 1)
+    third = {**context, **history, "turn_id": "third"}
+    linked = previous_task_input(third)["previous_task"]
+    assert linked["source_run_id"] == previous["source_run_id"] and linked["verified_steps"] == [selected]
+    # A compressed transcript must resolve the same committed turn, not the summary text.
+    third.update(_chat_history_prior_summary={"source": "sql", "revision": 0,
+                 "covered_through_id": max(third["_chat_history_ids"])},
+                 _chat_history_ids=[None], _chat_history_messages=[{"role": "user", "content": "ignored"}])
+    assert previous_task_input(third)["previous_task"] == linked

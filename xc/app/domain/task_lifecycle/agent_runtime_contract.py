@@ -495,6 +495,8 @@ def validate_goal_review(
         selected = set(goal.evidence_ids)
         if len(selected) != len(goal.evidence_ids) or selected - evidence.keys() - {"response"}:
             errors.append(f"目标 {goal.goal_id} 引用了不存在的回执")
+        if not models.read_citations_valid(goal, selected, evidence, read_evidence, output, contract["request"]):
+            errors.append(f"目标 {goal.goal_id} 的公开查询范围、实发参数、时点或原文与答复引文无法对应")
         if is_deferred_reply_preference(contract["request"]["text"], goal):
             # 跨轮回复偏好由宿主依据原文识别，本轮只记录待观察，不算已核验。
             deferred_preferences += 1

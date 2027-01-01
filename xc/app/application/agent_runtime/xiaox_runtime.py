@@ -219,6 +219,7 @@ async def run_xiaox_agent(
     turn_deadline: asyncio.Timeout | None = None
     fatal_error: Exception | None = None
     transport_outcome_unknown = False
+    boundary_code = ""
     verification_only = False
     checkpoint_source = ""
 
@@ -650,6 +651,11 @@ async def run_xiaox_agent(
                 finish_reply_recognition(run, metadata)
                 metadata["runtime_status"] = runtime_status
 
+                from app.application.agent_runtime.xiaox_runtime_errors import (
+                    checkpoint_runtime_outcome,
+                )
+
+                checkpoint_runtime_outcome(metadata, result, rows, boundary_code=boundary_code)
                 # Derive state from the receipt of this turn.
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 result["state_dimensions"] = run_state_dimensions(run)
@@ -1520,6 +1526,7 @@ async def run_xiaox_agent(
 
         translated = translate_runtime_boundary_error(exc, logger=logger)
         result.update(translated.result_updates())
+        boundary_code = translated.actionable.error_code
         if translated.transport_outcome_unknown:
             transport_outcome_unknown = True
         runtime_status = translated.runtime_status

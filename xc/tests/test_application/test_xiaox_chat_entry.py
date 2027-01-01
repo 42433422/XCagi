@@ -49,7 +49,7 @@ def test_xiaox_never_classifies_text_before_agent_admission(entry, monkeypatch, 
     assert args["task"] == text and args["history"] == history
     assert args["completion_mode"] == "auto" and args["start_queued"]
     assert all(name in args["system_prompt"] for name in (
-        "internet_search.query", "external_mcp.discover", "external_mcp.probe", "external_mcp.read",
+        "internet_search.query", "external_mcp.discover", "external_mcp.probe", "external_mcp.read", "external_mcp.document", "source_run_id",
     ))
 
 

@@ -6,6 +6,7 @@ import copy
 import json
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from functools import cache
 from typing import Any, Literal
 
@@ -22,7 +23,7 @@ from xcagi_core import (
 
 GOAL_REVIEW_BATCH_SIZE = 64
 MAX_GOAL_REVIEW_ITEMS = 4096
-VERIFIER_VERSION = 3
+VERIFIER_VERSION = 4
 INVENTORY_VERSION = 1
 INVENTORY_PROTOCOL = "xcmax.agent-goal-obligations.v1"
 REPAIRABLE_GOAL_REVIEW_ERRORS = (
@@ -334,6 +335,11 @@ class FileCitation(_GoalModel):
     )
 
 
+class ReadCitation(FileCitation):
+    source_excerpt: str = Field(min_length=1, max_length=800, description="该次实查 content 中支持结论的连续原文")
+    response_excerpt: str = Field(min_length=1, max_length=800, description="原文支持的本轮答复片段")
+
+
 class GoalAssessment(_GoalModel):
     goal_id: str = Field(min_length=1, max_length=80)
     source_id: str = Field(min_length=1, max_length=200)
@@ -360,6 +366,7 @@ class GoalAssessment(_GoalModel):
             "complete：汇总、比较或完整性声明需要完整范围。历史助手答复不属于文件证据。"
         ),
     )
+    read_citations: list[ReadCitation] = Field(default_factory=list, max_length=64)
     file_citations: list[FileCitation] = Field(
         default_factory=list,
         max_length=64,
@@ -437,6 +444,71 @@ def read_evidence_ids(rows: list[dict[str, Any]]) -> set[str]:
         )
         and receipt_read_complete(row, peers=read_rows)
     }
+
+
+def _public_result(row):
+    """Bind one successful external retrieval to its original task, arguments and observation time."""
+    params, receipt = row["params"], row["receipt"]
+    match receipt.get("tool_calls"):
+        case [{"status": "completed", "output": {"success": True, "data": dict(data)}} as call]:
+            if not all(call.get(k) == row[k] for k in ("tool_id", "action", "params")):
+                return None
+        case _:
+            return None
+    try:
+        observed = datetime.fromisoformat(data["retrieved_at"])
+        if not (datetime.fromisoformat(row["created_at"]) <= observed <= datetime.fromisoformat(receipt["child_updated_at"])):
+            return None
+        if row["action"] == "document":
+            return data if data["url"] == params["url"] and data["read_id"] == params["read_id"] else None
+        if (data["read_id"] == row["task_id"] and data["query"] and data["query_field"]
+                and all(data[k] == params[k] for k in ("query", "documentation", "endpoint", "tool"))
+                and data["query_field"] not in data["defaults"]
+                and data["arguments"] == {**data["defaults"], data["query_field"]: params["query"]}):
+            return data
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def read_citations_valid(goal, selected, evidence, read_ids, output, request):
+    if goal.kind == "reply" and goal.status == "satisfied" and goal.read_citations:
+        inputs = request.get("input_data")
+        previous = inputs.get("previous_task") if isinstance(inputs, dict) else None
+        if not isinstance(previous, dict) or not previous.get("source_run_id"):
+            return False
+        prior = {
+            step["child_run_id"]: step["content"] for step in previous.get("verified_steps", ())
+            if isinstance(step, dict) and step.get("child_run_id") and step.get("observed_at")
+            and isinstance(step.get("content"), str) and step.get("tool_id") == "external_mcp"
+            and step.get("action") in ("read", "document")
+        }
+        return selected == {"response"} and all(
+            cite.source_excerpt in prior.get(cite.evidence_id, "") and cite.response_excerpt in output
+            for cite in goal.read_citations
+        )
+    retrievals = {k: evidence[k] for k in selected & evidence.keys()
+                  if evidence[k]["tool_id"] == "external_mcp" and evidence[k]["action"] in {"read", "document"}}
+    if goal.kind != "read" or goal.status != "satisfied":
+        return not goal.read_citations
+    if set(retrievals) != {cite.evidence_id for cite in goal.read_citations}:
+        return False
+    for cite in goal.read_citations:
+        row = retrievals[cite.evidence_id]
+        data = _public_result(row) if cite.evidence_id in read_ids else None
+        if (not data or not isinstance(data.get("content"), str) or cite.source_excerpt not in data["content"]
+                or cite.response_excerpt not in output):
+            return False
+        if row["action"] == "document":
+            parent = next((r for k, r in evidence.items() if k in read_ids and r["task_id"] == data["read_id"]
+                           and r["tool_id"] == row["tool_id"] and r["action"] == "read"), None)
+            origin = _public_result(parent) if parent else None
+            if (not origin or not all(origin.get(k) == data.get(k) for k in (
+                    "documentation", "endpoint", "tool", "contract", "query", "arguments", "query_field", "defaults"))
+                    or origin.get("retrieved_at") != data.get("read_at")
+                    or not any(isinstance(s, dict) and s.get("url") == data["url"] for s in origin.get("sources") or ())):
+                return False
+    return True
 
 
 def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

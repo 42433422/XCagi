@@ -67,6 +67,10 @@ def test_interrupted_stream_preserves_one_original_request(
     (row,) = store.binding.metadata["model_requests"].values()
     assert row["state"] == "unknown" and store.binding.metadata["model_reconciliation_required"]
     diagnostic = row["diagnostic"]
+    root = store.binding.metadata["first_failure"]
+    assert root["kind"] == "model_stream_interrupted" and root["stage"] == "model"
+    assert root["phase"] == diagnostic["stream_phase"] and root["outcome"] == "unknown"
+    assert "private" not in repr(root)
     assert diagnostic["failure_kind"] == "model_stream_interrupted"
     assert diagnostic["stream_end_reason"] == ending
     assert diagnostic["stream_phase"] == ("stream_idle" if after_output else "first_event")
@@ -114,6 +118,8 @@ def test_sse_heartbeat_after_event_id_preserves_terminal_receipt(
     frames = [json.loads(line[6:]) for line in result.text.splitlines() if line]
     if expected is None:
         assert frames[-1]["error"]["code"] == "model_event_sequence_invalid"
+        root = store.binding.metadata["first_failure"]
+        assert root["kind"] == "model_event_sequence_invalid" and root["phase"] == "event_shape"
         assert row["state"] == "unknown" and not store.run.llm_calls
         provider.assert_replay_blocked(gateway, stream=True)
         return

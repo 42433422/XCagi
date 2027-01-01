@@ -1,4 +1,4 @@
-"""References to original uploads from the same authenticated chat revision."""
+"""References to original inputs and verified results in one authenticated chat revision."""
 
 from __future__ import annotations
 
@@ -163,7 +163,7 @@ def _scoped_conversation_upload(
     raise PermissionError("本轮没有该附件引用，请在原会话重新选择附件")
 
 
-def _preceding_source_matches(run: AgentRun, source: AgentRun, context: dict[str, Any]) -> bool:
+def _preceding_source(user_id: str, context: dict[str, Any]) -> tuple[str, str] | None:
     """Match the previous user message in this run's frozen SQL transcript."""
     from app.application.ai_chat.dialogue_memory import conversation_key
     from app.db.models import AIConversation, AIConversationSession
@@ -180,7 +180,7 @@ def _preceding_source_matches(run: AgentRun, source: AgentRun, context: dict[str
         or not isinstance(ids, list)
         or len(rows) != len(ids)
     ):
-        return False
+        return None
     prior_user_id = max(
         (
             row_id
@@ -190,8 +190,13 @@ def _preceding_source_matches(run: AgentRun, source: AgentRun, context: dict[str
         default=0,
     )
     key = conversation_key(context)
-    if prior_user_id < 1 or not key:
-        return False
+    prior = context.get("_chat_history_prior_summary") or {}
+    cutoff = prior.get("covered_through_id") if isinstance(prior, dict) else None
+    if not key or (prior_user_id < 1 and not (
+        ids and ids[0] is None and type(cutoff) is int and cutoff > 0
+        and prior.get("source") == "sql" and prior.get("revision") == scope.revision
+    )):
+        return None
     with tenant_scope(int(scope.tenant_id)), get_db() as db:
         row = (
             db.query(AIConversation.conversation_metadata)
@@ -199,37 +204,264 @@ def _preceding_source_matches(run: AgentRun, source: AgentRun, context: dict[str
                 AIConversationSession, AIConversationSession.session_id == AIConversation.session_id
             )
             .filter(
-                AIConversation.id == prior_user_id,
+                AIConversation.id == prior_user_id if prior_user_id > 0 else AIConversation.id <= cutoff,
                 AIConversationSession.public_session_id == scope.session_id,
                 AIConversationSession.scope_tenant_id == scope.tenant_id,
                 AIConversationSession.scope_mod_id == scope.mod_id,
-                AIConversationSession.user_id == int(run.user_id),
+                AIConversationSession.user_id == int(user_id),
                 AIConversationSession.revision == scope.revision,
                 AIConversationSession.deleted_at.is_(None),
-                AIConversation.user_id == run.user_id,
+                AIConversation.user_id == user_id,
                 AIConversation.role == "user",
             )
+            .order_by(AIConversation.id.desc())
             .first()
         )
     try:
         metadata = json.loads(row[0] or "{}") if row else {}
     except (TypeError, ValueError):
-        return False
+        return None
     if not isinstance(metadata, dict):
-        return False
+        return None
     binding, summary = (metadata.get(key) for key in ("business_harness", "summary"))
-    source_turn = (source.metadata.get("runtime_context") or {}).get("turn_id")
-    return bool(
-        isinstance(binding, dict)
-        and isinstance(summary, dict)
-        and source_turn
-        and source_turn != context.get("turn_id")
+    if not isinstance(binding, dict) or not isinstance(summary, dict):
+        return None
+    origin, turn = binding.get("run_id"), binding.get("turn_id")
+    if (
+        isinstance(origin, str) and origin and isinstance(turn, str) and turn
+        and turn != context.get("turn_id")
         and binding.get("recall_bound") is True
         and binding.get("conversation_key") == key
         and binding.get("conversation_id") == scope.session_id
-        and binding.get("run_id") == summary.get("run_id") == source.run_id
-        and binding.get("turn_id") == summary.get("turn_id") == source_turn
+        and origin == summary.get("run_id") and turn == summary.get("turn_id")
+    ):
+        return origin, turn
+    return None
+
+
+def _preceding_source_matches(run: AgentRun, source: AgentRun, context: dict[str, Any]) -> bool:
+    return _preceding_source(run.user_id, context) == (
+        source.run_id, (source.metadata.get("runtime_context") or {}).get("turn_id")
     )
+
+
+def _previous_task(context: dict, *, through_reply=True):
+    """Use the SQL-bound turn, never an ID from the model or the chat transcript."""
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.tools.mcp.input_grants import live_input_owner
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+
+    scope = conversation_upload_scope(context)
+    if not scope or scope.mod_id or context.get("employee_id") or not context.get("_chat_history_ids"):
+        return None
+    owner = live_input_owner(context)
+    if owner is None:
+        return None
+    user = str(owner.local_user_id)
+    identity = _preceding_source(user, context)
+    if not identity:
+        return None
+    repository = get_agent_run_repository()
+    source = repository.get(identity[0])
+    if not source or source.user_id != user or not scope.matches(source):
+        return None
+    previous = source.metadata["runtime_context"]
+    ledger = source.metadata.get("xiaox_runtime") or {}
+    if (source.status not in {"completed", "failed", "blocked"}
+            or source.metadata.get("runtime_type") != "xiaox" or previous.get("employee_id")
+            or previous.get("turn_id") != identity[1] or ledger.get("coordinator_active")
+            or ledger.get("close_reason") in {"cancelled", "revoked"}
+            or previous.get("_actor_authorization") != context.get("_actor_authorization")
+            or repository.latest_task_control(source.run_id) is not None):
+        return None
+    # A closed worker has revoked transport tokens. No token, grant or action
+    # survives here; independently re-read the original child's signed result.
+    XiaoxBindingStore._validate_goal(source, ledger)
+    recent = list((ledger.get("calls") or {}).values())[-12:]
+    if not recent and through_reply and source.status == "completed":
+        return _cited_predecessor(source, previous)
+    candidates = [call for call in recent if call.get("state") == "completed"
+                  and call.get("generation") == ledger.get("generation") and call.get("child_run_id")]
+    children = repository.get_many([c["child_run_id"] for c in candidates])
+    return source, [c for c in candidates if _historical_step(children.get(c["child_run_id"]), source, c)]
+
+
+def _cited_predecessor(reply, context):
+    """Cross exactly one answer-only turn, only along accepted historical citations."""
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
+
+    report = reply.metadata.get("runtime_goal_verification") or {}
+    contract = reply.metadata["runtime_goal_contract"]
+    frozen = (contract["request"].get("input_data") or {}).get("previous_task") or {}
+    output = (reply.final_output.get("xiaox_result") or {}).get("output")
+    if (not frozen or not output or report.get("accepted") is not True
+            or not goal_report_coverage(contract, [], output, goal_answers(reply), report)["completed"]):
+        return None
+    cited = {
+        cite["evidence_id"] for goal in (report.get("review") or {}).get("goals", [])
+        if goal.get("kind") == "reply" and goal.get("status") == "satisfied"
+        for cite in goal.get("read_citations") or []
+    }
+    original = _previous_task(context, through_reply=False) if cited else None
+    if not original or original[0].run_id != frozen.get("source_run_id") or original[0].created_at >= reply.created_at:
+        return None
+    calls = [c for c in original[1] if c["child_run_id"] in cited and _public_data(c)]
+    if {c["child_run_id"] for c in calls} == cited:
+        return original[0], calls
+    return None
+
+
+def _historical_step(child, source, call):
+    """Verify the original report against the unchanged SQL child, not a new tool schema."""
+    from app.application.agent_orchestrator.run_audit_scope import contracted_child_identity
+    from app.infrastructure.xiaox.receipts import _safe_output, _verified_step
+
+    receipt = call.get("receipt") or {}
+    if (receipt.get("verified") is not True or receipt.get("success") is not True
+            or receipt.get("reconciliation_required") is True):
+        return False
+    if (not child or child.status != "completed" or child.run_id != receipt.get("run_id")
+            or child.updated_at != receipt.get("child_updated_at") or len(child.steps) != 1
+            or len(child.tool_calls) != 1):
+        return False
+    try:
+        contracted_child_identity(source, child)
+    except ValueError:
+        return False
+    record = child.tool_calls[0]
+    return (
+        (record.tool_id, record.action, record.params) == (call["tool_id"], call["action"], call["params"])
+        and receipt.get("tool_calls") == [_safe_output(record.to_dict())]
+        and _verified_step(child, child.steps[0], record)
+    )
+
+
+def _public_data(call):
+    from app.application.tools.mcp.external_access import _observations
+
+    if call.get("tool_id") not in {"external_mcp", "internet_search"}:
+        return {}
+    data = next(_observations([call], call["tool_id"], call["action"]), {})
+    if data and call["action"] in {"read", "document"}:
+        from app.infrastructure.mcp.public import public_arguments
+
+        params = call["params"]
+        if call["action"] == "read":
+            query = params.get("query")
+            if data.get("read_id") and data["read_id"] != call["child_task_id"]:
+                return {}
+        else:
+            query = data.get("query")
+            if not data.get("read_id") or data["read_id"] != params.get("read_id"):
+                return {}
+        expected = public_arguments(data, query) if data.get("read_id") else {"query": query}
+        if (not query or not expected or data.get("arguments") != expected
+                or data.get("query", query) != query):
+            return {}
+    return data
+
+
+def previous_task_input(context: dict) -> dict:
+    """A historical observation for the model, never a new task or admission."""
+    from app.infrastructure.mcp.public import _valid_url
+    from app.security.log_redaction import redact_log_text
+    from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+    try:
+        prior = _previous_task(context)
+        if not prior:
+            return {}
+        source, calls = prior
+        report = source.metadata.get("runtime_goal_verification") or {}
+        goals = (report.get("review") or {}).get("goals") or []
+        summary = {
+            "source_run_id": source.run_id, "status": source.status,
+            "failure_stage": source.metadata.get("runtime_failure_stage"),
+            "unmet_goals": [{"id": g["goal_id"], "kind": g["kind"]} for g in goals if g["status"] != "satisfied"],
+            "incomplete_steps": [
+                {"tool_id": c["tool_id"], "action": c["action"], "state": c.get("state"),
+                 "read_only": c.get("read_only") is True}
+                for c in list(source.metadata["xiaox_runtime"].get("calls", {}).values())[-12:]
+                if c.get("state") != "completed"
+            ],
+            "verified_steps": [],
+        }
+        for call in calls:
+            step = {"tool_id": call["tool_id"], "action": call["action"], "child_run_id": call["child_run_id"],
+                    "observed_at": call["receipt"].get("child_updated_at")}
+            data = _public_data(call)
+            if call["tool_id"] == "external_mcp" and call["action"] in {"read", "document"} and not data:
+                continue
+            if call["action"] in {"read", "probe"} and data:
+                step.update({k: data[k] for k in ("documentation", "endpoint", "tool", "sources") if k in data})
+                if call["action"] == "read":
+                    step.update(query=call["params"]["query"], content=redact_log_text(data["content"])[:2200])
+                else:
+                    step["tools"] = [t["name"] for t in data["tools"]]
+            elif call["action"] == "discover" and data:
+                step["services"] = data["services"][:3]
+            elif call["action"] == "query" and data:
+                step["sources"] = [{"url": s["url"], "title": redact_log_text(s.get("title") or "")[:140]}
+                                   for s in data.get("sources", [])[:2] if _valid_url(s.get("url"))]
+            elif call["action"] == "document" and data:
+                step.update(url=data["url"], query=data["query"], tool=data["tool"],
+                            content=redact_log_text(data["content"])[:1600])
+            summary["verified_steps"].append(step)
+        return {"previous_task": summary} if calls or summary["unmet_goals"] or summary["incomplete_steps"] else {}
+    except (KeyError, TypeError, ValueError, *RECOVERABLE_ERRORS):
+        return {}
+
+
+def linked_public_calls(run: AgentRun, params: dict) -> list[dict]:
+    """Recheck the exact previous turn at dispatch. Never replay a business action."""
+    from datetime import UTC, datetime
+
+    from app.application.tools.mcp.registry import _CACHE_TTL_SECONDS
+
+    context = run.metadata["runtime_context"]
+    frozen = (run.metadata.get("_xiaox_input_data") or {}).get("previous_task") or {}
+    if not params.get("source_run_id") or frozen.get("source_run_id") != params["source_run_id"]:
+        return []
+    prior = _previous_task(context)
+    if not prior:
+        return []
+    source, calls = prior
+    if (source.run_id != params["source_run_id"] or source.created_at >= run.created_at
+            or source.user_id != run.user_id):
+        return []
+    selected = []
+    for call in calls:
+        data = _public_data(call)
+        if not data:
+            continue
+        action = call["action"]
+        if action == "query":
+            if "tool" in params or not any(s["url"] == params.get("documentation") for s in data["sources"]):
+                continue
+        elif action == "discover":
+            if "tool" in params or not any(s["documentation"] == params.get("documentation") and
+                       ("endpoint" not in params or s["endpoint"] == params["endpoint"]) for s in data["services"]):
+                continue
+        elif action in {"read", "probe"}:
+            if (data["documentation"], data["endpoint"]) != (params.get("documentation"), params.get("endpoint")):
+                continue
+            if action == "read":
+                query = call["params"].get("query")
+                if data["tool"] == params.get("tool") and any(
+                    step.get("child_run_id") == call["child_run_id"] and step.get("query") == query
+                    and step.get("endpoint") == data["endpoint"] and step.get("tool") == data["tool"]
+                    for step in frozen.get("verified_steps", [])
+                ):
+                    selected.append(call)
+                continue
+            if params.get("tool") not in {t["name"] for t in data["tools"]}:
+                continue
+        else:
+            continue
+        at = datetime.fromisoformat(call["receipt"]["child_updated_at"])
+        if at.tzinfo and 0 <= (datetime.now(UTC) - at).total_seconds() <= _CACHE_TTL_SECONDS:
+            selected.append(call)
+    return selected
 
 
 def conversation_upload_context(

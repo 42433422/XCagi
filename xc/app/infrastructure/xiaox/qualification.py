@@ -751,6 +751,19 @@ def apply_record_call(
         call["state"] = str(receipt.get("status") or "unknown")
         if not settle_child_cost(run.metadata, call, receipt):
             raise XiaoxBindingError("evidence_mismatch", "业务任务计费回执无效")
+        # Record the earliest settled tool fault in the same CAS as its receipt.
+        # Keep a reference to the authoritative output, never copy tool text.
+        if (call["state"] in {"failed", "blocked", "unknown"} and "first_failure" not in metadata
+                and not receipt.get("pending_approval") and not receipt.get("needs_user_input")):
+            steps = receipt.get("tool_calls") or []
+            failure = next((step.get("output") for step in steps if isinstance(step, dict)
+                            and step.get("status") == "failed"), None)
+            if call["state"] == "unknown" or isinstance(failure, dict):
+                metadata["first_failure"] = {
+                    "stage": "tool", "kind": f"tool_{call['state']}", "call_id": call_id,
+                    "retryable": (call["state"] != "unknown" and call.get("read_only") is True
+                                  and (failure or {}).get("retryable") is True),
+                }
         if call["state"] == "unknown":
             run.metadata["non_retryable"] = True
             run.metadata["recovery"] = {"state": "manual_reconciliation_required"}

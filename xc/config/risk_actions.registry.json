@@ -257,7 +257,7 @@
   },
   "tools": {
     "external_mcp": {
-      "description": "外部 MCP 服务发现与调用。list 查看已有服务，request 只为已收录服务申请持久授权。未收录或须全新服务时用 internet_search.query 查官网开发文档或 discover 在线查 MCP 官方注册表，probe 临时发现匿名只读工具，read 实测公开查询，无须安装、改配置或申请持久授权。",
+      "description": "外部 MCP 服务发现与调用。list 查看已有服务，request 只为已收录服务申请持久授权。未收录或须全新服务时用 internet_search.query 查官网开发文档或 discover 在线查 MCP 官方注册表，probe 临时发现匿名只读工具，read 实测公开查询，document 读取同一检索回执的原文，无须安装、改配置或申请持久授权。",
       "availability": "shared",
       "actions": {
         "list": {
@@ -287,12 +287,12 @@
           }
         },
         "discover": {
-          "description": "联网查询 MCP 官方注册表，按一个公开英文提供商或服务词检索已发布的同域 HTTPS 服务，无需本机预装。选择满足用户条件的来源后将 documentation 传给 probe。目录本身不证明已连接。",
+          "description": "联网查询 MCP 官方注册表，按一个 3–24 位公开提供商或服务标识检索已发布的同域 HTTPS 服务，无需本机预装。选择满足用户条件的来源后将 documentation 传给 probe。目录本身不证明已连接。",
           "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
           "availability": "shared", "timeout_seconds": 20, "required_params": ["query"],
           "input_schema": {
             "type": "object", "additionalProperties": false, "required": ["query"],
-            "properties": {"query": {"type": "string", "pattern": "^[A-Za-z]{2,24}$", "description": "一个公开英文厂商或服务名，不含用户数据"}}
+            "properties": {"query": {"type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$", "description": "3–24 位公开英文标识，可含数字和内部连字符；短名改用全称，不含用户数据"}}
           },
           "output_schema": {
             "type": "object", "required": ["success", "data"],
@@ -307,6 +307,7 @@
           "input_schema": {
             "type": "object", "additionalProperties": false, "required": ["documentation"],
             "properties": {
+              "source_run_id": {"type": "string", "maxLength": 128, "description": "仅追问上轮同一服务时用已核验原任务 ID；新目标不传，不继承授权。"},
               "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
               "endpoint": {"type": "string", "maxLength": 256, "description": "可省略以从官方文档提取唯一同源 HTTPS 端点；指定时必须与文档一致"}
             }
@@ -324,10 +325,27 @@
           "input_schema": {
             "type": "object", "additionalProperties": false, "required": ["documentation", "endpoint", "tool", "query"],
             "properties": {
+              "source_run_id": {"type": "string", "maxLength": 128, "description": "仅追问上轮同一服务时用已核验原任务 ID；新目标不传，不继承授权。"},
               "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
               "endpoint": {"type": "string", "maxLength": 256, "description": "同一官网公开发布的 HTTPS MCP 端点，无参数"},
               "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"},
-              "query": {"type": "string", "maxLength": 80, "description": "从本轮用户原文逐字选取 1 至 6 个公开英文技术词，用单个空格分隔，保留大小写。不得补写或翻译。"}
+              "query": {"type": "string", "maxLength": 80, "description": "从本轮原文或明确关联的上轮同工具已核验检索词逐字选取 1 至 6 个公开英文技术词，用单个空格分隔，保留大小写。不得补写或翻译。"}
+            }
+          },
+          "output_schema": {
+            "type": "object", "required": ["success", "data"],
+            "properties": {"success": {"type": "boolean"}, "data": {"type": "object"}, "message": {"type": "string"}}
+          }
+        },
+        "document": {
+          "description": "读取本任务 external_mcp.read 引用的原文。read_id 与 url 必须取自同一条已核验回执。只作资料核对，不得将返回链接当作新端点。",
+          "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
+          "availability": "shared", "timeout_seconds": 20, "required_params": ["read_id", "url"],
+          "input_schema": {
+            "type": "object", "additionalProperties": false, "required": ["read_id", "url"],
+            "properties": {
+              "read_id": {"type": "string", "maxLength": 128, "description": "本任务 read 回执的 read_id"},
+              "url": {"type": "string", "maxLength": 512, "description": "从该 read 回执的 sources 逐字取 url"}
             }
           },
           "output_schema": {

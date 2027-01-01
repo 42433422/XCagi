@@ -346,3 +346,85 @@ def test_streamable_http_refresh_stays_on_original_generation(tmp_path):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize(("status", "reason", "retryable"), [
+    (422, "registry_rejected", False), (429, "registry_rate_limited", True),
+    (503, "registry_unavailable", True), (403, "registry_refused", False),
+])
+def test_public_registry_preserves_cause_and_retryability(monkeypatch, status, reason, retryable):
+    import httpx2
+
+    def send(request):
+        return httpx2.Response(status, text="do not forward arbitrary remote body")
+
+    monkeypatch.setattr(client, "_public_client", lambda *a, **kw: httpx2.AsyncClient(transport=httpx2.MockTransport(send)))
+    with pytest.raises(client.McpClientError) as error:
+        client.fetch_public_registry("Example-2")
+    assert (error.value.reason, error.value.retryable, error.value.status) == (reason, retryable, status)
+    assert "remote body" not in str(error.value)
+
+
+def test_public_search_shape_keeps_only_explicit_bounded_defaults_and_unambiguous_terms():
+    from app.infrastructure.mcp.public import public_arguments, search_shape
+
+    schema = {"type": "object", "required": ["q"], "properties": {
+        "q": {"type": "string", "minLength": 12}, "language": {"type": "string", "default": "en"},
+        "limit": {"type": "integer", "default": 7}, "key": {"type": "string", "default": "private"},
+    }}
+    tool = client.McpToolInfo("find_docs", "", schema, True)
+    assert public_arguments(search_shape(tool), "Public terms") == {"q": "Public terms"}
+    schema["required"].append("limit")
+    assert public_arguments(search_shape(tool), "Public terms") == {"q": "Public terms", "limit": 7}
+    schema["required"].append("key")
+    assert search_shape(tool) is None
+    schema["required"] = ["q", "language"]
+    assert search_shape(tool) is None
+    schema["required"] = []
+    schema["properties"]["query"] = {"type": "string"}
+    assert search_shape(tool) is None
+
+
+def test_public_call_revalidates_real_query_on_same_session_before_dispatch(monkeypatch):
+    tool = SimpleNamespace(name="search", annotations=SimpleNamespace(readOnlyHint=True),
+                           inputSchema={"type": "object", "properties": {"query": {"type": "string", "minLength": 12}}})
+
+    async def connect(config, run):
+        async def tools(**kwargs):
+            return SimpleNamespace(tools=[tool], next_cursor=None)
+
+        return await run(SimpleNamespace(list_tools=tools, call_tool=lambda *a: pytest.fail("query contract mismatch")))
+
+    monkeypatch.setattr(client, "_with_session", connect)
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+    result = client.call_tool(config, "search", {"query": "short"}, confirm_catalog_config=lambda: True,
+                              expected_contract=client.contract_digest(client._tool_info(tool, public=True)))
+    assert result["error_code"] == "mcp_invalid_arguments" and result["execution_status"] == "not_started"
+
+
+@pytest.mark.parametrize(("field", "accepted"), [("needle", True), ("access_token", False), ("url", False)])
+def test_unambiguous_search_text_can_be_inferred_without_accepting_sensitive_or_address_fields(field, accepted):
+    from app.infrastructure.mcp.public import search_shape
+
+    schema = {"required": [field], "properties": {field: {"type": "string"}}}
+    tool = client.McpToolInfo("find_docs", "", schema, True)
+    assert (search_shape(tool) is not None) == accepted
+    assert search_shape(client.McpToolInfo("process", "", schema, True)) is None
+    schema["properties"][field]["description"] = "Public search terms"
+    assert (search_shape(client.McpToolInfo("process", "", schema, True)) is not None) == accepted
+
+
+def test_public_read_timeout_preserves_uncertainty_and_first_cause(monkeypatch):
+    attempted = []
+
+    def no_reply(*args, **kwargs):
+        attempted.append(1)
+        raise client.McpClientError("private detail", reason="timeout")
+
+    monkeypatch.setattr(client, "_sync", no_reply)
+    config = McpServerConfig("public", transport="http", url="https://docs.vendor.com/mcp", public_probe=True)
+    out = client.call_tool(config, "search", {"query": "example"}, expected_contract="bound",
+                           confirm_catalog_config=lambda: True)
+    assert out["failure_reason"] == "timeout" and out["outcome"] == "unknown"
+    assert out["reconciliation_required"] and not out["retryable"] and attempted == [1]
+    assert "private detail" not in str(out)

@@ -70,9 +70,9 @@ def desktop_owner(tmp_path, monkeypatch):
 def test_external_mcp_capability_is_discoverable_and_request_requires_approval():
     invalidate_tool_specs_cache()
     specs = build_tool_specs_v2(tool_id="external_mcp")
-    assert set(specs) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "request")}
+    assert set(specs) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "document", "request")}
     listing, request = specs[("external_mcp", "list")], specs[("external_mcp", "request")]
-    for action in ("list", "discover", "probe", "read"):
+    for action in ("list", "discover", "probe", "read", "document"):
         spec = specs[("external_mcp", action)]
         assert spec.read_only is True and spec.risk == "low"
     assert request.read_only is False and request.risk == "medium"
@@ -88,7 +88,7 @@ def test_desktop_owner_requests_read_only_grant_and_unlocks_docs_tools(
 ):
     context, _factory = desktop_owner
     catalog = authorized_tool_specs(context, specs=build_tool_specs_v2(tool_id="external_mcp"))
-    assert set(catalog) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "request")}
+    assert set(catalog) == {("external_mcp", k) for k in ("list", "discover", "probe", "read", "document", "request")}
     listed = execute_external_mcp("list", {}, context)
     assert listed["success"] is True
     assert all(step in listed["data"]["next_step"] for step in ("internet_search", "external_mcp.probe", "external_mcp.read"))
@@ -487,6 +487,8 @@ def test_http_streamable_endpoint_with_url_query_credential_roundtrip(
         server.server_close()
 
 
+# Trafilatura imports its optional urllib3 SOCKS adapter even for local parsing.
+@pytest.mark.filterwarnings("default:SOCKS support in urllib3 requires:urllib3.exceptions.DependencyWarning")
 @pytest.mark.parametrize("discovery", ["query", "discover"])
 def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     desktop_owner, clean_operator_env, tmp_path, monkeypatch, discovery,
@@ -502,6 +504,12 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     from tests.test_application.test_xiaox_tools import _action_args, _execute, _make_bridge
 
     ctx, factory = desktop_owner
+    from app.domain.shared_services.conversation_service import lock_conversation_session
+
+    with factory.begin() as db:
+        lock_conversation_session(db, session_id="public-search", user_id=1, expected_revision=0, create=True)
+    ctx.update(session_id="public-search", conversation_id="public-search", local_user_id=1,
+               _conversation_revision=0, turn_id="original")
     actor = SimpleNamespace(context=ctx, factory=factory, user_id=1, tenant_id=1)
     task = _make_bridge(
         lambda **kw: actor, monkeypatch, tmp_path, kind="read", direct=True, customer_names=(),
@@ -525,7 +533,13 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
                 for url in ("https://docs.example.org.invalid/mcp", endpoint)
             ]})
         if str(request.url) == doc:
-            assert discovery == "query"
+            if discovery == "discover":
+                assert request.method == "GET"
+                return httpx2.Response(200, html=(
+                    "<html><body><article><p>Original reference cacheTtl in seconds. This is an authoritative paragraph "
+                    "from official product documentation. The minimum value is thirty seconds for requests using cached "
+                    "output from previous API calls.</p></article></body></html>"
+                ))
             return httpx2.Response(200, html=f"<code>{endpoint}</code><code>example_search</code>")
         assert str(request.url) == endpoint and request.method == "POST"
         payload = json.loads(request.content)
@@ -536,8 +550,14 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
             result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {"tools": {}},
                       "serverInfo": {"name": "example", "version": "1"}}
         elif method == "tools/list":
+            schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+            if discovery == "discover":
+                schema = {"type": "object", "required": ["searchQuery", "limit"], "properties": {
+                    "searchQuery": {"type": "string"}, "limit": {"type": "integer", "default": 5},
+                    "optional": {"type": "string"}, "locale": {"type": "string", "default": "en"},
+                }}
             result = {"tools": [{"name": "example_search", "annotations": {"readOnlyHint": True},
-                                 "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}]}
+                                 "inputSchema": schema}]}
         else:
             assert method == "tools/call"
             calls.append(payload["params"])
@@ -569,9 +589,13 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     assert probe["endpoint"] == endpoint
     tool = probe["tools"][0]
     terms = ("Workers KV expirationTtl", "cacheTtl")
+    expected = [{"searchQuery": q, "limit": 5} if discovery == "discover" else {"query": q} for q in terms]
+    reads = []
     for i, query in enumerate(terms):
         read = run("read", key=f"read{i}", documentation=source_url, endpoint=endpoint, tool=tool["name"], query=query)
-        assert read["arguments"] == {"query": query}
+        assert read["arguments"] == expected[i] and read["query"] == query
+        assert read["read_id"] == repo.get(task.run.run_id).metadata["xiaox_runtime"]["calls"][f"read{i}"]["child_task_id"]
+        reads.append(read)
     from app.application.tools.mcp.external_access import valid_public_observation
     params = {"documentation": source_url, "endpoint": endpoint, "tool": tool["name"], "query": terms[-1]}
     assert not valid_public_observation("read", {**params, "endpoint": doc}, read)
@@ -580,8 +604,76 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     assert read["contract"] == tool["contract"] and read["content"].startswith("Document A")
     if discovery == "discover":
         assert read["sources"] == [{"title": "Document A", "url": doc}]
-    assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", {"query": q}) for q in terms]
+        page = run("document", read_id=reads[0]["read_id"], url=doc)
+        assert page["read_id"] == reads[0]["read_id"] and page["query"] == terms[0]
+        assert "Original reference" in page["content"] and page["read_at"] == reads[0]["retrieved_at"]
+        assert not valid_public_observation("document", {"read_id": reads[1]["read_id"], "url": doc}, page)
+    assert [(c["name"], c["arguments"]) for c in calls] == [("example_search", args) for args in expected]
     assert json.loads(clean_operator_env[0].read_text()) == {"servers": {}}
+
+    # Lose the parent response after successful reads. Only the preceding SQL turn can supply evidence.
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_runtime.conversation_attachments import (
+        linked_public_calls,
+        previous_task_input,
+    )
+    from app.application.ai_chat.chat_evidence import _prepare_history
+    from app.application.ai_chat.conversation_history import persist_chat_turn
+    from app.application.task_conversation_store import TaskConversationStore
+    from app.domain.shared_services.conversation_service import ConversationService
+    from app.infrastructure.tenant_scope import tenant_scope
+    from tests.test_application.test_xiaox_tools import _bind_goal
+
+    first = task.store.close(task.run.run_id, "reconciliation_required").run
+    first.status = "blocked"
+    repo.save(first)
+    with tenant_scope(1):
+        ack = persist_chat_turn("1", first.message, ctx, {"success": False, "run_id": first.run_id},
+                                store=ConversationService())
+        assert ack["status"] == "saved"
+        history = _prepare_history(TaskConversationStore(), ctx, ctx["session_id"], 1)
+    follow = dict(ctx, **history, turn_id="followup")
+    evidence = previous_task_input(follow)
+    prior = evidence["previous_task"]
+    assert prior["source_run_id"] == first.run_id and prior["status"] == "blocked"
+    assert [s["query"] for s in prior["verified_steps"] if s["action"] == "read"] == list(terms)
+    for changed in ({"_conversation_revision": 1}, {"_actor_authorization": None},
+                    {"session_id": "different"}, {"employee_id": "other"}, {"_chat_history_source": "ui"}):
+        assert not previous_task_input({**follow, **changed})
+
+    second = AgentRun(user_id="1", message="请用同一服务再查最后一个词", status="running")
+    second.metadata.update(runtime_context=follow, _xiaox_input_data=evidence,
+                           runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    _bind_goal(second, kind="read")
+    repo.save(second)
+    task.run, task.grant = second, task.store.create(second.run_id)
+    linked = {**params, "source_run_id": first.run_id}
+    assert not linked_public_calls(second, {**linked, "source_run_id": "different"})
+    assert not linked_public_calls(second, {**linked, "endpoint": doc})
+    assert not linked_public_calls(second, {**linked, "tool": "other_search"})
+    assert not linked_public_calls(second, params)
+    assert run("read", key="follow", **linked)["arguments"] == expected[-1]
+    assert len(calls) == 3
+    with monkeypatch.context() as stale:
+        stale.setattr("app.application.tools.mcp.registry._CACHE_TTL_SECONDS", 0)
+        assert {c["action"] for c in linked_public_calls(second, linked)} == {"read"}
+    with monkeypatch.context() as denied:
+        denied.setattr(repo, "latest_task_control", lambda _: object())
+        assert not linked_public_calls(second, linked)
+    if discovery == "query":
+        from tests.fixtures.xiaox_goal_review import assert_reviewed_followup
+
+        assert_reviewed_followup(task, follow, evidence)
+        from app.application.agent_runtime.conversation_attachments import _public_data
+
+        # Pre-upgrade receipts may lack read_id, but must prove what actually left the host.
+        saved = first.metadata["xiaox_runtime"]["calls"]["read0"]
+        data = saved["receipt"]["tool_calls"][0]["output"]["data"]
+        data.pop("read_id")
+        data.pop("retrieved_at")
+        assert _public_data(saved)["arguments"] == expected[0]
+        saved["params"].pop("query")
+        assert not _public_data(saved)
 
 
 def test_public_query_only_uses_original_short_terms_and_preserves_relevant_excerpt():
@@ -599,3 +691,35 @@ def test_public_query_only_uses_original_short_terms_and_preserves_relevant_exce
     intro = raw.split("</result>")[0].replace("x" * 3000, "KV example") + "</result>"
     text, refs = _trial_evidence({}, intro * 2 + raw, "KV expirationTtl")
     assert len(refs) == 2 and refs[1]["url"] == url and "expirationTtl in seconds" in text
+
+
+def test_public_directory_absence_rejection_and_publication_gap_are_distinct(desktop_owner, monkeypatch):
+    from app.application.tools.mcp import external_access as access
+    from app.infrastructure.mcp import client
+
+    ctx, _ = desktop_owner
+    url = "https://docs.example.org/reference"
+    calls = [{"state": "completed", "read_only": True, "tool_id": "internet_search", "action": "query",
+              "receipt": {"verified": True, "success": True, "tool_calls": [{
+                  "tool_id": "internet_search", "action": "query", "status": "completed",
+                  "output": {"success": True, "data": {"sources": [{"url": url}]}}}]}}]
+    monkeypatch.setattr(access, "_trial_calls", lambda *args: calls)
+    monkeypatch.setattr(client, "list_tools", lambda *args: pytest.fail("unproven endpoint"))
+    monkeypatch.setattr(client, "fetch_public_registry", lambda *_: pytest.fail("rejected search must be local"))
+    assert list_external_mcp(ctx, {"query": "Qt"})["data"]["discover_query"] is None
+    assert list_external_mcp(ctx, {"query": "Example-2"})["data"]["discover_query"] == "Example-2"
+    bad = execute_external_mcp("discover", {"query": "Qt"}, ctx)
+    assert bad["error_code"] == "external_mcp_invalid_query" and bad["retryable"] is False
+    for rows, reason in [([], "no_match"), ([{"server": {"name": "org.example/local"}}], "no_eligible_endpoint")]:
+        monkeypatch.setattr(client, "fetch_public_registry", lambda *_: {"servers": rows})
+        params = {"query": "Example-2"}
+        result = execute_external_mcp("discover", params, ctx)
+        assert result["data"]["discovery_status"] == reason and not result["data"]["connected"]
+        assert access.valid_public_observation("discover", params, result["data"])
+    monkeypatch.setattr(client, "fetch_public_document", lambda *_: "<article>Manual for business users</article>")
+    gap = execute_external_mcp("probe", {"documentation": url}, ctx)
+    assert gap["error_code"] == "external_mcp_publication_required"
+    endpoint = execute_external_mcp("probe", {"documentation": url, "endpoint": url}, ctx)
+    assert endpoint["error_code"] == "external_mcp_endpoint_as_source"
+    substituted = execute_external_mcp("document", {"read_id": "other", "url": url}, ctx)
+    assert substituted["error_code"] == "external_mcp_citation_required"

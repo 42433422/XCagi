@@ -841,3 +841,93 @@ def test_review_evidence_view_read_complete_rejects_write_failed_and_unbound_row
         "child-failed": False,
         "child-unbound": False,
     }
+
+
+def _public_read(action, data, params):
+    row = receipt(action)
+    op = {"tool_id": "external_mcp", "action": action, "params": params}
+    row.update(**op, fingerprint=canonical_digest(op))
+    row["receipt"].update(
+        child_updated_at="2026-11-22T10:00:04Z",
+        tool_calls=[dict(**op, status="completed", call_id="c", step_id="s", output={"success": True, "data": data})],
+    )
+    return row
+
+
+@pytest.mark.parametrize("defect", ["", "scope", "time", "source", "excerpt", "reply", "query", "missing"])
+def test_read_evidence_bound_to_original_query_source_time_and_answer(verifier, defect):
+    verifier.run.message = "查公开资料，读取原文说明重试次数。"
+    verifier.output = "原文规定最多重试三次。"
+    _freeze_goals(verifier, "read")
+    source = "https://docs.example.org/policy"
+    params = {"documentation": "https://docs.example.org/guide", "endpoint": "https://docs.example.org/mcp",
+                  "tool": "search", "query": "retry count"}
+    data = dict(**params, arguments={"keywords": "retry count"}, defaults={}, query_field="keywords",
+                read_id="task-read", retrieved_at="2026-11-22T10:00:01Z", contract="digest",
+                content="Policy reference", sources=[{"url": source}], source="anonymous_mcp")
+    page = dict(data, url=source, source="public_document", read_at=data["retrieved_at"],
+                retrieved_at="2026-11-22T10:00:03Z", content="Limit: three retries.")
+    if defect == "scope":
+        page["endpoint"] = "https://other.example.org/mcp"
+    if defect == "time":
+        page["retrieved_at"] = "2026-11-21T10:00:01Z"
+    if defect == "source":
+        data["sources"] = []
+    if defect == "query":
+        data["arguments"] = page["arguments"] = {"keywords": "test"}
+    verifier.rows = [_public_read("read", data, params), _public_read("document", page, {"url": source, "read_id": "task-read"})]
+    g = goal(verifier.run.message, evidence_ids=["child-document"])
+    if defect != "missing":
+        g["read_citations"] = [{
+            "evidence_id": "child-document", "source_excerpt": "two" if defect == "excerpt" else "three retries",
+            "response_excerpt": "重试两次" if defect == "reply" else "重试三次",
+        }]
+    report = _verify_goals(verifier, g)
+    assert report["accepted"] is (not defect), report
+    assert goal_report_coverage(verifier.run.metadata["runtime_goal_contract"], verifier.rows,
+                                verifier.output, [], report)["completed"] is (not defect)
+
+
+def test_declined_read_can_replan_without_erasing_failures_or_granting_writes(verifier):
+    from app.domain.task_lifecycle.runtime_read_failures import recovered_read_candidate
+
+    denied = _public_read("probe", {}, {"documentation": "https://docs.example.org/guide"})
+    denied["state"] = "blocked"
+    denied["receipt"].update(status="blocked", success=False, verified=False,
+                             verification={"accepted": False, "status": "failed"})
+    call = denied["receipt"]["tool_calls"][0]
+    call.update(status="failed", output={"success": False, "execution_status": "not_started"})
+    success = receipt()
+    assert recovered_read_candidate([denied, success])
+    verifier.run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    _freeze_goals(verifier, "read")
+    verifier.rows = [denied, success]
+    report = _verify_goals(verifier, goal(verifier.run.message, evidence_ids=["child-first"]))
+    assert report["accepted"], report
+    assert goal_report_coverage(verifier.run.metadata["runtime_goal_contract"], verifier.rows,
+                                verifier.output, [], report)["completed"]
+    assert denied["state"] == "blocked" and not recovered_read_candidate([success, denied])
+    for change in ({"read_only": False}, {"state": "unknown"}, {"child_run_id": "unbound"}):
+        assert not recovered_read_candidate([{**denied, **change}, success])
+    call["output"]["outcome"] = "unknown"
+    assert not recovered_read_candidate([denied, success])
+
+
+@pytest.mark.parametrize("variant", ["past", "foreign", "new_action"])
+def test_previous_observation_supports_only_the_bound_historical_reply(verifier, variant):
+    from app.domain.task_lifecycle.runtime_receipts import read_goal_requires_review
+
+    verifier.run.message = "上次实际查到什么？"
+    verifier.output = "上次查到三次。"
+    verifier.run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto",
+        _xiaox_input_data={"previous_task": {"source_run_id": "previous", "verified_steps": [
+            {"tool_id": "external_mcp", "action": "read", "child_run_id": "past", "content": "three retries",
+             "observed_at": "2026-11-22T10:00:04Z"}]}})
+    kind = "read" if variant == "new_action" else "reply"
+    _freeze_goals(verifier, kind)
+    assert read_goal_requires_review(verifier.run.metadata["runtime_goal_contract"], [], verifier.output)
+    g = goal(verifier.run.message, kind=kind, evidence_ids=["past" if kind == "read" else "response"])
+    g["read_citations"] = [{"evidence_id": "foreign" if variant == "foreign" else "past",
+                            "source_excerpt": "three retries", "response_excerpt": "三次"}]
+    report = _verify_goals(verifier, g)
+    assert report["accepted"] is (variant == "past"), report

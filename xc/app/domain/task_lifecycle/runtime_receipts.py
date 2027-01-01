@@ -298,6 +298,16 @@ def read_goal_requires_review(contract, rows, output, answers=()):
     """
     from app.domain.conversation.services.chat_tool_intent import requested_office_suffix
 
+    if not rows:
+        inputs = ((contract or {}).get("request") or {}).get("input_data")
+        previous = inputs.get("previous_task") if isinstance(inputs, dict) else None
+        return bool(
+            isinstance(previous, dict) and previous.get("source_run_id") and str(output or "").strip()
+            and contract.get("scope", {}).get("completion_basis") == "receipts"
+            and contract["scope"].get("completion_mode") != "business"
+            and any(isinstance(step, dict) and step.get("content") and step.get("observed_at")
+                    for step in previous.get("verified_steps") or ())
+        )
     return bool(
         (contract or {}).get("scope", {}).get("completion_basis") == "receipts"
         and not requested_office_suffix((contract.get("request") or {}).get("text") or "")

@@ -583,6 +583,10 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(
     provider.rate_limit(app, calls, response, decode=True)
     refused = post(client)
     assert refused.status_code == 429 and "reserved" in refused.text
+    root = metadata["first_failure"]
+    assert root["kind"] == "rate_limited" and root["http_status"] == 429
+    assert root["attempt"] == 1 and root["outcome"] == "not_started"
+    assert store.run.events[-1].data["kind"] == "verification_calls_reserved"
     assert len(calls) == 1 and len(metadata["model_requests"]) == 3
     assert store.run.metadata["runtime_effective_model_route"] == primary.identity
     reviewing(store.run, metadata)
@@ -799,3 +803,29 @@ def test_market_provider_response_id_bound_without_weakening_identity(market_gat
         assert row["diagnostic"]["failure_kind"] == "model_identity_missing"
     assert len(calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 100
+
+
+@pytest.mark.parametrize("tool_failed", [True, False])
+def test_exhausted_execution_calls_keep_reserved_review_and_cannot_replay(gateway, tool_failed):
+    from app.application.agent_runtime.verification_budget import execution_headroom
+    from tests.test_application.test_goal_verification_budget import reserve
+
+    client, store, calls, _, _ = gateway
+    meta = store.binding.metadata
+    meta["runtime_config"]["max_model_calls"] = 12
+    meta["model_requests"] = {str(i): {"state": "completed", "purpose": "execution"} for i in range(10)}
+    reserve(store.run, meta, calls=12)
+    original = {"stage": "tool", "kind": "tool_blocked", "call_id": "a0", "retryable": False}
+    if tool_failed:
+        meta["first_failure"] = original.copy()
+    assert execution_headroom(meta) == {"execution_calls_left": 1, "verification_calls_reserved": 1}
+    assert post(client).status_code == 200
+    assert execution_headroom(meta) == {"execution_calls_left": 0, "verification_calls_reserved": 1}
+    assert post(client).status_code == 429 and len(calls) == 1
+    if tool_failed:
+        assert meta["first_failure"] == original
+        assert store.run.events[-1].data["kind"] == "verification_calls_reserved"
+    else:
+        assert meta["first_failure"]["kind"] == "verification_calls_reserved"
+        assert meta["first_failure"]["outcome"] == "not_started"
+    assert not meta.get("model_reconciliation_required")

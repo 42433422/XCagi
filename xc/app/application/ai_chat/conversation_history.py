@@ -454,14 +454,14 @@ def persist_chat_turn(
     if not owners or None in owners or len(set(owners)) != 1:
         return {"status": "not_authorized"}
     history_user_id = str(owners[0])
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
     delivery_attempt = (
         None
         if _settle_queued
         else prepare_chat_delivery(history_user_id, context, original_response)
     )
     if delivery_attempt is not None:
-        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
         _delivery_result_digest = canonical_digest(delivery_attempt[3])
 
     inner = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
@@ -576,6 +576,7 @@ def persist_chat_turn(
     if queued or _settle_queued:
         harness_metadata["queued_reply"] = True
     if _delivery_result_digest:
+        harness_metadata["delivery_content_digest"] = canonical_digest(reply)
         harness_metadata["delivery_result_digest"] = _delivery_result_digest
     turn_id = str(context.get("turn_id") or "").strip()
 
