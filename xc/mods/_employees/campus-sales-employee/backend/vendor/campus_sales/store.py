@@ -86,6 +86,7 @@ def _default_state(user_id: int) -> dict[str, Any]:
     builder = str(os.environ.get("XCAGI_CAMPUS_DOCS_BUILDER") or "/tmp/xc-campus-docs-build")
     return {
         "version": 1,
+        "order_settled": False,
         "user_id": int(user_id or 0),
         "config": {
             "client_contact": "变树",
@@ -191,7 +192,10 @@ def ensure_builder_dir(user_id: int) -> Path:
 
 
 def missing_cover_fields(user_id: int) -> list[str]:
-    cov = load(user_id).get("cover") or {}
+    st = load(user_id)
+    if st.get("order_settled"):
+        return []
+    cov = st.get("cover") or {}
     return [COVER_LABELS[k] for k in CORE_COVER_KEYS if not str(cov.get(k) or "").strip()]
 
 
@@ -308,16 +312,26 @@ def allowed_targets(user_id: int) -> list[str]:
 
 
 def role_for_contact(user_id: int, contact: str) -> str | None:
-    cfg = load(user_id)["config"]
+    st = load(user_id)
+    cfg = st["config"]
     c = str(contact or "").strip()
     if not c:
         return None
-    if c == str(cfg.get("client_contact") or "").strip():
+    if not st.get("order_settled") and c == str(cfg.get("client_contact") or "").strip():
         return "client"
     bosses = {str(cfg.get("boss_contact") or "").strip(), *[str(x).strip() for x in (cfg.get("boss_aliases") or [])]}
     if c in bosses:
         return "boss"
     return None
+
+
+def is_order_settled(user_id: int) -> bool:
+    return bool(load(user_id).get("order_settled"))
+
+
+def set_order_settled(user_id: int, settled: bool = True) -> dict[str, Any]:
+    update(user_id, lambda st: st.update(order_settled=bool(settled)))
+    return status_snapshot(user_id)
 
 
 def _norm_text(text: str) -> str:
@@ -750,6 +764,7 @@ def status_snapshot(user_id: int) -> dict[str, Any]:
         "employee_id": "campus-sales-employee",
         "employee_name": "校园业务员",
         "user_id": uid,
+        "order_settled": bool(st.get("order_settled")),
         "config": st["config"],
         "cover": st["cover"],
         "missing_cover": missing_cover_fields(uid),

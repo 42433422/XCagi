@@ -1,5 +1,5 @@
 {
-  "lines": 3194287,
+  "lines": 3194431,
   "updated": "2027-01-01",
-  "note": "通用外部MCP接入入口（用户要求做通用不要专门做并授权合入）：external_access.py 服务目录与按 service_id 授权净增约 235 行，input_grants.py 多预设授权与只读白名单净增约 75 行，mcp/config.py 公开目录元数据净增 37 行，tool_permission.py 只读 MCP 授权门净增 11 行，专项与协议测试净增约 330 行，CHANGELOG 增加 1 条说明；删除 x-docs 专属硬编码分支后由通用逻辑替代"
+  "note": "新增校园订单结单状态与路由解绑、自然接话提示词、本地库连续未读消息聚合及对应回归测试"
 }

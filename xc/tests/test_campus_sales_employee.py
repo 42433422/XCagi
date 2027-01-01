@@ -534,3 +534,45 @@ def test_owner_boss_private_uses_xiaox_text_not_campus(monkeypatch):
     assert not campus.called
     assert llm.await_count == 1
     assert "身份尚未经" in llm.await_args.args[0]
+
+
+def test_settled_order_unbinds_client_and_stops_cover_nagging(mod):
+    assert mod.route_role(7, "变树") == "client"
+    calls = []
+
+    async def fake_llm(system_prompt, user_prompt):
+        calls.append((system_prompt, user_prompt))
+        return '{"reply":"新年快乐！"}'
+
+    snap = mod.set_order_settled(7, True)
+    assert snap["order_settled"] is True and snap["missing_cover"] == []
+    assert mod.store.missing_cover_fields(7) == []
+    assert mod.route_role(7, "变树") is None
+    assert mod.route_role(7, "泷") == "boss"
+
+    turn = asyncio.run(mod.handle_wechat_turn(7, "变树", "client", "新年快乐", [], fake_llm))
+    assert turn["order_settled"] is True and not turn.get("queued")
+    pt = asyncio.run(mod.proactive_tick(7, fake_llm, force=True))
+    assert pt["action"] == "order_settled"
+    assert calls == [] and mod.store.load(7)["outbox"] == []
+
+    mod.set_order_settled(7, False)
+    assert mod.route_role(7, "变树") == "client"
+
+
+def test_client_prompt_prioritizes_greeting_over_cover_push(mod):
+    captured = []
+
+    async def fake_llm(system_prompt, user_prompt):
+        captured.append((system_prompt, user_prompt))
+        return '{"reply":"新年快乐，天天开心！"}'
+
+    asyncio.run(mod.handle_wechat_turn(
+        7, "变树", "client", "新年快乐修辞科技\n[捂脸][捂脸][捂脸]",
+        ["对方：新年快乐修辞科技", "对方：[捂脸][捂脸][捂脸]"], fake_llm,
+    ))
+    assert captured
+    prompt = captured[0][1]
+    assert "要推进正事" not in prompt
+    assert "优先自然接对方当前话题" in prompt
+    assert "【对方刚发来的新消息】\n变树：新年快乐修辞科技\n[捂脸][捂脸][捂脸]" in prompt

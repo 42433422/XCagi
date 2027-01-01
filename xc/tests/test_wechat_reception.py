@@ -208,3 +208,36 @@ async def test_signed_admin_owner_with_local_user_role(monkeypatch):
         campus.assert_awaited_once()
     finally:
         gate.local_admin_request.reset(token)
+
+
+def test_settled_campus_order_falls_back_to_normal_xiaox_chat(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from app.application import user_cs_im_bridge
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_CAMPUS_SALES_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setattr(wechat_reception, "_CAMPUS_MODULE", None)
+    monkeypatch.setattr(user_cs_im_bridge, "is_explicit_wechat_contact", lambda c: False)
+    monkeypatch.setattr(user_cs_im_bridge, "looks_like_group", lambda c: False)
+    monkeypatch.setattr(wechat_reception, "_wechat_bridge_modules", lambda: [])
+
+    async def no_cs(*args, **kwargs):
+        return None
+
+    async def fake_chat(request, body):
+        return {"success": True, "response": "新年快乐！祝你心想事成"}
+
+    monkeypatch.setattr("app.application.user_cs_im_bridge.reply_wechat", no_cs)
+    monkeypatch.setattr("app.application.ai_chat.compat.entry.execute_compat_chat", fake_chat)
+
+    campus = AsyncMock(return_value={"action": "queued"})
+    monkeypatch.setattr(wechat_reception, "_generate_campus_reply", campus)
+    before = asyncio.run(generate_reply(object(), {"user_id": 7}, {"contact": "变树", "message": "新年快乐"}))
+    assert before["action"] == "queued" and campus.called
+
+    campus.reset_mock()
+    wechat_reception._campus_module().set_order_settled(7, True)
+    out = asyncio.run(generate_reply(object(), {"user_id": 7}, {"contact": "变树", "message": "新年快乐"}))
+    assert not campus.called
+    assert out["action"] == "send" and out["reply"] == "新年快乐！祝你心想事成"

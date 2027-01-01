@@ -139,9 +139,14 @@ def _state_brief(user_id: int) -> str:
     gen_info = "正在生成中" if d.get("running") else (f"最近生成于 {time.strftime('%m-%d %H:%M', time.localtime(d['generated_at']))}" if d.get("generated_at") else "尚未跑过生成")
     if d.get("last_error"):
         gen_info += f"（上次错误：{str(d['last_error'])[:120]}）"
+    cover_line = (
+        "订单状态：已结单（该客户订单已完成结算交付，不再追补封面或资料）。"
+        if st.get("order_settled")
+        else f"封面信息：{cov_desc}。核心待补字段：{'、'.join(miss) if miss else '已齐'}。"
+    )
     return (
         f"当前选题：{st['config'].get('topic')}题《{st['config'].get('topic_title')}》（当前生成脚本按01题完整编制）。\n"
-        f"封面信息：{cov_desc}。核心待补字段：{'、'.join(miss) if miss else '已齐'}。\n"
+        f"{cover_line}\n"
         f"资料生成状态：{gen_info}（文件由系统按 key 统一打包发送，你无需也无法访问任何本地文件路径）。\n"
         f"当前真实可发送文件 key：{files_desc}。\n"
         f"外发队列：待发送 {pend} 条，失败 {fail} 条。\n"
@@ -357,6 +362,8 @@ async def handle_wechat_turn(
         return {"queued": False, "reason": "非校园业务员对接联系人"}
     if is_group:
         return {"queued": False, "reason": "群聊不启用校园业务员私聊业务逻辑"}
+    if role == "client" and store.is_order_settled(user_id):
+        return {"queued": False, "reason": "订单已结单，交普通聊天回复", "order_settled": True}
     if not store.is_new_incoming(user_id, contact, message):
         return {"queued": False, "reason": "重复消息（15分钟内已受理）", "duplicate": True}
 
@@ -381,7 +388,7 @@ async def handle_wechat_turn(
             f"【业务状态】\n{brief}\n\n【对话上下文】\n{hist_txt}\n\n"
             f"【对方刚发来的新消息】\n{contact}：{message}\n\n"
             "【请决策并只输出一个 JSON 对象】字段：\n"
-            '- reply: string，你回给客户的微信消息（1到4句口语，专业自然）。若对方只是简单确认或闲聊但交付/跟进还没做完，别只回「好的」，要推进正事。\n'
+            '- reply: string，你回给客户的微信消息（1到4句口语，专业自然）。优先自然接对方当前话题：祝福、寒暄、夸奖、表情或闲聊先回应当下话题本身，绝不生硬转到催封面或追问资料；只有对方主动谈业务、问进度/文件或补充资料时才围绕工单推进（如确实还缺封面字段最多顺带提一次）。对话中“我：”是我方已发消息，“对方：”才是客户说的。\n'
             '- send_files: string[]，本次要随消息发给客户发文件 key 列表（只能从上文“当前真实可发送文件 key”里选，如 ["zip"] 或 ["report_pdf"]；不需要发文件就给 []，绝不要虚构 key 或在文字里谎称已发不在列表里的文件）。\n'
             '- cover_updates: object，若对方这条消息给出了实习封面的姓名 name / 学号 student_id / 班级 class_name / 小组成员 group / 指导教师 advisor 才填对应字段，否则 {}。\n'
             '- remember: string[]，需要记住的新业务事实（0到3条，没有就 []）。\n'
@@ -560,6 +567,8 @@ def generate_parent_receipt(user_id: int, *, to_client: bool) -> dict[str, Any]:
 async def proactive_tick(user_id: int, llm: LlmFn, force: bool = False) -> dict[str, Any]:
     """允许主动发的落地：交付已完成初稿、主动追问缺失封面信息、或按进度汇报。严格去重限频。"""
     st = store.load(user_id)
+    if st.get("order_settled"):
+        return {"ok": True, "action": "order_settled"}
     if not st["config"].get("proactive_enabled") and not force:
         return {"ok": True, "action": "disabled"}
     if not force and store.get_notified(user_id, "last_proactive_tick", 60):
