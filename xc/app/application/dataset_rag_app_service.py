@@ -89,7 +89,7 @@ from app.application.dataset_rag.models import _stable_document_id as _stable_do
 from app.application.dataset_rag.models import _utc_now_iso as _utc_now_iso
 from app.application.dataset_rag.public_access import DatasetPublicAccess
 from app.application.dataset_rag.quality_review import DatasetQualityReview
-from app.application.dataset_rag.query_gaps import DatasetQueryGapStore
+from app.application.dataset_rag.query_gaps import DatasetQueryGapStore, gap_receipt
 from app.application.dataset_rag.rebuild_coordinator import (
     REBUILD_TERMINAL_STATUSES as REBUILD_TERMINAL_STATUSES,
 )
@@ -529,12 +529,12 @@ class DatasetRagApplicationService(DatasetStorageRuntime):
             result["query"] = query
         gap_query = _gap_original_query if _gap_original_query is not None else original_query
         if result.get("success") and not result.get("chunks") and gap_query:
-            if self._record_query_gap(
+            outcome = self._record_query_gap(
                 dataset_id,
                 gap_query,
                 str(result.get("tenant_id") or tenant_id),
-            ) is False:
-                result["query_gap_recording_unconfirmed"] = True
+            )
+            gap_receipt(result, outcome)
         return result
 
     set_chunk_enabled = component_method("_documents", DocumentLifecycle.set_chunk_enabled)

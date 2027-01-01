@@ -55,7 +55,7 @@ class SemanticChunker:
         self._embedder = embedder
         self._threshold = threshold
         self._min_chunk_chars = min_chunk_chars
-        self._max_chunk_chars = max_chunk_chars
+        self._max_chunk_chars = max(1, max_chunk_chars)
 
     def split_by_semantic(self, text: str, threshold: float | None = None) -> list[Chunk]:
         """
@@ -70,15 +70,9 @@ class SemanticChunker:
         thr = threshold if threshold is not None else self._threshold
         sentences = self._split_sentences(text)
         if len(sentences) < 2:
-            return [
-                Chunk(
-                    text=text,
-                    chunk_index=0,
-                    char_start=0,
-                    char_end=len(text),
-                    strategy="semantic",
-                )
-            ]
+            return self._merge_chunks(
+                [Chunk(text=text, chunk_index=0, char_start=0, char_end=len(text))], text
+            )
 
         # 1) 计算相邻句相似度
         try:
@@ -173,7 +167,7 @@ class SemanticChunker:
         return sentences
 
     def _oversize_spans(self, start: int, end: int, text: str) -> list[tuple[int, int]]:
-        limit = max(100, self._max_chunk_chars)
+        limit = self._max_chunk_chars
         spans: list[tuple[int, int]] = []
         pos = start
         while pos < end:
@@ -210,6 +204,9 @@ class SemanticChunker:
                 )
 
         for s, e in spans:
+            if buf_s is not None and e - buf_s > self._max_chunk_chars:
+                emit(buf_s, buf_e)
+                buf_s = None
             if buf_s is None:
                 buf_s, buf_e = s, e
             else:
