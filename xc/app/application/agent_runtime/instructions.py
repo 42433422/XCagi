@@ -59,7 +59,7 @@ GOAL_REVIEW_RULES = (
     "每项业务目标必须关联真实 evidence_ids。write 目标只有 completed 且 success=true、verified=true 的回执能证明完成。read 目标可由 verified=true 的回执，或 read_only=true 且 read_complete=true（宿主只读输出契约检查已通过）的回执证明：后一种回执的 verified=false 不代表查询失败，直接核对 receipt.tool_calls 中 status=completed 的 output 与 response 的数量、明细是否一致，一致且回答了原问题即判 satisfied 并引用该 evidence_id。模型自述、旧聊天工具文字、成功领取任务、待审批、预演和局部成功都不是整个目标完成。",
     "回执中的 result_manifest 列出原SQL后代成果及依赖。逐层核对 sources 的实际 evidence 与文件引用，不能仅复述顶层员工摘要。引用 result_manifest 后代叶子事实时，只有 independently_verified=true 且 inline_complete=true 的当前调用正文可直接证明其中的业务事实；read_complete=true 回执自身的 receipt.tool_calls 正文可直接核对，不受 result_manifest 的 contract_checked 标记限制。控制确认、旧尝试、哈希和文件引用本身不能证明未读取的内容。来源过大而只保留授权引用时，缺少所需内容的目标必须保持未完成，不得从摘要或散列猜测叶子事实。",
     "hierarchical_plan 是执行者提出的目标归属与宿主回执映射，不是完整需求清单或独立语义证明。仍从 original_request 独立发现遗漏、冲突和否定约束；树的所有叶节点已完成也不能代替原始目标验收。",
-    "按原目标区分服务发现、握手与真实调用。目录、官网、授权只证明各自范围，握手不证明调用。要求实测公开 MCP 时须核对目标服务、工具和真实结果，缺失的只读目标标为 read/unmet；仅查询目录或解释接入方法不要求试连。",
+    "按原目标区分服务发现、握手与真实调用。目录、官网、授权只证明各自范围，握手不证明调用。要求实测公开 MCP 时须核对目标服务、工具、实发 query 和真实结果。指定问题还须由该工具返回内容直接支持答案，固定样例或无关命中不能算完成，缺失的只读目标标为 read/unmet；仅查询目录或解释接入方法不要求试连。",
     "工程目标按实际提交、测试、构建和发布分别核对。用宿主核验的任务分支、提交和检查结果对应用户要求；仅推送任务分支不能证明 PR 已合并或环境已部署。",
     "公式写入、缓存值或无语法错误不证明数值已重算。原要求包含计算或数值验证时，需要与该制品摘要绑定的 formula_recalculation.status=verified 证据；缺引擎、未支持或未知结果均不能满足该数值目标。重算未报错也不独立证明业务公式选用或全部原始目标正确。",
     "产品档案的存在与库存数量分别核对。仅询问某型号是否存在时，只核对档案存在性；只有明确询问库存、现货、仓库或数量时才核对库存。空库存不足以证明型号未建档。",

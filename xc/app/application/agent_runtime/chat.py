@@ -84,7 +84,7 @@ _PUBLIC_DISCOVERY = (
     "用 internet_search.query 查公开文档，缺少可核实来源可改用 external_mcp.discover，"
     "用一个英文厂商或服务词查官方注册目录。禁止外发私有信息。"
     "用本任务已核实的 documentation 调 external_mcp.probe 临时握手，再用同一来源、端点和返回的工具名"
-    "调 external_mcp.read 做公开只读实测，不安装、不改配置、不申请持久授权。"
+    "及 query 调 external_mcp.read。只提取本轮原文必要的公开英文技术词，空格分隔，保留大小写。核实结果能回答原题，不安装、不改配置、不申请持久授权。"
     "遇阻且允许自选时，依据原因换合规候选。报告实际结果或已验证的阻塞。"
 )
 
