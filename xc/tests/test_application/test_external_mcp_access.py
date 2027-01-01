@@ -513,7 +513,7 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     actor = SimpleNamespace(context=ctx, factory=factory, user_id=1, tenant_id=1)
     task = _make_bridge(
         lambda **kw: actor, monkeypatch, tmp_path, kind="read", direct=True, customer_names=(),
-        message="查询未登记的公开 MCP，检索 Workers KV expirationTtl 和 cacheTtl，先核对官网，再试连并实际检索，不保留长期配置。",
+        message="查询未登记的公开 MCP，检索 Workers KV expirationTtl 和 cacheTtl 的默认保留期限，先核对官网，再试连并实际检索，不保留长期配置。",
     )
     repo = task.store.repository
     monkeypatch.setattr(run_repository, "_agent_run_repository", repo)
@@ -618,7 +618,7 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
         "call_id": "invalid-query", "retryable": False,
     }
     assert saved["calls"]["invalid-query"]["receipt"]["verification"]["accepted"] is False
-    terms = ("Workers KV expirationTtl", "cacheTtl")
+    terms = ("Workers KV expirationTtl", "cacheTtl" if discovery == "query" else "默认 保留期限")
     expected = [{"searchQuery": q, "limit": 5} if discovery == "discover" else {"query": q} for q in terms]
     reads = []
     for i, query in enumerate(terms):
@@ -778,3 +778,15 @@ def test_query_faults_point_to_the_argument_without_echoing_private_terms():
     assert _query_issue("finish", "Service Bus queues lock duration default", original) is None
     assert _query_issue("finish", "Service Bus", issued=["Service Bus"]) is None
     assert _query_issue("finish", "Service Bus", "Service Bus")[0] == "query_whole_message"
+
+def test_chinese_public_query_is_a_minimal_original_excerpt():
+    from app.application.tools.mcp.external_access import _query_issue
+
+    task = "请通过公开服务查询密钥保管库软删除的默认保留期限。客户姓名张三，密码：机密词，令牌为秘密值。"
+    for query in ("密钥保管库 软删除 保留期限", "软删除 默认"):
+        assert _query_issue(task, query) is None
+        assert _query_issue("上次结果呢", query, task) is None
+    for query in ("张三", "机密词", "秘密值", "Key Vault", "默认 天数", "保留天数", "软删 除", "默认，保留"):
+        assert _query_issue(task, query)
+    assert _query_issue("查询公开资料", "查询 公开资料")[0] == "query_whole_message"
+    assert _query_issue("请查中文文档", "中文文档 私人", "内部私人项目")[0] == "query_scope"

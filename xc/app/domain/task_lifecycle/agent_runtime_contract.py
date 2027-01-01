@@ -495,8 +495,9 @@ def validate_goal_review(
         selected = set(goal.evidence_ids)
         if len(selected) != len(goal.evidence_ids) or selected - evidence.keys() - {"response"}:
             errors.append(f"目标 {goal.goal_id} 引用了不存在的回执")
-        if not models.read_citations_valid(goal, selected, evidence, read_evidence, output, contract["request"]):
-            errors.append(f"目标 {goal.goal_id} 的公开查询范围、实发参数、时点或原文与答复引文无法对应")
+        issue = models.read_citation_issue(goal, selected, evidence, read_evidence, output, contract["request"])
+        if issue:
+            errors.append(f"目标 {goal.goal_id} 的公开查询范围、实发参数、时点或原文与答复引文无法对应。{issue}")
         if is_deferred_reply_preference(contract["request"]["text"], goal):
             # 跨轮回复偏好由宿主依据原文识别，本轮只记录待观察，不算已核验。
             deferred_preferences += 1
@@ -539,7 +540,9 @@ def validate_goal_review(
             elif any(not admissible.get(key, {}).get("read_only", True) for key in receipts):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
         elif goal.status != "satisfied" or (selected - {"response"}) - verified.keys() - attempts:
-            errors.append(f"约束 {goal.goal_id} 的核验无效")
+            invalid = sorted(selected - {"response"} - verified.keys() - attempts)
+            detail = "。以下回执不能证明约束已满足 " + "、".join(invalid) if invalid else ""
+            errors.append(f"约束 {goal.goal_id} 的核验无效{detail}")
     if deferred_preferences and not any(
         goal.kind == "reply"
         and goal.status == "satisfied"

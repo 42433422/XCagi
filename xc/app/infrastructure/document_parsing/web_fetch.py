@@ -119,7 +119,7 @@ def _read_limited(response) -> bytes:
     return b"".join(chunks)
 
 
-def extract_html_text(html: str, *, url: str = "") -> tuple[str, str]:
+def extract_html_text(html: str, *, url: str = "", markdown: bool = False) -> tuple[str, str]:
     """从 HTML 提取 (正文, 标题)；无正文抛 ValueError。URL 导入与本地 HTML 共用。"""
     try:
         import trafilatura
@@ -130,6 +130,7 @@ def extract_html_text(html: str, *, url: str = "") -> tuple[str, str]:
             include_comments=False,
             include_tables=True,
             favor_recall=True,
+            output_format="markdown" if markdown else "txt",
         )
         meta = trafilatura.extract_metadata(html, default_url=url)
         title = str(getattr(meta, "title", "") or "")

@@ -740,3 +740,71 @@ def test_compensation_uses_current_history_evidence(monkeypatch, live, cited, ex
     assert not task.compensable_verification(run, [])
     if not live and cited:
         assert contract_module.valid_compensation_review(report["review"], {}, {}, "Green: 23")
+
+
+def _first_turn_errors(rows, output, assessment):
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        goal_evidence_snapshot,
+        goal_review_spans,
+        validate_goal_review,
+    )
+
+    run = AgentRun(user_id="owner", message=assessment["source"])
+    run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    contract = build_goal_contract(run, review_at_delivery=True)
+    snapshot = goal_evidence_snapshot(contract, rows, output)
+    assert not snapshot["conflicts"]
+    [span] = goal_review_spans(contract)
+    assessment["source_span_ids"] = [span["span_id"]]
+    return validate_goal_review(review(assessment), contract, snapshot, output, source_batch=[span])[1]
+
+
+def test_public_table_citations_separate_original_text_metadata_and_markdown():
+    from tests.test_application.test_xiaox_goal_verifier import _public_read
+
+    url = "https://docs.example.org/sensor"
+    params = {"documentation": "https://docs.example.org/ref", "endpoint": "https://docs.example.org/mcp",
+              "tool": "lookup", "query": "refresh interval"}
+    result = dict(params, arguments={"query": params["query"]}, defaults={}, query_field="query",
+                  read_id="task-read", retrieved_at="2026-11-22T10:00:01Z", contract="digest",
+                  content=f"Sensor guide\nOutdoor sensors refresh every 37 minutes.\n{url}",
+                  sources=[{"url": url, "title": "Sensor guide"}])
+    line = "| Outdoor | 37 minutes |"
+    page = dict(result, url=url, read_at=result["retrieved_at"], retrieved_at="2026-11-22T10:00:03Z",
+                content=f"| Sensor | Interval |\n|---|---|\n{line}")
+    rows = [_public_read("read", result, params), _public_read("document", page, {"read_id": "task-read", "url": url})]
+    output = f"**Outdoor interval** is 37 minutes.\n**Source:** {url}"
+    item = goal("Check outdoor sensor interval.", evidence_ids=["child-read", "child-document"])
+    search = {"evidence_id": "child-read", "source_excerpt": "Outdoor sensors refresh every 37 minutes.",
+              "response_excerpt": f"**Source:** {url}"}
+    document = {"evidence_id": "child-document", "source_excerpt": line, "response_excerpt": output.splitlines()[0]}
+    item["read_citations"] = [search, document]
+    assert not _first_turn_errors(rows, output, item)
+    document["response_excerpt"] = "37 minutes"
+    assert not _first_turn_errors(rows, output, item)
+    fact = search["source_excerpt"]
+    for excerpt in ("Sensor guide", url, line, json.dumps(result["sources"][0])):
+        search["source_excerpt"] = excerpt
+        [issue] = _first_turn_errors(rows, output, item)
+        assert "原文摘录，child-read" in issue and "content" in issue and "答复摘录" not in issue
+    search["response_excerpt"] = f"Source: {url}"
+    document["response_excerpt"] = "Outdoor interval is 37 minutes."
+    [issue] = _first_turn_errors(rows, output, item)
+    assert "原文摘录，child-read" in issue and "答复摘录，child-document、child-read" in issue and "Markdown" in issue
+    search["source_excerpt"] = fact
+    [issue] = _first_turn_errors(rows, output, item)
+    assert "原文摘录" not in issue and "答复摘录，child-document、child-read" in issue
+
+
+@pytest.mark.parametrize("state", ["blocked", "failed", "completed"])
+def test_unverified_read_attempt_cannot_prove_a_read_only_constraint(state):
+    attempt = receipt("attempt")
+    attempt["state"] = state
+    attempt["receipt"].update(status=state, success=state == "completed", verified=False)
+    rows = [attempt, receipt("verified")]
+    item = goal("Keep the task read only.", kind="constraint", evidence_ids=["child-verified"])
+    assert not _first_turn_errors(rows, "Checked", item)
+    item["evidence_ids"].append("child-attempt")
+    [issue] = _first_turn_errors(rows, "Checked", item)
+    assert "约束" in issue and "child-attempt" in issue and "child-verified" not in issue

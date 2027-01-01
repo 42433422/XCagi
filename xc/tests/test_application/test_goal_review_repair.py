@@ -515,3 +515,83 @@ def test_three_successive_json_revisions_keep_the_public_draft_and_user_terms(ve
                 {"role": "assistant", "content": verifier.output},
             ]
         )
+
+
+@pytest.mark.parametrize("case", ["excerpt", "constraint", "drop_id", "judgment", "spent", "last_call", "binding", "unsettled"])
+def test_delivery_review_repairs_only_its_own_evidence_links(verifier, case):
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        goal_report_coverage,
+        goal_review_spans,
+    )
+    from tests.test_application.test_xiaox_goal_verifier import _public_read
+
+    run = verifier.run
+    run.message = "查询公开文档说明重试次数，只读操作。"
+    run.metadata.update(runtime_completion_basis="receipts", runtime_completion_mode="auto")
+    contract = build_goal_contract(run, review_at_delivery=True)
+    run.metadata["runtime_goal_contract"] = contract
+    spans = [s["span_id"] for s in goal_review_spans(contract)]
+    verifier.output = "文档规定最多重试三次。"
+    params = {"documentation": "https://docs.example.org/guide", "endpoint": "https://docs.example.org/mcp",
+              "tool": "search", "query": "retry count"}
+    data = dict(**params, arguments={"query": "retry count"}, defaults={}, query_field="query",
+                read_id="task-read", retrieved_at="2026-11-22T10:00:01Z", contract="digest",
+                content="Limit: three retries.", sources=[], source="anonymous_mcp")
+    if case == "binding":
+        data["arguments"]["query"] = "different"
+    denied = _public_read("probe", {}, {})
+    denied["state"] = "blocked"
+    denied["receipt"].update(status="blocked", success=False, verified=False, verification={"accepted": False})
+    denied["receipt"]["tool_calls"][0].update(status="failed", output={"success": False, "execution_status": "not_started"})
+    verifier.rows = [denied, _public_read("read", data, params), receipt("second")]
+    read = goal("查询公开文档说明重试次数", evidence_ids=["child-read"])
+    read.update(source_span_ids=spans, read_citations=[
+        {"evidence_id": "child-read", "source_excerpt": "three retries", "response_excerpt": "重试三次"}
+    ])
+    condition = goal("只读操作", kind="constraint", evidence_ids=["child-read", "child-second"])
+    condition["source_span_ids"] = spans
+    fixed = review(read, condition)
+    bad = copy.deepcopy(fixed)
+    if case in ("constraint", "drop_id", "unsettled"):
+        bad["goals"][1]["evidence_ids"].append("child-probe")
+        if case == "unsettled":
+            denied["receipt"]["reconciliation_required"] = True
+        if case == "drop_id":
+            condition["evidence_ids"].pop()
+    else:
+        bad["goals"][0]["read_citations"][0]["response_excerpt"] = "最多重试3次"
+        if case == "judgment":
+            read["status"] = "unmet"
+        if case == "spent":
+            run.metadata["xiaox_runtime"]["goal_format_retry_used"] = True
+        if case == "last_call":
+            runtime = run.metadata["xiaox_runtime"]
+            runtime["runtime_config"] = {"max_model_calls": 1 + len(runtime.get("model_requests", {}))}
+    frozen = copy.deepcopy(verifier.rows)
+    if case == "excerpt":
+        from app.application.agent_runtime.goal_verification_task import restore_review_repair
+
+        verifier.replies = [response(bad), response(fixed)]
+        progress = []
+        report = _verify_with_reservation(verifier, consume_format_retry=lambda: True,
+                                          on_progress=lambda item: progress.append(copy.deepcopy(item)))
+        settled = next(item for item in progress if item["state"] == "response_received" and item["attempt"] == 2)
+        replayed = _verify_with_reservation(verifier, replay_response=settled)
+        assert replayed["accepted"] and replayed["attempts"][0]["replayed_settled_response"]
+        assert replayed["review"] == report["review"] and len(verifier.requests) == 2
+        with pytest.raises(ValueError):
+            restore_review_repair(run, settled, settled["input"], source_batch=[])
+    else:
+        report = _verify_repair(verifier, bad, fixed)
+    accepted = case in ("excerpt", "constraint")
+    assert report["accepted"] is accepted, report
+    assert goal_report_coverage(contract, verifier.rows, verifier.output, [], report)["completed"] is accepted
+    attempts = {"unsettled": 0, "spent": 1, "last_call": 1, "binding": 1}
+    assert verifier.rows == frozen and len(verifier.requests) == attempts.get(case, 2)
+    if len(verifier.requests) == 2:
+        first, second = map(_payload, verifier.requests)
+        for key in ("source_batch", "original_request", "response", "evidence"):
+            assert first[key] == second[key]
+        field = "evidence_ids" if case in ("constraint", "drop_id") else "read_citations"
+        assert second["review_repair"]["allowed_fields"] == [field]
+        assert all(json.loads(r.content)["tools"] == [] for r in verifier.requests)
