@@ -587,3 +587,17 @@ def test_pending_claim_freezes_commerce_identity_but_allows_other_crm_changes(
     assert evidence["crm"]["payment"] == before["crm"]["payment"]
     assert evidence["runs"][0]["session_id"] == evidence["delivery_generation"] == sid
     assert state.calls == [sid] and later_audits == audits == 1
+
+
+@pytest.mark.parametrize("status", ["unpaid", "partial", "paid"])
+def test_manual_state_cannot_rebind_checkout_reference(client, paid_ticket, status):
+    state = paid_ticket
+    admin = _make_user("reference_admin", admin=True)
+    before = stored(state)
+    with _as_user(admin):
+        result = client.post(
+            f"/api/customer-service/custom-deliveries/{state.ticket_id}/crm",
+            json={"section": "payment", "status": status, "amount": 100, "reference": "OTHER"},
+        )
+    assert result.status_code == 409
+    assert stored(state) == before

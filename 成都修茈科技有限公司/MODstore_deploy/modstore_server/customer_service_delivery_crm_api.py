@@ -113,10 +113,12 @@ async def update_custom_delivery_crm(
         quote_amount = float(quote.get("amount") or 0)
         if status == "paid" and quote_amount > 0 and float(body.amount or 0) < quote_amount:
             raise HTTPException(409, "到账金额小于已确认报价，应记为部分收款")
-        if status == "paid" and custom_delivery_pricing_mode(evidence) == "post_delivery_addon":
-            reference = body.reference.strip()
-            if reference != crm["payment"].get("reference"):
-                raise HTTPException(409, "收款单号与本工单不一致")
+        addon = custom_delivery_pricing_mode(evidence) == "post_delivery_addon"
+        reference = body.reference.strip()
+        if addon and reference != (crm["payment"].get("reference") or ""):
+            # A manual intermediate state must not rebind the next reconciliation.
+            raise HTTPException(409, "收款单号与本工单不一致")
+        if addon and status == "paid":
             order = find_matching_paid_order(int(ticket.user_id), expected_out_trade_no=reference)
             try:
                 actual = verified_delivery_amount(order, quote, ticket.user_id, reference)
