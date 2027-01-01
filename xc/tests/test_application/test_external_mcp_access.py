@@ -570,7 +570,9 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
                 assert payload["params"]["arguments"] == {"file": "info.html"}
                 result["content"][0]["text"] = "The original public document"
             elif discovery == "discover":
-                item = {"title": "Document A", "content": "section " * 400, "contentUrl": doc}
+                term = payload["params"]["arguments"]["searchQuery"]
+                body = term + "\n" + "section\n" * 310 + term + ": 214 seconds."
+                item = {"title": "Document A", "content": body, "contentUrl": doc}
                 result["structuredContent"] = {"results": [item]}
                 result["content"][0]["text"] = "Source: info.html"
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
@@ -674,6 +676,8 @@ def test_mirrored_owner_discovers_and_reads_public_mcp_in_one_sql_run(
     follow = dict(ctx, **history, turn_id="followup")
     evidence = previous_task_input(follow)
     prior = evidence["previous_task"]
+    if discovery == "discover":
+        assert all("214 seconds" in s["content"] for s in prior["verified_steps"] if s["action"] == "read")
     assert prior["source_run_id"] == first.run_id and prior["status"] == "blocked"
     assert [s["query"] for s in prior["verified_steps"] if s["action"] == "read"] == list(terms)
     for changed in ({"_conversation_revision": 1}, {"_actor_authorization": None},

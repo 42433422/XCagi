@@ -206,6 +206,8 @@ def test_running_or_successful_anchor_is_not_displaced(anchor_status, anchor_con
         ("missing-pointer", "feed_pointer_missing"),
         ("mismatched-signature", "feed_metadata_unverified"),
         ("wrong-build", "feed_metadata_unverified"),
+        ("stable", "metadata_present_pending_client_acceptance"),
+        ("stable-drift", "feed_metadata_unverified"),
         ("metadata-only", "metadata_present_pending_client_acceptance"),
     ],
 )
@@ -227,10 +229,15 @@ def test_official_download_is_not_desktop_same_version_update_acceptance(case, e
     if case != "download-only":
         manifest["channels"]["auto_update"] = {"base_url": origin}
         manifest["update_metadata_signatures"] = {"win": signature, "mac": signature}
+    stable = "https://xiu-ci.com/releases/stable"
+    if case == "stable":
+        manifest["channels"]["auto_update"]["base_url"] = stable
     calls = []
 
     def read_feed(url):
         calls.append(url)
+        if case == "stable-drift" and url.startswith(stable):
+            return "wrong"
         if case == "missing-pointer":
             return None
         return (
@@ -239,12 +246,16 @@ def test_official_download_is_not_desktop_same_version_update_acceptance(case, e
             + ("wrong" if case == "mismatched-signature" else signature)
         )
 
-    result = inspect_desktop_ota(lambda url: manifest, read_feed, evidence)
+    frozen = f"https://xiu-ci.com/releases/builds/{VERSION}/{sha}/manifest.json"
+    url = frozen if case == "stable" else f"{origin}/manifest.json"
+    result = inspect_desktop_ota({url: manifest}.__getitem__, read_feed, evidence, {"manifest_url": url})
     assert result["state"] == expected
     if case == "download-only":
         assert result["official_download_ready"] is True and calls == []
-    if case == "metadata-only":
-        assert calls == [f"{origin}/enterprise/latest.yml", f"{origin}/enterprise/latest-mac.yml"]
+    if case in {"metadata-only", "stable"}:
+        assert {f"{stable}/enterprise/latest.yml", f"{stable}/enterprise/latest-mac.yml"} <= set(calls)
+        if case == "metadata-only":
+            assert {f"{origin}/enterprise/latest.yml", f"{origin}/enterprise/latest-mac.yml"} <= set(calls)
         assert "accepted" not in result["state"]
 
 

@@ -46,8 +46,6 @@ vi.mock('electron', () => ({
   },
 }))
 
-const savedEnv: Record<string, string | undefined> = {}
-
 beforeEach(() => {
   vi.resetModules()
   mocks.handlers.clear()
@@ -62,27 +60,11 @@ beforeEach(() => {
   mocks.autoUpdater.isUserWithinRollout.mockResolvedValue(true)
   mocks.autoUpdater.checkForUpdates.mockResolvedValue({})
   vi.unstubAllEnvs()
-  savedEnv.XCAGI_UPDATE_URL = process.env.XCAGI_UPDATE_URL
-  savedEnv.XCAGI_UPDATE_ED25519_PUBLIC_KEY = process.env.XCAGI_UPDATE_ED25519_PUBLIC_KEY
-  savedEnv.XCAGI_UPDATE_CHANNEL = process.env.XCAGI_UPDATE_CHANNEL
-  savedEnv.XCAGI_PRODUCT_VERSION = process.env.XCAGI_PRODUCT_VERSION
-  savedEnv.XCAGI_BUILD_SHA = process.env.XCAGI_BUILD_SHA
-  savedEnv.XCAGI_BUILD_TIME = process.env.XCAGI_BUILD_TIME
-  delete process.env.XCAGI_UPDATE_URL
-  delete process.env.XCAGI_UPDATE_ED25519_PUBLIC_KEY
-  delete process.env.XCAGI_UPDATE_CHANNEL
-  delete process.env.XCAGI_PRODUCT_VERSION
-  delete process.env.XCAGI_BUILD_SHA
-  delete process.env.XCAGI_BUILD_TIME
+  for (const key of ['UPDATE_URL', 'UPDATE_ED25519_PUBLIC_KEY', 'UPDATE_CHANNEL',
+    'PRODUCT_VERSION', 'BUILD_SHA', 'BUILD_TIME']) vi.stubEnv(`XCAGI_${key}`, undefined)
 })
 
-afterEach(() => {
-  vi.unstubAllEnvs()
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
-  }
-})
+afterEach(() => { vi.unstubAllEnvs() })
 
 describe('updater — update checks', () => {
   it('skips development checks without a URL', async () => {
@@ -246,4 +228,35 @@ describe('updater — installUpdate without download', () => {
     __resetUpdateDownloadedForTest()
     await expect(installUpdate()).rejects.toThrow(/尚未下载更新包/)
   })
+})
+
+it('uses the packaged identity for signed stable rebuilds, not stale environment or older product revisions', async () => {
+  mocks.isPackaged = true
+  const resourcesPath = Object.getOwnPropertyDescriptor(process, 'resourcesPath')
+  const gitSha = 'a'.repeat(40), buildSha = 'b'.repeat(40)
+  const version = '1.0.0.4'
+  try {
+    Object.defineProperty(process, 'resourcesPath', { configurable: true, value: tmpDir })
+    fs.writeFileSync(path.join(tmpDir, 'build-info.json'), '\uFEFF' + JSON.stringify({
+      version, gitSha, builtAt: '2026-01-01T00:00:00Z', releaseId: `xcagi-${version}-${gitSha}`,
+    }))
+    vi.stubEnv('XCAGI_PRODUCT_VERSION', '1.0.0.2')
+    vi.stubEnv('XCAGI_UPDATE_CHANNEL', 'stable')
+    vi.stubEnv('XCAGI_UPDATE_URL', 'https://updates.invalid/releases/stable/enterprise/')
+    vi.stubEnv('XCAGI_UPDATE_ED25519_PUBLIC_KEY', 'test-key')
+    const api = await import('./updater.js')
+    api.configureUpdater({ isDestroyed: () => true } as never)
+    const info = { version: '1.0.0', path: 'update.zip', productVersion: version, buildSha,
+      releaseId: `xcagi-${version}-${buildSha}`, releaseDate: '2026-02-01T00:00:00Z' }
+    expect(api.readLocalBuildSha()).toBe(gitSha)
+    expect(api.readLocalProductVersion()).toBe(version)
+    expect(mocks.autoUpdater.setFeedURL).toHaveBeenLastCalledWith(expect.objectContaining({ channel: undefined }))
+    await expect(mocks.autoUpdater.isUpdateAvailable(info)).resolves.toBe(true)
+    await expect(mocks.autoUpdater.isUpdateAvailable({ ...info, releaseId: 'wrong' } as typeof info)).resolves.toBe(false)
+    const older = { ...info, productVersion: '1.0.0.3', releaseId: `xcagi-1.0.0.3-${buildSha}` }
+    await expect(mocks.autoUpdater.isUpdateAvailable(older)).resolves.toBe(false)
+  } finally {
+    if (resourcesPath) Object.defineProperty(process, 'resourcesPath', resourcesPath)
+    else Reflect.deleteProperty(process, 'resourcesPath')
+  }
 })

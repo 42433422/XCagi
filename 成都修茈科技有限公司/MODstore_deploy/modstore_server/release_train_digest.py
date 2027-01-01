@@ -197,24 +197,30 @@ def inspect_nightly_release(fetch, now, read_manifest):
     return dict(evidence, state=state)
 
 
+def _manifest_url(pointer, evidence):
+    version, sha = evidence["version"], evidence["sha"]
+    legacy = f"https://xiu-ci.com/xcagi-v{version}/manifest.json"
+    frozen = f"https://xiu-ci.com/releases/builds/{version}/{sha}/manifest.json"
+    url = pointer.get("manifest_url", legacy)
+    if url not in (legacy, frozen):
+        raise ValueError("unexpected release manifest identity")
+    return url
+
+
+def _matches(doc, key, evidence):
+    return (doc.get("release_ready") is True and doc.get(key) == evidence["version"]
+            and doc.get("git_sha") == evidence["sha"]
+            and str(doc.get("build_workflow_run_id")) == evidence["ref"].split(":")[0])
+
+
 def published_candidate_matches(read, evidence):
-    version = evidence["version"]
-    for url, key in (
-        ("https://xiu-ci.com/download-release.json", "download_version"),
-        (f"https://xiu-ci.com/xcagi-v{version}/manifest.json", "version"),
-    ):
-        doc = read(url)
-        if (
-            doc.get("release_ready") is not True
-            or doc.get(key) != version
-            or doc.get("git_sha") != evidence["sha"]
-            or str(doc.get("build_workflow_run_id")) != evidence["ref"].split(":")[0]
-        ):
-            return False
-    return True
+    pointer = read("https://xiu-ci.com/download-release.json")
+    return _matches(pointer, "download_version", evidence) and _matches(
+        read(_manifest_url(pointer, evidence)), "version", evidence
+    )
 
 
-def inspect_desktop_ota(read_manifest, read_feed, evidence):
+def inspect_desktop_ota(read_manifest, read_feed, evidence, pointer=None):
     """Official downloads and a signed desktop feed are separate deliverables.
 
     Only read the existing public origin. Presence is not client signature or
@@ -229,19 +235,16 @@ def inspect_desktop_ota(read_manifest, read_feed, evidence):
     ):
         raise ValueError("invalid desktop OTA identity")
     origin = f"https://xiu-ci.com/xcagi-v{version}"
-    manifest = read_manifest(f"{origin}/manifest.json")
-    if (
-        manifest.get("release_ready") is not True
-        or manifest.get("version") != version
-        or manifest.get("git_sha") != sha
-        or str(manifest.get("build_workflow_run_id")) != evidence["ref"].split(":")[0]
-    ):
+    manifest = read_manifest(_manifest_url(pointer or {}, evidence))
+    if not _matches(manifest, "version", evidence):
         return {"state": "manifest_identity_changed"}
     channel = (manifest.get("channels") or {}).get("auto_update")
     signatures = manifest.get("update_metadata_signatures") or {}
     if not isinstance(channel, dict) or not signatures:
         return {"state": "signed_feed_missing", "official_download_ready": True}
-    if channel.get("base_url") != origin or not isinstance(signatures, dict):
+    stable = "https://xiu-ci.com/releases/stable"
+    base = channel.get("base_url")
+    if base not in (origin, stable) or not isinstance(signatures, dict):
         return {"state": "feed_metadata_unverified"}
     for platform, name in (("win", "latest.yml"), ("mac", "latest-mac.yml")):
         signature = signatures.get(platform)
@@ -252,13 +255,17 @@ def inspect_desktop_ota(read_manifest, read_feed, evidence):
                 return {"state": "feed_metadata_unverified", "platform": platform}
         except ValueError:
             return {"state": "feed_metadata_unverified", "platform": platform}
-        feed = read_feed(f"{origin}/enterprise/{name}")
+        feed = read_feed(f"{base}/enterprise/{name}")
         if feed is None:
             return {"state": "feed_pointer_missing", "platform": platform}
-        if not isinstance(feed, str) or feed.strip().splitlines()[-1:] != [
-            f"signature: {signature}"
-        ]:
+        if not isinstance(feed, str) or feed.strip().splitlines()[-1:] != [f"signature: {signature}"]:
             return {"state": "feed_metadata_unverified", "platform": platform}
+        if base != stable:
+            actual = read_feed(f"{stable}/enterprise/{name}")
+            if actual is None:
+                return {"state": "feed_pointer_missing", "platform": platform}
+            if not isinstance(actual, str) or actual.rstrip().splitlines() != feed.rstrip().splitlines():
+                return {"state": "feed_metadata_unverified", "platform": platform}
         import yaml
 
         try:
@@ -316,7 +323,7 @@ def monitor_officer_desktop_ota():
         raise ValueError("current public desktop release identity unavailable")
     evidence = {"version": version, "sha": sha, "ref": run}
     try:
-        ota = inspect_desktop_ota(_fetch_json, _fetch_public_ota_feed, evidence)
+        ota = inspect_desktop_ota(_fetch_json, _fetch_public_ota_feed, evidence, pointer)
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         ota = {"state": "feed_evidence_unavailable", "error": type(exc).__name__}
     report = {"state": "desktop_ota_followup", "published": evidence, "desktop_ota": ota}

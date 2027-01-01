@@ -2,12 +2,10 @@ import { BrowserWindow, app } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import type { UpdateInfo } from 'electron-updater'
 import { isDesktopPackaged } from './desktop-config'
-import crypto from 'node:crypto'
-import fs from 'node:fs'
+import { statSync } from 'node:fs'
+import { readJsonTextFile } from './backend-env-utils'
 import path from 'node:path'
-import {
-  normalizeReleaseMedia,
-} from './release-media.js'
+import { normalizeReleaseMedia } from './release-media.js'
 import { appendUpdaterEvent, discardPendingUpdateInstallReceipt } from './update-install-receipts.js'
 import { installResumableUpdaterDownload } from './resumable-download.js'
 import { SignedUpdateProvider } from './signed-update-provider.js'
@@ -18,6 +16,7 @@ let downloadedBuildSha = ''
 type ProductUpdateInfo = UpdateInfo & {
   productVersion?: string
   buildSha?: string
+  releaseId?: string
   releaseMedia?: unknown
   minVersion?: string
   forceUpgrade?: boolean
@@ -65,14 +64,21 @@ export function getUpdateStatus(): { type: string; data?: unknown } | null {
   return lastUpdateEvent
 }
 
-function buildInfoCandidates(): string[] {
-  if (!isDesktopPackaged()) {
-    return []
+// Match app.build_identity._desktop_identity_file: never combine fields from two installations.
+function installedBuild() {
+  if (!isDesktopPackaged()) return
+  for (const dir of ['', 'backend']) {
+    const file = path.join(process.resourcesPath, dir, 'build-info.json')
+    try {
+      const raw = JSON.parse(readJsonTextFile(file))
+      const sha = (raw.gitSha || raw.buildSha || '').trim().toLowerCase()
+      const version = (raw.version || '').trim()
+      if (!/^[a-f0-9]{40}$/.test(sha) || !version || (raw.builtAt && typeof raw.builtAt !== 'string')) continue
+      if (raw.releaseId && raw.releaseId.trim() !== `xcagi-${version}-${sha}`) continue
+      const time = Date.parse(raw.builtAt || '')
+      return { sha, version, time: time > 0 ? time : statSync(file).mtimeMs }
+    } catch { /* try legacy backend resources */ }
   }
-  return [
-    path.join(process.resourcesPath, 'build-info.json'),
-    path.join(process.resourcesPath, 'backend', 'build-info.json'),
-  ]
 }
 
 /** 远程更新元数据中的最低兼容版本（低于此版本必须强制更新）。 */
@@ -87,19 +93,8 @@ export function isForceUpgradeEnabled(): boolean {
 
 /** Product version is four-part and comes from signed build metadata, not npm SemVer. */
 export function readLocalProductVersion(): string {
-  const fromEnv = String(process.env.XCAGI_PRODUCT_VERSION || '').trim()
-  if (fromEnv) return fromEnv
-  for (const filePath of buildInfoCandidates()) {
-    try {
-      if (!fs.existsSync(filePath)) continue
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as { version?: string }
-      const version = String(raw.version || '').trim()
-      if (version) return version
-    } catch {
-      /* try next */
-    }
-  }
-  return app.getVersion()
+  const local = isDesktopPackaged() ? installedBuild()?.version : process.env.XCAGI_PRODUCT_VERSION
+  return local?.trim() || app.getVersion()
 }
 
 /** 当前版本是否低于最低兼容版本，需要强制升级。 */
@@ -142,45 +137,11 @@ export function isForceUpgradeRequired(): boolean {
 }
 
 export function readLocalBuildSha(): string {
-  if (!isDesktopPackaged()) {
-    return String(process.env.XCAGI_BUILD_SHA || '').trim()
-  }
-  for (const filePath of buildInfoCandidates()) {
-    try {
-      if (!fs.existsSync(filePath)) continue
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
-        gitSha?: string
-        buildSha?: string
-        builtAt?: string
-      }
-      const sha = String(raw.gitSha || raw.buildSha || '').trim()
-      if (sha) return sha
-    } catch {
-      /* try next */
-    }
-  }
-  return ''
+  return isDesktopPackaged() ? installedBuild()?.sha || '' : (process.env.XCAGI_BUILD_SHA || '').trim()
 }
 
-/** Local package time for same-version rebuild ordering (builtAt, else build-info mtime). */
 export function readLocalBuildTimeMs(): number {
-  if (!isDesktopPackaged()) {
-    const fromEnv = Date.parse(String(process.env.XCAGI_BUILD_TIME || '').trim())
-    return Number.isFinite(fromEnv) ? fromEnv : 0
-  }
-  for (const filePath of buildInfoCandidates()) {
-    try {
-      if (!fs.existsSync(filePath)) continue
-      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as { builtAt?: string }
-      const builtAt = Date.parse(String(raw.builtAt || '').trim())
-      if (Number.isFinite(builtAt) && builtAt > 0) return builtAt
-      const mtimeMs = fs.statSync(filePath).mtimeMs
-      if (Number.isFinite(mtimeMs) && mtimeMs > 0) return mtimeMs
-    } catch {
-      /* try next */
-    }
-  }
-  return 0
+  return isDesktopPackaged() ? installedBuild()?.time || 0 : Date.parse(process.env.XCAGI_BUILD_TIME || '') || 0
 }
 
 /**
@@ -204,9 +165,7 @@ export function isSameVersionRebuildNewer(input: {
 }
 
 function installSameVersionRebuildHook(): void {
-  if (rebuildHookInstalled) {
-    return
-  }
+  if (rebuildHookInstalled) return
   rebuildHookInstalled = true
   // electron-updater 将 isUpdateAvailable 标为 private；经 unknown 注入同版本 buildSha 比对。
   // 注意：新版 electron-updater 的 isUpdateAvailable 是 async，必须 await。
@@ -217,17 +176,19 @@ function installSameVersionRebuildHook(): void {
   const original = updater.isUpdateAvailable?.bind(autoUpdater)
   updater.isUpdateAvailable = async (updateInfo: UpdateInfo) => {
     // macOS auto-update must use a ZIP artifact; DMG-only feeds are not installable.
-    if (process.platform === 'darwin' && !updateInfoHasMacZip(updateInfo)) {
-      return false
+    if (process.platform === 'darwin' && !updateInfoHasMacZip(updateInfo)) return false
+    const { buildSha, productVersion, releaseId } = updateInfo as ProductUpdateInfo
+    const remoteSha = String(buildSha || '').trim().toLowerCase()
+    const local = installedBuild()
+    if (isDesktopPackaged() && !local) throw new Error('桌面构建身份缺失或不一致，无法核对更新')
+    const localSha = local?.sha ?? readLocalBuildSha()
+    if (remoteSha && remoteSha === localSha.toLowerCase()) return false
+    if (local) {
+      const version = productVersion || updateInfo.version
+      if (!/^[a-f0-9]{40}$/.test(remoteSha) || releaseId !== `xcagi-${version}-${remoteSha}`) return false
+      if (compareVersions(version, local.version) < 0) return false
     }
-    const remoteSha = String((updateInfo as ProductUpdateInfo).buildSha || '').trim()
-    const localSha = readLocalBuildSha()
-    if (remoteSha && localSha && remoteSha === localSha) {
-      return false
-    }
-    if (original && (await original(updateInfo))) {
-      return true
-    }
+    if (original && (await original(updateInfo))) return true
     // The upstream check short-circuits equal SemVer before evaluating OS support and rollout.
     if (updateInfo.version !== autoUpdater.currentVersion.version
         || !(await autoUpdater.isUpdateSupported(updateInfo))
@@ -238,7 +199,7 @@ function installSameVersionRebuildHook(): void {
       remoteSha,
       localSha,
       remoteReleaseDate: updateInfo.releaseDate,
-      localBuildTimeMs: readLocalBuildTimeMs(),
+      localBuildTimeMs: local?.time ?? readLocalBuildTimeMs(),
     })
   }
 }
@@ -278,7 +239,7 @@ export function configureUpdater(
       provider: 'custom',
       updateProvider: SignedUpdateProvider,
       url,
-      channel,
+      channel: channel === 'stable' ? undefined : channel,
       publicKey,
     })
     signedFeedConfigured = true

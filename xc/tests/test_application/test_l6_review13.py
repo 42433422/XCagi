@@ -187,3 +187,14 @@ def test_citation_layout_boundaries():
     assert not contained("latency: -45 ms", "45 ms")
     assert contained("latency: 145 ms, second test 45 ms", "45 ms")
     assert not contained("capacity: 23%", "23")
+
+
+@pytest.mark.parametrize("length", [210, 360])
+def test_heading_does_not_displace_the_original_result(monkeypatch, length):
+    from app.infrastructure.mcp.public import _trial_evidence
+
+    body = "Notes only.\n" * length + "Cargo ceiling: 214 crates."
+    hit = {"url": "https://dock.example.invalid/r0", "title": "Cargo ceiling", "text": body}
+    content, _ = _trial_evidence({"structuredContent": {"results": [hit]}}, "", "cargo ceiling")
+    row = observations(monkeypatch, [(hit["title"], content.split("\n", 1)[1])])
+    assert "214 crates" in row["content"]
