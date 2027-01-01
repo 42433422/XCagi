@@ -113,7 +113,12 @@ async def wechat_reception(body: dict[str, Any], request: Request):
         raise HTTPException(status_code=403, detail="仅限本机桌面端")
     if await reception_level(request) < 5:
         raise HTTPException(status_code=403, detail="自动回复需要 L5 或以上")
-    return await generate_reply(request, request_runtime_context(request), body)
+    result = await generate_reply(request, request_runtime_context(request), body)
+    # Both desktop receivers send any nonempty reply, regardless of action.
+    if result.get("support_help_state") == "customer_scope_required":
+        result.pop("reply", None)
+        result.update(action="skip", reason="客户身份待核，仅保留内部求助")
+    return result
 
 
 def _check_campus_desktop(request: Request) -> None:

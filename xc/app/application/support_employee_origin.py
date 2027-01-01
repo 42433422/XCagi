@@ -22,6 +22,10 @@ ROLE = "user-customer-service-officer"
 INTENT = "support.employee_origin"
 PROTOCOL = "host.support-employee-origin.v2"
 PUBLIC_INTENTS = frozenset({"consult", "support", "demand"})
+PRIVATE_TOPICS = MappingProxyType({
+    "order": "订单状态与履约凭据", "account": "账号归属与权限", "delivery": "交付回执",
+    "technical": "故障复现与诊断", "ticket": "工单进度", "complaint": "投诉处理记录",
+})
 # Host-owned projection. No caller/customer text is itself a guide query.
 
 PUBLIC_SUPPORT_QUERIES = MappingProxyType(
@@ -361,6 +365,9 @@ def settle_support_employee_origin(
             handoff and review in ("customer_scope_required", "business_scope_required")
         ):
             run.metadata["support_review"] = review
+            topic = actual.get("_support_topic")
+            if review == "customer_scope_required" and isinstance(topic, str) and topic in PRIVATE_TOPICS:
+                run.metadata["support_topic"] = topic
         run.status = "completed" if result["action"] != "unknown" else "failed"
         run.error = "" if result["action"] != "unknown" else "original_origin_result_unknown"
         run.final_output = {
@@ -496,6 +503,9 @@ async def take_over_support(context: dict, origin_id: str) -> str:
     if not task or task.archived_at or repo.latest_task_control(origin_id):
         return "held"
     evidence = {"support_origin_id": origin_id, "reason": reason, "customer_binding": "unverified"}
+    topic = run.metadata.get("support_topic")
+    if reason == "customer_scope_required" and isinstance(topic, str) and topic in PRIVATE_TOPICS:
+        evidence["topic"] = topic
     if task.active_run_id == origin_id:
         case = task.metadata.get("support_case")
         if (task.attempt != 1 or task.status != run.status

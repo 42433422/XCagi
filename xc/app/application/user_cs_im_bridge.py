@@ -96,7 +96,7 @@ _DECISION_SCHEMA_NOTE = (
     "\n上面 5 个基础字段之外还必须合并输出 reply_mode、need、public_topic、known_system 到同一个 JSON，不得省略。"
     "整个回复只能是该 JSON 对象本身（首字符 {，末字符 }），不要输出思考过程、寒暄或 <tool_call> 函数调用（你没有工具可直接调用）："
     "reply_mode 必填(chat|public_guide|business_inquiry|needs_help|wait_customer|refused)，"
-    "need 必填(public_guide|account|delivery|technical|price|purchase|cooperation|business|none)，"
+    "need 必填(public_guide|order|account|delivery|technical|ticket|complaint|price|purchase|cooperation|business|none)，"
     "public_topic(download|download_mac|employee_install|employee_visibility|first_use|installation_error|account_login|general)，"
     "known_system(windows_x64|mac_arm64|mac_x64|unknown)。"
 )
@@ -169,6 +169,7 @@ async def reply_wechat(
     help_reason = ""
     reviewed_reuse = False
     from app.application.support_employee_origin import (
+        PRIVATE_TOPICS,
         PUBLIC_SUPPORT_QUERIES,
         admit_support_employee_origin,
         bind_current_support_query,
@@ -188,7 +189,7 @@ async def reply_wechat(
             raw = await normal_llm(
                 system + "\n本轮仅可选择状态 reply_mode=chat|public_guide|business_inquiry|needs_help|wait_customer|refused。需要资料或缺能力就 handoff=true；"
                 "真实客服业务咨询（consult/support/demand）若无来源或执行回执必须由小X协助，不得假称已发包/将代发。"
-                "缺什么可说明 need=public_guide|account|delivery|technical|price|purchase|cooperation|business|none；若需要澄清，next_question=os|chip|stage|package_type|employee_visibility|error|none，"
+                "涉及具体客户的订单、账号、交付、故障、工单或投诉，用 needs_help 并分别选 order、account、delivery、technical、ticket、complaint，不以公开指引代替核查；若需要澄清，next_question=os|chip|stage|package_type|employee_visibility|error|none，"
                 "known_system=windows_x64|mac_arm64|mac_x64|unknown；public_topic=download|download_mac|employee_install|employee_visibility|first_use|installation_error|account_login|general。"
                 "只有确实询问公开安装、下载、登录、使用等问题，才选择 public_guide 或 needs_help+need=public_guide。其他报价、购买、合作、企业需求选择 business_inquiry/needs_help，business_question=price|purchase|cooperation|requirements|product|timeline|none，不可套安装指引。公开资料协助只传选定的公共主题，不传客户原文或身份。日常闲聊 chat_kind=greeting|thanks|acknowledge，不能用闲聊承诺业务操作。"
                 "已经明确等待客户/拒绝时使用 wait_customer/refused，不催促、不重发。",
@@ -204,10 +205,14 @@ async def reply_wechat(
             if obj is None or (is_grp and type(obj.get("should_reply")) is not bool):
                 help_state = "decision_unverified"
                 return json.dumps({"should_reply": False, "reply": ""})
-            if obj.get("should_reply") is False or str(obj.get("should_reply")).lower() == "false":
-                return json.dumps({"should_reply": False, "reply": ""})
             intent = str(obj.get("intent") or "")
             mode = obj.get("reply_mode")
+            private = next((v for v in (obj.get("need"), obj.get("business_question"), intent)
+                            if isinstance(v, str) and v in PRIVATE_TOPICS), None)
+            if str(obj.get("should_reply")).lower() == "false" and (
+                is_grp or not private or mode in ("wait_customer", "refused")
+            ):
+                return json.dumps({"should_reply": False, "reply": ""})
             if mode in {"wait_customer", "refused"}:
                 help_state = str(mode)
                 return json.dumps({"should_reply": True, "reply": "好的，按您安排。有需要再告诉我。", "intent": "chat", "handoff": False}, ensure_ascii=False)
@@ -216,8 +221,7 @@ async def reply_wechat(
             def pending(kind: Any, answer: str, category: str = "support") -> str:
                 nonlocal help_reason
                 topics = {
-                    "account": "账号归属与权限", "delivery": "交付回执", "technical": "故障复现与诊断",
-                    "ticket": "工单进度", "complaint": "投诉处理记录", "price": "方案报价",
+                    **PRIVATE_TOPICS, "price": "方案报价",
                     "purchase": "购买入口与权益", "cooperation": "合作条件", "product": "产品能力",
                     "requirements": "需求范围", "timeline": "交付工期", "business": "业务范围",
                 }
@@ -228,11 +232,13 @@ async def reply_wechat(
             need = obj.get("need")
             if not isinstance(need, str):
                 need = "business" if need is not None else ""
+            if private or (intent not in {"consult", "support", "demand"} and (
+                obj.get("handoff") is True or mode == "needs_help"
+            )):
+                help_state = "customer_scope_required"
+                subject = PRIVATE_TOPICS.get(private, "业务回执")
+                return pending(private or need, f"待核对原企业账号及{subject}，目前不能确认处理完成。")
             if intent not in {"consult", "support", "demand"}:
-                if obj.get("handoff") is True or intent in {"ticket", "complaint"} or mode == "needs_help":
-                    help_state = "customer_scope_required"
-                    return pending(intent if intent in {"ticket", "complaint"} else need,
-                                   "这项需要在正式售后核对原企业账号和工单或交付回执，目前不能确认已处理。")
                 if intent == "chat" and mode == "chat":
                     # A model's chat label is NOT business evidence. The only
                     # releasable chat output is a host-owned non-action message.
@@ -246,14 +252,6 @@ async def reply_wechat(
                         reply = "目前没有核实到相关业务回执。您具体想确认哪一步？"
                     return json.dumps({"should_reply": True, "reply": reply, "intent": "chat", "handoff": False}, ensure_ascii=False)
                 return json.dumps({"should_reply": False, "reply": ""})
-            if need in {"account", "delivery", "technical"}:
-                help_state = "customer_scope_required"
-                return pending(need, "这项需要在正式售后核对企业账号、交付记录或故障回执，目前不能确认处理完成。")
-            # The public guide is an optional business capability, not the
-            # universal owner of all customer questions. Do not manufacture a
-            # verified installation outcome for pricing, purchasing, partnership
-            # or an unclear business request. The original role keeps a pending
-            # request and can ask one appropriate non-action clarifying question.
             public_requested = mode == "public_guide" or (need == "public_guide" and mode in {"needs_help", None})
             if (not public_requested or need not in {"", "none", "public_guide"}
                     or obj.get("business_question") not in (None, "", "none")):
@@ -367,7 +365,9 @@ async def reply_wechat(
             thread_key=label,
             max_chars=105 if is_grp else 135,
         )
-        settled = settle_support_employee_origin(origin, context, {**out, "_support_review": help_state})
+        settled = settle_support_employee_origin(
+            origin, context, {**out, "_support_review": help_state, "_support_topic": help_reason}
+        )
     except Exception as exc:  # noqa: BLE001 - 已接管但结果不明，不回退到另一个执行链
         out = {"action": "skip", "reason": "客服处理异常，本轮不发送未核验回复"}
         if help_state == "decision_pending" and isinstance(exc, (TimeoutError, EmptySupportDecision)):
