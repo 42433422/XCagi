@@ -390,9 +390,9 @@ def _registered_router_employee(
 
         employees = available_employees(runtime_context)
         return service_success(
-            message=f"已发现 {len(employees)} 个员工",
+            message=f"已发现 {len(employees)} 个员工" if employees else "未返回可用员工记录，请核对目录和授权。",
             data=[{**item, "employee_id": item["pack_id"]} for item in employees],
-            status={"registered_tool_count": len(employees)},
+            status={"registered_tool_count": len(employees) if employees else None},
         )
     if action not in {"execute", "context"}:
         return service_failure(message=f"未注册的 employee 动作: {action}")

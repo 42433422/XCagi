@@ -73,78 +73,57 @@ def run(payload: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     body = dict(payload or {})
     requests = _normalize_requests(body)
     if not requests:
-        return _failed("requests must be a non-empty list", "missing_requests")
+        from app.mod_sdk.employee_failure import _failed
+
+        failure = _failed("requests must be a non-empty list", "missing_requests")
+        return {**failure, "error": f"{failure['error_code']}: {failure['summary']}"}
+    from app.mod_sdk import duty_roster as roster
+
+    skill = "task-router-officer"
+    structured = isinstance(body.get("requests"), list) and bool(body["requests"])
+    owners = roster.load_duty_roster_document().get("management_skill_owners") if structured else None
+    default = owners.get(skill) if isinstance(owners, dict) else None
+    if not isinstance(default, str) or default not in roster.all_planned_duty_employee_ids():
+        default = None
     planned: list[dict[str, str]] = []
     seen: set[str] = set()
     issues: list[dict[str, str]] = []
-    for index, raw in enumerate(requests[:200]):
-        item = raw if isinstance(raw, dict) else {}
+    for index, item in enumerate(requests):
         request_id = str(item.get("id") or "").strip()[:160]
         text = " ".join(str(item.get("text") or "").split())[:2000]
-        owner = str(item.get("route_hint") or "task-router-officer").strip()[:160]
         if not request_id or not text:
             issues.append({"code": "missing_request_context", "path": f"requests[{index}]"})
             continue
         fingerprint = hashlib.sha256(text.lower().encode("utf-8")).hexdigest()[:16]
         if fingerprint in seen:
             continue
+        hint = str(item.get("route_hint") or "").strip()[:160]
+        owner = hint or default
+        if not owner or (structured and roster.is_retired_duty_employee_id(owner)):
+            issues.append({"code": "inactive_route_owner", "path": f"requests[{index}].route_hint"})
+            continue
         seen.add(fingerprint)
-        planned.append(
-            {
-                "request_id": request_id,
-                "fingerprint": fingerprint,
-                "proposed_owner": owner,
-            }
-        )
+        planned.append({
+            "request_id": request_id, "fingerprint": fingerprint, "proposed_owner": owner,
+            **({} if hint else {"management_skill_id": skill}),
+        })
 
-    burn_in = _is_burn_in(body)
-    if burn_in:
-        side_effects: list[dict[str, str]] = []
-        read_only = True
-        summary = (
-            f"需求入口已只读核对：{len(requests[:200])} 条输入归并为 {len(planned)} 条唯一需求，"
-            f"{len(issues)} 个缺口；未派发或回复。"
-        )
-    else:
-        side_effects = [
-            {
-                "action": "dispatch_employee",
-                "employee_id": row["proposed_owner"],
-                "request_id": row["request_id"],
-            }
-            for row in planned
-        ]
-        read_only = False
-        summary = (
-            f"需求入口已规划派发：{len(requests[:200])} 条输入归并为 {len(planned)} 条唯一需求，"
-            f"{len(issues)} 个缺口；side_effects={len(side_effects)}（由 incident_bus 执行）。"
-        )
-
+    read_only = _is_burn_in(body)
+    side_effects = [] if read_only else [
+        {"action": "dispatch_employee", "employee_id": row["proposed_owner"], "request_id": row["request_id"]}
+        for row in planned
+    ]
+    intake = "只读核对" if read_only else "规划派发"
+    detail = "未派发或回复" if read_only else f"side_effects={len(side_effects)}（由 incident_bus 执行）"
+    summary = f"需求入口已{intake}：{len(requests)} 条输入归并为 {len(planned)} 条唯一需求，{len(issues)} 个缺口；{detail}。"
     return {
         "ok": True,
         "status": "approved" if not issues else "rejected",
         "summary": summary,
         "routing_plan": planned,
-        "duplicate_count": max(0, len(requests[:200]) - len(planned) - len(issues)),
+        "duplicate_count": len(requests) - len(planned) - len(issues),
         "issues": issues,
-        "evidence": (
-            ["input.requests"]
-            if isinstance(body.get("requests"), list)
-            else ["input.incident_or_customer_ticket"]
-        ),
+        "evidence": ["input.requests" if structured else "input.incident_or_customer_ticket"],
         "read_only": read_only,
         "side_effects": side_effects,
-    }
-
-
-def _failed(message: str, code: str) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "status": "failed",
-        "summary": message,
-        "error_code": code,
-        "error": f"{code}: {message}",
-        "evidence": [],
-        "read_only": True,
-        "side_effects": [],
     }

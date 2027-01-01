@@ -12,9 +12,11 @@ from typing import Any
 from app.application.employee_runtime import loader
 from app.application.employee_runtime.loader import (
     _employee_roots,
-    list_installed_pack_records,
     manifest_actions_handlers,
     parse_employee_config_v2,
+)
+from app.application.employee_runtime.loader import (
+    read_installed_pack_records as list_installed_pack_records,
 )
 from app.mod_sdk.product_plane import is_enterprise_client_plane
 from app.utils.operational_errors import RECOVERABLE_ERRORS

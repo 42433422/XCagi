@@ -286,3 +286,18 @@ def test_real_platform_session_receives_six_departments_and_ssot_employee_ids(cl
     assert catalog.status_code == 200
     assert catalog.json()["data"]["scope"] == "platform"
     assert catalog.json()["data"]["catalog"]
+
+
+@pytest.mark.parametrize("session", ["a", "platform"])
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_missing_inventory_is_not_an_empty_roster(client, monkeypatch, session, endpoint):
+    receipt = {}
+    monkeypatch.setattr("app.mod_sdk.employee_tool_registry.build_employee_tools_status", lambda: receipt)
+    assert get(client, endpoint, session).status_code == 503
+    receipt.update(employee_pack_tools=[], success=False)
+    assert get(client, endpoint, session).status_code == 503
+    receipt["success"] = True
+    result = get(client, endpoint, session)
+    assert result.status_code == 200
+    if endpoint == "employee-directory":
+        assert result.json()["data"]["count"] == 0
