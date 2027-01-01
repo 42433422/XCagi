@@ -317,16 +317,17 @@
           }
         },
         "read": {
-          "description": "在原任务中使用 probe 返回的同一来源、端点和已核验工具名，发送固定公开测试检索，返回真实结果。不得传入自定义参数或密钥。",
+          "description": "在原任务中使用 probe 返回的同一来源、端点和已核验工具名，按原题检索公开资料。仅发送必要的公开英文词，禁止私有数据、凭据及整段对话。",
           "risk": "low", "read_only": true, "idempotent": true, "result_semantics": "observation",
           "availability": "shared", "timeout_seconds": 35,
-          "required_params": ["documentation", "endpoint", "tool"],
+          "required_params": ["documentation", "endpoint", "tool", "query"],
           "input_schema": {
-            "type": "object", "additionalProperties": false, "required": ["documentation", "endpoint", "tool"],
+            "type": "object", "additionalProperties": false, "required": ["documentation", "endpoint", "tool", "query"],
             "properties": {
               "documentation": {"type": "string", "maxLength": 512, "description": "本任务 discover 返回的 documentation 或官网原文页 URL"},
               "endpoint": {"type": "string", "maxLength": 256, "description": "同一官网公开发布的 HTTPS MCP 端点，无参数"},
-              "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"}
+              "tool": {"type": "string", "maxLength": 100, "description": "probe 返回的只读公开检索工具名"},
+              "query": {"type": "string", "maxLength": 80, "description": "从本轮用户原文逐字选取 1 至 6 个公开英文技术词，用单个空格分隔，保留大小写。不得补写或翻译。"}
             }
           },
           "output_schema": {
