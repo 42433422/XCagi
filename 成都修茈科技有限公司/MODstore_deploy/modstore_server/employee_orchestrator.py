@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import contextvars
 import logging
+from collections import Counter
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -18,17 +20,17 @@ logger = logging.getLogger(__name__)
 
 def _evaluate_execution_success(result: Dict[str, Any]) -> tuple[bool, str]:
     """从 execute_employee_task 返回值判定真实成功与否（非仅「未抛异常」）。"""
-    if not isinstance(result, dict):
+    from modstore_server.customer_issue_delivery_contract import execution_requires_reconciliation
+
+    if not isinstance(result, dict) or not result:
         return False, "invalid result payload"
     if result.get("ok") is False or result.get("success") is False or result.get("error"):
         return False, str(result.get("error") or result.get("message") or "execution failed")
-    if str(result.get("status") or "").lower() in {
-        "failed",
-        "error",
-        "pending",
-        "running",
-        "unknown",
-        "skipped",
+    if execution_requires_reconciliation(result):
+        return False, "requires_reconciliation"
+    if str(result.get("status") or "").strip().lower() in {
+        "failed", "error", "pending", "running", "unknown", "skipped", "blocked",
+        "queued", "accepted", "waiting_approval", "waiting_user", "cancelled", "paused",
     }:
         return False, str(result["status"])
     if result.get("blocked_by_risk_gate"):
@@ -96,7 +98,12 @@ def _resolve_uid(created_by_user_id: int) -> int:
     if uid <= 0:
         sf = get_session_factory()
         with sf() as session:
-            u = session.query(User).filter(User.is_admin.is_(True)).order_by(User.id.asc()).first()
+            u = (
+                session.query(User)
+                .filter(User.is_admin.is_(True))
+                .order_by(User.id.asc())
+                .first()
+            )
             uid = int(u.id) if u else 0
             if uid <= 0:
                 u2 = session.query(User).order_by(User.id.asc()).first()
@@ -180,25 +187,24 @@ def dispatch_subtasks(
     try:
         layers = _topo_layers(subtasks)
     except ValueError as exc:
-        return {"ok": False, "error": str(exc), "results": [], "handoff_chain": []}
+        return dict(ok=False, error=str(exc), phase="planning", results=[], handoff_chain=[])
     all_results: List[Dict[str, Any]] = []
     completed: Dict[str, Any] = {}
     visited_employees: set = {st.employee_id for st in subtasks}
     handoff_chain: List[Dict[str, Any]] = []
     fallback_brief = subtasks[0].task_brief if subtasks else ""
 
-    for layer in layers:
-        layer_results = _run_layer(
-            layer,
-            uid=uid,
-            completed=completed,
-            max_concurrency=max_concurrency,
-            allow_high_risk_real_run=allow_high_risk_real_run,
-            bench_llm_override=bench_llm_override,
+    def execute(layer):
+        results = _run_layer(
+            layer, uid=uid, completed=completed, max_concurrency=max_concurrency,
+            allow_high_risk_real_run=allow_high_risk_real_run, bench_llm_override=bench_llm_override,
         )
-        for r in layer_results:
-            completed[r["employee_id"]] = r
-            all_results.append(r)
+        completed.update((r["step_id"], r) for r in results)
+        all_results.extend(results)
+        return results
+
+    for layer in layers:
+        execute(layer)
     handoff_depth = 0
     last_results = all_results[:]
     while handoff_depth < 8:
@@ -210,26 +216,11 @@ def dispatch_subtasks(
         )
         if not followups:
             break
-        for st in followups:
-            handoff_chain.append(
-                {
-                    "depth": handoff_depth,
-                    "to_employee_id": st.employee_id,
-                    "task_brief": st.task_brief[:200],
-                }
-            )
-        followup_results = _run_layer(
-            followups,
-            uid=uid,
-            completed=completed,
-            max_concurrency=max_concurrency,
-            allow_high_risk_real_run=allow_high_risk_real_run,
-            bench_llm_override=bench_llm_override,
+        handoff_chain.extend(
+            dict(depth=handoff_depth, to_employee_id=st.employee_id, task_brief=st.task_brief[:200])
+            for st in followups
         )
-        for r in followup_results:
-            completed[r["employee_id"]] = r
-            all_results.append(r)
-        last_results = followup_results
+        last_results = execute(followups)
         handoff_depth += 1
 
     ok = bool(all_results) and all(r.get("ok") is True for r in all_results)
@@ -243,22 +234,74 @@ def dispatch_subtasks(
 
 def _topo_layers(subtasks: List[SubTask]) -> List[List[SubTask]]:
     """将 SubTask 列表按 depends_on 分成可并行的层次。"""
-    identifiers = {st.employee_id for st in subtasks}
-    if len(identifiers) != len(subtasks):
-        raise ValueError("duplicate employee_id in subtask graph")
-    remaining = list(subtasks)
+    # Preserve legacy employee references only where they identify one step.
+    # For a repeated legacy role the prompt specifies a *preceding* dependency.
+    counts = Counter(st.employee_id for st in subtasks)
+    keys = [
+        getattr(st, "step_id", "")
+        or (st.employee_id if counts[st.employee_id] == 1 else f"@step-{index}")
+        for index, st in enumerate(subtasks)
+    ]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate step_id in subtask graph")
+    aliases = {}
+    previous = {}
+    seen = set()
+    remaining = []
+    for st, key in zip(subtasks, keys):
+        if key in counts and (key != st.employee_id or counts[key] > 1):
+            raise ValueError("ambiguous step_id in subtask graph")
+        if counts[st.employee_id] == 1:
+            aliases[st.employee_id] = key
+    for st, key in zip(subtasks, keys):
+        actor = st.employee_id
+        if counts[actor] > 1:
+            # A second identical action is not evidence of a distinct step.
+            import json
+
+            signature = (
+                actor,
+                st.task_brief.strip(),
+                json.dumps(st.input_data, sort_keys=True),
+            )
+            if signature in seen:
+                raise ValueError("duplicate action in subtask graph")
+            seen.add(signature)
+        deps = []
+        for dep in st.depends_on or []:
+            if counts.get(dep, 0) > 1:
+                if dep not in previous:
+                    raise ValueError("ambiguous employee dependency")
+                dep = previous[dep]
+            deps.append(aliases.get(dep, dep))
+        if actor in previous and previous[actor] not in deps:
+            deps.append(previous[actor])
+        previous[actor] = key
+        # Older callers use employee-only dataclasses with no step_id.
+        if getattr(st, "step_id", "") == key and deps == st.depends_on:
+            remaining.append(st)
+        elif hasattr(st, "step_id"):
+            remaining.append(replace(st, step_id=key, depends_on=deps))
+        else:
+            from modstore_server.task_router import SubTask
+
+            remaining.append(
+                SubTask(actor, st.task_brief, st.input_data, deps, st.priority, key)
+            )
     done_ids: set = set()
     layers: List[List] = []
 
     while remaining:
-        layer = [st for st in remaining if all(d in done_ids for d in (st.depends_on or []))]
+        layer = [
+            st for st in remaining if all(d in done_ids for d in (st.depends_on or []))
+        ]
         if not layer:
             raise ValueError("subtask dependencies contain a cycle or missing employee")
 
         # 按 priority 排序（数字小=优先级高）
         layer.sort(key=lambda s: (s.priority, s.employee_id))
         layers.append(layer)
-        done_ids.update(st.employee_id for st in layer)
+        done_ids.update(st.step_id for st in layer)
         remaining = [st for st in remaining if st not in layer]
 
     return layers
@@ -276,10 +319,15 @@ def _run_layer(
     from modstore_server.employee_executor import execute_employee_task
 
     def _run_one(st) -> Dict[str, Any]:
+        return {**_execute(st), "step_id": getattr(st, "step_id", "") or st.employee_id}
+
+    def _execute(st) -> Dict[str, Any]:
         import time
 
         blocked = [
-            dep for dep in st.depends_on or [] if completed.get(dep, {}).get("ok") is not True
+            dep
+            for dep in st.depends_on or []
+            if completed.get(dep, {}).get("ok") is not True
         ]
         if blocked:
             return {
@@ -290,9 +338,8 @@ def _run_layer(
             }
         # 把已完成的依赖结果注入 input_data
         input_data = dict(st.input_data or {})
-        for dep_id in st.depends_on or []:
-            if dep_id in completed:
-                input_data.setdefault("upstream_results", {})[dep_id] = completed[dep_id]
+        if st.depends_on:
+            input_data["upstream_results"] = {dep: completed[dep] for dep in st.depends_on}
         t0 = time.perf_counter()
         try:
             result = execute_employee_task(
@@ -302,38 +349,19 @@ def _run_layer(
                 user_id=uid,
                 bench_llm_override=bench_llm_override,
             )
-            ok, reason = _evaluate_execution_success(
-                result if isinstance(result, dict) else {"error": "invalid result payload"}
-            )
-            duration_ms = round((time.perf_counter() - t0) * 1000, 3)
-            if not ok:
-                _record_dispatch_metric(
-                    employee_id=st.employee_id,
-                    task_brief=st.task_brief,
-                    user_id=uid,
-                    ok=False,
-                    reason=reason,
-                    duration_ms=duration_ms,
-                )
-            return {
-                "ok": ok,
-                "employee_id": st.employee_id,
-                "result": result,
-                "error": None if ok else reason,
-                "validation_reason": reason,
-            }
+            ok, reason = _evaluate_execution_success(result)
+            output = dict(ok=ok, employee_id=st.employee_id, result=result,
+                          error=None if ok else reason, validation_reason=reason)
         except RECOVERABLE_ERRORS as exc:
-            duration_ms = round((time.perf_counter() - t0) * 1000, 3)
             logger.error("dispatch_subtasks: employee failed")
+            reason = str(exc)
+            output = dict(ok=False, employee_id=st.employee_id, error=reason)
+        if not output["ok"]:
             _record_dispatch_metric(
-                employee_id=st.employee_id,
-                task_brief=st.task_brief,
-                user_id=uid,
-                ok=False,
-                reason=str(exc),
-                duration_ms=duration_ms,
+                employee_id=st.employee_id, task_brief=st.task_brief, user_id=uid,
+                ok=False, reason=reason, duration_ms=round((time.perf_counter() - t0) * 1000, 3),
             )
-            return {"ok": False, "employee_id": st.employee_id, "error": str(exc)}
+        return output
 
     if len(layer) == 1:
         return [_run_one(layer[0])]
@@ -342,7 +370,10 @@ def _run_layer(
     with ThreadPoolExecutor(max_workers=min(max_concurrency, len(layer))) as pool:
         # 用 copy_context() 把当前上下文（含平台模型作用域）带进池内线程，
         # 否则后台 loop 的平台作用域会在子线程丢失而静默回落到用户配额。
-        futures = {pool.submit(contextvars.copy_context().run, _run_one, st): st for st in layer}
+        futures = {
+            pool.submit(contextvars.copy_context().run, _run_one, st): st
+            for st in layer
+        }
         for fut in as_completed(futures):
             results.append(fut.result())
     return results

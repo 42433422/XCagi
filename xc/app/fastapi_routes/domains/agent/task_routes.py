@@ -60,6 +60,7 @@ from app.domain.enterprise_cognition.goals import GoalDispatchReceiptError
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.fastapi_routes._route_helpers import route_failure
 from app.fastapi_routes.domains.agent.cron_handoff import admitted_task_body
+from app.fastapi_routes.domains.agent.brief_handoff import router as brief_handoff_router
 from app.fastapi_routes.domains.agent.route_support import (
     authenticated_runtime_context,
     execution_for_run,
@@ -84,6 +85,7 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 _COGNITION_ERRORS: tuple[type[Exception], ...] = (GoalDispatchReceiptError, *RECOVERABLE_ERRORS)
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["agent"], dependencies=[Depends(require_host_for_task_write)])
+router.include_router(brief_handoff_router)
 
 # 运行写入时会同步建任务记录，这里只需要为历史运行补建一次。
 # 前端每秒轮询列表，若每次都扫描近期载荷会持续占用整核。

@@ -841,7 +841,17 @@ def enqueue_daily_brief_todos(
                 fingerprint=fp,
                 status="pending",
             )
-            session.add(row)
+            from sqlalchemy.exc import IntegrityError
+
+            try:
+                with session.begin_nested():
+                    session.add(row)
+                    session.flush()
+            except IntegrityError:
+                if not session.query(_facade().PendingBriefTask).filter_by(fingerprint=fp).first():
+                    raise
+                skipped += 1
+                continue
             created += 1
         session.commit()
     if created > 0:
@@ -891,30 +901,26 @@ def dispatch_pending_brief_tasks(limit: int = 20) -> _facade().Dict[str, _facade
     sf = _facade().get_session_factory()
     with sf() as session:
         actor_uid = _facade()._resolve_actor_user_id(session, fallback_user_id=0)
-        rows = (
-            session.query(_facade().PendingBriefTask)
-            .filter(_facade().PendingBriefTask.status == "pending")
-            .order_by(_facade().PendingBriefTask.id.asc())
-            .limit(lim)
-            .all()
-        )
-        task_ids = [int(r.id) for r in rows]
-        for r in rows:
-            r.status = "running"
-            r.dispatched_at = _facade().datetime.now(_facade().timezone.utc)
-        session.commit()
+        model = _facade().PendingBriefTask
+        pending = session.query(model.id).filter_by(status="pending").order_by(model.id).limit(lim)
+        candidates = [int(r.id) for r in pending]
+    from modstore_server import brief_escalation
     from modstore_server.task_router import route_and_dispatch
 
-    processed = 0
-    done = 0
-    failed = 0
-    for tid in task_ids:
-        processed += 1
-        sf2 = _facade().get_session_factory()
-        with sf2() as session:
-            row = session.get(_facade().PendingBriefTask, tid)
-            if not row:
+    task_ids = []
+    processed = done = failed = 0
+    for tid in candidates:
+        with sf() as session:
+            row = session.get(model, tid)
+            now = _facade().datetime.now(_facade().timezone.utc)
+            if not row or not brief_escalation.claim(session, model, row, now):
                 continue
+            session.commit()
+            session.refresh(row)
+            if row.status != "running" or row.dispatched_run_id:
+                continue
+            task_ids.append(tid)
+            processed += 1
             task_brief = str(row.task_brief or "").strip()
             source_kind = str(row.source_kind or "").strip()
             if not task_brief:
@@ -924,8 +930,9 @@ def dispatch_pending_brief_tasks(limit: int = 20) -> _facade().Dict[str, _facade
                 session.commit()
                 failed += 1
                 continue
-        if source_kind == "boss_im":
-            try:
+            session.expunge(row)
+        try:
+            if source_kind == "boss_im":
                 from modstore_server.boss_im_inbound import dispatch_boss_im_task
 
                 bo = dispatch_boss_im_task(tid, actor_user_id=actor_uid)
@@ -933,56 +940,31 @@ def dispatch_pending_brief_tasks(limit: int = 20) -> _facade().Dict[str, _facade
                     done += 1
                 else:
                     failed += 1
-            except RECOVERABLE_ERRORS as exc:
-                _facade().logger.exception("boss_im dispatch crashed task_id=%s", tid)
-                with sf2() as session:
-                    row2 = session.get(_facade().PendingBriefTask, tid)
-                    if row2:
-                        row2.status = "failed"
-                        row2.error = str(exc)[:2000]
-                        row2.completed_at = _facade().datetime.now(_facade().timezone.utc)
-                        session.commit()
-                failed += 1
-            continue
-        try:
-            out = route_and_dispatch(
-                task_brief,
-                created_by_user_id=actor_uid,
-                llm_provider="auto",
-                llm_model="auto",
-                max_concurrency=2,
-                allow_high_risk_real_run=False,
-            )
-            ok = bool(out.get("ok"))
-            with sf2() as session:
-                row2 = session.get(_facade().PendingBriefTask, tid)
-                if row2:
-                    row2.status = "done" if ok else "failed"
-                    row2.dispatched_result_json = _facade()._jdumps(out, max_chars=120000)
-                    row2.error = str(out.get("error") or "")[:2000]
-                    row2.completed_at = _facade().datetime.now(_facade().timezone.utc)
-                    session.commit()
-            if ok:
-                done += 1
-            else:
-                failed += 1
+                continue
+            out = route_and_dispatch(task_brief, created_by_user_id=actor_uid, allow_high_risk_real_run=False)
+            if not isinstance(out, dict):
+                raise ValueError("invalid dispatch receipt")
+            _facade().json.dumps(out)
         except RECOVERABLE_ERRORS as exc:
-            with sf2() as session:
-                row2 = session.get(_facade().PendingBriefTask, tid)
-                if row2:
-                    row2.status = "failed"
-                    row2.error = str(exc)[:2000]
-                    row2.completed_at = _facade().datetime.now(_facade().timezone.utc)
-                    session.commit()
+            _facade().logger.exception("brief dispatch crashed task_id=%s", tid)
+            out = {"ok": False, "error": str(exc)[:2000]}
+        with sf() as session:
+            saved = brief_escalation.finish(session, model, row, out)
+            session.commit()
+        if not saved:
+            _facade().logger.warning("brief changed during dispatch; reconcile task_id=%s", tid)
+        if saved and out.get("ok") is True:
+            done += 1
+        else:
             failed += 1
-    if task_ids:
+    for tid in task_ids:
         try:
             from modstore_server.employee_collab_reporter import report_brief_task
 
-            for _tid in task_ids:
-                report_brief_task(task_id=_tid)
+            if not report_brief_task(task_id=tid).get("ok"):
+                _facade().logger.warning("brief report unavailable task_id=%s", tid)
         except RECOVERABLE_ERRORS:
-            _facade().logger.exception("collab report (brief tasks) failed")
+            _facade().logger.exception("collab report failed task_id=%s", tid)
     if processed > 0:
         _facade()._publish_event(
             "employee.brief_todo.dispatched",

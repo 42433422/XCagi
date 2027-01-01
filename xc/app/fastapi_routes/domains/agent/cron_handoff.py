@@ -66,6 +66,12 @@ async def admitted_task_body(
     params = body.get("params")
     inputs = params.get("input") if isinstance(params, dict) else None
     source = inputs.get("management_source_ref") if isinstance(inputs, dict) else None
+    if str(body.get("task_id") or "").startswith("brief-") or (
+        isinstance(source, dict) and source.get("kind") == "brief"
+    ):
+        from app.fastapi_routes.domains.agent.brief_handoff import admit_brief
+
+        return await admit_brief(request, body, principal)
     if str(body.get("task_id") or "").strip().startswith("duty-proof-") or (
         isinstance(source, dict) and source.get("kind") == "duty_burn_in"
     ):
