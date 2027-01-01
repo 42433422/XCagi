@@ -12,26 +12,10 @@ from fastapi.testclient import TestClient
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
 from app.fastapi_routes.knowledge.document_routes import DocumentRoutes
+from tests.fixtures.knowledge_queries import query_context as _ctx
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _LONG_TEXT = "退款政策：签收后七天内可以申请退款，审核通过后原路退回。" * 90
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
 
 
 def _seed(service: DatasetRagApplicationService) -> None:

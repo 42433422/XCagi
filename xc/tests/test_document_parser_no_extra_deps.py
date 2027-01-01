@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from docx import Document
@@ -100,7 +101,7 @@ def test_xlsx_merge_cells_still_extract_values(tmp_path: Path) -> None:
 
     assert parser == "openpyxl"
     assert "[sheet 台账]" in text
-    assert "客户\t数量" in text
+    assert [json.loads(row) for row in text.splitlines()[1:]] == [["客户", "数量"], ["甲公司", "3"]]
     assert meta["sheet_count"] == 1
 
 

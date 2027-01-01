@@ -116,15 +116,14 @@ class DatasetQualityReview:
         removed = self._query_gaps.clear(dataset_id=dataset_key, tenant_id=tenant_key)
         return service_success(dataset_id=dataset_key, removed=removed)
 
-    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool:
-        """Return False on an exception; True does not certify a durable write."""
+    def _record_query_gap(self, dataset_id: str, query: str, tenant_id: str) -> bool | None:
+        """True: published. False: refused. None: publication unconfirmed."""
         try:
-            self._query_gaps.record(
+            return self._query_gaps.record(
                 dataset_id=_clean_key(dataset_id, default="default"),
                 tenant_id=_clean_key(tenant_id, default="") if tenant_id else "",
                 query=query,
             )
         except RECOVERABLE_ERRORS:
             logger.warning("Knowledge gap recording unconfirmed")
-            return False
-        return True
+            return None

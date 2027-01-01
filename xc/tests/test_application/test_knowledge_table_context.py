@@ -5,26 +5,10 @@ from __future__ import annotations
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag.retrieval import _attach_document_contexts, _table_context
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_context as _ctx
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _TABLE = "[table 1]\n| 型号 | 价格 |\n|---|---|\n| A1 | 100 元 |\n| B2 | 200 元 |"
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
 
 
 def test_table_context_stops_at_next_marker_and_budget() -> None:
@@ -130,7 +114,6 @@ def test_sheet_and_table_offsets_are_indexed_once_per_authorized_document():
     assert rows[0]["metadata"].get("table_context") is None
     # One sort key and one offset index entry per selected sibling, plus its markers.
     assert [c.reads for c in tracked] == [3, 3, *([2] * (len(siblings) - 4)), 0, 0]
-
 
 
 def test_table_hit_selects_second_table_or_omits_ambiguous_context():

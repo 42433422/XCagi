@@ -70,3 +70,51 @@ class TestSemanticChunker:
         assert chunks
         assert all(c.text == text[c.char_start:c.char_end] for c in chunks)
         assert "".join(c.text for c in chunks) == text
+
+
+@pytest.mark.parametrize(
+    "sizes,limit,expected",
+    [
+        ([1499], 1500, [1499]),
+        ([1500], 1500, [1500]),
+        ([1501], 1500, [1500, 1]),
+        ([50, 1450], 1500, [1500]),
+        ([50, 1500], 1500, [50, 1500]),
+        ([50, 1500, 1501], 1500, [50, 1500, 1500, 1]),
+        ([10, 17, 35], 17, [10, 17, 17, 17, 1]),
+    ],
+)
+def test_semantic_budget_preserves_every_original_position(sizes, limit, expected):
+    text = "".join(chr(65 + i) * (n - 1) + "。" for i, n in enumerate(sizes))
+    chunker = SemanticChunker(
+        embedder=lambda s: [float(s[0] == ch) for ch in "ABC"], max_chunk_chars=limit
+    )
+    chunks = chunker.split_by_semantic(text)
+    assert [len(chunk.text) for chunk in chunks] == expected
+    pos = 0
+    for i, chunk in enumerate(chunks):
+        assert chunk.chunk_index == i and chunk.char_start == pos
+        assert chunk.text == text[pos:chunk.char_end]
+        pos = chunk.char_end
+    assert pos == len(text)
+
+
+def test_semantic_document_reopens_with_bounded_chunks(tmp_path):
+    from app.application.dataset_rag_app_service import DatasetRagApplicationService
+
+    def service():
+        return DatasetRagApplicationService(
+            storage_path=tmp_path / "datasets.json",
+            embedder=lambda s: [1.0, 0.0] if "甲" in s else [0.0, 1.0],
+            rebuild_workers_enabled=False,
+            vector_index_backend_name="none",
+        )
+
+    text = "甲" * 49 + "。" + "乙" * 1500
+    ingest = service().ingest_document(
+        dataset_id="kb", tenant_id="t1", source="note.md", text=text, chunk_strategy="semantic"
+    )
+    assert ingest["success"]
+    rows = service().document_chunks("kb", ingest["document"]["document_id"], tenant_id="t1")
+    assert rows["success"]
+    assert [chunk["text"] for chunk in rows["chunks"]] == [text[:50], text[50:]]

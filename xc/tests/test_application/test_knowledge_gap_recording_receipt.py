@@ -58,7 +58,15 @@ def test_gap_write_exception_is_observable_without_replaying(
             return getattr(service, operation)(dataset_ids=["kb-policy"], **options)
         return getattr(service, operation)(dataset_id="kb-policy", **options)
 
+    with monkeypatch.context() as patcher:
+        patcher.setattr("app.application.dataset_rag.query_gaps._MAX_ROWS_PER_DATASET", 0)
+        refused = request()
+    assert refused["success"] and refused["query_gap_recording_unconfirmed"]
+    assert refused["query_gap_receipt"] == {"rejected": 1}
+    assert not (tmp_path / "dataset_query_gaps.json").exists()
+
     initial = request()
+    assert initial["query_gap_receipt"] == {"recorded": 1}
     assert initial["success"] and not initial["chunks"]
     assert "query_gap_recording_unconfirmed" not in initial
     path = tmp_path / "dataset_query_gaps.json"
@@ -79,6 +87,7 @@ def test_gap_write_exception_is_observable_without_replaying(
         result = request()
     assert result["success"] and not result["chunks"]
     assert result["query_gap_recording_unconfirmed"] is True
+    assert result["query_gap_receipt"] == {"unconfirmed": 1}
     assert len(attempts) == 1
     assert path.read_bytes() == before
     messages = [
@@ -93,3 +102,18 @@ def test_gap_write_exception_is_observable_without_replaying(
     assert "query_gap_recording_unconfirmed" not in recovered
     gaps = service.query_gaps("kb-policy", access_context=context)
     assert [row["count"] for row in gaps["gaps"]] == [2]
+
+
+def test_gap_write_after_replace_never_replays(tmp_path, monkeypatch):
+    from app.application.dataset_rag import query_gaps
+
+    store = query_gaps.DatasetQueryGapStore(tmp_path / "gaps.json")
+    publish = query_gaps.write_dataset_snapshot
+
+    def failed_directory_sync(path, rows):
+        publish(path, rows)
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr(query_gaps, "write_dataset_snapshot", failed_directory_sync)
+    assert store.record(dataset_id="kb", tenant_id="t1", query="hello") is None
+    assert [row["count"] for row in store.list(dataset_id="kb", tenant_id="t1")] == [1]

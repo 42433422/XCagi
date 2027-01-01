@@ -15,6 +15,7 @@ from app.application.dataset_rag.models import (
     _citation_to_dict,
     _dict_to_retrieved_chunk,
 )
+from app.application.dataset_rag.query_gaps import gap_receipt
 from app.application.dataset_rag.retrieval_policy import (
     RerankFloor,
     _deterministic_answer,
@@ -259,10 +260,10 @@ class DatasetAnswers:
             and not calc_items
             and not (result.get("index") or {}).get("vector_retrieval_incomplete")
         ):
-            if self._record_query_gap(
+            outcome = self._record_query_gap(
                 dataset_id, query, str(result.get("tenant_id") or tenant_id)
-            ) is False:
-                synthesized["query_gap_recording_unconfirmed"] = True
+            )
+            gap_receipt(synthesized, outcome)
         return synthesized
 
     def multi_query(
@@ -439,6 +440,10 @@ class DatasetAnswers:
             payload["query_rewritten"] = True
         if failures:
             payload["failed_datasets"] = failures
+        for _, result in results:
+            for status, count in result.get("query_gap_receipt", {}).items():
+                counts = payload.setdefault("query_gap_receipt", {})
+                counts[status] = counts.get(status, 0) + count
         if any(result.get("query_gap_recording_unconfirmed") for _, result in results):
             payload["query_gap_recording_unconfirmed"] = True
         return payload
@@ -588,8 +593,7 @@ class DatasetAnswers:
             "vector_retrieval_incomplete"
         ):
             for dataset_id, resolved_tenant in low_relevance_scopes:
-                if self._record_query_gap(dataset_id, query, resolved_tenant) is False:
-                    answer["query_gap_recording_unconfirmed"] = True
+                gap_receipt(answer, self._record_query_gap(dataset_id, query, resolved_tenant))
         return answer
 
     def _prepare_answer_prompt(
@@ -728,10 +732,10 @@ class DatasetAnswers:
                 and result.get("chunks")
                 and result.get("answer_grounded") is False
             ):
-                if self._record_query_gap(
+                outcome = self._record_query_gap(
                     dataset_id, query, str(result.get("tenant_id") or tenant_id)
-                ) is False:
-                    result["query_gap_recording_unconfirmed"] = True
+                )
+                gap_receipt(result, outcome)
             return result
 
         # Share the existing bounded ASGI worker pool and retain request context.
@@ -755,6 +759,11 @@ class DatasetAnswers:
                 "grounding": result.get("grounding", 0.0),
                 "answer_grounded": result.get("answer_grounded", False),
                 "chunk_count": len(result.get("chunks") or []),
+                **(
+                    {"query_gap_receipt": result["query_gap_receipt"]}
+                    if "query_gap_receipt" in result
+                    else {}
+                ),
                 **(
                     {"query_gap_recording_unconfirmed": True}
                     if result.get("query_gap_recording_unconfirmed")

@@ -6,17 +6,9 @@ import pytest
 
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_context as _ctx
 
 _TEXT = "退款政策：签收后七天内可以申请退款，审核通过后原路退回。" * 6
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
 
 
 def test_answer_citations_carry_document_identity(tmp_path) -> None:

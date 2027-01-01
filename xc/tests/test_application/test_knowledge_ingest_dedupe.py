@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_service as _service
 
 
 def _ctx(tenant: str = "t1", *, actor: str = "alice") -> DatasetAccessContext:
@@ -12,15 +13,6 @@ def _ctx(tenant: str = "t1", *, actor: str = "alice") -> DatasetAccessContext:
         tenant_id=tenant,
         permissions=frozenset({"dataset.read", "dataset.write"}),
         is_admin=False,
-    )
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
     )
 
 

@@ -14,15 +14,7 @@ from app.fastapi_routes.knowledge.schemas import DatasetQueryRequest
 from app.infrastructure.llm.embedding_service import EmbeddingService
 from app.infrastructure.rag import RetrievedChunk
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
+from tests.fixtures.knowledge_queries import query_context as _ctx
 
 
 @pytest.fixture(params=("bm25", "hash"))

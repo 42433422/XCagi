@@ -11,24 +11,8 @@ from app.application.dataset_rag.retrieval_policy import evidence_grounding
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
 from app.infrastructure.llm import question_gen
 from app.infrastructure.rag import RetrievedChunk
-
-
-def _ctx() -> DatasetAccessContext:
-    return DatasetAccessContext(
-        actor_id="alice",
-        tenant_id="t1",
-        permissions=frozenset({"dataset.read", "dataset.write"}),
-        is_admin=False,
-    )
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
+from tests.fixtures.knowledge_queries import query_context as _ctx
+from tests.fixtures.knowledge_queries import query_service as _service
 
 
 def test_parse_questions_strips_numbering_and_dedupes() -> None:

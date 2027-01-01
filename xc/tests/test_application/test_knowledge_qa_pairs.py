@@ -20,20 +20,12 @@ import pytest
 from app.application.dataset_rag.models import DatasetAccessContext
 from app.application.dataset_rag.qa_pairs import normalize_qa_pairs
 from app.application.dataset_rag_app_service import DatasetRagApplicationService
+from tests.fixtures.knowledge_queries import query_service as _service
 
 _PAIRS = [
     {"question": "退款多久到账？", "answer": "审核通过后 1-3 个工作日原路退回。"},
     {"question": "如何开发票？", "answer": "在订单详情页点击「申请发票」。"},
 ]
-
-
-def _service(tmp_path) -> DatasetRagApplicationService:
-    return DatasetRagApplicationService(
-        storage_path=tmp_path / "datasets.json",
-        embedder=None,
-        rebuild_workers_enabled=False,
-        vector_index_backend_name="none",
-    )
 
 
 def _ctx(tenant: str = "t1", *, write: bool = True) -> DatasetAccessContext:
