@@ -56,7 +56,8 @@ PINNED_STORE_TREES = {
     # independently verified live-admin/disabled-account boundaries, version and
     # payload binding, retry idempotence, native host-to-market HTTP contracts.
     # Local 188 targeted tests: release:acceptance PAT scope/admin/revocation limits and canonical repo identity.
-    "modstore_server": "9158b306e546658692a5ed3461ebe04f4250a16b",
+    # Owner-approved Apache-2.0 contract migration: #3763/#3765/#3766/#3767; independent original cross-service tests 7/7.
+    "modstore_server": "797f4c6a261d5f77ccb5bee43ea3fe8269a10d0a",
     "modman": "3c6c4882b96a233a4c39b5bb381c761a06ed2a46",
 }
 
