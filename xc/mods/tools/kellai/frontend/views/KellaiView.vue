@@ -6,21 +6,22 @@
           <div class="kellai-columns" data-tutorial-id="kellai-connections">
             <section aria-labelledby="kellai-auth-title">
               <h2 id="kellai-auth-title">连接授权</h2>
+              <p v-if="binding.connection" class="kellai-muted">凭证已绑定 · {{ binding.connection.connected_at || '绑定时间未知' }}</p>
+              <p v-if="binding.pending?.expires_at" class="kellai-muted">申请到期时间 {{ binding.pending.expires_at }}</p>
               <p v-if="binding.connection?.authorized_by?.display_name">客来来授权人：{{ binding.connection.authorized_by.display_name }}</p>
               <div v-if="scopes.length" class="kellai-controls"><ElTag v-for="scope in scopes" :key="scope" type="info" effect="plain" size="small">{{ scopeLabel(scope) }}</ElTag></div>
               <div class="kellai-grant">
                 <div>
                   <label for="kellai-request-send">申请人工发送权限</label>
-                  <p id="kellai-send-hint" class="kellai-muted">需在客来来确认后生效。</p>
+                  <p id="kellai-send-hint" class="kellai-muted">渠道授权生效后才可发送。</p>
                 </div>
                 <ElSwitch id="kellai-request-send" v-model="requestSend" aria-label="申请人工发送权限" aria-describedby="kellai-send-hint" :disabled="busy" />
               </div>
               <div class="kellai-controls">
                 <ElButton type="primary" :loading="busy" @click="authorize">{{ binding.state === 'connected' ? '更新授权' : '连接客来来' }}</ElButton>
-                <ElButton text @click="store.handleOpenKellai">客来来设置</ElButton>
                 <ElButton v-if="binding.state === 'connected'" type="danger" text :disabled="busy" @click="store.disconnect">解除绑定</ElButton>
               </div>
-              <p v-if="binding.pending" class="kellai-muted" role="status">等待客来来确认，当前权限仍有效。</p>
+              <p v-if="binding.pending" class="kellai-muted" role="status">等待渠道确认，新权限尚未生效。</p>
             </section>
             <section aria-labelledby="kellai-channels-title">
               <h2 id="kellai-channels-title">渠道状态</h2>
@@ -28,7 +29,7 @@
               <p v-else-if="busy && !channels.length" class="kellai-muted" role="status">正在读取渠道…</p>
               <p v-else-if="binding.state !== 'connected'" class="kellai-muted">连接后可查看渠道。</p>
               <p v-else-if="!scopes.includes('channels.read')" class="kellai-muted">未授权读取渠道。</p>
-              <p v-else-if="!channels.length" class="kellai-muted">暂无渠道，可在客来来设置中添加。</p>
+              <p v-else-if="!channels.length" class="kellai-muted">暂无已授权渠道。</p>
               <div v-for="channel in channels" :key="channel.connection_id || channel.type" class="kellai-channel">
                 <div class="kellai-channel__heading"><strong>{{ channel.name }}</strong><ElTag :type="channel.connected && channel.enabled ? 'success' : 'info'" size="small">{{ !channel.enabled ? '未启用' : channel.connected ? '已连接' : '未连接' }}</ElTag></div>
                 <div class="kellai-controls"><ElTag v-for="capability in capabilityLabels(channel)" :key="capability" type="info" effect="plain" size="small">{{ capability }}</ElTag></div>
@@ -64,10 +65,6 @@
               <h2>客户跟进</h2>
               <p class="kellai-muted">{{ activeCustomer?.display_name || '尚未选择客户' }} · 待跟进 {{ followUpMetrics?.open || 0 }} 项</p>
               <ElButton type="primary" @click="setWorkspace('messages')">打开消息中心</ElButton>
-            </section>
-            <section>
-              <h2>自动回复与定时任务</h2>
-              <ElButton text type="primary" @click="store.handleOpenKellai">在客来来管理</ElButton>
             </section>
           </div>
         </ElTabPane>
@@ -119,7 +116,7 @@ function capabilityLabels(channel: KellaiChannel): string[] {
   const cap = channel.capabilities
   return [cap.send ? '支持发送' : '不支持发送', cap.receive ? '支持接收' : '不支持接收', ...(cap.contacts ? ['读取联系人'] : []), ...(cap.sync ? ['支持同步'] : []), ...(cap.transport ? [`执行方式：${cap.transport}`] : [])]
 }
-function receiveLabel(mode?: string): string { return ({ webhook: '通过已配置的回调接收消息', polling: '通过轮询接收消息', desktop: '需保持客来来桌面端运行', chatwoot: '通过 Chatwoot 收件箱接入' } as Record<string, string>)[mode || ''] || (mode ? `接收方式：${mode}` : '') }
+function receiveLabel(mode?: string): string { return ({ webhook: '通过已配置的回调接收消息', polling: '通过轮询接收消息', desktop: '此渠道仅支持外部接收，模块未接管', chatwoot: '通过 Chatwoot 收件箱接入' } as Record<string, string>)[mode || ''] || (mode ? `接收方式：${mode}` : '') }
 onMounted(store.attach)
 onBeforeUnmount(store.detach)
 </script>

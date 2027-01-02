@@ -20,7 +20,6 @@ import {
   consumeReleaseNotes,
   exportSupportBundleInteractive,
   getAutoLaunchEnabled,
-  openKellaiDesktop,
   setAutoLaunchEnabled,
 } from './app-shell'
 import {
@@ -185,7 +184,6 @@ export function registerDesktopIpcHandlers(): void {
     isPackaged: isDesktopPackaged(),
     install: getDesktopInstallIdentity(),
   }))
-  handleTrusted('xcagi:open-kellai-desktop', () => openKellaiDesktop())
   handleTrusted('xcagi:live-stage', async (event, action: unknown, input: unknown) => {
     const win = desktopRuntime.mainWindow
     if (!win || win.isDestroyed() || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) return '请在桌面主窗口操作'

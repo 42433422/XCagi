@@ -134,7 +134,7 @@ def _csrf_exempt_sync_api(scope: Scope) -> bool:
 
 
 def _csrf_exempt_kellai_pairing(scope: Scope) -> bool:
-    """客来来桌面端的本机配对回调没有浏览器 Cookie。
+    """客来来渠道服务的本机配对回调没有浏览器 Cookie。
 
     路由层还会验证回环来源和一次性授权密钥；这里额外要求专用请求头，
     避免普通跨站表单请求绕过 CSRF。

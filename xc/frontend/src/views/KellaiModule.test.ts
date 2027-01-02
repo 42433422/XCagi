@@ -16,9 +16,8 @@ describe('Kellai product module', () => {
     vi.clearAllMocks()
     api.status.mockResolvedValue({ state: 'not_connected' })
     api.start.mockResolvedValue({ request_id: 'pending-request' })
-    ;(window as Window & { xcagiDesktop?: unknown }).xcagiDesktop = { openKellaiDesktop: vi.fn().mockResolvedValue({ ok: true }) }
   })
-  afterEach(() => { delete (window as Window & { xcagiDesktop?: unknown }).xcagiDesktop })
+  afterEach(() => vi.restoreAllMocks())
 
   it('shows the five workspaces and requests send permission only after explicit selection', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/kellai', component: KellaiView }] })
@@ -29,9 +28,14 @@ describe('Kellai product module', () => {
     expect(wrapper.find('main[aria-label="客来来"]').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('智能生态 / 客来来')
     expect(wrapper.findAll('[role="tab"]').map(item => item.text())).toEqual(['连接与账号', '消息中心', '联系人', '数据接入', '自动化'])
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    expect(wrapper.text()).not.toContain('客来来设置')
     const authorize = () => wrapper.findAll('button').find(item => item.text() === '连接客来来')!
+    api.status.mockResolvedValueOnce({ state: 'pending', pending: { expires_at: '2030-01-01T00:00:00Z' } })
     await authorize().trigger('click')
     await flushPromises()
+    expect(open).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('2030-01-01T00:00:00Z')
     expect(api.start).toHaveBeenLastCalledWith(['customer_profiles.read', 'customer_conversations.read', 'channels.read'])
     await wrapper.get('.el-switch').trigger('click')
     await authorize().trigger('click')

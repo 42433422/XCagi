@@ -9,7 +9,7 @@
       <span class="kellai-inbox__avatar" aria-hidden="true">客</span>
       <div class="kellai-inbox__heading">
         <h2 id="kellai-inbox-title">客户消息 · 客来来</h2>
-        <p>客户档案和会话从本机客来来读取；发送需单独授权并人工确认。</p>
+        <p>从企业已授权渠道读取客户档案和会话；发送需单独授权并人工确认。</p>
       </div>
       <span :class="['kellai-inbox__status', `is-${binding.state}`]">{{ statusLabel }}</span>
       <button type="button" class="kellai-inbox__button is-quiet" :disabled="busy" @click="refreshAll">
@@ -21,7 +21,7 @@
 
     <div v-if="binding.state !== 'connected'" class="kellai-inbox__connect">
       <div class="kellai-inbox__connect-copy">
-        <h3>{{ binding.state === 'pending' ? '等待客来来确认授权' : '连接客来来客户 IM' }}</h3>
+        <h3>{{ binding.state === 'pending' ? '等待渠道授权确认' : '连接客来来客户 IM' }}</h3>
         <p>
           授权只包含客户档案和会话的只读范围。XCMAX 不接收企微服务商密钥，也不会把客户原始消息上传到平台管理端。
         </p>
@@ -34,10 +34,7 @@
       </div>
       <div class="kellai-inbox__connect-actions">
         <button type="button" class="kellai-inbox__button is-primary" :disabled="busy" @click="startBinding()">
-          {{ busy ? '正在处理…' : binding.state === 'pending' ? '重新打开授权页' : '绑定客来来' }}
-        </button>
-        <button type="button" class="kellai-inbox__button" :disabled="busy" @click="handleOpenKellai">
-          打开客来来
+          {{ busy ? '正在处理…' : binding.state === 'pending' ? '重新申请授权' : '绑定客来来' }}
         </button>
       </div>
     </div>
@@ -275,7 +272,7 @@ const {
   currentDraftTask, statusLabel, activeCustomer, orderedMessages, canSend,
 } = storeToRefs(store)
 const {
-  refreshAll, selectCustomer, startBinding, disconnect, handleOpenKellai,
+  refreshAll, selectCustomer, startBinding, disconnect,
   createFollowUpTask, decideFollowUpTask, generateCopilotDraft, decideCopilotDraft, copyApprovedDraft,
 } = store
 onMounted(store.attach)
