@@ -383,7 +383,9 @@ class RunRepair:
         from app.domain.autonomy.autonomy_guard import get_autonomy_guard
 
         context = runtime_context or {}
-        if waiting_continuation:
+        # A host appointment may authorize publishing a proposal only. Its SQL
+        # claim is not a grant to dispatch a task on behalf of the recipient.
+        if waiting_continuation or {"_inventory_review_duty", "_file_review_duty"}.intersection(context):
             return None
         action = step.tool_id, step.action
         spec = get_tool_action_spec(*action)
