@@ -6,8 +6,7 @@ import asyncio
 import copy
 import logging
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -39,7 +38,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.worker_repository import (
     TaskStorageMismatch,
     assert_shared_task_storage,
-    lock_execution_claim,
+    claimed_write,
 )
 from app.domain.task_lifecycle.adapters import (
     canonicalize,
@@ -576,28 +575,14 @@ def enqueue_resume(
 class _ClaimedRuntimeRepository(SQLAlchemyAgentRunRepository):
     """Fence every runtime write, including CAS, with the existing queue lease."""
 
-    def __init__(
-        self, repository: SQLAlchemyAgentRunRepository, execution: AgentTaskExecution, owner: str
-    ):
-        super().__init__(
-            session_factory=repository._session_factory,
-            auto_create=repository.allows_schema_setup,
-        )
+    def __init__(self, repository: SQLAlchemyAgentRunRepository, execution: AgentTaskExecution, owner: str):
+        super().__init__(session_factory=repository._session_factory, auto_create=repository.allows_schema_setup)
         self._execution = copy.deepcopy(execution)
         self._owner = owner
 
-    @contextmanager
-    def _session_scope(self, *, read_only: bool = False) -> Iterator[Session]:
-        with super()._session_scope(read_only=read_only) as db:
-            if not read_only:
-                lock_execution_claim(
-                    db,
-                    run_id=self._execution.run_id,
-                    execution=self._execution,
-                    owner_id=self._owner,
-                    execution_count=self._execution.execution_count,
-                )
-            yield db
+    def _session_scope(self, *, read_only: bool = False):
+        scope = super()._session_scope(read_only=read_only)
+        return scope if read_only else claimed_write(scope, self._execution, self._owner)
 
 
 def bind_worker_feedback_window(

@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from time import monotonic, sleep
 from typing import TYPE_CHECKING
 
+from sqlalchemy import Connection, Engine
+from sqlalchemy.exc import OperationalError
 from xcagi_core import owns_lease
+
+from app.application.agent_orchestrator.run_control import run_operation_lock
+from app.utils.operational_errors import is_database_lock_error
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
@@ -78,56 +84,40 @@ def task_state_snapshot(
     *,
     expected_storage: object | None = None,
 ) -> Iterator[tuple[AgentRunRepository, TaskExecutionRepository]]:
-    """Keep public projections on one committed view, without another state store.
-
-    PostgreSQL READ COMMITTED otherwise changes snapshots between statements;
-    sqlite3's legacy transaction mode does not begin a transaction for SELECT.
-    The short-lived readers join the owning transaction and never commit it.
-    Callers must finish mutations (including receipt reconciliation) beforehand.
-    """
-    from sqlalchemy.engine import Connection, Engine
+    """Read all projections on one transaction. Finish reconciliation before opening it."""
     from sqlalchemy.orm import Session, sessionmaker
 
+    from app.application.agent_orchestrator import task_execution_sql_repository as queues
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_orchestrator.task_execution_sql_repository import (
-        SQLAlchemyTaskExecutionRepository,
-    )
 
     bind = assert_shared_task_storage(runs, queue)
     if not isinstance(runs, SQLAlchemyAgentRunRepository):
         yield runs, queue
         return
-    if not isinstance(queue, SQLAlchemyTaskExecutionRepository):
+    if not isinstance(queue, queues.SQLAlchemyTaskExecutionRepository):
         raise TaskStorageMismatch("任务和队列必须使用同一数据库")
     if not isinstance(bind, (Engine, Connection)):
         raise TaskStorageMismatch("任务状态需要 SQL 数据库绑定")
     if expected_storage is not None and bind is not expected_storage:
         raise TaskStorageMismatch("任务状态数据库已切换，不能复用旧缓存键")
-    # Freeze the validated bind. Later session-factory switches cannot change
-    # either this snapshot or the database identity used by its cache entry.
     with bind.connect() if isinstance(bind, Engine) else nullcontext(bind) as connection:
         if connection.in_transaction():
             raise TaskStorageMismatch("任务状态快照必须拥有独立的只读事务")
-        dialect = connection.dialect.name
+        dialect, sql = connection.dialect.name, connection.exec_driver_sql
         restore_writes = False
         try:
             with connection.begin() as transaction:
                 if dialect == "sqlite":
-                    # sqlite3 legacy mode otherwise leaves SELECTs outside the
-                    # logical SQLAlchemy transaction, even on the same connection.
+                    # Legacy sqlite3 does not start a physical transaction on SELECT.
                     driver = connection.connection.driver_connection
                     if driver is None:
                         raise TaskStorageMismatch("SQL 状态快照连接已关闭")
                     if not driver.in_transaction:
-                        connection.exec_driver_sql("BEGIN")
-                    restore_writes = not connection.exec_driver_sql(
-                        "PRAGMA query_only"
-                    ).scalar_one()
-                    connection.exec_driver_sql("PRAGMA query_only = ON")
+                        sql("BEGIN")
+                    restore_writes = not sql("PRAGMA query_only").scalar_one()
+                    sql("PRAGMA query_only = ON")
                 elif dialect == "postgresql":
-                    connection.exec_driver_sql(
-                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-                    )
+                    sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 else:
                     raise TaskStorageMismatch("任务状态快照需要 SQLite 或 PostgreSQL")
                 factory = sessionmaker(bind=connection, join_transaction_mode="rollback_only")
@@ -139,23 +129,19 @@ def task_state_snapshot(
 
                 yield (
                     SQLAlchemyAgentRunRepository(session_factory=reader_session, auto_create=False),
-                    SQLAlchemyTaskExecutionRepository(
-                        session_factory=reader_session, auto_create=False
-                    ),
+                    queues.SQLAlchemyTaskExecutionRepository(session_factory=reader_session, auto_create=False),
                 )
-                # Some public projections deliberately catch optional child-read
-                # errors. They must not publish a mixture after that read rolled
-                # back the shared snapshot.
+                # An optional read may have caught an error that rolled the snapshot back.
                 if not transaction.is_active:
                     raise TaskStorageMismatch("SQL 状态快照已失效")
         finally:
             if restore_writes and not connection.invalidated:
-                connection.exec_driver_sql("PRAGMA query_only = OFF")
+                sql("PRAGMA query_only = OFF")
                 connection.rollback()
 
 
 def lock_execution_claim(db, *, run_id, owner_id, execution_count, execution=None):
-    """Hold the queue row's conditional write lock until the caller commits."""
+    """Lock the original queue generation and return its same-transaction recheck."""
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.task_execution_sql_repository import owned_claim
     from app.db.models.agent import AgentTaskExecutionRecord as Row
@@ -166,15 +152,51 @@ def lock_execution_claim(db, *, run_id, owner_id, execution_count, execution=Non
         claim = claim.filter_by(
             task_id=execution.task_id, user_id=execution.user_id, tenant_id=execution.tenant_id
         )
-    # UPDATE may wait past expiry or a renewal. Read the locked values directly,
-    # bypassing the identity map, before sampling the clock again.
-    locked = None
-    if claim.update({Row.lease_owner: owner_id}, synchronize_session=False) == 1:
-        locked = claim.with_entities(
-            Row.state, Row.lease_owner, Row.execution_count, Row.lease_expires_at
-        ).one_or_none()
-    if locked is None or not owns_lease(locked, owner_id, execution_count, utc_now_iso()):
+    if claim.update({Row.lease_owner: owner_id}, synchronize_session=False) != 1:
         raise WorkerLeaseLost("worker lease expired or replaced before business write")
+
+    def verify():
+        # Sample time after the lock wait and the fresh SQL read, never the identity map.
+        row = claim.with_entities(Row.state, Row.lease_owner, Row.execution_count, Row.lease_expires_at).one_or_none()
+        if row is None or not owns_lease(row, owner_id, execution_count, utc_now_iso()):
+            raise WorkerLeaseLost("worker lease expired or replaced before business write")
+
+    verify()
+    return verify
+
+
+@contextmanager
+def claimed_write(scope, execution, owner):
+    """Retry only SQLite writer admission on a fresh repository session, never its body."""
+    from app.application.agent_orchestrator import task_execution_sql_repository as sql
+
+    count = execution.execution_count
+    with ExitStack() as release, scope as db:
+        bind = db.get_bind()
+        fresh = isinstance(bind, Engine) and bind is db.bind and bind.dialect.name == "sqlite" and not db.in_transaction()
+        if fresh:
+            # Queue siblings before connection checkout, through commit or rollback.
+            gate = run_operation_lock(f"sqlite.worker:{id(bind)}:{execution.run_id}:{count}")
+            if not gate.acquire(timeout=1):
+                raise TimeoutError("worker receipt writer is busy")
+            release.callback(gate.release)
+        deadline = monotonic() + sql._BUSY_SCAN_SECONDS if fresh else 0
+        while True:
+            try:
+                with sql.poll_write_budget(db, sqlite_only=True) if fresh else nullcontext():
+                    verify = lock_execution_claim(
+                        db, run_id=execution.run_id, execution=execution, owner_id=owner, execution_count=count
+                    )
+                break
+            except OperationalError as exc:
+                if not fresh or exc.connection_invalidated or monotonic() >= deadline or not is_database_lock_error(exc):
+                    raise
+                db.rollback()
+                sleep(0.005)
+        yield db
+        if fresh and db.in_transaction():  # An explicit CAS rollback has no pending publication.
+            db.flush()
+            verify()
 
 
 def locked_queue_activities(db, queued, calls):
@@ -214,7 +236,6 @@ class ClaimedRunRepository:
         self._execution = copy.deepcopy(execution)
         self._owner_id = owner_id
 
-    @contextmanager
     def _claim_transaction(self, run):
         from app.application.agent_orchestrator.task_execution_models import same_execution_run
 
@@ -222,15 +243,7 @@ class ClaimedRunRepository:
             raise WorkerLeaseLost("worker attempted to save another run")
         if not same_execution_run(run, self._execution):
             raise WorkerLeaseLost("worker attempted to change the claimed task identity")
-        with self._repository.transaction() as db:
-            lock_execution_claim(
-                db,
-                run_id=run.run_id,
-                execution=self._execution,
-                owner_id=self._owner_id,
-                execution_count=self._execution.execution_count,
-            )
-            yield db
+        return claimed_write(self._repository.transaction(), self._execution, self._owner_id)
 
     def save(self, run):
         with self._claim_transaction(run) as db:
@@ -241,11 +254,9 @@ class ClaimedRunRepository:
         if previous.run_id != run.run_id:
             return False
         with self._claim_transaction(run) as db:
-            if require_uncontrolled:
-                return self._repository.save_if_unchanged_in_session(
-                    db, run, previous, require_uncontrolled=True
-                )
-            return self._repository.save_if_unchanged_in_session(db, run, previous)
+            return self._repository.save_if_unchanged_in_session(
+                db, run, previous, require_uncontrolled=require_uncontrolled
+            )
 
     def __getattr__(self, name):
         return getattr(self._repository, name)
