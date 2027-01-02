@@ -579,6 +579,7 @@ type ReceptionHost = {
   handle: (data: Data) => Promise<Data>
   bridge: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
   captureAuth: (ses: Electron.Session) => Promise<void>
+  ensureAuth: () => Promise<void>
 }
 const kellaiBridgeSenders = new WeakSet<Electron.WebContents>()
 
@@ -597,7 +598,7 @@ export function attachKellaiChannelIpc(sender: Electron.WebContents): void {
     }
     if (!sharedHost) return { ok: false, error: '桌面接待主进程尚未就绪，请重启应用' }
     sharedHost.attach(sender)
-    await sharedHost.captureAuth(sender.session)
+    await sharedHost.ensureAuth()
     return sharedHost.bridge(payload || {})
   })
 }
@@ -1852,6 +1853,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
   }
   sharedHost = {
     handle, bridge, attach, captureAuth,
+    ensureAuth: async () => { if (!cachedSid) await loadAuthFile() },
     dispose: () => { sharedHost = undefined },
   }
   attach(admin)
