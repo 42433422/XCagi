@@ -18,6 +18,7 @@ from modstore_server.xiaoc_life_checkpoint import (
 )
 from modstore_server.xiaoc_life_policy import IDENTITY_ID, utcnow
 from modstore_server.xiaoc_life_store import (
+    _blockers,
     _cycle_details,
     _event,
     _mutate,
@@ -117,12 +118,13 @@ def _verified_usage(steps: list[dict[str, Any]], owner: int) -> int | None:
     return total
 
 
-def reconcile_usage() -> dict[str, int]:
+def reconcile_usage(*, wake_owner: int | None = None) -> dict[str, int]:
     """Resolve only the original persisted receipt, never replay an uncertain call."""
     from modstore_server.strategic_remote_life import waiting_deadline
     from modstore_server.strategic_usage_reconciliation import reconcile_pending_usage
 
-    reconcile_pending_usage()
+    if wake_owner is None:
+        reconcile_pending_usage()
 
     def pending_active(data: dict[str, Any]) -> dict[str, Any] | None:
         active = data.get("active_cycle")
@@ -144,6 +146,10 @@ def reconcile_usage() -> dict[str, int]:
         }
 
     def collect(data: dict[str, Any], session: Any) -> list[dict[str, Any]]:
+        if wake_owner is not None and (
+            data.get("owner_user_id") != wake_owner or data.get("active_cycle")
+        ):
+            return []
         active = pending_active(data)
         pending = [active] if active else []
         reconciled = aliased(XiaoCLifeEvent)
@@ -182,6 +188,8 @@ def reconcile_usage() -> dict[str, int]:
         return pending
 
     def resolve(item: dict[str, Any]) -> bool:
+        if wake_owner is not None and item.get("owner_user_id") != wake_owner:
+            return False
         steps = item.get("steps")
         owner = item.get("owner_user_id")
         reservation = item.get("reservation")
@@ -218,6 +226,10 @@ def reconcile_usage() -> dict[str, int]:
         def settle(current: dict[str, Any], session: Any) -> bool:
             event_id = "reconciled:cycle:" + item["cycle_id"]
             if session.get(XiaoCLifeEvent, event_id) is not None:
+                return False
+            if wake_owner is not None and (
+                current.get("owner_user_id") != wake_owner or current.get("active_cycle")
+            ):
                 return False
             if item["active"]:
                 if pending_active(current) != item:
@@ -290,7 +302,10 @@ def reconcile_goals() -> dict[str, Any]:
         review_experiences,
     )
 
+    from modstore_server.xiaoc_operations import superseded_snapshots
+
     snapshot = read_state()
+    stale = superseded_snapshots(snapshot)
     updates = []
     for goal in snapshot["goals"]:
         decision_id = goal.get("decision_id")
@@ -349,65 +364,43 @@ def reconcile_goals() -> dict[str, Any]:
             or (step_projection and goal.get("step_projection") != step_projection)
             or candidates
         ):
-            previous = (
-                goal.get("execution_receipt"),
-                goal.get("outcome_ref"),
-                goal.get("status"),
-                goal.get("goal_review"),
-                goal.get("step_projection"),
-            )
-            updates.append(
-                (
-                    goal["id"],
-                    decision_id,
-                    status,
-                    label,
-                    receipt,
-                    feedback,
-                    previous,
-                    review,
-                    reflection,
-                    candidates,
-                    step_projection,
-                )
-            )
+            outcome = (status, label, receipt, feedback, review)
+            updates.append((goal, outcome, reflection, candidates, step_projection))
 
     def apply(data: dict[str, Any], session: Any) -> int:
         if data.get("owner_user_id") != snapshot.get("owner_user_id"):
             return 0
         changed = 0
-        registered: set[str] = set()
-        for (
-            goal_id,
-            decision_id,
-            status,
-            label,
-            receipt,
-            feedback,
-            previous,
-            review,
-            reflection,
-            candidates,
-            step_projection,
-        ) in updates:
-            target = next(
-                (
-                    goal
-                    for goal in data["goals"]
-                    if goal["id"] == goal_id and goal.get("decision_id") == decision_id
-                ),
-                None,
+        if (
+            stale
+            and not data.get("active_cycle")
+            and not data.get("paused")
+            and not data.get("stopped")
+            and data["revision"] == snapshot["revision"]
+            and data["goals"] == snapshot["goals"]
+            and not _blockers(data, session)
+        ):
+            from uuid import uuid4
+
+            data["goals"] = [g for g in data["goals"] if g not in stale]
+            _event(
+                session,
+                "snapshot:" + uuid4().hex,
+                kind="diagnostic_history",
+                status="superseded",
+                summary="同一诊断已有当前快照，旧提案保留在历史中，未执行或批准。",
+                evidence_refs=[g["evidence_refs"][0] for g in stale],
+                details={"owner_user_id": data["owner_user_id"], "snapshots": stale},
             )
-            if target is None:
-                continue
-            if previous != (
-                target.get("execution_receipt"),
-                target.get("outcome_ref"),
-                target.get("status"),
-                target.get("goal_review"),
-                target.get("step_projection"),
-            ):
-                continue  # A newer reconciliation or live cycle already changed this goal.
+            changed = len(stale)
+        registered: set[str] = set()
+        targets = {goal["id"]: goal for goal in data["goals"]}
+        for previous, outcome, reflection, candidates, step_projection in updates:
+            goal_id, decision_id = previous["id"], previous["decision_id"]
+            target = targets.get(goal_id)
+            if target is None or target != previous:
+                continue  # A newer reconciliation or live cycle changed this goal.
+            status, label, receipt, feedback, review = outcome
             for candidate in candidates:
                 experience_id = candidate_id(candidate)
                 if experience_id in registered:
@@ -470,7 +463,7 @@ def reconcile_goals() -> dict[str, Any]:
             changed += 1
         return changed
 
-    observed = _mutate(apply) if updates else 0
+    observed = _mutate(apply) if updates or stale else 0
     from modstore_server.xiaoc_life_evolution import reconcile
 
     return {"observed": observed + reconcile()}

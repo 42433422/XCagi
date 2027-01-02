@@ -258,3 +258,38 @@ def still_current(
         and goal.get("evidence_refs") == ["operations:" + _digest(original)]
         and item.get("run_id", 0) >= original.get("run_id", 0)
     )
+
+
+def superseded_snapshots(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only untouched aggregate snapshots can be superseded, never a bound request."""
+    if state.get("paused") or state.get("stopped") or not state.get("self_authority_active"):
+        return []
+    candidates = []
+    for goal in state["goals"]:
+        kind, original = goal.get("issue_key"), goal.get("observation")
+        if (
+            kind not in (QUEUE, SYNC, COVERAGE)
+            or not isinstance(original, dict)
+            or original.get("job") != kind
+        ):
+            continue
+        if discover({**state, "goals": []}, {kind: original}) == [goal]:
+            candidates.append(goal)
+    if len(candidates) < 2:
+        return []
+    live = observe()
+    stale = []
+    for goal in candidates:
+        kind = goal["issue_key"]
+        item = live.get(kind)
+        if not item or still_current(goal, live, state["owner_user_id"]):
+            continue
+        stamp = "cutoff_utc" if kind == COVERAGE else "observed_at"
+        try:
+            if datetime.fromisoformat(item[stamp]) > datetime.fromisoformat(
+                goal["observation"][stamp]
+            ):
+                stale.append(goal)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return stale

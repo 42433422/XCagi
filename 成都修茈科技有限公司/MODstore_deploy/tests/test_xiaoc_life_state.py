@@ -70,6 +70,24 @@ def database(tmp_path, monkeypatch):
         engine.dispose()
 
 
+def client_receipt(request_id, marker, *, tokens=None, raw=None, state="completed"):
+    if raw is None:
+        raw = json.dumps({"status": "settled", "actual_tokens": tokens})
+    return LlmClientRequest(
+        user_id=7,
+        client_request_id=request_id,
+        request_sha256=marker * 64,
+        state=state,
+        done_json=raw,
+    )
+
+
+def change_settings(revision, actor, **changes):
+    return store.update_settings(
+        LifeUpdate(expected_revision=revision, **changes), actor_user_id=actor
+    )
+
+
 def configure(**policy):
     return store.update_settings(
         LifeUpdate(
@@ -99,13 +117,9 @@ def finish(claim, **fields):
 
 def test_identity_survives_new_sessions_and_global_mode_is_shared(database):
     first = store.read_state()
-    updated = store.update_settings(
-        LifeUpdate(expected_revision=first["revision"], level=1), actor_user_id=7
-    )
+    updated = change_settings(first["revision"], 7, level=1)
     assert store.read_state()["identity_id"] == first["identity_id"]
-    second = store.update_settings(
-        LifeUpdate(expected_revision=updated["revision"], level=5), actor_user_id=8
-    )
+    second = change_settings(updated["revision"], 8, level=5)
     assert second["level"] == store.read_state()["level"] == 5
     assert second["budget"]["used_tokens"] == 0
     assert second["status"] == "blocked"
@@ -221,9 +235,7 @@ def test_two_windows_cannot_overwrite_each_others_control_revision(database):
 
     def update(level):
         try:
-            return store.update_settings(
-                LifeUpdate(expected_revision=revision, level=level), actor_user_id=7
-            )["level"]
+            return change_settings(revision, 7, level=level)["level"]
         except LifePolicyError:
             return "conflict"
 
@@ -263,7 +275,7 @@ def test_downgrade_cancels_new_actions_but_settles_real_cost_and_keeps_identity(
     claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
     assert store.cycle_active(claim)
     state = store.read_state()
-    store.update_settings(LifeUpdate(expected_revision=state["revision"], level=2), actor_user_id=8)
+    change_settings(state["revision"], 8, level=2)
     assert not store.cycle_active(claim)
     assert store.claim_cycle(domain="enterprise", reserve_tokens=200) is None
     result = finish(
@@ -353,9 +365,7 @@ def test_late_receipts_settle_once_without_learning_or_advancing_goals(
 def test_pausing_background_does_not_block_explicit_manual_tools(database):
     configure()
     state = store.read_state()
-    store.update_settings(
-        LifeUpdate(expected_revision=state["revision"], paused=True), actor_user_id=7
-    )
+    change_settings(state["revision"], 7, paused=True)
     store.require_life_capability(3)
     assert store.claim_cycle(domain="enterprise", reserve_tokens=200) is None
 
@@ -568,15 +578,7 @@ def test_crash_reconciliation_uses_original_model_receipt_without_replaying(
     claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
     store.record_cycle_step(claim, kind="model", details={"request_id": "original-paid-call"})
     with database() as session:
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id="original-paid-call",
-                request_sha256="a" * 64,
-                state="processing",
-                done_json="{}",
-            )
-        )
+        session.add(client_receipt("original-paid-call", "a", raw="{}", state="processing"))
         session.commit()
     later = now + timedelta(days=int(next_day), minutes=6)
     monkeypatch.setattr(store, "utcnow", lambda: later)
@@ -635,15 +637,7 @@ def test_unknown_finished_cycle_reconciles_once_and_preserves_original_fact(data
     store.record_cycle_step(claim, kind="model", details={"request_id": "original-response"})
     finish(claim, actual_tokens=None)
     with database() as session:
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id="original-response",
-                request_sha256="b" * 64,
-                state="completed",
-                done_json=json.dumps({"status": "settled", "actual_tokens": 30}),
-            )
-        )
+        session.add(client_receipt("original-response", "b", tokens=30))
         session.commit()
     assert reconcile.reconcile_usage()["resolved"] == 1
     assert reconcile.reconcile_usage()["resolved"] == 0
@@ -793,15 +787,7 @@ def test_bad_model_receipt_does_not_stop_later_cycles_or_release_its_budget(data
                     "steps": [{"kind": "model", "request_id": name}],
                 },
             )
-            session.add(
-                LlmClientRequest(
-                    user_id=7,
-                    client_request_id=name,
-                    request_sha256=name * 64,
-                    state="completed",
-                    done_json=receipt,
-                )
-            )
+            session.add(client_receipt(name, name, raw=receipt))
 
     store._mutate(seed)
     assert reconcile.reconcile_usage() == {"resolved": 1, "waiting": 1}
@@ -919,15 +905,7 @@ def test_usage_scan_excludes_settled_history_and_rotates_unresolved_batches(
                     evidence_refs=[event_id],
                     actual_tokens=1,
                 )
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id="original-100",
-                request_sha256="c" * 64,
-                state="completed",
-                done_json=json.dumps({"status": "settled", "actual_tokens": 3}),
-            )
-        )
+        session.add(client_receipt("original-100", "c", tokens=3))
 
     store._mutate(seed)
     if not historical_reconciled:
@@ -941,15 +919,7 @@ def test_usage_scan_excludes_settled_history_and_rotates_unresolved_batches(
         assert session.get(XiaoCLifeEvent, "cycle:100").actual_tokens is None
         assert session.get(XiaoCLifeEvent, "reconciled:cycle:100").actual_tokens == 3
         if not historical_reconciled:
-            session.add(
-                LlmClientRequest(
-                    user_id=7,
-                    client_request_id="original-000",
-                    request_sha256="d" * 64,
-                    state="completed",
-                    done_json=json.dumps({"status": "settled", "actual_tokens": 2}),
-                )
-            )
+            session.add(client_receipt("original-000", "d", tokens=2))
             session.commit()
     if not historical_reconciled:
         assert reconcile.reconcile_usage()["resolved"] == 1
@@ -995,10 +965,7 @@ def test_world_forecast_settles_across_real_sql_cycles_without_new_authority(dat
 def test_world_forecast_does_not_learn_after_pause(database):
     configure()
     claim = store.claim_cycle(domain="reflection", reserve_tokens=200)
-    store.update_settings(
-        LifeUpdate(expected_revision=store.read_state()["revision"], paused=True),
-        actor_user_id=7,
-    )
+    change_settings(store.read_state()["revision"], 7, paused=True)
     result = finish(
         claim,
         details={
@@ -1024,16 +991,12 @@ def test_explicit_stop_survives_new_sessions_and_requires_explicit_start(databas
     assert running["activity"]["phase"] == "observe"
     assert "lease_token" not in running["activity"]
     assert len(running["activity"]["trace_cycle_sha256"]) == 64
-    stopped = store.update_settings(
-        LifeUpdate(expected_revision=running["revision"], stopped=True), actor_user_id=7
-    )
+    stopped = change_settings(running["revision"], 7, stopped=True)
     assert stopped["status"] == "stopped" and stopped["paused"]
     assert not store.cycle_active(claim)
     assert store.claim_cycle(domain="enterprise", reserve_tokens=100) is None
     with pytest.raises(LifePolicyError):
-        store.update_settings(
-            LifeUpdate(expected_revision=stopped["revision"], paused=False), actor_user_id=7
-        )
+        change_settings(stopped["revision"], 7, paused=False)
     with pytest.raises(LifePolicyError):
         store.record_cycle_phase(claim, "decide")
     finished = finish(claim, actual_tokens=50)
@@ -1071,9 +1034,7 @@ def test_repeating_lifecycle_command_preserves_cycle_and_state(
     assert claim is not None
     store.record_cycle_phase(claim, "observe")
     if status != "thinking":
-        store.update_settings(
-            LifeUpdate(expected_revision=initial["revision"], **command), actor_user_id=7
-        )
+        change_settings(initial["revision"], 7, **command)
     before = store.read_state()
     with database() as session:
         cycle = json.loads(session.get(XiaoCLifeState, before["identity_id"]).state_json)[
@@ -1085,9 +1046,7 @@ def test_repeating_lifecycle_command_preserves_cycle_and_state(
     assert before["budget"]["reserved_tokens"] == 200
     assert cycle["lease_token"] == claim["lease_token"]
     now += timedelta(seconds=1)
-    result = store.update_settings(
-        LifeUpdate(expected_revision=before["revision"], **command), actor_user_id=7
-    )
+    result = change_settings(before["revision"], 7, **command)
     for field in (
         "identity_id",
         "revision",
@@ -1111,9 +1070,7 @@ def test_repeating_lifecycle_command_preserves_cycle_and_state(
 )
 def test_repeated_lifecycle_flag_does_not_skip_settings_update(database, settings):
     initial = configure()
-    paused = store.update_settings(
-        LifeUpdate(expected_revision=initial["revision"], paused=True), actor_user_id=7
-    )
+    paused = change_settings(initial["revision"], 7, paused=True)
     updated = store.update_settings(
         LifeUpdate(expected_revision=paused["revision"], paused=True, **settings), actor_user_id=7
     )
@@ -1252,10 +1209,7 @@ def test_admission_denial_persists_once_and_never_reclaims_on_repeat(database, m
     state = configure(authorization_expires_at=(now + timedelta(minutes=5)).isoformat())
     if reason in ("paused", "stopped"):
         field = "paused" if reason == "paused" else "stopped"
-        store.update_settings(
-            LifeUpdate(expected_revision=state["revision"], **{field: True}),
-            actor_user_id=7,
-        )
+        change_settings(state["revision"], 7, **{field: True})
     elif reason == "revoked":
         with database() as session:
             session.get(User, 7).is_admin = False
@@ -1326,14 +1280,8 @@ def test_policy_audit_captures_stop_pause_resume_edges_without_duplicate_events(
     database,
 ):
     configured = configure()
-    paused = store.update_settings(
-        LifeUpdate(expected_revision=configured["revision"], paused=True),
-        actor_user_id=7,
-    )
-    stopped = store.update_settings(
-        LifeUpdate(expected_revision=paused["revision"], stopped=True),
-        actor_user_id=7,
-    )
+    paused = change_settings(configured["revision"], 7, paused=True)
+    stopped = change_settings(paused["revision"], 7, stopped=True)
     resumed = store.update_settings(
         LifeUpdate(expected_revision=stopped["revision"], stopped=False, paused=False),
         actor_user_id=7,
@@ -1423,15 +1371,7 @@ def test_late_original_finish_after_recovery_is_idempotent(database, monkeypatch
     claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
     store.record_cycle_step(claim, kind="model", details={"request_id": "late-original"})
     with database() as session:
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id="late-original",
-                request_sha256="a" * 64,
-                state="completed",
-                done_json=json.dumps({"status": "settled", "actual_tokens": 63}),
-            )
-        )
+        session.add(client_receipt("late-original", "a", tokens=63))
         session.commit()
     later = now + timedelta(minutes=6)
     monkeypatch.setattr(store, "utcnow", lambda: later)
@@ -1459,9 +1399,7 @@ def test_revoked_cycle_can_record_receipt_only_reflection(database):
     claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
     for phase in ("observe", "decide", "act"):
         store.record_cycle_phase(claim, phase)
-    store.update_settings(
-        LifeUpdate(expected_revision=store.read_state()["revision"], stopped=True), actor_user_id=7
-    )
+    change_settings(store.read_state()["revision"], 7, stopped=True)
     store.record_cycle_phase(claim, "reflect")
     with pytest.raises(LifePolicyError):
         store.record_cycle_step(claim, kind="model", details={"request_id": "new-call"})
@@ -1610,15 +1548,7 @@ def test_crash_after_effect_checkpoint_preserves_original_readback_once(database
     assert reconcile.reconcile_usage() == {"resolved": 0, "waiting": 1}
     assert store.read_state()["budget"]["reserved_tokens"] == 200
     with database() as session:
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id="checkpoint-original",
-                request_sha256="c" * 64,
-                state="completed",
-                done_json=json.dumps({"status": "settled", "actual_tokens": 63}),
-            )
-        )
+        session.add(client_receipt("checkpoint-original", "c", tokens=63))
         session.commit()
     assert reconcile.reconcile_usage() == {"resolved": 1, "waiting": 0}
     assert reconcile.reconcile_usage() == {"resolved": 0, "waiting": 0}
@@ -1639,9 +1569,7 @@ def test_checkpoint_survives_stop_and_is_not_execution_authority(database):
     configure()
     claim = store.claim_cycle(domain="enterprise", reserve_tokens=200)
     fields = _checkpoint_act(claim, None)
-    store.update_settings(
-        LifeUpdate(expected_revision=store.read_state()["revision"], stopped=True), actor_user_id=7
-    )
+    change_settings(store.read_state()["revision"], 7, stopped=True)
     store.record_cycle_phase(claim, "reflect")
     with pytest.raises(LifePolicyError):
         store.record_cycle_checkpoint({**claim, "owner_user_id": 8}, "reflect", **fields)
@@ -1674,20 +1602,9 @@ def test_native_postgres_process_claim_checkpoint_and_pool_release(monkeypatch):
         claim = _assert_one_claim(_spawn_claims(factory, options, monkeypatch), initial)
         _checkpoint_act(claim, 63)
         with factory() as session:
-            session.add(
-                LlmClientRequest(
-                    user_id=7,
-                    client_request_id="checkpoint-original",
-                    request_sha256="e" * 64,
-                    state="completed",
-                    done_json=json.dumps({"status": "settled", "actual_tokens": 63}),
-                )
-            )
+            session.add(client_receipt("checkpoint-original", "e", tokens=63))
             session.commit()
-        stopped = store.update_settings(
-            LifeUpdate(expected_revision=store.read_state()["revision"], stopped=True),
-            actor_user_id=7,
-        )
+        stopped = change_settings(store.read_state()["revision"], 7, stopped=True)
         assert stopped["status"] == "stopped" and not store.cycle_active(claim)
         later = store.utcnow() + timedelta(minutes=6)
         monkeypatch.setattr(store, "utcnow", lambda: later)
@@ -1829,9 +1746,7 @@ def test_due_identity_readback_refreshes_after_policy_change_without_consumption
         "status": "not_due",
         "evidence_ref": first["evidence_ref"],
     }
-    paused = store.update_settings(
-        LifeUpdate(expected_revision=initial["revision"], paused=True), actor_user_id=7
-    )
+    paused = change_settings(initial["revision"], 7, paused=True)
     assert self_model.project(paused)["identity_readback"]["status"] == "unverified"
     second = self_model.record_identity_check(only_if_due=True)
     assert second["status"] == "pass" and second["evidence_ref"] != first["evidence_ref"]
@@ -1861,15 +1776,7 @@ def test_self_cost_reads_original_request_and_not_reservations(database, monkeyp
         "cost_basis": "approved_company_tariff_accrual",
     }
     with database() as session:
-        session.add(
-            LlmClientRequest(
-                user_id=7,
-                client_request_id=receipt["request_id"],
-                request_sha256="a" * 64,
-                state="completed",
-                done_json=json.dumps(receipt),
-            )
-        )
+        session.add(client_receipt(receipt["request_id"], "a", raw=json.dumps(receipt)))
         session.commit()
     state = finish(
         claim,
@@ -1978,3 +1885,54 @@ def test_independent_fixture_report_import_is_durable_idempotent_and_not_mastery
     )
     assert annotated["anchors"][0]["status"] == "unverified"
     assert annotated["anchors"][0]["fixture_history"][0]["reported_integration"] == "NOT RUN"
+
+
+def test_owner_wake_only_settles_original_receipt(database):
+    configure()
+    claim = store.claim_cycle(domain="enterprise", reserve_tokens=100)
+    store.record_cycle_step(claim, kind="model", details={"request_id": "wake-id"})
+    state = finish(claim, actual_tokens=None)
+
+    def wake():
+        return store.wake(actor_user_id=7, expected_revision=state["revision"])
+
+    assert wake()["unknown_usage"]
+    with database.begin() as session:
+        session.add(client_receipt("wake-id", "b", tokens=30))
+    assert not wake()["unknown_usage"]
+    assert wake()["budget"]["used_tokens"] == 30
+
+
+def test_diagnostic_history_requires_matching_live_snapshot(database, monkeypatch):
+    from modstore_server import xiaoc_operations as ops
+
+    state = configure()
+
+    def obs(n):
+        return {
+            ops.COVERAGE: {
+                "job": ops.COVERAGE,
+                "missing": [str(n)],
+                "cutoff_utc": (datetime(2026, 1, 1) + timedelta(minutes=n)).isoformat(),
+            }
+        }
+
+    goals = [ops.discover(state, obs(n))[0] for n in range(100)]
+    goals[0]["status"] = "stopped"
+    goals[1]["candidate_owner_user_id"] = 8
+    goals[2]["title"] = "edited"
+    store._mutate(lambda data, session: data.update(goals=goals))
+    monkeypatch.setattr(ops, "observe", dict)
+    reconcile.reconcile_goals()
+    assert store.read_state()["goals"] == goals
+    monkeypatch.setattr(ops, "observe", lambda: obs(0))
+    reconcile.reconcile_goals()
+    assert store.read_state()["goals"] == goals
+    monkeypatch.setattr(ops, "observe", lambda: obs(99))
+    reconcile.reconcile_goals()
+    reconcile.reconcile_goals()
+    result = store.read_state()
+    assert result["goals"] == goals[:3] + goals[-1:]
+    history = [e for e in result["events"] if e["kind"] == "diagnostic_history"]
+    assert len(history) == 1 and history[0]["details"]["snapshots"] == goals[3:-1]
+    assert ops.discover(result, obs(100))

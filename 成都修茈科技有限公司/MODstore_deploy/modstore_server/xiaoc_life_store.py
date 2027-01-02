@@ -1733,10 +1733,15 @@ def require_life_task_capacity(proposal: dict[str, Any], tokens: int) -> None:
 
 
 def wake(*, actor_user_id: int, expected_revision: int) -> dict[str, Any]:
-    def request(data: dict[str, Any], session: Session) -> None:
+    def request(data: dict[str, Any], session: Session) -> bool:
         if not _active_principal(session, actor_user_id) or data["revision"] != expected_revision:
             raise LifePolicyError("自主设置已改变或管理员身份失效")
         data["next_wake_at"] = utcnow().isoformat()
 
-    _mutate(request)
+        return bool(data.get("unknown_usage") and data.get("owner_user_id") == actor_user_id)
+
+    if _mutate(request):
+        from modstore_server.xiaoc_life_reconciliation import reconcile_usage
+
+        reconcile_usage(wake_owner=actor_user_id)
     return read_state()
