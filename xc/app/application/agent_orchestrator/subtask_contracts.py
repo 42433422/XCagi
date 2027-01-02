@@ -605,7 +605,10 @@ def native_child_result_verified(child: Any, read_run: Callable[[str], Any]) -> 
     """Re-read native child evidence through the original receipt and goal verifier."""
     from types import SimpleNamespace
 
-    from app.application.agent_runtime.goal_verification_task import verify_artifact_bytes
+    from app.application.agent_runtime.goal_verification_task import (
+        verified_goal_checkpoint,
+        verify_artifact_bytes,
+    )
     from app.domain.task_lifecycle import agent_runtime_results as results
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
     from app.infrastructure.xiaox.receipts import read_call_receipt
@@ -631,6 +634,10 @@ def native_child_result_verified(child: Any, read_run: Callable[[str], Any]) -> 
     answers = goals.goal_answers(child)
     snapshot = goals.goal_evidence_snapshot(goal, rows, output, answers)
     report = child.metadata.get("runtime_goal_verification") or {}
+    if report.get("status") == "verified" and not verified_goal_checkpoint(
+        child, binding.metadata, report, output
+    ):
+        return False
     verify_artifact_bytes(rows)
     return (
         not snapshot["conflicts"]

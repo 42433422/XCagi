@@ -153,11 +153,13 @@ _EMPLOYEE_ASSIGNMENT_HINT = (
 
 
 def _scoped_office_assignment_root(employee_id: str) -> bool:
-    """Match the trusted actor's real office executor route, not a separate roster."""
+    """Exclude office executors and storefront skills that cannot own assignments."""
     from app.application.employee_runtime.loader import candidate_pack_ids
+    from app.application.employee_runtime.tool_scope import store_skill
     from app.application.office_parse_app_service import employee_office_execution_route
 
-    return any(employee_office_execution_route(candidate_pack_ids(employee_id), actor_bound=True))
+    ids = candidate_pack_ids(employee_id)
+    return bool(store_skill(ids)) or any(employee_office_execution_route(ids, actor_bound=True))
 
 
 def _assignment_root_hint(employees: list[dict[str, Any]]) -> str:
@@ -1322,7 +1324,7 @@ class XiaoxToolBridge:
             and "assignments" in params["input"]
             and _scoped_office_assignment_root(params.get("employee_id", ""))
         ):
-            denial = "批次顶层 employee_id 不可使用专用办公文件员工。" + _EMPLOYEE_ASSIGNMENT_HINT
+            denial = "批次顶层 employee_id 不可使用专用办公文件员工或商店技能员工。" + _EMPLOYEE_ASSIGNMENT_HINT
             if validation.ok:
                 return tool_refusal("employee_assignment_scope_denied", denial)
         if not validation.ok:

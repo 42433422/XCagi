@@ -98,7 +98,7 @@ async def douyin_tools_poll(body: dict[str, Any], request: Request):
     if await reception_level(request) < 5:
         raise HTTPException(status_code=403, detail="自动接待需要 L5 或以上")
     try:
-        return await receive_poll(request_runtime_context(request), body)
+        return await receive_poll(request_runtime_context(request), body, request=request)
     except (PermissionError, ValueError) as exc:
         return {"error": str(exc)}
 

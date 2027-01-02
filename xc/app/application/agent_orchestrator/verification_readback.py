@@ -446,60 +446,47 @@ def _employee_admission(run, step, call, output, context) -> dict[str, Any]:
 
 def _verify_douyin_readback(step: Any, output: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     """Independent read-only readback for Douyin tools; never replays a write action."""
-    from app.application.tools import douyin_tools
-
-    if step.action in {"send", "follow"}:
-        return _report("inconclusive", "result_verifier_unavailable", "host_registry")
-    if step.action == "contacts":
-        from app.application.douyin_reception import account
-        from app.domain.shared_services import kellai_binding_store as wallet
-
-        try:
-            scope, binding = account(context)
-            saved = wallet.chat_contacts(scope, binding)
-        except PermissionError:
-            return _report("inconclusive", "result_read_permission_unavailable", "douyin_contacts_store")
-        if step.params.get("operation") not in (None, "list"):
-            want = str(step.params.get("operation") or "")
-            try:
-                slugs = douyin_tools._slugs(dict(step.params or {}))
-            except ValueError:
-                slugs = []
-            ok = bool(slugs) and (
-                all(s in saved for s in slugs) if want == "add" else all(s not in saved for s in slugs)
-            )
-            if ok:
-                return _report("verified", "result_verified", "douyin_contacts_store", count=len(saved))
-            return _report("inconclusive", "result_readback_mismatch", "douyin_contacts_store")
-        observed = output.get("guests")
-        if isinstance(observed, list) and set(observed) == set(saved):
-            return _report("verified", "result_verified", "douyin_contacts_store", count=len(saved))
-        return _report("inconclusive", "result_readback_mismatch", "douyin_contacts_store")
-
-    try:
-        binding = _douyin_binding(context)
-    except PermissionError:
-        return _report("inconclusive", "result_read_permission_unavailable", "douyin_desktop_status")
-    ack = douyin_tools._invoke_desktop(binding, "status", {}, 20.0, context)
-    if ack.get("success") is not True:
-        return _report("inconclusive", "verification_source_unavailable", "douyin_desktop_status")
-    if step.action == "status":
-        return _report("verified", "result_verified", "douyin_desktop_status", running=ack.get("running"))
-    if step.action == "start":
-        if ack.get("running") is True:
-            return _report("verified", "result_verified", "douyin_desktop_status", running=True)
-        return _report("inconclusive", "result_readback_mismatch", "douyin_desktop_status")
-    if step.action == "stop":
-        if ack.get("running") is False and ack.get("listening") is False:
-            return _report("verified", "result_verified", "douyin_desktop_status", running=False)
-        return _report("inconclusive", "result_readback_mismatch", "douyin_desktop_status")
-    return _report("inconclusive", "result_verifier_unavailable", "host_registry")
-
-
-def _douyin_binding(context: dict[str, Any]) -> str:
     from app.application.douyin_reception import account
+    from app.application.tools import douyin_follow, douyin_tools
 
-    return account(context)[1]
+    action = step.action
+    if action not in {"contacts", "follow", "start", "stop", "status"}:
+        return _report("inconclusive", "result_verifier_unavailable", "host_registry")
+    source = {"contacts": "douyin_contacts_store", "follow": "douyin_follow"}.get(action, "douyin_desktop_status")
+    try:
+        scope, binding = account(context)
+        if action == "follow":
+            ack = douyin_follow.invoke_approved(binding, context, step.params, readback=True)
+            state = output.get("state")
+            if ack.get("success") and state and ack.get("state") == ("already" if state == "followed" else state):
+                return _report("verified", "result_verified", source, state=ack["state"])
+        elif action == "contacts":
+            from app.domain.shared_services import kellai_binding_store as wallet
+
+            saved = wallet.chat_contacts(scope, binding)
+            operation = step.params.get("operation")
+            if operation in (None, "list"):
+                observed = output.get("guests")
+                ok = isinstance(observed, list) and set(observed) == set(saved)
+            else:
+                try:
+                    slugs = douyin_tools._slugs(step.params)
+                except ValueError:
+                    slugs = []
+                ok = bool(slugs) and all((s in saved) == (operation == "add") for s in slugs)
+            if ok:
+                return _report("verified", "result_verified", source, count=len(saved))
+        else:
+            ack = douyin_tools._invoke_desktop(binding, "status", {}, 20.0, context)
+            if ack.get("success") is not True:
+                return _report("inconclusive", "verification_source_unavailable", source)
+            running = ack.get("running")
+            if (action == "status" or action == "start" and running is True
+                    or action == "stop" and running is False and ack.get("listening") is False):
+                return _report("verified", "result_verified", source, running=running)
+    except PermissionError:
+        return _report("inconclusive", "result_read_permission_unavailable", source)
+    return _report("inconclusive", "result_readback_mismatch", source)
 
 
 def verify_independent_result(
