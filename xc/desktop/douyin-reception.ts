@@ -598,6 +598,7 @@ export function attachKellaiChannelIpc(sender: Electron.WebContents): void {
     }
     if (!sharedHost) return { ok: false, error: '桌面接待主进程尚未就绪，请重启应用' }
     sharedHost.attach(sender)
+    await sharedHost.captureAuth(sender.session)
     await sharedHost.ensureAuth()
     return sharedHost.bridge(payload || {})
   })
