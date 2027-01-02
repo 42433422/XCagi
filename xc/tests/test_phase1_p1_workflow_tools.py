@@ -24,14 +24,14 @@ def test_workflow_tool_registry_roundtrip() -> None:
     invalidate_workflow_tool_registry()
     reg = get_workflow_tool_registry()
     assert isinstance(reg, list)
-    assert reg == []
+    assert reg
     names = set()
     for t in reg:
-        if isinstance(t, dict):
-            fn = t.get("function") or {}
-            if isinstance(fn, dict) and fn.get("name"):
-                names.add(fn["name"])
-    assert names == set()
+        assert isinstance(t, dict) and t.get("type") == "function"
+        fn = t.get("function") or {}
+        if isinstance(fn, dict) and fn.get("name"):
+            names.add(fn["name"])
+    assert "execute_erp_capability" in names
 
 
 def test_parse_excel_header_row_edge_cases() -> None:

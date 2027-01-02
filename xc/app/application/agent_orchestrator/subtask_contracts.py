@@ -75,8 +75,13 @@ def _architect_dependencies(run, parent, read):
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.employee_runtime.orchestrator import (
-        CollaborationGraph, CollaborationPlanError, EmployeeOrchestrator, _add_packs,
-        _assignment_lineage, _bound_plan_id, list_installed_pack_records,
+        CollaborationGraph,
+        CollaborationPlanError,
+        EmployeeOrchestrator,
+        _add_packs,
+        _assignment_lineage,
+        _bound_plan_id,
+        list_installed_pack_records,
     )
     from app.application.workflow.workflow_types import plan_to_dict
     from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
@@ -106,7 +111,10 @@ def _architect_dependencies(run, parent, read):
                  or root.metadata["management_dispatch_sha256"] == goals.canonical_digest(step.params))):
         return False
     if saved.get("employee_collaboration_run") is not True:
-        from app.application.super_employee.engineering_candidate import local_engineering_plan, native_engineering_run
+        from app.application.super_employee.engineering_candidate import (
+            local_engineering_plan,
+            native_engineering_run,
+        )
 
         try:
             if (saved.get("idempotency_key") != task_execution_context(parent, step)["idempotency_key"]
@@ -482,6 +490,7 @@ def prepare_subtask_contract(
     if scope is None:
         raise SubtaskContractError("subtask_capability_missing", "所选员工当前工具范围不满足任务所需能力")
     actions, required, forbidden = scope
+    forbidden = list(forbidden[:512])
     payload = _plan_input(run)
     budget = costs.extract_ai_cost_budget_units(run.metadata, context)
     parent_budget = costs.extract_ai_cost_budget_units(

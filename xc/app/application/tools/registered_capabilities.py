@@ -351,6 +351,27 @@ def execute_registered_capability(
     from app.infrastructure.tenant_scope import current_tenant_id, owned_tenant_scope, tenant_scope
 
     context = dict(runtime_context or {})
+    payload_args = dict(args or {})
+    from app.application.tools.data_access import execute_data_tool, is_data_tool
+
+    data_tool = str(payload_args.get("tool_id") or "").strip()
+    if is_data_tool(data_tool):
+        params = payload_args.get("params") if isinstance(payload_args.get("params"), dict) else {}
+        result = execute_data_tool(data_tool, str(payload_args.get("action") or "query"), dict(params), context)
+        run_id = str(context.get("run_id") or context.get("agent_run_id") or "")
+        return json.dumps(
+            {
+                **result,
+                "run_id": run_id,
+                "run_status": "completed",
+                "execution_state": "completed",
+                "execution_status": "completed",
+                "verified": bool(result.get("success")),
+                "result": result,
+            },
+            ensure_ascii=False,
+            default=json_safe,
+        )
     options: dict[str, Any] = {
         "workspace_root": workspace_root,
         "runtime_context": context,

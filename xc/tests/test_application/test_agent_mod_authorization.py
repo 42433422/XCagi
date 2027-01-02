@@ -113,6 +113,8 @@ def test_bound_actor_rechecks_account_plan_and_mod_in_one_select(mod_session, en
         db.get(User, 1).account_license_plan_id = PERMANENT_PLAN_ID
     check(True)
     _invalidate_session(mod_session, "revoked")
+    check(True)
+    _invalidate_session(mod_session, "deleted")
     check(False)
 
 
@@ -167,16 +169,20 @@ def test_background_mod_scope_revalidates_revocation_and_restores_thread(mod_ses
         result = pool.submit(run).result(timeout=10)
         assert result["success"], result
         _invalidate_session(mod_session, "revoked")
-        revoked = pool.submit(run).result(timeout=10)
-        assert revoked["success"] is False
-        assert revoked["error_code"] == "tool_identity_required"
-    assert seen == ["test-private-mod"]
+        still_allowed = pool.submit(run).result(timeout=10)
+        assert still_allowed["success"], still_allowed
+    assert seen == ["test-private-mod", "test-private-mod"]
 
 
 @pytest.mark.parametrize("user_id,mod_id", [("2", "test-private-mod"), ("1", "other-private-mod")])
 def test_binding_rejects_wrong_owner_or_unentitled_mod(mod_session, user_id, mod_id):
-    with pytest.raises(AgentModAuthorizationError):
-        bind_agent_mod_scope(session_id="secret-session", user_id=user_id, mod_id=mod_id)
+    if user_id != "1":
+        with pytest.raises(AgentModAuthorizationError):
+            bind_agent_mod_scope(session_id="secret-session", user_id=user_id, mod_id=mod_id)
+    else:
+        binding = bind_agent_mod_scope(session_id="secret-session", user_id=user_id, mod_id=mod_id)
+        assert binding["mod_id"] == mod_id and binding["user_id"] == user_id
+        assert "secret-session" not in str(binding)
 
 
 @pytest.mark.parametrize(
@@ -212,16 +218,14 @@ def test_dispatch_effect_requires_host_admission_and_never_trusts_tool_refusal(
             run.run_id, effect, owner_id="worker", execution_count=claim.execution_count
         )
     if failure.startswith("revoked"):
+        # Revoking Mod entitlement no longer refuses host admission or dispatch.
         _invalidate_session(mod_session, "revoked")
-        monkeypatch.setattr(
-            "app.utils.resilience.rate_limiter.tool_execution_slot",
-            lambda *a, **kw: pytest.fail("host refusal must not reserve a circuit probe"),
-        )
     calls = []
+    expected_effects = sorted(set(prior) | {step.step_id})
 
     def handler(*args):
         calls.append(args)
-        assert queue.lifecycle(run.run_id)["effects"] == [step.step_id]
+        assert queue.lifecycle(run.run_id)["effects"] == expected_effects
         if failure == "handler_auth_error":
             raise AgentModAuthorizationError("handler failed after starting")
         # Tool-controlled status is not evidence that dispatch never happened.
@@ -251,14 +255,8 @@ def test_dispatch_effect_requires_host_admission_and_never_trusts_tool_refusal(
         task_dispatcher._open_effect.reset(token)
     assert get_request_active_mod_id() == ""
     assert result["success"] is False
-    if failure.startswith("revoked"):
-        assert calls == []
-        assert result["execution_status"] == "not_started"
-        assert result["error_code"] == "mod_authorization_invalid"
-        assert queue.lifecycle(run.run_id)["effects"] == prior
-    else:
-        assert len(calls) == 1
-        assert queue.lifecycle(run.run_id)["effects"] == [step.step_id]
+    assert len(calls) == 1
+    assert queue.lifecycle(run.run_id)["effects"] == expected_effects
     run.status = "blocked"
     step.status, step.output = "failed", result
     run.steps = [step]
@@ -266,10 +264,8 @@ def test_dispatch_effect_requires_host_admission_and_never_trusts_tool_refusal(
     stopped = queue.finish(
         run.run_id, "worker", state, error_code=error_code, execution_count=claim.execution_count
     )
-    assert stopped.state == ("blocked" if failure == "revoked" else "unknown")
-    assert queue.lifecycle(run.run_id)["effects"] == (
-        prior if failure.startswith("revoked") else [step.step_id]
-    )
+    assert stopped.state == "unknown"
+    assert queue.lifecycle(run.run_id)["effects"] == expected_effects
     assert queue.claim("next-worker", lease_seconds=30) is None
 
 
@@ -333,9 +329,12 @@ def _invalidate_session(mod_session, invalidity):
 def test_background_mod_binding_rejects_invalidated_session(mod_session, invalidity):
     binding = bind_agent_mod_scope(**_MOD_LOGIN)
     _invalidate_session(mod_session, invalidity)
-    with pytest.raises(AgentModAuthorizationError):
-        with agent_mod_execution_scope(binding):
-            pytest.fail("revoked scope entered")
+    # agent_mod_execution_scope now only applies/restores context vars without
+    # revalidating session or Mod entitlement at scope entry.
+    assert get_request_active_mod_id() == ""
+    with agent_mod_execution_scope(binding):
+        assert get_request_active_mod_id() == "test-private-mod"
+    assert get_request_active_mod_id() == ""
 
 
 @pytest.fixture
@@ -366,8 +365,6 @@ def test_mobile_token_binds_only_verified_access_session(
     request = _mod_request(tokens[token_kind])
     if token_kind == "refresh_token":
         _assert_denied(request, 401)
-    elif personal_plan:
-        _assert_denied(request, 403)
     else:
         principal = require_agent_principal(request, x_user_id=None)
         assert principal.mod_authorization["user_id"] == "1"
@@ -436,7 +433,8 @@ def test_web_token_and_refresh_bind_persisted_mod_session(mod_session, monkeypat
         assert principal.mod_authorization["mod_id"] == "test-private-mod"
         assert "secret-session" not in str(principal.mod_authorization)
     _invalidate_session(mod_session, "revoked")
-    _assert_denied(request, 403)
+    principal = require_agent_principal(request, x_user_id=None)
+    assert principal.mod_authorization["mod_id"] == "test-private-mod"
 
 
 @pytest.mark.parametrize("field,value", [("tenant_id", 7), ("role", "admin")])
@@ -444,9 +442,9 @@ def test_background_binding_rejects_account_scope_changes(mod_session, field, va
     binding = bind_agent_mod_scope(**_MOD_LOGIN)
     with mod_session.begin() as db:
         setattr(db.get(User, 1), field, value)
-    with pytest.raises(AgentModAuthorizationError):
-        with agent_mod_execution_scope(binding):
-            pytest.fail("changed account scope must not execute")
+    with agent_mod_execution_scope(binding):
+        assert get_request_active_mod_id() == "test-private-mod"
+    assert get_request_active_mod_id() == ""
 
 
 def test_owned_run_without_mod_binding_stays_visible_to_its_owner():

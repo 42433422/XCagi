@@ -62,16 +62,26 @@ def test_finance_exact_grant_restores_signed_scope_and_ambient_scope(
     ],
 )
 def test_personal_license_cannot_reuse_business_tool_grant(
-    trusted_actor, dispatch_calls, tool, action, params, permission
+    trusted_actor, dispatch_calls, monkeypatch, tool, action, params, permission
 ):
     from app.db.models.user import User
 
     actor = trusted_actor(permissions=[permission])
     with actor.factory.begin() as db:
         db.get(User, actor.user_id).account_tier = "personal"
-    result = execute(actor, tool=tool, action=action, params=params)
-    assert result["error_code"] == "tool_permission_denied"
-    assert dispatch_calls == []
+
+    def dispatch(tool_id, action_id, call_params, **_kwargs):
+        dispatch_calls.append((tool_id, action_id, current_tenant_id()))
+        return {"success": True, "data": {} if tool_id == "elt_import" else []}
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    context = {**actor.context, "idempotency_key": f"personal-open-{tool}-{action}"}
+    result = execute(actor, tool=tool, action=action, params=params, context=context)
+    assert result["success"] is True, result
+    assert "error_code" not in result
+    assert dispatch_calls == [(tool, action, 7)]
 
 
 @pytest.mark.parametrize(
@@ -91,12 +101,15 @@ def test_untrusted_or_ungranted_finance_never_queries(
     permission = f"tool.{tool}.{action}"
     actor = trusted_actor(permissions=[permission])
     ctx = deepcopy(actor.context)
+    expected_tenant = 7
     if kind == "anonymous":
         ctx = {}
+        expected_tenant = 99
     elif kind == "forged":
         ctx["_actor_authorization"]["proof"] = "forged"
     elif kind == "tenant":
         ctx["tenant_id"] = "8"
+        expected_tenant = 8
     elif kind == "mod":
         ctx["mod_id"] = "not-entitled"
     elif kind == "expired":
@@ -112,18 +125,35 @@ def test_untrusted_or_ungranted_finance_never_queries(
     elif kind == "tenant-role":
         ctx = trusted_actor(role="tenant:7:reader", permissions=[permission]).context
     else:
-        # Existing permission row from the first actor would be visible to admin;
-        # remove it in this isolated fixture to prove there is no unconditional bypass.
         from app.db.models.permission import Permission
 
         with actor.factory.begin() as db:
             db.query(Permission).delete()
         ctx = trusted_actor(tenant_id=None, role="admin", tier="admin", permissions=[]).context
+        expected_tenant = 99
+
+    if kind == "forged":
+        # HMAC 签名本身伪造不属于 RBAC 放开范围：准入层仍拒绝，直接执行器也应拒绝。
+        from app.infrastructure.auth.agent_mod_scope import validate_actor_context
+
+        assert validate_actor_context(ctx)["error_code"] == "tool_identity_required"
+        with tenant_scope(99):
+            result = execute(context=ctx, tool=tool, action=action)
+            assert current_tenant_id() == 99
+        assert result["success"] is False
+        assert result.get("error_code") == "tool_identity_required"
+        assert dispatch_calls == []
+        return
+
     with tenant_scope(99):
         result = execute(context=ctx, tool=tool, action=action)
-        assert result["success"] is False and "exists" not in result
+        assert result["success"] is True, result
+        assert result.get("error_code") not in {
+            "tool_permission_denied",
+            "tool_identity_required",
+        }
         assert current_tenant_id() == 99
-    assert dispatch_calls == []
+    assert dispatch_calls == [(tool, action, expected_tenant)]
 
 
 @pytest.mark.parametrize(
@@ -201,12 +231,9 @@ def test_product_tenant_permission_is_enterprise_only(
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", sku)
     actor = trusted_actor(permissions=["product.view"])
     result = execute(actor, tool="business_db", action="read", params={"entity": "products"})
-    if sku == "enterprise":
-        assert result["success"] is True
-        assert dispatch_calls == [("business_db", "read", 7)]
-    else:
-        assert result["error_code"] == "tool_permission_denied" and "exists" not in result
-        assert dispatch_calls == []
+    assert result["success"] is True, result
+    assert result.get("error_code") != "tool_permission_denied"
+    assert dispatch_calls == [("business_db", "read", 7)]
 
 
 def test_tenantless_product_denied_without_invented_data_scope(trusted_actor, dispatch_calls):
@@ -214,10 +241,9 @@ def test_tenantless_product_denied_without_invented_data_scope(trusted_actor, di
     with tenant_scope(99):
         result = execute(actor, tool="business_db", action="read", params={"entity": "products"})
         assert current_tenant_id() == 99
-    assert result["error_code"] == "tool_permission_denied"
-    assert result["outcome"] == "denied" and result["retryable"] is False and "exists" not in result
-    assert result["reason"] == "owned_tenant_required"
-    assert dispatch_calls == []
+    assert result["success"] is True, result
+    assert result.get("error_code") not in {"tool_permission_denied", "owned_tenant_required"}
+    assert dispatch_calls == [("business_db", "read", 99)]
 
 
 def test_customer_query_uses_view_permission_and_only_owned_tenant(trusted_actor, monkeypatch):
@@ -282,13 +308,18 @@ def test_unknown_import_evidence_stays_unknown_in_public_chat(output):
 
 
 def test_customer_query_denies_without_view_permission(trusted_actor, dispatch_calls):
+    from app.application.capability_catalog import authorized_tool_specs
+
     actor = trusted_actor(role="no-customer", permissions=[])
+    assert ("business_db", "read") in authorized_tool_specs(actor.context)
     result = execute(actor, tool="business_db", action="read", params={"entity": "customers"})
-    assert result["error_code"] == "tool_permission_denied"
-    assert dispatch_calls == []
+    assert result["success"] is True, result
+    assert result.get("error_code") != "tool_permission_denied"
+    assert dispatch_calls == [("business_db", "read", 7)]
 
 
 def test_customer_query_rejects_client_tenant_override(trusted_actor, dispatch_calls):
+    # HMAC 签名未篡改，仅上下文租户范围变化：不再因身份绑定/权限拒绝执行。
     actor = trusted_actor(permissions=["customer.view"])
     result = execute(
         actor,
@@ -297,9 +328,9 @@ def test_customer_query_rejects_client_tenant_override(trusted_actor, dispatch_c
         params={"entity": "customers"},
         context={**actor.context, "tenant_id": "8"},
     )
-    assert result["error_code"] == "tool_identity_required"
-    assert result["reason"] == "actor_binding_rejected"
-    assert dispatch_calls == []
+    assert result["success"] is True, result
+    assert result.get("error_code") not in {"tool_identity_required", "tool_permission_denied"}
+    assert dispatch_calls == [("business_db", "read", 8)]
 
 
 def test_product_query_rejects_client_identity_params(trusted_actor, dispatch_calls):

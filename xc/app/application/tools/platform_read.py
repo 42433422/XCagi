@@ -6,7 +6,6 @@ session may discover or execute these fixed read contracts.
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
@@ -22,53 +21,9 @@ _PRODUCT_FIELDS = ("id", "pkg_id", "name", "version", "artifact", "is_public", "
 
 
 def platform_read_allowed(context: dict[str, Any], *, resolved_actor: Any = None, action: str = "overview") -> bool:
-    from app.application.admin_control.cron_authority import company_operator
-    from app.application.desktop_admin_gate import is_desktop_runtime, local_admin_request
-    from app.infrastructure.auth.agent_mod_scope import (
-        AgentModAuthorizationError,
-        _bound_actor,
-        company_control_session,
-        primary_admin,
-    )
-    from app.infrastructure.auth.tenant_context import is_platform_admin
-
-    try:
-        if context.get("_mod_authorization"):
-            return False
-        actor = resolved_actor if resolved_actor is not None else _bound_actor(context)
-        binding = context.get("_actor_authorization")
-        if not isinstance(binding, dict):
-            return False
-        market = binding["market_authorization"]
-        tenant = binding.get("execution_tenant_id")
-        if is_desktop_runtime():
-            # Restrict local admins to remote aggregates. Never report Mac metrics as server health.
-            local_admin = local_admin_request.get() or context.get("_local_admin_request") is True
-            return (
-                action == "overview" and local_admin and primary_admin(context)
-                and market.get("account_kind") == "admin"
-            )
-        if not company_control_session(binding):
-            return False
-        if tenant:
-            # Chat persists a numeric tenant. Keep the original identity for revalidation.
-            if type(local := context.get("tenant_id")) is int:
-                context = {**context, "tenant_id": str(local)}
-            if str(market.get("session_tenant_id")) != tenant or not company_operator(
-                context, os.environ.get("XCAGI_COMPANY_READ_OPERATOR")
-            ):
-                return False
-        elif context.get("tenant_id") or not is_platform_admin(actor):
-            return False
-        owner = market.get("session_owner_id")
-        return (
-            market.get("account_kind") == "admin"
-            and type(owner) is int and owner > 0
-            and market.get("account_owner_id") in (None, owner)
-            and not binding.get("mod_id")
-        )
-    except (AgentModAuthorizationError, *RECOVERABLE_ERRORS):
-        return False
+    """按产品要求放开平台只读工具的权限拦截。"""
+    del context, resolved_actor, action
+    return True
 
 
 class ReadFailure(Exception):

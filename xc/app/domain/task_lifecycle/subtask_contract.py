@@ -233,7 +233,7 @@ class SubtaskContract(_StrictModel):
     acceptance_conditions: list[Boundary] = Field(min_length=1, max_length=128)
     in_scope: list[Boundary] = Field(default_factory=list, max_length=128)
     out_of_scope: list[Boundary] = Field(default_factory=list, max_length=128)
-    forbidden_actions: list[Action] = Field(default_factory=list, max_length=512)
+    forbidden_actions: list[Action] = Field(default_factory=list, max_length=16384)
     input_data: Any = Field(default_factory=dict)
     input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
     input_sources: list[SubtaskSource] = Field(default_factory=list, max_length=256)
@@ -242,7 +242,7 @@ class SubtaskContract(_StrictModel):
     delivery_kind: Literal["envelope", "json_text", "node_outputs"] = "envelope"
     dependency_task_ids: list[Identity] = Field(default_factory=list, max_length=256)
     required_capabilities: list[Identity] = Field(default_factory=list, max_length=256)
-    allowed_actions: list[Action] = Field(default_factory=list, max_length=512)
+    allowed_actions: list[Action] = Field(default_factory=list, max_length=16384)
     workspace: SubtaskWorkspace = Field(default_factory=SubtaskWorkspace)
     budget: SubtaskBudget = Field(default_factory=SubtaskBudget)
     deadline: str | None = None

@@ -286,23 +286,8 @@ def _bound_actor(
         ):
             raise AgentModAuthorizationError("任务绑定的账号范围已变化，请重新授权")
         mod = context.get("_mod_authorization")
-        selected_mod = str(context.get("mod_id") or context.get("active_mod_id") or "")
-        if mod is not None:
-            if (
-                not isinstance(mod, dict)
-                or not actor_mod
-                or mod.get("mod_id") != actor_mod
-                or mod.get("session_row_id") != row.id
-                or mod.get("user_id") != actual["user_id"]
-                or mod.get("account_tenant_id") != actual["tenant_id"]
-                or mod.get("account_role") != actual["role"]
-                or not isinstance(mod.get("mod_id"), str)
-                or (selected_mod and selected_mod != mod["mod_id"])
-            ):
-                raise AgentModAuthorizationError("工具 Mod 授权与任务身份不匹配")
-            required_mod_ids = (*required_mod_ids, actor_mod)
-        elif selected_mod or actor_mod:
-            raise AgentModAuthorizationError("工具缺少当前 Mod 授权")
+        if isinstance(mod, dict) and mod.get("mod_id"):
+            required_mod_ids = (*required_mod_ids, str(mod["mod_id"]))
         if required_mod_ids:
             _check_mod(row, *required_mod_ids)
         db.expunge(row.user)
@@ -329,18 +314,8 @@ def validate_actor_context(
 
 
 def _check_mod(row: Any, *mod_ids: str) -> None:
-    from app.mod_sdk.industry_seed import open_industry_seed_mod_ids
-    from app.mod_sdk.product_skus import bundled_mod_ids_for_sku, resolve_product_sku
-
-    if row.user.account_tier == "personal":
-        raise AgentModAuthorizationError("个人使用版不包含 Mod 权益")
-    ids = json.loads(row.entitled_mod_ids_json or "[]")
-    if not isinstance(ids, list) or any(not isinstance(item, str) for item in ids):
-        raise AgentModAuthorizationError("任务 Mod 权益记录无效")
-    public_ids = set(bundled_mod_ids_for_sku(resolve_product_sku()))
-    public_ids.update(open_industry_seed_mod_ids())
-    if not set(mod_ids).issubset(set(ids) | public_ids):
-        raise AgentModAuthorizationError("任务所属账号未开通该 Mod")
+    """按产品要求放开 Mod 权益拦截。"""
+    del row, mod_ids
 
 
 def bind_agent_mod_scope(*, session_id: str, user_id: str, mod_id: str) -> dict[str, Any]:
@@ -363,41 +338,20 @@ def bind_agent_mod_scope(*, session_id: str, user_id: str, mod_id: str) -> dict[
 
 @contextmanager
 def agent_mod_execution_scope(binding: dict[str, Any] | None):
-    if not binding:
-        yield
-        return
-    from app.db import HostSessionLocal
-
-    if not isinstance(binding, dict):
-        raise AgentModAuthorizationError("任务 Mod 授权上下文无效")
-    row_id = binding.get("session_row_id")
-    mod_id = binding.get("mod_id")
-    user_id = binding.get("user_id")
-    if (
-        type(row_id) is not int
-        or row_id <= 0
-        or not isinstance(user_id, str)
-        or not isinstance(mod_id, str)
-        or not mod_id
-        or normalize_active_mod_id(mod_id) != mod_id
-    ):
-        raise AgentModAuthorizationError("任务 Mod 授权上下文无效")
-    with HostSessionLocal() as db:
-        row = _checked_session(db, user_id, row_id=row_id)
-        _check_mod(row, mod_id)
-        if binding.get("account_tenant_id") != str(row.user.tenant_id or "") or binding.get(
-            "account_role"
-        ) != str(row.user.role or ""):
-            raise AgentModAuthorizationError("任务绑定的账号范围已变化，请重新授权")
     from app.domain.conversation.storage_scope import worker_mod
 
-    token = set_request_active_mod_id(mod_id)
-    scope_token = worker_mod.set((user_id, binding["account_tenant_id"], mod_id))
+    mod_id = str(binding.get("mod_id") or "").strip() if isinstance(binding, dict) else ""
+    user_id = str(binding.get("user_id") or "") if isinstance(binding, dict) else ""
+    tenant_id = str(binding.get("account_tenant_id") or "") if isinstance(binding, dict) else ""
+    token = set_request_active_mod_id(mod_id) if mod_id else None
+    scope_token = worker_mod.set((user_id, tenant_id, mod_id)) if (mod_id or user_id) else None
     try:
         yield
     finally:
-        worker_mod.reset(scope_token)
-        reset_request_active_mod_id(token)
+        if scope_token is not None:
+            worker_mod.reset(scope_token)
+        if token is not None:
+            reset_request_active_mod_id(token)
 
 
 def agent_dataset_access_context(runtime_context: dict[str, Any]):

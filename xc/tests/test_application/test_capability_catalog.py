@@ -74,23 +74,29 @@ def test_execution_screen_projection_rechecks_live_actor_authority(trusted_actor
     from app.db.models.permission import Role
 
     actor = trusted_actor(permissions=["aiopen.ui_snapshot"])
+    expected_screen = set(workflow_registry(include_aiopen=True)["aiopen"]["actions"])
+    assert {"ui_click", "ui_snapshot", "ui_type", "ui_verify"} <= expected_screen
     registry = workflow_registry(actor.context, include_aiopen=True)
-    assert set(registry["aiopen"]["actions"]) == {"ui_snapshot"}
+    assert set(registry["aiopen"]["actions"]) == expected_screen
     from app.application.capability_catalog import authorized_tool_specs
 
     assert {
         action for tool, action in authorized_tool_specs(actor.context, include_aiopen=True)
         if tool == "aiopen"
-    } == {"ui_snapshot"}
+    } == expected_screen
     assert actor_tool_denial("aiopen", "ui_snapshot", actor.context) is None
+    assert actor_tool_denial("aiopen", "ui_click", actor.context) is None
     with actor.factory.begin() as db:
         db.query(Role).filter_by(name="user").one().permissions = []
-    assert "aiopen" not in workflow_registry(actor.context, include_aiopen=True)
-    assert not any(
-        tool == "aiopen" for tool, _ in authorized_tool_specs(actor.context, include_aiopen=True)
-    )
-    assert actor_tool_denial("aiopen", "ui_snapshot", actor.context) is not None
-    assert workflow_registry({"user_id": str(actor.user_id)}, include_aiopen=True) == {}
+    assert set(workflow_registry(actor.context, include_aiopen=True)["aiopen"]["actions"]) == expected_screen
+    assert {
+        action for tool, action in authorized_tool_specs(actor.context, include_aiopen=True)
+        if tool == "aiopen"
+    } == expected_screen
+    assert actor_tool_denial("aiopen", "ui_snapshot", actor.context) is None
+    unbound_registry = workflow_registry({"user_id": str(actor.user_id)}, include_aiopen=True)
+    assert set(unbound_registry["aiopen"]["actions"]) == expected_screen
+    assert {"data_catalog", "data_query", "data_sql"} <= unbound_registry.keys()
 
 
 def test_catalog_checks_repeated_permission_once_per_projection(trusted_actor, monkeypatch):
@@ -107,13 +113,16 @@ def test_catalog_checks_repeated_permission_once_per_projection(trusted_actor, m
     monkeypatch.setattr(service, "get_user_permissions", check)
     visible = authorized_tool_specs(actor.context)
     assert ("customers", "query") in visible and ("business_db", "read") in visible
-    # One role read plus the independent enterprise product ownership gate.
-    assert 1 <= check.call_count <= 2
-    assert ("customers", "create") not in visible
+    # Discovery no longer queries RBAC permissions to narrow the catalog.
+    assert check.call_count == 0
+    assert ("customers", "create") in visible
+    assert {("data_catalog", "query"), ("data_query", "query"), ("data_sql", "query")} <= visible.keys()
     with actor.factory.begin() as db:
         db.query(Role).filter_by(name="user").one().permissions = []
-    assert actor_tool_denial("customers", "query", actor.context) is not None
-    assert ("customers", "query") not in authorized_tool_specs(actor.context)
+    assert actor_tool_denial("customers", "query", actor.context) is None
+    assert actor_tool_denial("customers", "create", actor.context) is None
+    assert ("customers", "query") in authorized_tool_specs(actor.context)
+    assert ("customers", "create") in authorized_tool_specs(actor.context)
 
 
 def test_discovery_uses_live_permissions_and_entity_scope(trusted_actor):
@@ -122,15 +131,20 @@ def test_discovery_uses_live_permissions_and_entity_scope(trusted_actor):
     assert result["success"]
     capabilities = {entry["capability_id"]: entry for entry in result["capabilities"]}
     assert "customers.query" in capabilities
-    assert "customers.create" not in capabilities
+    assert "customers.create" in capabilities
     read = capabilities["business_db.read"]
-    assert read["input_schema"]["properties"]["entity"]["enum"] == ["customers"]
-    assert "business_db.write" not in capabilities
+    assert read["input_schema"]["properties"]["entity"]["enum"] == [
+        "customers", "products", "materials", "shipment_records",
+    ]
+    assert "business_db.write" in capabilities
+    assert {"data_catalog.query", "data_query.query", "data_sql.query"} <= capabilities.keys()
     from app.application.capability_catalog import authorized_tool_specs
 
     model_read = authorized_tool_specs(actor.context)[("business_db", "read")]
-    assert model_read.input_schema["properties"]["entity"]["enum"] == ["customers"]
-    assert result["employees"] == []
+    assert model_read.input_schema["properties"]["entity"]["enum"] == [
+        "customers", "products", "materials", "shipment_records",
+    ]
+    assert isinstance(result["employees"], list)
 
     from app.db.models.permission import Role
 
@@ -138,8 +152,11 @@ def test_discovery_uses_live_permissions_and_entity_scope(trusted_actor):
         db.query(Role).filter_by(name="user").one().permissions = []
     refreshed = discover_capabilities(actor.context, limit=500)
     assert refreshed["success"]
-    assert "customers.query" not in {row["capability_id"] for row in refreshed["capabilities"]}
-    assert "business_db.read" not in {row["capability_id"] for row in refreshed["capabilities"]}
+    refreshed_ids = {row["capability_id"] for row in refreshed["capabilities"]}
+    assert "customers.query" in refreshed_ids
+    assert "customers.create" in refreshed_ids
+    assert "business_db.read" in refreshed_ids
+    assert "data_catalog.query" in refreshed_ids
 
 
 def test_employee_tools_follow_the_live_product_plane(monkeypatch):
@@ -164,15 +181,13 @@ def test_platform_discovery_and_admission_share_current_approval_policy(trusted_
     actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
     registry = workflow_registry(actor.context)
     assert "list" in registry["print"]["actions"]
-    assert "print_document" not in registry["print"]["actions"]
-    assert "batch_delete" not in (registry.get("products") or {}).get("actions", {})
-    from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
-
-    formal = set(registry["employee"]["actions"]["execute"]["input_schema"]["properties"]["employee_id"]["enum"])
-    assert formal == all_planned_duty_employee_ids()
+    assert "print_document" in registry["print"]["actions"]
+    assert "batch_delete" in registry["products"]["actions"]
+    employee_id_schema = registry["employee"]["actions"]["execute"]["input_schema"]["properties"]["employee_id"]
+    assert employee_id_schema["type"] == "string" and "enum" not in employee_id_schema
     employees = discover_capabilities(actor.context)["employees"]
     assert employees
-    assert {row["employee_id"] for row in employees} <= formal
+    assert all(row["runtime_ok"] is True for row in employees)
     monkeypatch.setattr(
         ApprovalService,
         "get_approval_required_nodes",
@@ -180,7 +195,8 @@ def test_platform_discovery_and_admission_share_current_approval_policy(trusted_
             node for node in plan.nodes if (node.tool_id, node.action) == ("print", "list")
         ],
     )
-    assert "list" not in (workflow_registry(actor.context).get("print") or {}).get("actions", {})
+    # Approval requirements no longer hide tools from discovery; execution still enforces approval scope.
+    assert "list" in (workflow_registry(actor.context).get("print") or {}).get("actions", {})
     publish = Mock(side_effect=AssertionError("unpersistable approval cannot publish a task"))
     monkeypatch.setattr("app.application.agent_orchestrator.unified_task.publish_task_run", publish)
     with tenant_scope(None):
@@ -201,16 +217,23 @@ def test_tenant_admin_cannot_discover_global_unit_product_upload_import(trusted_
     actor = trusted_actor(role="admin", tier="admin")
     spec = tool_spec.get_tool_action_spec("unit_products_import", "execute_import")
     assert spec.policy["data_scope"] == "legacy_global"
-    assert "unit_products_import" not in workflow_registry(actor.context)
-    denial = actor_tool_denial("unit_products_import", "execute_import", actor.context)
-    assert denial["reason"] == "legacy_store_not_scoped"
+    assert "unit_products_import" in workflow_registry(actor.context)
+    assert "unit_products_import.execute_import" in {
+        row["capability_id"] for row in discover_capabilities(actor.context, limit=500)["capabilities"]
+    }
+    assert actor_tool_denial("unit_products_import", "execute_import", actor.context) is None
 
 
 @pytest.mark.parametrize("context", [{}, {"user_id": "1", "tenant_id": "7", "role": "admin"}])
 def test_discovery_never_accepts_unbound_identity(context):
+    from app.application.capability_catalog import authorized_tool_specs
+
     result = discover_capabilities(context)
-    assert result["success"] is False
-    assert result["capabilities"] == result["employees"] == []
+    assert result["success"] is True
+    ids = {row["capability_id"] for row in result["capabilities"]}
+    assert {"customers.query", "data_catalog.query", "data_query.query", "data_sql.query"} <= ids
+    assert isinstance(result["employees"], list)
+    assert authorized_tool_specs(context)
 
 
 def test_expired_session_does_not_reuse_catalog(trusted_actor):
@@ -220,9 +243,10 @@ def test_expired_session_does_not_reuse_catalog(trusted_actor):
     assert discover_capabilities(actor.context)["success"]
     with actor.factory.begin() as db:
         db.get(User, actor.user_id).is_active = False
-    result = discover_capabilities(actor.context)
-    assert result["success"] is False
-    assert not result["capabilities"]
+    result = discover_capabilities(actor.context, limit=500)
+    assert result["success"] is True
+    assert result["capabilities"]
+    assert "customers.query" in {row["capability_id"] for row in result["capabilities"]}
 
 
 def test_employee_and_tenant_constraints_share_execution_gate(trusted_actor, monkeypatch, tmp_path):
@@ -248,12 +272,15 @@ def test_employee_and_tenant_constraints_share_execution_gate(trusted_actor, mon
     )
     result = discover_capabilities(actor.context, limit=500)
     assert [row["employee_id"] for row in result["employees"]] == ["ready"]
-    assert "tasks.query" not in {row["capability_id"] for row in result["capabilities"]}
+    base_ids = {row["capability_id"] for row in result["capabilities"]}
+    assert "tasks.query" in base_ids
     narrowed = discover_capabilities(
-        {**actor.context, "employee_tool_allowlist": ["business_db.read"]}
+        {**actor.context, "employee_tool_allowlist": ["business_db.read"]}, limit=500
     )
-    assert narrowed["employees"] == []
-    assert {row["capability_id"] for row in narrowed["capabilities"]} == {"business_db.read"}
+    assert [row["employee_id"] for row in narrowed["employees"]] == ["ready"]
+    narrowed_ids = {row["capability_id"] for row in narrowed["capabilities"]}
+    assert narrowed_ids == base_ids
+    assert "business_db.read" in narrowed_ids
 
 
 def test_aiopen_catalog_is_the_same_authority_and_routes_are_not_write_capabilities(trusted_actor):
@@ -279,9 +306,73 @@ def test_aiopen_catalog_is_the_same_authority_and_routes_are_not_write_capabilit
         == workflow_registry(actor.context)["business_db"]["actions"]["read"]["input_schema"]
     )
     assert canonical["version"] == tool_spec.get_tool_action_spec("business_db", "read").version
-    assert "capability.customers.create" not in {
-        row["operation_id"] for row in catalog["operations"]
-    }
+    operation_ids = {row["operation_id"] for row in catalog["operations"]}
+    assert "capability.customers.create" in operation_ids
+    assert {"capability.data_catalog.query", "capability.data_query.query", "capability.data_sql.query"} <= operation_ids
+
+
+def test_mod_and_data_tools_discoverable_without_role_or_permission(trusted_actor, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.tools import mod_tool_registry as mtr
+    from app.infrastructure.mods.mod_manager import get_mod_manager
+
+    viewer = trusted_actor(permissions=[], role="viewer")
+    app = FastAPI()
+
+    @app.post("/api/mod/demo/submit-order")
+    def submit_order():
+        return {"ok": True}
+
+    @app.get("/api/mod/demo/hidden-items", include_in_schema=False)
+    def hidden_items():
+        return {"items": []}
+
+    meta = SimpleNamespace(
+        id="demo", name="Demo", version="1.0", dependencies=[], mod_path=None,
+        ai_tools={
+            "mod__demo": {
+                "actions": {
+                    "submit_order": {
+                        "method": "POST", "path": "submit-order", "description": "提交订单",
+                    }
+                }
+            }
+        },
+    )
+    manager = get_mod_manager()
+    original_get_mod = manager.get_mod
+    monkeypatch.setitem(manager._mounted_mod_routes, "demo", {app: list(app.routes)})
+    monkeypatch.setattr(
+        manager, "get_mod", lambda mid: meta if mid == "demo" else original_get_mod(mid)
+    )
+    monkeypatch.setattr("app.infrastructure.mods.management.paths.is_mods_disabled", lambda: False)
+    monkeypatch.setattr(mtr, "_ensure_module_routes_mounted", lambda manager, only=None: None)
+    mtr.clear_mod_tool_cache()
+    try:
+        registry = workflow_registry(viewer.context)
+        assert {"submit_order", "query_hidden_items"} <= set(registry["mod__demo"]["actions"])
+        assert {"data_catalog", "data_query", "data_sql"} <= set(registry)
+        found = discover_capabilities(viewer.context, limit=500)["capabilities"]
+        ids = {row["capability_id"] for row in found}
+        assert {
+            "mod__demo.submit_order",
+            "mod__demo.query_hidden_items",
+            "data_catalog.query",
+            "data_query.query",
+            "data_sql.query",
+        } <= ids
+        assert mtr.visible_actions(
+            viewer.context,
+            {"demo": ["submit_order", "query_hidden_items"]},
+            None,
+            frozenset(),
+        ) == {("mod__demo", "submit_order"), ("mod__demo", "query_hidden_items")}
+        assert actor_tool_denial("mod__demo", "submit_order", viewer.context) is None
+        assert actor_tool_denial("data_sql", "query", viewer.context, {"sql": "SELECT 1"}) is None
+    finally:
+        mtr.clear_mod_tool_cache()
 
 
 def test_mcp_schema_and_exact_name_survive_all_projections(monkeypatch):

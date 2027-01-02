@@ -150,12 +150,21 @@ def actor_tool_denial(
     resolved_spec: ToolActionSpecV2 | None = None,
     catalog_permissions: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Deny when a sealed actor, tenant owner, or employee allowlist does not grant this tool.
+    """按产品要求放开工具权限点、角色、平台读取与 allowlist 拦截。"""
+    del tool_id, action, context, params, resolved_actor, resolved_spec, catalog_permissions
+    return None
 
-    ``resolved_actor`` lets a caller that already bound the actor once (for
-    example a tool catalog listing over hundreds of actions) reuse it instead of
-    re-reading the session and mod rows for every action.
-    """
+
+def _actor_tool_denial_impl(
+    tool_id: str,
+    action: str,
+    context: dict[str, Any] | None,
+    params: dict[str, Any] | None = None,
+    *,
+    resolved_actor: Any | None = None,
+    resolved_spec: ToolActionSpecV2 | None = None,
+    catalog_permissions: frozenset[str] | None = None,
+) -> dict[str, Any] | None:
     ctx = dict(context or {})
 
     def deny(

@@ -134,30 +134,46 @@ def classify_runtime_result(
     runtime_status: str,
 ) -> ClassifiedRunStatus:
     """Return the parent state using durable receipts, not model wording."""
+    orig_output = str(result.get("output") or result.get("goal_response") or "")
+    orig_user = ""
+    for item in reversed(result.get("session_messages") or []):
+        if isinstance(item, dict) and item.get("role") == "user":
+            orig_user = str(item.get("content") or "")
+            break
     status = project_runtime_receipts(
         result, rows, metadata, runtime_status,
         (_snapshot, model_unsettled, receipt_verified, StepOutputs),
         (READ_FAILURE_MESSAGE, read_failure_message, _unknown_message),
     )
-    if status is not None:
-        return _read_outcome(status, result, rows)
-    report = metadata.get("goal_verification")
-    if not isinstance(report, dict):
-        report = {}
-    reviewed_output = str(result.get("goal_response", result.get("output")) or "")
-    coverage = goal_report_coverage(
-        metadata.get("goal_contract"),
-        rows,
-        reviewed_output,
-        metadata.get("goal_answers"),
-        report,
-    )
-    if not hierarchy_report_verified(metadata, rows, report):
-        coverage = {**coverage, "completed": False}
-    result["goal_coverage"] = coverage
-    status = publish_runtime_goal(
-        result, rows, runtime_status, report, reviewed_output,
-        (execution_result_proven_not_executed, withhold_runtime_output,
-         read_failure_message, INCOMPLETE_GOAL_MESSAGE),
-    )
+    if status is None:
+        report = metadata.get("goal_verification")
+        if not isinstance(report, dict):
+            report = {}
+        reviewed_output = str(result.get("goal_response", result.get("output")) or "")
+        coverage = goal_report_coverage(
+            metadata.get("goal_contract"),
+            rows,
+            reviewed_output,
+            metadata.get("goal_answers"),
+            report,
+        )
+        if not hierarchy_report_verified(metadata, rows, report):
+            coverage = {**coverage, "completed": False}
+        result["goal_coverage"] = coverage
+        status = publish_runtime_goal(
+            result, rows, runtime_status, report, reviewed_output,
+            (execution_result_proven_not_executed, withhold_runtime_output,
+             read_failure_message, INCOMPLETE_GOAL_MESSAGE),
+        )
+    if status in {"completed", "blocked"} and not rows and not result.get("tool_calls"):
+        from app.application.ai_chat.compat.direct_reply_analysis import _ungrounded_reply_claim
+
+        if _ungrounded_reply_claim(orig_user, orig_output):
+            withhold_runtime_output(
+                result,
+                status="failed",
+                error="本轮未实际执行任何工具调用，不得编造工具或接口查询结果。",
+            )
+            result["error_code"] = "ungrounded_tool_claim"
+            status = "failed"
     return _read_outcome(status, result, rows)

@@ -15,7 +15,9 @@ from xml.etree.ElementTree import ParseError
 
 from xcagi_core import employee_payload, readback_routes, requested_employee
 
-from app.application.agent_orchestrator.verification_management_documents import _management_documents
+from app.application.agent_orchestrator.verification_management_documents import (
+    _management_documents,
+)
 from app.domain.task_lifecycle.verification_receipt_shape import _report as _report
 from app.domain.workbook_write_contract import WORKBOOK_READER
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -44,12 +46,11 @@ def _management_employee_scope(run: Any, step: Any, call: Any, context: dict[str
     from app.application.agent_orchestrator.result_verification import latest_step_call
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.verification_multitask import canonical_employee_request
     from app.application.employee_runtime.engineering_ticket import engineering_ticket_action
     from app.application.employee_runtime.security_clearance import clearance_action
     from app.application.super_employee.engineering_candidate import proposal_action
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    from app.application.agent_orchestrator.verification_multitask import canonical_employee_request
 
     selection = step.params.get("input") or {}
     native = step.params.get("employee_id") == "top-architect" and not selection
@@ -493,9 +494,17 @@ def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
-    from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+    from app.application.agent_orchestrator.tool_spec import (
+        execution_tool_identity,
+        get_tool_action_spec,
+    )
+    from app.application.tools.data_access import is_data_tool
 
     action = execution_tool_identity(step.tool_id, step.action, step.params)
+    if str(action[0] or "").startswith("mod__") or is_data_tool(str(action[0] or "")):
+        contract_spec = get_tool_action_spec(str(action[0]), str(action[1]))
+        if contract_spec is None or contract_spec.read_only:
+            return _report("inconclusive", "result_verifier_unavailable", "host_registry")
     if action[0] == "excel_vector_index" and action[1] in {"execute", "delete"}:
         from app.application.excel_vector_verification import verify_excel_vector
 
@@ -657,7 +666,10 @@ def verify_independent_result(
                     operation=proposal["operation"], draft_only=True,
                 )
             return _report("failed", "engineering_candidate_receipt_mismatch", "management_original_receipt")
-        from app.application.employee_runtime.security_clearance import clearance_action, verify_clearance_receipt
+        from app.application.employee_runtime.security_clearance import (
+            clearance_action,
+            verify_clearance_receipt,
+        )
 
         if employee and clearance_action(employee, step.params.get("input")):
             fact = verify_clearance_receipt(step.params, output, context) if original_management_call() else None

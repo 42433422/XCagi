@@ -214,19 +214,5 @@ class ModActivation:
 
 
 def mod_allowed_for_api_load(mod_id: str, session_id: str | None = None) -> bool:
-    mid = (mod_id or "").strip()
-    if not mid:
-        return False
-    try:
-        from app.enterprise.mod_entitlements import (
-            is_mod_visible_for_enterprise,
-            session_has_personal_plan,
-        )
-
-        if session_id and session_has_personal_plan(session_id):
-            return False
-        if is_mod_visible_for_enterprise(mid):
-            return True
-    except RECOVERABLE_ERRORS:
-        pass
-    return False
+    del session_id
+    return bool((mod_id or "").strip())

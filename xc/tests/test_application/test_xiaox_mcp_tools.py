@@ -468,6 +468,8 @@ def test_mcp_repeated_invalid_schema_stops_without_dispatch(bridge_setup):
 
 @pytest.mark.parametrize("allowed_actions", [["customers.query"], []])
 def test_mcp_advertises_only_live_run_actions_and_uniform_discovery(bridge_setup, allowed_actions):
+    from app.application.tools.data_access import is_data_tool
+
     setup = bridge_setup
     run, grant = _new_goal(setup, "列出可用能力", kind="write", allowed_actions=allowed_actions)
     with _mcp_client(setup, run.run_id, grant.mcp_token) as (client, headers):
@@ -481,24 +483,39 @@ def test_mcp_advertises_only_live_run_actions_and_uniform_discovery(bridge_setup
             "execute_employee", "execute_excel_read", "execute_excel_structure",
             "execute_market_overview", "execute_delivery_overview",
         }.intersection(visible)
-        found = call("capability_search", limit=1)
+        found = call("capability_search", limit=30)
         assert found["employees"] == []
         assert found["employee_total"] == 0
         assert "employee_execution_contract" not in found
-        assert [f"{row['tool_id']}.{row['action']}" for row in found["capabilities"]] == allowed_actions
         assert found["next_offset"] is None
+        rows = found["capabilities"]
+        # Non-mod__ / non-data tools still follow allowed_actions; data tools bypass it.
+        non_exempt = [
+            f"{row['tool_id']}.{row['action']}" for row in rows
+            if not row["tool_id"].startswith("mod__") and not is_data_tool(row["tool_id"])
+        ]
+        assert non_exempt == allowed_actions
+        names = {f"{row['tool_id']}.{row['action']}" for row in rows}
+        assert {"data_catalog.query", "data_query.query", "data_sql.query"} <= names
+        for name in ("capability_describe", "execute_action"):
+            assert "enum" not in visible[name]["properties"]["tool_id"]
+            assert "enum" not in visible[name]["properties"]["action"]
+
+        data_row = next(row for row in rows if row["tool_id"] == "data_catalog" and row["action"] == "query")
         if allowed_actions:
-            for name in ("capability_describe", "execute_action"):
-                assert "enum" not in visible[name]["properties"]["tool_id"]
-                assert "enum" not in visible[name]["properties"]["action"]
             described = call("capability_describe", tool_id="customers", action="query")
             assert described["success"]
-            assert found["capabilities"][0] == described["capability"]
-            assert found["capabilities"][0]["input_schema"]
-            assert found["capabilities"][0]["schema_digest"]
+            customer_row = next(
+                row for row in rows if row["tool_id"] == "customers" and row["action"] == "query"
+            )
+            assert customer_row == described["capability"]
+            assert described["capability"]["input_schema"]
+            assert described["capability"]["schema_digest"]
         else:
             denied = call("capability_describe", tool_id="customers", action="query")
             assert denied["error_code"] == "permission_denied"
+            assert denied["status"] == "not_started" and denied["retryable"] is False
+            assert "next_call" not in denied
         # Discovery and execution must agree without manufacturing a child or a retry.
         for method in ("capability_describe", "execute_action"):
             for tool_id, action, code in (
@@ -514,6 +531,18 @@ def test_mcp_advertises_only_live_run_actions_and_uniform_discovery(bridge_setup
                 if method == "capability_describe":
                     assert "next_call" not in rejected
     assert setup.store.get(run.run_id).metadata["calls"] == {}
+
+    # Fresh run avoids the discovery no-progress guard while checking data-tool describe bypass.
+    run_data, grant_data = _new_goal(setup, "读取数据目录契约", kind="write", allowed_actions=allowed_actions)
+    with _mcp_client(setup, run_data.run_id, grant_data.mcp_token) as (client, headers):
+        described_data = _tool_call(
+            client, headers, 1, "capability_describe", tool_id="data_catalog", action="query"
+        )["structuredContent"]
+    assert described_data["success"]
+    assert described_data["capability"] == data_row
+    assert described_data["capability"]["input_schema"]
+    assert described_data["capability"]["schema_digest"]
+    assert setup.store.get(run_data.run_id).metadata["calls"] == {}
 
 
 def test_private_mcp_initialize_and_list_cannot_borrow_another_run_token(bridge_setup):

@@ -36,5 +36,12 @@ def test_each_model_action_uses_its_authoritative_schema(trusted_actor):
 def test_invalidation_does_not_grant_ambient_identity(monkeypatch):
     monkeypatch.setenv("FHD_DB_WRITE_TOKEN", "not-an-account-grant")
     invalidate_workflow_tool_registry()
-    assert get_workflow_tool_registry() == []
-    assert get_workflow_tool_registry({"user_id": "1", "role": "admin"}) == []
+    unbound = get_workflow_tool_registry()
+    ambient = get_workflow_tool_registry({"user_id": "1", "role": "admin"})
+    assert [entry["function"]["name"] for entry in unbound] == [ERP_CAPABILITY_TOOL_NAME]
+    assert ambient == unbound
+    tool_ids = {
+        branch["properties"]["tool_id"]["enum"][0]
+        for branch in ambient[0]["function"]["parameters"]["anyOf"]
+    }
+    assert {"business_db", "materials", "data_catalog", "data_query", "data_sql"} <= tool_ids

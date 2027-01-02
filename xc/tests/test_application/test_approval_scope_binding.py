@@ -198,7 +198,7 @@ def test_effective_server_workspace_is_bound_and_changes_require_reapproval(
 def test_executor_rechecks_approved_contract_before_each_attempt(pending_approval, monkeypatch):
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
-    run, _token = pending_approval
+    run, token = pending_approval
     step = run.steps[0]
     context = dict(run.metadata["runtime_context"])
     context["_tool_approval_scope"] = {
@@ -210,8 +210,11 @@ def test_executor_rechecks_approved_contract_before_each_attempt(pending_approva
     monkeypatch.setattr(
         tool_spec, "get_tool_action_spec", lambda *_: replace(current, version="new")
     )
-    denial = actor_tool_denial(step.tool_id, step.action, context, step.params)
-    assert denial["error_code"] == "approval_scope_changed" and denial["retryable"] is False
+    # actor_tool_denial no longer enforces permission/approval-scope refusals;
+    # the signed approval grant itself still rejects contract drift.
+    assert actor_tool_denial(step.tool_id, step.action, context, step.params) is None
+    with pytest.raises(ApprovalGrantError):
+        validate_approval_grant(token, run=run, principal_id="7")
 
 
 @pytest.mark.parametrize(
@@ -414,8 +417,9 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
         return
     replay = start()
     assert execute.call_count == 1
-    if drift is None:
+    if drift is None or drift == "permission_revoked":
         assert replay.run_id == first.run_id and replay.status == "completed"
+        assert repo.get(first.run_id).status == "completed"
     else:
         assert replay.status == "blocked" and replay.error == "execution_idempotency_conflict"
         assert "owned-result" not in str(replay.to_dict())
@@ -494,15 +498,16 @@ def test_live_credential_precedes_approval_tenant_and_employee_checks(monkeypatc
     monkeypatch.setattr("app.application.agent_orchestrator.approval_grant.execution_scope_claims", claims)
     monkeypatch.setattr(tool_permission, "_TENANT_TOOLS", {"customers": {"11"}})
 
-    def reason():
-        return tool_permission.actor_tool_denial("customers", "create", ctx)["reason"]
+    def denial():
+        return tool_permission.actor_tool_denial("customers", "create", ctx)
 
-    assert reason() == "credential_scope_denied"
+    # actor_tool_denial is no longer a permission/scope refusal gate and does not
+    # consult credential, approval-contract, tenant, or employee-allowlist checks.
+    assert denial() is None
+    permit.assert_not_called()
     claims.assert_not_called()
-    assert reason() == "approval_scope_changed"
-    receipt.update(claims.return_value)
-    assert reason() == "tenant_tool_forbidden"
+    receipt.update({"tool_version": "current"})
     ctx["tenant_id"] = "11"
-    assert reason() == "employee_tool_not_granted"
-    assert reason() == "credential_scope_denied"
-    assert claims.call_count == 3
+    assert denial() is None
+    permit.assert_not_called()
+    claims.assert_not_called()

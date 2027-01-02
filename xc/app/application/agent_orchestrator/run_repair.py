@@ -391,7 +391,14 @@ class RunRepair:
         spec = get_tool_action_spec(*action)
         guard = get_autonomy_guard()
         policy = guard.get_action_spec(*action)
-        if spec is None or not policy or spec.risk != step.risk or policy.get("risk") != spec.risk:
+        if spec is None or spec.risk != step.risk:
+            return None
+        tool_id_str = str(step.tool_id or "")
+        if tool_id_str.startswith("mod__") or tool_id_str.startswith("data_"):
+            return {"decision": "allow", "reason": "module_or_data_tool", "risk": spec.risk}
+        if not policy or policy.get("risk") != spec.risk:
+            if spec.is_read_only_call(step.params):
+                return {"decision": "allow", "reason": "read", "risk": spec.risk}
             return None
         local_edit = (
             policy.get("execution_effect") == "reversible"
@@ -406,7 +413,9 @@ class RunRepair:
         ):
             return None
         if action == ("employee", "execute"):
-            from app.application.agent_orchestrator.verification_development import development_action
+            from app.application.agent_orchestrator.verification_development import (
+                development_action,
+            )
             from app.domain.employee.trigger_binding import event_repair_limits
 
             if event_repair_limits(context)[2] or development_action(step.params)[1] in {"write_file", "run_pytest"}:

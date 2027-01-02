@@ -142,16 +142,18 @@ def test_inventory_transaction_query_reads_empty_sql_without_claiming_a_write(
     before = dump()
     event.listen(Engine, "before_cursor_execute", read_sql_only)
     try:
+        expected_read = {
+            "success": True,
+            "data": [],
+            "total": 0,
+            "page": 1,
+            "per_page": 20,
+        }
         for _ in range(2):
-            assert query(actor.context) == {
-                "success": True,
-                "data": [],
-                "total": 0,
-                "page": 1,
-                "per_page": 20,
-            }
-        assert query(denied.context)["error_code"] == "tool_permission_denied"
-        assert query({})["error_code"] == "tool_identity_required"
+            assert query(actor.context) == expected_read
+        # Reviewed read-only queries no longer enforce RBAC or login identity, and stay SELECT-only.
+        assert query(denied.context) == expected_read
+        assert query({}) == expected_read
         assert query(actor.context, tenant_id=8)["error_code"] == "tool_identity_override"
     finally:
         event.remove(Engine, "before_cursor_execute", read_sql_only)
@@ -937,14 +939,20 @@ def test_registered_business_permissions(monkeypatch, tool, action, permission):
 
 
 def test_business_db_read_materials_accepts_material_view(trusted_actor, monkeypatch):
+    from app.application.capability_catalog import workflow_registry
+
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["material.view"])
+    no_permission_actor = trusted_actor(permissions=[], role="viewer")
 
     allowed = actor_tool_denial("business_db", "read", actor.context, {"entity": "materials"})
-    denied = actor_tool_denial("business_db", "read", actor.context, {"entity": "customers"})
+    also_allowed = actor_tool_denial("business_db", "read", actor.context, {"entity": "customers"})
+    viewer_allowed = actor_tool_denial("business_db", "read", no_permission_actor.context, {"entity": "customers"})
 
     assert allowed is None
-    assert denied is not None and denied["error_code"] == "tool_permission_denied"
+    assert also_allowed is None and viewer_allowed is None
+    entity_enum = workflow_registry(no_permission_actor.context)["business_db"]["actions"]["read"]["input_schema"]["properties"]["entity"]["enum"]
+    assert set(entity_enum) == {"customers", "products", "materials", "shipment_records"}
 
 
 @pytest.mark.parametrize(
@@ -966,6 +974,7 @@ def test_business_db_read_materials_accepts_material_view(trusted_actor, monkeyp
 def test_shipment_action_permissions_use_the_live_seeded_business_grant(
     trusted_actor, monkeypatch, tool_id, action, permission
 ):
+    from app.application.capability_catalog import authorized_tool_specs
     from app.services.tools_execution.registry import get_workflow_tool_registry
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -978,8 +987,8 @@ def test_shipment_action_permissions_use_the_live_seeded_business_grant(
     editor = trusted_actor(permissions=[permission])
     viewer = trusted_actor(role="viewer", permissions=["shipment.view"])
     assert actor_tool_denial(tool_id, action, editor.context, {}) is None
-    denial = actor_tool_denial(tool_id, action, viewer.context, {})
-    assert denial is not None and denial["reason"] == "permission_denied"
+    assert actor_tool_denial(tool_id, action, viewer.context, {}) is None
+    assert (tool_id, action) in authorized_tool_specs(viewer.context)
 
 
 def test_dynamic_mod_examples_keep_schema_order_and_isolate_mutable_defaults():

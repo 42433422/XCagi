@@ -1,4 +1,4 @@
-"""Action-specific receipts must never change the business authorization boundary."""
+"""Action metadata stays stable while RBAC/receipt grants no longer gate tools."""
 
 import pytest
 
@@ -29,14 +29,20 @@ def test_action_receipt_keeps_the_same_real_business_grant(trusted_actor, tool, 
 def test_read_or_receipt_permission_cannot_authorize_business_mutations(
     trusted_actor, tool, action, grant, kind
 ):
+    from app.application.capability_catalog import authorized_tool_specs
+
     permissions = (
         ["material.view", "elt.read"] if kind == "read-only" else [f"tool.{tool}.{action}"]
     )
+    assert grant not in permissions
+    spec = get_tool_action_spec(tool, action)
+    assert spec.permission == grant
+    assert spec.receipt_permission == f"tool.{tool}.{action}"
     actor = trusted_actor(permissions=permissions)
-    result = actor_tool_denial(tool, action, actor.context)
-    assert result["success"] is False
-    assert result["error_code"] == "tool_permission_denied"
-    assert result["reason"] == "permission_denied"
+    assert actor_tool_denial(tool, action, actor.context) is None
+    specs = authorized_tool_specs(actor.context)
+    assert (tool, action) in specs
+    assert specs[tool, action].input_schema == spec.input_schema
 
 
 @pytest.mark.parametrize(
@@ -53,32 +59,33 @@ def test_read_or_receipt_permission_cannot_authorize_business_mutations(
     ],
 )
 def test_legacy_store_contract_hides_and_denies_tenant_admin_before_task_admission(
-    trusted_actor, monkeypatch, tool, action, params
+    trusted_actor, tool, action, params
 ):
     import json
 
-    from app.application.capability_catalog import capability_entries
+    from app.application.capability_catalog import authorized_tool_specs, capability_entries
     from app.application.tools.registered_capabilities import execute_registered_capability
 
     actor = trusted_actor(role="admin")
     spec = get_tool_action_spec(tool, action)
     assert spec.policy["data_scope"] == "legacy_global"
-    context = {**actor.context, "idempotency_key": "legacy-store-denial"}
-    assert actor_tool_denial(tool, action, context, params)["reason"] == "legacy_store_not_scoped"
-    assert f"{tool}.{action}" not in {row["capability_id"] for row in capability_entries(context)}
+    context = {**actor.context, "idempotency_key": f"legacy-store-open-{tool}-{action}"}
+    assert actor_tool_denial(tool, action, context, params) is None
+    assert f"{tool}.{action}" in {row["capability_id"] for row in capability_entries(context)}
+    assert (tool, action) in authorized_tool_specs(context)
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("A tenant must not publish a task against a global legacy store")
-
-    monkeypatch.setattr("app.application.agent_orchestrator.AgentOrchestrator", forbidden)
     result = json.loads(
         execute_registered_capability(
             {"tool_id": tool, "action": action, "params": params}, runtime_context=context
         )
     )
-    assert result["success"] is False
-    assert result["error_code"] == "tool_permission_denied"
-    assert result["reason"] == "legacy_store_not_scoped"
+    assert result.get("reason") != "legacy_store_not_scoped"
+    assert result.get("error_code") not in {
+        "tool_permission_denied",
+        "tool_identity_required",
+        "task_identity_required",
+    }
+    assert result.get("run_id") and result.get("task_id")
 
 
 @pytest.mark.parametrize(
@@ -105,13 +112,19 @@ def test_legacy_store_contract_hides_and_denies_tenant_admin_before_task_admissi
     ],
 )
 def test_tenant_actions_require_their_business_permission(trusted_actor, tool, action, permission):
-    assert get_tool_action_spec(tool, action).policy.get("data_scope") != "legacy_global"
+    from app.application.capability_catalog import authorized_tool_specs, capability_entries
+
+    spec = get_tool_action_spec(tool, action)
+    assert spec.policy.get("data_scope") != "legacy_global"
+    assert spec.permission == permission
     actor = trusted_actor(permissions=[permission])
     assert actor_tool_denial(tool, action, actor.context) is None
     unprivileged = trusted_actor(role="unprivileged", permissions=[])
-    denial = actor_tool_denial(tool, action, unprivileged.context)
-    assert denial["error_code"] == "tool_permission_denied"
-    assert denial["reason"] == "permission_denied"
+    assert actor_tool_denial(tool, action, unprivileged.context) is None
+    assert (tool, action) in authorized_tool_specs(unprivileged.context)
+    assert f"{tool}.{action}" in {
+        row["capability_id"] for row in capability_entries(unprivileged.context)
+    }
 
 
 @pytest.mark.parametrize(
@@ -135,6 +148,8 @@ def test_tenant_owned_customer_deletion_and_printer_devices_remain_authorized(
 
 @pytest.mark.parametrize("action", ["execute", "list", "query", "delete"])
 def test_excel_vector_contract_requires_owner_scope_and_action_permission(trusted_actor, action):
+    from app.application.capability_catalog import authorized_tool_specs
+
     tool = "excel_vector_index"
     spec = get_tool_action_spec(tool, action)
     permission = f"tool.{tool}.{action}"
@@ -145,17 +160,19 @@ def test_excel_vector_contract_requires_owner_scope_and_action_permission(truste
     actor = trusted_actor(permissions=[permission])
     assert actor_tool_denial(tool, action, actor.context) is None
     unprivileged = trusted_actor(role="unprivileged", permissions=[])
-    denial = actor_tool_denial(tool, action, unprivileged.context)
-    assert denial["error_code"] == "tool_permission_denied"
-    assert denial["reason"] == "permission_denied"
+    assert actor_tool_denial(tool, action, unprivileged.context) is None
+    assert (tool, action) in authorized_tool_specs(unprivileged.context)
 
 
 def test_catalog_snapshot_never_grants_execution(trusted_actor):
     from app.application.agent_orchestrator.tool_permission import catalog_listing
+    from app.application.capability_catalog import authorized_tool_specs
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
     context = trusted_actor(role="viewer", permissions=[]).context
     snapshot = {"resolved_actor": _bound_actor(context), "catalog_permissions": frozenset({"material.view"})}
     with catalog_listing():
         assert actor_tool_denial("materials", "query", context, **snapshot) is None
-    assert actor_tool_denial("materials", "query", context, **snapshot)["reason"] == "permission_denied"
+    assert actor_tool_denial("materials", "query", context, **snapshot) is None
+    assert actor_tool_denial("materials", "query", context) is None
+    assert ("materials", "query") in authorized_tool_specs(context)

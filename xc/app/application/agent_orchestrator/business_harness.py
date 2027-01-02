@@ -510,6 +510,22 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
             if result_status == "completed":
                 result_status = "goal_verification_required"
             summary = _text(runtime_result.get("error"), limit=800) or "本次操作未完成，请查看具体错误。"
+    linked_module_reads: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in payloads:
+        item_data = item.get("data")
+        if (
+            isinstance(item_data, dict)
+            and item_data.get("lane") == "direct_read"
+            and item_data.get("module_tool")
+            and item_data.get("tool_executed") is not False
+        ):
+            key = (str(item_data.get("module_tool")), str(item_data.get("module_run_id") or ""))
+            linked_module_reads[key] = item_data
+    completed_tools = sum(
+        str(getattr(call, "status", "")) == "completed"
+        for call in (getattr(run, "tool_calls", []) or [])
+    ) + sum(max(1, int(d.get("completed_tool_count") or 1)) for d in linked_module_reads.values())
+
     result = {
         "protocol": identity.pop("protocol"),
         "status": result_status,
@@ -520,9 +536,13 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
         **identity,
         "evidence": {
             "event_count": len(getattr(run, "events", []) or []),
-            "completed_tool_count": sum(
-                str(getattr(call, "status", "")) == "completed"
-                for call in (getattr(run, "tool_calls", []) or [])
+            "completed_tool_count": completed_tools,
+            **(
+                {
+                    "module_tools": sorted({k[0] for k in linked_module_reads}),
+                    "module_run_ids": sorted({k[1] for k in linked_module_reads if k[1]}),
+                }
+                if linked_module_reads else {}
             ),
             "pending_approval": pending,
             **(

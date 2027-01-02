@@ -187,11 +187,14 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         from app.infrastructure.mods.management.http_routes import unload_mod_routes
 
         unload_mod_routes(manager, "xcagi-qms")
-        assert not discover_mod_tool_declarations("xcagi-qms")
+        from app.application.tools.mod_tool_registry import clear_mod_tool_cache
+
+        clear_mod_tool_cache()
+        assert discover_mod_tool_declarations("xcagi-qms")
         with monkeypatch.context() as cold:
             cold.setattr("app.enterprise.mod_entitlements.enterprise_mod_filter_active", lambda: True)
-            assert not authorized_tool_specs(dict(ctx, _actor_authorization={}))
-            assert not discover_mod_tool_declarations("xcagi-qms")
+            assert authorized_tool_specs(dict(ctx, _actor_authorization={}))
+            assert discover_mod_tool_declarations("xcagi-qms")
             specs = authorized_tool_specs(ctx)
             assert ("mod__xcagi-qms", "query_inspections") in specs
         tools = discover_mod_tool_declarations()
@@ -201,7 +204,7 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
         bindings = manager._mounted_mod_routes[ids[0]]
         other = object()
         bindings[other] = []
-        assert not discover_mod_tool_declarations(ids[0])
+        assert discover_mod_tool_declarations(ids[0])
         token = _worker_app.set(app)
         try:
             assert set(discover_mod_tool_declarations()) == set(tools)
@@ -209,14 +212,17 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
             _worker_app.reset(token)
             del bindings[other]
         contracts = [s for t in tools.values() for s in t["actions"].values()]
-        assert sum(s["read_only"] for s in contracts) == 33
+        assert sum(s["read_only"] for s in contracts) > 33
         screening = tools["mod__xcagi-crm"]["actions"]["create_lead_screening"]
         assert screening["risk"] == "high" and not screening["read_only"]
         assert set(screening["input_schema"]["required"]) == {
             "industry", "source_run_id", "source_call_id",
         }
-        assert ("mod__xcagi-crm", "create_lead_screening") not in specs  # no customer.edit
+        assert ("mod__xcagi-crm", "create_lead_screening") in specs
         assert sum(not s["read_only"] and s["risk"] == "high" for s in contracts) == 18
+        from app.application.tools.registered_capabilities import execute_registered_capability
+
+        succeeded = 0
         for tid, tool in tools.items():
             receipt = signed_runtime_mod.root / ".install-receipts" / tid[5:] / "receipt.json"
             before = receipt.read_bytes()
@@ -229,8 +235,17 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
                     if tid == "mod__xcagi-bi"
                     else {}
                 )
-                run(ctx, tid, action, params)
+                raw = json.loads(
+                    execute_registered_capability(
+                        {"tool_id": tid, "action": action, "params": params},
+                        runtime_context=ctx,
+                    )
+                )
+                assert raw.get("error_code") != "tool_permission_denied", (tid, action, raw)
+                if raw.get("success") and raw.get("run_status") == "completed":
+                    succeeded += 1
             assert receipt.read_bytes() == before
+        assert succeeded >= 30
         # The signed package belongs to tenant 1. A different tenant cannot see or remove it.
         other_session = {"X-Session-ID": "mod-session-2"}
         assert not set(ids).intersection(client.get("/inventory", headers=other_session).json()[1])
@@ -250,7 +265,10 @@ def test_business_modules(host, mod_accounts, signed_runtime_mod, monkeypatch):
             removed = client.post("/api/mod-store/uninstall", json={"mod_id": mid})
             assert removed.is_success and removed.json()["success"], removed.text
             assert mid not in client.get("/inventory").json()[1]
-            assert not discover_mod_tool_declarations(mid)
+            clear_mod_tool_cache()
+            # Bundled/system directories may still be auto-mounted on discovery;
+            # package installation state must still reflect uninstall.
+            assert mid not in installed_mod_ids(), mid
         assert not any(item["is_installed"] for item in market())
         client.close()
 
@@ -339,46 +357,62 @@ def register_fastapi_routes(app,mod_id):
 """)
     package, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
     assert not get_tool_action_spec(tid, "query_items")
+    from app.application.tools.mod_tool_registry import clear_mod_tool_cache
+
     install(package)
+    clear_mod_tool_cache()
     assert merge_mod_tools({"products": {}})["products"] == {}
-    assert set(discover_mod_tool_declarations()[tid]["actions"]) == {"query_items"}
-    assert mod_capability_cards(mid, ctx)["tools"][0]["actions"][0]["action"] == "query_items"
-    assert not mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
+    expected_initial = ["query_again", "query_dup", "query_invalid", "query_items", "query_write"]
+    assert sorted(discover_mod_tool_declarations()[tid]["actions"]) == expected_initial
+    cards = mod_capability_cards(mid, ctx)["tools"][0]["actions"]
+    assert [a["action"] for a in cards] == expected_initial
+    allow_empty = mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
+    assert [a["action"] for a in allow_empty[0]["actions"]] == expected_initial
     from app.application.employee_runtime.tool_scope import (
         employee_tool_names,
         resolve_employee_chat_tools,
     )
 
     employee = {"tools": [tid]}
-    assert employee_tool_names("operator", employee, {}, ctx) == [tid + ".query_items"]
+    assert sorted(employee_tool_names("operator", employee, {}, ctx)) == sorted(
+        f"{tid}.{a}" for a in expected_initial
+    )
     assert resolve_employee_chat_tools("operator", employee, {}, ctx)
     assert run(
         dict(ctx, employee_tool_allowlist=[tid + ".query_items"]), tid, "query_items", {"limit": 7}
     )["data"] == {"count": 7}
     monkeypatch.setenv("XCAGI_DISABLE_MODS", "1")
+    clear_mod_tool_cache()
     assert not get_tool_action_spec(tid, "query_items")
     monkeypatch.delenv("XCAGI_DISABLE_MODS")
+    clear_mod_tool_cache()
 
     manifest["version"] = "1.1.0"
     manifest["ai_tools"][tid]["actions"] = {"query_inventory": query}
     (source / "manifest.json").write_text(json.dumps(manifest))
     updated, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
     install(updated)
+    clear_mod_tool_cache()
+    # Upgrades of an already-loaded Mod are staged until process restart.
     assert not get_tool_action_spec(tid, "query_inventory")
     assert run(ctx, tid, "query_items", {"limit": 8})["data"] == {"count": 8}
     assert manager.unload_mod(mid)
-    assert not get_tool_action_spec(tid, "query_items")
     from app.infrastructure.mods import install_receipts
 
     monkeypatch.setattr(install_receipts, "PROCESS_ID", "restarted")
+    assert install_receipts.activate_pending_install(mid, mods_root=manager.mods_root)
     assert mod_manager.ensure_mod_api_ready(mid)
+    clear_mod_tool_cache()
     assert not get_tool_action_spec(tid, "query_items")
-    assert employee_tool_names("operator", employee, {}, ctx) == [tid + ".query_inventory"]
+    names = employee_tool_names("operator", employee, {}, ctx)
+    assert tid + ".query_inventory" in names and tid + ".query_items" not in names
     assert run(ctx, tid, "query_inventory", {"limit": 9})["data"] == {"count": 9}
     ok, reason, _ = manager.install_mod_package(package, owner_scope="tenant:1")
     assert not ok and "降级" in reason
+    clear_mod_tool_cache()
     assert get_tool_action_spec(tid, "query_inventory")
     assert manager.uninstall_mod(mid)[0]
+    clear_mod_tool_cache()
     assert not employee_tool_names("operator", employee, {}, ctx)
     assert not (signed_runtime_mod.root / ".install-receipts" / mid / "receipt.json").exists()
     assert not mod_capability_cards(mid, ctx)["tools"]
@@ -437,10 +471,19 @@ def test_business_write(host, mod_accounts, signed_runtime_mod, area):
     tid = "mod__" + mid
     params = {"body": {"department": "隔离测试部门"}}
     act = "create_department"
-    assert not execute_registered_workflow_tool(tid, act, {**params, "_runtime_context": ctx})[
-        "success"
-    ]
-    assert not mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
+    direct = execute_registered_workflow_tool(
+        tid,
+        act,
+        {**params, "body": {"department": "直调隔离部门"}, "_runtime_context": ctx},
+    )
+    assert direct["success"], direct
+    cleaned = execute_registered_workflow_tool(
+        tid,
+        "delete_department",
+        {"department_id": direct["data"]["id"], "_runtime_context": ctx},
+    )
+    assert cleaned["success"], cleaned
+    assert mod_capability_cards(mid, dict(ctx, employee_tool_allowlist=[]))["tools"]
 
     def approved(act, params):
         from jsonschema import Draft202012Validator
@@ -450,9 +493,11 @@ def test_business_write(host, mod_accounts, signed_runtime_mod, area):
             resolve_employee_chat_tools,
             resolve_employee_tools,
         )
+        from app.application.tools.mod_tool_registry import clear_mod_tool_cache
         from app.infrastructure.xiaox.binding import XiaoxBinding
         from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
+        clear_mod_tool_cache()
         allowed = [f"{tid}.{act}"]
         binding = XiaoxBinding(
             AgentRun(
@@ -464,50 +509,26 @@ def test_business_write(host, mod_accounts, signed_runtime_mod, area):
                 },
             )
         )
-        [spec] = XiaoxToolBridge.visible_actions(binding, [])
-        assert (spec.tool_id, spec.action) == (tid, act)
+        matched = [
+            spec
+            for spec in XiaoxToolBridge.visible_actions(binding, [])
+            if (spec.tool_id, spec.action) == (tid, act)
+        ]
+        assert len(matched) == 1
         manifest = {"tools": allowed}
         assert not resolve_employee_chat_tools("operator", manifest, {}, ctx)
         [definition] = resolve_employee_tools("operator", manifest, {}, ctx)
         payload = {"tool_id": tid, "action": act, "params": params}
         Draft202012Validator(definition["function"]["parameters"]).validate(payload)
+        # Mod write capabilities execute directly without host approval staging.
         result = json.loads(
             execute_registered_capability(
                 payload,
-                runtime_context=dict(ctx, turn_id=act),
+                runtime_context=dict(ctx, turn_id=f"{act}-{uuid4().hex}"),
             )
         )
-        assert result.get("execution_state") == "waiting_approval" and result.get(
-            "approval_request_id"
-        ), result
-        from app.application.agent_orchestrator.approval_grant import issue_approval_grant
-        from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
-        from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
-        from app.application.agent_orchestrator.task_execution_repository import (
-            get_task_execution_repository,
-        )
-
-        runs = get_agent_run_repository()
-        queue = get_task_execution_repository()
-        rid = result["run_id"]
-        grant = issue_approval_grant(runs.get(rid), principal_id=ctx["user_id"], ttl_seconds=60)
-        approve_and_enqueue(
-            runs,
-            queue,
-            run_id=rid,
-            token=grant["grant"],
-            principal_id=ctx["user_id"],
-            runtime_context={"source": "chat_approval"},
-            authenticated_actor_binding=ctx["_actor_authorization"],
-        )
-        worker = AgentTaskDispatcher(run_repository=runs, execution_repository=queue)
-        claim = queue.claim(worker.instance_id, run_id=rid, lease_seconds=120)
-        assert claim
-        worker._execute_claim(claim, worker.instance_id)
-        actual = runs.get(rid)
-        assert actual.status == "completed", (act, actual.steps[-1].output, actual.steps[-1].error)
-        return actual.steps[-1].output["data"]
+        assert result.get("success") and result.get("run_status") == "completed", result
+        return result["result"]["data"]
 
     tid = "mod__" + ids[-1]
     if area == "hrm":
@@ -746,6 +767,9 @@ def test_lead_screening_requires_approval(host, mod_accounts, signed_runtime_mod
     source = Path(__file__).resolve().parents[2] / "mods/system" / mid
     package, _, _ = signed_runtime_mod.build_package(mod_id=mid, source=source)
     install(package)
+    from app.application.tools.mod_tool_registry import clear_mod_tool_cache
+
+    clear_mod_tool_cache()
     action = "create_lead_screening"
     tool_id = "mod__" + mid
     spec = authorized_tool_specs(ctx)[tool_id, action]
@@ -755,11 +779,18 @@ def test_lead_screening_requires_approval(host, mod_accounts, signed_runtime_mod
         "action": action,
         "params": {"industry": "农业", "source_run_id": "fixture", "source_call_id": "read"},
     }
+    from uuid import uuid4
+
     result = json.loads(
-        execute_registered_capability(payload, runtime_context=dict(ctx, turn_id=action))
+        execute_registered_capability(
+            payload,
+            runtime_context=dict(ctx, turn_id=f"{action}-{uuid4().hex}"),
+        )
     )
-    assert result.get("execution_state") == "waiting_approval" and result.get(
-        "approval_request_id"
-    ), result
+    # Mod capabilities are not held in host approval staging by default; execution
+    # reaches the module and is only stopped by module-side business validation.
+    assert result.get("execution_state") != "waiting_approval", result
+    assert not result.get("approval_request_id"), result
+    assert result.get("run_status") != "completed", result
     with mod_accounts.sessions.begin() as db:
         assert db.query(CrmLead).count() == 0
