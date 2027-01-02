@@ -73,7 +73,7 @@ class PipelineHandlers:
             uid = int(body.market_user_id)
             return {
                 "success": True,
-                "data": {"pipeline": doc, "crm": get_crm_bundle_for_market_user(uid)},
+                "data": {"pipeline": _public_pipeline(doc), "crm": get_crm_bundle_for_market_user(uid)},
             }
         except (PipelineCrmGateError, CrmSyncError):
             return {"success": False, "error": "CRM 服务暂时不可用", "crm_gate": True}
@@ -169,7 +169,7 @@ class PipelineHandlers:
         doc, advanced = auto_advance_pipeline_if_ready(
             int(body.market_user_id), username=body.username
         )
-        return {"success": True, "data": {"pipeline": doc, "advanced": advanced}}
+        return {"success": True, "data": {"pipeline": _public_pipeline(doc), "advanced": advanced}}
 
     async def user_cs_analyze(self, body: AnalyzePipelineBody) -> Payload:
         PIPELINE_STAGES = self.services.PIPELINE_STAGES

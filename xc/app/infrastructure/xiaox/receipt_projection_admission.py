@@ -49,6 +49,25 @@ def verified_draft_review_ready(
     )
 
 
+def _preserved(run, key, record, generation):
+    """Only a named, verified prior success may cross a continuation."""
+    origin = record.get("generation")
+    if (type(origin) is not int or type(generation) is not int or not 0 <= origin < generation
+            or record.get("call_id", key) != key or not receipt_verified(record)):
+        return False
+    runtime = run.metadata["xiaox_runtime"]
+    match runtime.get("read_continuation"):
+        case {"generation": source, "preserve": list() as saved}:
+            if type(source) is int and source == generation - 1 and key in saved:
+                return True
+    match runtime.get("selection_resume"):
+        case {"revision": revision, "preserve": list() as saved} if key in saved:
+            from app.domain.task_lifecycle.react_progress import input_revision
+
+            return revision == input_revision(run)
+    return False
+
+
 def reusable_read(run: AgentRun, spec, params: dict, args: dict, call_id: str) -> tuple[str, dict] | None:
     """Return the existing call and its projection hints, never dispatch it again."""
     # A query cannot replace a plan dependency or a fresh page snapshot.
@@ -61,29 +80,41 @@ def reusable_read(run: AgentRun, spec, params: dict, args: dict, call_id: str) -
     calls = runtime.get("calls", {})
     fingerprint = canonical_digest({"tool_id": spec.tool_id, "action": spec.action, "params": params})
     generation = runtime.get("generation")
+    desktop = action == ("desktop_automation", "computer_observe")
     retry_available = True
     progressed = False
     for existing_id, existing in reversed(calls.items()):
-        if existing.get("generation") != generation or existing.get("read_only") is not True:
+        if existing.get("read_only") is not True:
             break
         receipt = existing.get("receipt") or {}
-        # An invalidated snapshot also invalidates earlier frames. SQL still owns call_id replay.
-        if action == ("desktop_automation", "computer_observe") and stale_desktop_read(receipt):
+        if desktop and stale_desktop_read(receipt):
+            break
+        previous = existing.get("generation") != generation
+        if previous and (desktop or call_id in calls or not retry_available):
             break
         if existing.get("fingerprint") != fingerprint:
-            progressed |= existing.get("state") == "completed" and receipt.get("verified") is True
+            if previous:
+                continue
+            if not progressed and existing.get("state") == "completed":
+                progressed = receipt_verified(existing)
             continue
         if existing.get("goal_node_id") or (call_id != existing_id and call_id in calls):
             break
-        if existing.get("state") in {"blocked", "failed"} and not progressed:
-            # Only one explicitly retryable failure admits another identical read.
-            records = receipt.get("tool_calls") or []
-            output = records[-1].get("output") if records else None
-            if not isinstance(output, dict) or output.get("success") is not False:
-                break
-            if retry_available and output.get("retryable") is True and not receipt.get("reconciliation_required"):
-                retry_available = False
-                continue
+        if previous and not _preserved(run, existing_id, existing, generation):
+            break
+        if (receipt.get("reconciliation_required") or receipt.get("pending_approval") or receipt.get("needs_user_input")
+                or existing.get("state") not in {"completed", "blocked", "failed"}):
+            return existing_id, {"retryable": False}
+        if existing.get("state") in {"blocked", "failed"}:
+            # A second dispatch needs a single, explicit no-effect result.
+            match receipt.get("tool_calls"):
+                case [{"output": {"success": False, "retryable": True} as output}] if (
+                    retry_available and not output.get("executed") and execution_result_proven_not_executed(output)
+                ):
+                    if progressed:
+                        break
+                    retry_available = False
+                    continue
             return existing_id, {
                 "retryable": False,
                 "next_step": "原参数未取得新证据，已保留失败回执。请修正参数或换其他已授权途径。",

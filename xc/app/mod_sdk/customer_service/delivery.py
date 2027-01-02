@@ -11,6 +11,7 @@ from .models import (
     DeliveryPlanBody,
     PipelineBody,
 )
+from .pipeline import _public_pipeline
 
 
 @dataclass(frozen=True, eq=False)
@@ -61,7 +62,7 @@ class DeliveryHandlers:
             doc, _ = self.records.mutate_pipeline(uid, apply_plan, username=body.username)
         except ValueError:
             return {"success": False, "error": "请求参数无效"}
-        return {"success": True, "data": {"pipeline": doc}}
+        return {"success": True, "data": {"pipeline": _public_pipeline(doc)}}
 
     def user_cs_delivery_signoff_request(self, body: PipelineBody) -> Payload:
         create_signoff_request = self.services.create_signoff_request

@@ -6,6 +6,7 @@ import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
@@ -13,6 +14,7 @@ from app.application import kellai_binding_app_service as kellai_binding_app
 from app.domain.shared_services.kellai_credentials import KellaiCredentialError
 from app.fastapi_routes._route_helpers import route_success
 from app.fastapi_routes.kellai_owner_contact_routes import register_owner_contact_routes
+from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
 
 class KellaiBindingRoute(APIRoute):
@@ -22,8 +24,16 @@ class KellaiBindingRoute(APIRoute):
         async def guarded(request):
             try:
                 return await handler(request)
+            except RequestValidationError:
+                if self.endpoint not in (approve_binding, cancel_binding):
+                    raise
+                raise HTTPException(status_code=422, detail="本机配对参数无效") from None
             except kellai_binding_app.KellaiAuthorizationError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            except AgentModAuthorizationError as exc:
+                raise HTTPException(status_code=401, detail="登录会话已失效") from exc
+            except kellai_binding_app.KellaiCopilotError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except KellaiCredentialError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
 
@@ -166,17 +176,9 @@ def _read_kellai_capability(
 
 def _scoped_connection(request: Request, scope: str) -> dict[str, Any]:
     from app.fastapi_routes.domains.agent.route_support import request_runtime_context
-    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
     _require_xcmax_client(request)
-    try:
-        return kellai_binding_app.scoped_connection(
-            context=request_runtime_context(request), scope=scope
-        )
-    except AgentModAuthorizationError as exc:
-        raise HTTPException(status_code=401, detail="请先登录 XCMAX 企业账号") from exc
-    except kellai_binding_app.KellaiAuthorizationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return kellai_binding_app.scoped_connection(context=request_runtime_context(request), scope=scope)
 
 
 def _open_kellai_request(request, *, timeout: float):
@@ -366,116 +368,54 @@ async def create_copilot_draft(
         request, "conversations", {"customer_id": customer_id, "limit": 100}
     )
     messages = (conversation_payload.get("data") or {}).get("messages") or []
-    try:
-        draft = await kellai_binding_app.generate_draft(
-            customer_id=customer_id,
-            customer=customer,
-            messages=messages if isinstance(messages, list) else [],
-            actor=_client_actor(request),
-            request=request,
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    draft = await kellai_binding_app.generate_draft(
+        customer_id=customer_id,
+        customer=customer,
+        messages=messages if isinstance(messages, list) else [],
+        actor=_client_actor(request),
+        request=request,
+    )
     return route_success(data=draft)
+
+
+def _client_action(request, action, **params):
+    _require_xcmax_client(request)
+    _require_pairing_request(request)
+    return route_success(data=action(actor=_client_actor(request), **params))
 
 
 @router.post("/copilot-drafts/{draft_id}/approve")
-def approve_copilot_draft(
-    draft_id: str,
-    body: CopilotDecisionBody,
-    request: Request,
-):
-    _require_xcmax_client(request)
-    _require_pairing_request(request)
-
-    try:
-        draft = kellai_binding_app.decide_draft(
-            draft_id=draft_id,
-            decision="approve",
-            actor=_client_actor(request),
-            note=body.note,
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return route_success(data=draft)
+def approve_copilot_draft(draft_id: str, body: CopilotDecisionBody, request: Request):
+    return _client_action(
+        request, kellai_binding_app.decide_draft, draft_id=draft_id, decision="approve", note=body.note
+    )
 
 
 @router.post("/copilot-drafts/{draft_id}/reject")
-def reject_copilot_draft(
-    draft_id: str,
-    body: CopilotDecisionBody,
-    request: Request,
-):
-    _require_xcmax_client(request)
-    _require_pairing_request(request)
-
-    try:
-        draft = kellai_binding_app.decide_draft(
-            draft_id=draft_id,
-            decision="reject",
-            actor=_client_actor(request),
-            note=body.note,
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return route_success(data=draft)
+def reject_copilot_draft(draft_id: str, body: CopilotDecisionBody, request: Request):
+    return _client_action(
+        request, kellai_binding_app.decide_draft, draft_id=draft_id, decision="reject", note=body.note
+    )
 
 
 @router.post("/copilot-drafts/{draft_id}/follow-up-task")
-def create_copilot_follow_up_task(
-    draft_id: str,
-    request: Request,
-):
-    _require_xcmax_client(request)
-    _require_pairing_request(request)
-
-    try:
-        task = kellai_binding_app.create_follow_up_task(
-            draft_id=draft_id, actor=_client_actor(request)
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return route_success(data=task)
+def create_copilot_follow_up_task(draft_id: str, request: Request):
+    return _client_action(request, kellai_binding_app.create_follow_up_task, draft_id=draft_id)
 
 
 @router.post("/follow-up-tasks/{task_id}/complete")
-def complete_customer_follow_up_task(
-    task_id: str,
-    body: FollowUpCompletionBody,
-    request: Request,
-):
-    _require_xcmax_client(request)
-    _require_pairing_request(request)
-
-    try:
-        task = kellai_binding_app.decide_follow_up_task(
-            task_id=task_id,
-            decision="complete",
-            actor=_client_actor(request),
-            outcome_result=body.outcome_result,
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return route_success(data=task)
+def complete_customer_follow_up_task(task_id: str, body: FollowUpCompletionBody, request: Request):
+    return _client_action(
+        request, kellai_binding_app.decide_follow_up_task, task_id=task_id,
+        decision="complete", outcome_result=body.outcome_result,
+    )
 
 
 @router.post("/follow-up-tasks/{task_id}/cancel")
-def cancel_customer_follow_up_task(
-    task_id: str,
-    request: Request,
-):
-    _require_xcmax_client(request)
-    _require_pairing_request(request)
-
-    try:
-        task = kellai_binding_app.decide_follow_up_task(
-            task_id=task_id,
-            decision="cancel",
-            actor=_client_actor(request),
-        )
-    except kellai_binding_app.KellaiCopilotError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return route_success(data=task)
+def cancel_customer_follow_up_task(task_id: str, request: Request):
+    return _client_action(
+        request, kellai_binding_app.decide_follow_up_task, task_id=task_id, decision="cancel"
+    )
 
 
 def _owner_context(request, *, mutation=False):

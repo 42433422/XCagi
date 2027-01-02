@@ -327,6 +327,12 @@ class XiaoxToolBridge:
     def _host_call_id(
         binding: XiaoxBinding, spec: ToolActionSpecV2, params: dict[str, Any], goal_node_id: str
     ) -> str:
+        if (spec.tool_id, spec.action) == ("desktop_automation", "computer_observe"):
+            calls = (binding.metadata.get("calls") or {}).values()
+            change = last_desktop_change(calls, binding.generation)
+            return "observe_" + canonical_digest([
+                binding.run_id, binding.generation, change and change["child_run_id"], params, goal_node_id,
+            ])[:48]
         prefix = "read_" if host_read_eligible(spec) else "action_"
         return prefix + canonical_digest([
             binding.run_id, spec.tool_id, spec.action, params, goal_node_id,
@@ -755,13 +761,6 @@ class XiaoxToolBridge:
                         name = "execute_action"
                         if not params:
                             arguments["params"] = {"include_controls": True}
-                        # Stale frames and verified input both invalidate the previous observation.
-                        calls = (binding.metadata.get("calls") or {}).values()
-                        last = last_desktop_change(calls, binding.generation)
-                        if last is not None:
-                            arguments.setdefault("call_id", "observe_" + canonical_digest([
-                                last["child_run_id"], arguments["params"], arguments.get("goal_node_id"),
-                            ])[:48])
             # Receipt reads and user input remain available during handoff.
             # Resume the original prepared proposal before admitting new work.
             if name in {"execute_action", "execute_read", "task_plan_read", "task_plan_revise"}:
