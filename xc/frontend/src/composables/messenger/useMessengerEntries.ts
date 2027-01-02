@@ -160,7 +160,7 @@ export const KELLAI_CUSTOMER_IM_ENTRY: ExternalAppEntry = {
   display_name: '客户消息 · 客来来',
   username: 'kellai-customer-im',
   subtitle: '在 XCAGI 内只读查看客户会话',
-  target_url: 'kellai://messages?source=xcmax',
+  target_url: '/kellai?workspace=messages',
   is_external_app_entry: true,
 }
 

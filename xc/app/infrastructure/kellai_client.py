@@ -159,7 +159,7 @@ def _dispatch(path, token, body, opener):
                     "status": "requires_desktop_execution",
                     "success": False,
                     "persisted": False,
-                    "error": "此渠道需要在客来来桌面端执行，当前请求未外发",
+                    "error": "此渠道不支持模块内发送，当前请求未外发",
                 },
             }
         if isinstance(detail, str) and (token in detail or "bearer " in detail.lower()):
@@ -169,6 +169,8 @@ def _dispatch(path, token, body, opener):
             exc.code if 400 <= exc.code < 600 else 502,
         ) from exc
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        if body is None and not receipt_id:
+            raise KellaiRequestError("渠道服务暂不可达，无法读取渠道数据") from exc
         raise KellaiRequestError(
             "客来来暂不可达；发送结果可能未知，请查询原请求回执后再操作"
         ) from exc

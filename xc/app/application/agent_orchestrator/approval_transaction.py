@@ -6,7 +6,6 @@ from typing import Any
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
-from xcagi_core import automatic_approval_candidate, execution_scope_matches
 
 from app.application.agent_orchestrator.approval_consumption_repository import stage_consumption
 from app.application.agent_orchestrator.approval_grant import (
@@ -16,8 +15,6 @@ from app.application.agent_orchestrator.approval_grant import (
     ManualApprovalRequired,
     _consume_validated_approval,
     _params_hash,
-    approval_receipt_claims,
-    latest_wait_event,
     validate_approval_grant,
     waiting_step,
 )
@@ -272,62 +269,12 @@ def _bind_continuation_session(
     authenticated_actor_binding: dict[str, Any] | None,
 ) -> None:
     if runtime_context.get("source") == "chat_approval_full_auto":
-        context = run.metadata.get("runtime_context") or {}
-        if (
-            set(runtime_context) != {"source"}
-            or run.user_id != principal_id
-            or not authenticated_actor_binding
-            or not execution_scope_matches(context, {
-                "_actor_authorization": authenticated_actor_binding,
-                "_mod_authorization": authenticated_binding,
-            })
-        ):
-            raise ManualApprovalRequired("自动续跑需要原账号和原登录会话，请在原任务中确认")
-        return
+        raise ManualApprovalRequired("原任务仍有受保护操作，不能用自动续办凭证代替确认")
     renew_approval_session(
         run,
         principal_id=principal_id,
         authenticated_binding=authenticated_binding,
         authenticated_actor_binding=authenticated_actor_binding,
-    )
-
-
-def _stage_automatic_continuation(run: AgentRun, claims: dict[str, Any], principal_id: str) -> None:
-    from app.application.agent_orchestrator.run_repair import RunRepair
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
-
-    step = waiting_step(run)
-    context = run.metadata.get("runtime_context") or {}
-    event = latest_wait_event(run, step) if step is not None else None
-    if (
-        step is None
-        or not automatic_approval_candidate(step, event, claims)
-        or actor_tool_denial(step.tool_id, step.action, context, step.params) is not None
-        or RunRepair.auto_execution_decision(step, context, waiting_continuation=True, preview=True)
-        is None
-    ):
-        raise ManualApprovalRequired("此步骤需要你在原任务中确认")
-    binding = {
-        key: claims[key]
-        for key in ("step_id", "tool_id", "action", "jti", "exp", "waiting_event_id")
-    }
-    binding.update(approval_receipt_claims(run, step, claims=claims))
-    step.status, run.status, run.error = "pending", "queued", ""
-    run.metadata["dispatch"] = {
-        "state": "queued",
-        "queued_at": utc_now_iso(),
-        "requested_by": principal_id,
-        "automatic_continuation": binding,
-    }
-    run.add_event(
-        "task.queued",
-        "已提交自动续跑，执行前将复核本步骤权限",
-        {
-            "step_id": step.step_id,
-            "grant_id": claims["jti"],
-            "requested_by": principal_id,
-            "source": "chat_approval_full_auto",
-        },
     )
 
 
@@ -341,8 +288,7 @@ def _apply_signed_approval(
     db: Session | None = None,
 ) -> None:
     if runtime_context.get("source") == "chat_approval_full_auto":
-        _stage_automatic_continuation(run, claims, principal_id)
-        return
+        raise ManualApprovalRequired("不接受自动审批凭证")
     if db is not None:
         from app.application.agent_orchestrator.registered_approval import (
             settle_registered_write_approval,

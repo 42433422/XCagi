@@ -44,7 +44,7 @@ export const useKellaiStore = defineStore('kellai', () => {
   const canSend = computed(() => scopes.value.includes('messages.send'))
   const activeCustomer = computed(() => customers.value.find(item => item.customer_id === activeCustomerId.value) || null)
   const orderedMessages = computed(() => [...messages.value].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))))
-  const statusLabel = computed(() => ({ connected: '已连接', pending: '等待授权', offline: '客来来未运行', not_connected: '未连接', unknown: '连接状态待确认' })[binding.value.state])
+  const statusLabel = computed(() => ({ connected: dataStatus.value && !channelError.value ? '已连接' : '已绑定，渠道待核对', pending: '等待授权', offline: '渠道服务离线', not_connected: '未连接', unknown: '连接状态待确认' })[binding.value.state])
   const current = () => { const saved = revision; return () => saved === revision }
   const deliveryStorageKey = (): string => {
     const identity = getRuntimeTenantStorageScopeInput()
@@ -195,6 +195,7 @@ export const useKellaiStore = defineStore('kellai', () => {
       const nextBinding = await api.status()
       if (!valid()) return
       const changed = nextBinding.connection?.connection_id !== binding.value.connection?.connection_id
+      dataStatus.value = null
       binding.value = nextBinding
       bindingConfirmed = true
       if (changed) {
@@ -205,7 +206,6 @@ export const useKellaiStore = defineStore('kellai', () => {
       // Recover identifiers even when the first status after a restart is offline.
       if (nextBinding.connection?.connection_id) restoreRequests()
       if (nextBinding.state !== 'connected') {
-        dataStatus.value = null
         customers.value = []
         channels.value = []
         activeCustomerId.value = null
@@ -254,21 +254,6 @@ export const useKellaiStore = defineStore('kellai', () => {
     await loadMessages(customer.customer_id)
   }
 
-  async function openKellai(): Promise<void> {
-    const desktop = (window as Window & { xcagiDesktop?: { openKellaiDesktop?: () => Promise<{ ok?: boolean; reason?: string }> } }).xcagiDesktop
-    if (desktop?.openKellaiDesktop) {
-      const result = await desktop.openKellaiDesktop()
-      if (!result?.ok) throw new Error(result?.reason || '无法打开客来来桌面端')
-      return
-    }
-    const opened = window.open('kellai://settings?tab=xcmax', '_blank', 'noopener,noreferrer')
-    if (!opened) throw new Error('请使用 XCMAX 桌面端打开客来来，或在本机启动客来来完成授权与渠道配置')
-  }
-
-  async function handleOpenKellai(): Promise<void> {
-    try { await openKellai() } catch (cause) { error.value = cause instanceof Error ? cause.message : '无法打开客来来' }
-  }
-
   async function startBinding(requestedScopes?: string[]): Promise<void> {
     const valid = current()
     busy.value = true
@@ -276,8 +261,8 @@ export const useKellaiStore = defineStore('kellai', () => {
     try {
       await api.start(requestedScopes)
       if (!valid()) return
-      const status = await api.status()
-      if (valid()) { binding.value = status; await openKellai() }
+      busy.value = false
+      await refreshAll()
     } catch (cause) {
       if (valid()) error.value = cause instanceof Error ? cause.message : '无法发起客来来授权'
     } finally { if (valid()) busy.value = false }
@@ -359,7 +344,7 @@ export const useKellaiStore = defineStore('kellai', () => {
   return {
     binding, dataStatus, customers, messages, channels, activeCustomerId, busy, customersLoading,
     messagesLoading, error, channelError, deliveries, blockedTargets, scopes, canSend, activeCustomer, orderedMessages, statusLabel,
-    ...copilot, refreshAll, loadMessages, selectCustomer, startBinding, handleOpenKellai,
+    ...copilot, refreshAll, loadMessages, selectCustomer, startBinding,
     disconnect, submitMessage, queryReceipt, attach, detach, reset,
   }
 })

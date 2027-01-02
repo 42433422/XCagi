@@ -206,7 +206,7 @@ describe('KellaiCustomerInbox', () => {
     wrapper.unmount()
   })
 
-  it('starts local pairing from the client inbox and opens the Kellai desktop app', async () => {
+  it('starts local pairing from the client inbox without launching an external client', async () => {
     kellaiMocks.status.mockResolvedValue({
       state: 'not_connected',
       available_scopes: [{ id: 'customer_profiles.read', label: '读取客户档案', description: '只读客户资料' }],
@@ -226,7 +226,7 @@ describe('KellaiCustomerInbox', () => {
     await flushPromises()
 
     expect(kellaiMocks.start).toHaveBeenCalledOnce()
-    expect(openKellaiDesktop).toHaveBeenCalledOnce()
+    expect(openKellaiDesktop).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -400,21 +400,31 @@ describe('KellaiCustomerInbox', () => {
     wrapper.unmount(); vi.unstubAllGlobals()
   })
 
-  it('handles desktop and browser pairing failures, cancellation and rejected drafts', async () => {
+  it('distinguishes saved binding from live channel availability', async () => {
+    kellaiMocks.dataStatus.mockRejectedValueOnce(new Error('渠道服务暂不可达'))
+    const wrapper = mount(KellaiCustomerInbox)
+    await flushPromises()
+    expect(wrapper.get('.kellai-inbox__status').text()).toBe('已绑定，渠道待核对')
+    await clickButton(wrapper, '刷新')
+    expect(wrapper.get('.kellai-inbox__status').text()).toBe('已连接')
+    expect(kellaiMocks.start).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('handles offline channels, cancellation and rejected drafts', async () => {
     const wrapper = mount(KellaiCustomerInbox); await flushPromises()
     vi.spyOn(window, 'confirm').mockReturnValue(false)
     await clickButton(wrapper, '解除绑定'); expect(kellaiMocks.disconnect).not.toHaveBeenCalled()
     await clickButton(wrapper, '生成摘要与草稿'); await clickButton(wrapper, '拒绝草稿')
     expect(wrapper.text()).toContain('此草稿已拒绝，不可用于发送')
     kellaiMocks.status.mockResolvedValue({ state: 'offline' }); await clickButton(wrapper, '刷新')
-    expect(wrapper.get('.kellai-inbox__status').text()).toBe('客来来未运行')
+    expect(wrapper.get('.kellai-inbox__status').text()).toBe('渠道服务离线')
     const open = vi.spyOn(window, 'open').mockReturnValue(null)
-    await clickButton(wrapper, '打开客来来')
-    expect(open).toHaveBeenCalledWith('kellai://settings?tab=xcmax', '_blank', 'noopener,noreferrer')
-    expect(wrapper.get('[role="alert"]').text()).toContain('请使用 XCMAX 桌面端')
-    ;(window as any).xcagiDesktop = { openKellaiDesktop: vi.fn().mockResolvedValue({ ok: false, reason: '客来来未安装' }) }
+    expect(wrapper.text()).not.toContain('打开客来来')
+    kellaiMocks.status.mockResolvedValue({ state: 'pending' })
     await clickButton(wrapper, '绑定客来来')
-    expect(wrapper.get('[role="alert"]').text()).toBe('客来来未安装')
+    expect(open).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('等待渠道授权确认')
     wrapper.unmount()
   })
 

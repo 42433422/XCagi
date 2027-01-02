@@ -86,6 +86,10 @@ class ApprovalService:
                 requires_write_approval,
             )
 
+            from app.application.agent_orchestrator.run_repair import RunRepair
+
+            if RunRepair.can_auto_execute(node):
+                return False
             if get_action_approval(node.tool_id, node.action) in {"always", "interactive"}:
                 return True
             if requires_write_approval(node.tool_id, node.action):

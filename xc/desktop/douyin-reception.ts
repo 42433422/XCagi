@@ -1,13 +1,93 @@
 import { BrowserWindow, app, dialog, net, session } from 'electron'
 import { comments } from './reception-comments'
 import { follow, inspectFollow } from './douyin-follow'
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { promises as fs } from 'node:fs'
+import syncFs from 'node:fs'
 import { join } from 'node:path'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
-import { hasVerifiedDesktopBackend } from './runtime-state'
+import { desktopRuntime, hasVerifiedDesktopBackend } from './runtime-state'
+
+// 本地 AES-256-GCM 凭据仓库：避免 safeStorage 因钥匙串 ACL 弹窗阻塞主进程；密钥与密文均 0600 保存于 userData/secure。
+function vaultPaths(): { dir: string; keyFile: string; dataFile: string } {
+  const dir = join(app.getPath('userData'), 'secure')
+  return { dir, keyFile: join(dir, 'kellai-secrets.key'), dataFile: join(dir, 'kellai-secrets.json') }
+}
+
+function vaultKey(): Buffer {
+  const { dir, keyFile } = vaultPaths()
+  syncFs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try { syncFs.chmodSync(dir, 0o700) } catch { /* ignore */ }
+  if (syncFs.existsSync(keyFile)) {
+    const existing = syncFs.readFileSync(keyFile)
+    if (existing.length === 32) return existing
+  }
+  const key = randomBytes(32)
+  const tmp = `${keyFile}.${process.pid}.tmp`
+  syncFs.writeFileSync(tmp, key, { mode: 0o600 })
+  syncFs.renameSync(tmp, keyFile)
+  syncFs.chmodSync(keyFile, 0o600)
+  return key
+}
+
+function readVaultData(dataFile: string): Record<string, string> {
+  try {
+    const raw = JSON.parse(syncFs.readFileSync(dataFile, 'utf8'))
+    return raw && typeof raw === 'object' ? (raw as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeVaultData(dataFile: string, map: Record<string, string>): void {
+  const tmp = `${dataFile}.${process.pid}.tmp`
+  syncFs.writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 })
+  syncFs.renameSync(tmp, dataFile)
+  syncFs.chmodSync(dataFile, 0o600)
+}
+
+function getVaultSecret(key: string): string | null {
+  try {
+    const packed = readVaultData(vaultPaths().dataFile)[key]
+    if (!packed) return null
+    const buf = Buffer.from(packed, 'base64')
+    if (buf.length < 29) return null
+    const decipher = createDecipheriv('aes-256-gcm', vaultKey(), buf.subarray(0, 12))
+    decipher.setAuthTag(buf.subarray(12, 28))
+    return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8')
+  } catch {
+    return null
+  }
+}
+
+function saveVaultSecret(key: string, plain: string): boolean {
+  try {
+    const { dataFile } = vaultPaths()
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', vaultKey(), iv)
+    const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+    const packed = Buffer.concat([iv, cipher.getAuthTag(), enc]).toString('base64')
+    const map = readVaultData(dataFile)
+    map[key] = packed
+    writeVaultData(dataFile, map)
+    return getVaultSecret(key) === plain
+  } catch {
+    return false
+  }
+}
+
+function deleteVaultSecret(key: string): void {
+  try {
+    const { dataFile } = vaultPaths()
+    const map = readVaultData(dataFile)
+    if (key in map) {
+      delete map[key]
+      writeVaultData(dataFile, map)
+    }
+  } catch { /* ignore */ }
+}
 import { waitForBackendPing } from './backend-process'
 
 type Data = Record<string, string>
@@ -498,6 +578,60 @@ async function surface(profile: string, action: string, expected: string, reply:
   return { number, alias:name, id, message, direction, clean:String(!draft && boundDialog), channel: 'dm', source, linked: String(linked), status: '本人私信已连接' }
 }
 
+function readDouyinSelfIdentity() {
+  const slugRe = /^[A-Za-z0-9_-]{16,128}$/
+  const longSlugRe = /^[A-Za-z0-9_-]{32,128}$/
+  const number = (document.body?.innerText || '').match(/抖音号\s*[：:]\s*([A-Za-z0-9_.-]{3,64})/)?.[1] || ''
+  let profile = ''
+  const pathMatch = location.pathname.match(/^\/user\/([A-Za-z0-9_-]{16,128})\/?$/)
+  if (pathMatch) profile = pathMatch[1]
+  let raw = ''
+  try { raw = decodeURIComponent(document.getElementById('RENDER_DATA')?.textContent || '') } catch { raw = '' }
+  if (!profile) profile = raw.match(/"sec_uid"\s*:\s*"([A-Za-z0-9_-]{16,128})"/)?.[1] || ''
+  const name = (document.querySelector('h1')?.textContent || '').trim()
+  const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/user/"]'))
+  if (!profile) {
+    const matchAnchor = (el: HTMLAnchorElement) => (el.getAttribute('href') || '').match(/\/user\/([A-Za-z0-9_-]{16,128})/)?.[1] || ''
+    const named = anchors.find(a => name && (a.innerText || '').includes(name) && matchAnchor(a))
+    const picked = named || anchors.find(a => matchAnchor(a))
+    if (picked) profile = matchAnchor(picked)
+  }
+  if (!profile) {
+    const seen = new Set<object>()
+    const visit = (o: unknown, d: number) => {
+      if (profile || !o || typeof o !== 'object' || d > 10 || seen.has(o)) return
+      if (o instanceof Element || o instanceof Window || o instanceof Document) return
+      seen.add(o)
+      const rec = o as Record<string, unknown>
+      const s = rec.sec_uid || rec.secUid
+      if (typeof s === 'string' && longSlugRe.test(s)) { profile = s; return }
+      for (const k of Object.keys(rec)) {
+        if (k === 'return' || k === 'child' || k === 'sibling' || k === 'stateNode' || k === '_owner') continue
+        try { visit(rec[k], d + 1) } catch { /* ignore */ }
+      }
+    }
+    for (const el of Array.from(document.querySelectorAll('h1,[data-e2e*="user"],[class*="avatar"]')).slice(0, 10)) {
+      const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'))
+      if (fk) visit((el as unknown as Record<string, unknown>)[fk], 0)
+      if (profile && longSlugRe.test(profile)) break
+    }
+  }
+  if (profile && !slugRe.test(profile)) profile = ''
+  return { number, profile, alias: name.slice(0, 60) }
+}
+
+function ensureDouyinQr() {
+  const visible = (e: Element) => e.getClientRects().length > 0
+  const bodyText = document.body?.innerText || ''
+  const hasQr = /扫码登录|打开抖音.*扫一扫|抖音APP.*扫码/.test(bodyText)
+    && Array.from(document.querySelectorAll('img,canvas')).some(e => visible(e))
+  if (hasQr) return 'qr'
+  const btn = Array.from(document.querySelectorAll<HTMLElement>('button,div,span,a,p'))
+    .find(e => visible(e) && (e.innerText || '').trim() === '登录')
+  if (btn) { btn.click(); return 'clicked' }
+  return 'none'
+}
+
 function site(partition: Electron.Session, url: string, show: boolean) {
   const win = new BrowserWindow({ width: 1220, height: 840, show, webPreferences: {
     session: partition, sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false,
@@ -516,6 +650,31 @@ function site(partition: Electron.Session, url: string, show: boolean) {
 type ReceptionHost = {
   attach: (sender: Electron.WebContents) => void
   handle: (data: Data) => Promise<Data>
+  bridge: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
+  captureAuth: (ses: Electron.Session, verifyOnly?: boolean) => Promise<boolean>
+  ensureAuth: () => Promise<void>
+}
+const kellaiBridgeSenders = new WeakSet<Electron.WebContents>()
+
+export function attachKellaiChannelIpc(sender: Electron.WebContents): void {
+  if (kellaiBridgeSenders.has(sender)) return
+  kellaiBridgeSenders.add(sender)
+  sender.ipc.handle('xcagi:kellai-channel', async (e, payload: Record<string, unknown>) => {
+    if (e.senderFrame !== sender.mainFrame) return { ok: false, error: '窗口已失效，请重新打开客来来模块' }
+    if (!sharedHost) {
+      const win = desktopRuntime.mainWindow
+      if (win && !win.isDestroyed()) {
+        const live = () => !win.isDestroyed() && hasVerifiedDesktopBackend()
+        const recover = () => waitForBackendPing(DEFAULT_PORT).then(() => undefined).catch(() => undefined)
+        reception(win, win.webContents, live, recover)
+      }
+    }
+    if (!sharedHost) return { ok: false, error: '桌面接待主进程尚未就绪，请重启应用' }
+    sharedHost.attach(sender)
+    await sharedHost.captureAuth(sender.session)
+    await sharedHost.ensureAuth()
+    return sharedHost.bridge(payload || {})
+  })
 }
 let sharedHost: (ReceptionHost & { dispose: () => void }) | undefined
 
@@ -554,7 +713,7 @@ function postJson(path: string, body: unknown, headers: Record<string, string>, 
 export function reception(main: BrowserWindow, admin: Electron.WebContents, live: () => boolean, recover: () => Promise<void>) {
   if (sharedHost) { sharedHost.attach(admin); return }
   let self: BrowserWindow | undefined, peer: BrowserWindow | undefined, reader: BrowserWindow | undefined
-  let scope = '', profile = '', service = '', owner = '', listening = false
+  let scope = '', profile = '', service = '', owner = '', listening = false, selfOnly = false
   let pending: Data | undefined
   let lastStatus = '', commentNotice = '', armed = false, detected = 0, generated = 0, submitted = 0
   const guests = new Map<string, BrowserWindow>()
@@ -646,7 +805,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     } catch { /* 会话尚未就绪 */ }
     return false
   }
-  async function apiPost(path: string, body: Data, timeoutMs = 120_000): Promise<Data> {
+  async function apiPost(path: string, body: Record<string, unknown>, timeoutMs = 120_000): Promise<Record<string, any>> {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!cachedSid) throw Error('本机管理会话未就绪，请在本机管理端登录后再试')
       if (!cachedCsrf) cachedCsrf = await fetchCsrf()
@@ -685,6 +844,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     self = peer = reader = pending = undefined
     scope = service = owner = profile = ''
     listening = armed = false
+    selfOnly = false
     seen.clear()
     ready.clear()
     commentNotice = ''
@@ -1099,7 +1259,9 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     readGuests(config)
     const targetProfile = config.profile || profileOverride
     if (!/^[\w-]{16,128}$/.test(targetProfile)) throw Error('请补充已绑定的本人抖音主页地址')
-    const opened = await handle({ action: 'open', scope: config.scope, profile: targetProfile, noninteractive: 'true', mode })
+    const opened = await handle({ action: 'open', scope: config.scope, profile: targetProfile,
+      partition: String(config.partition || ''), self_only: config.self_only ? 'true' : 'false',
+      noninteractive: 'true', mode })
     if (opened.error) throw Error(opened.error)
     loopActive = true
     count = 0; reviews = 0; reviewReason = ''; elapsedText = ''
@@ -1166,6 +1328,7 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     if (data.action === 'observe' && data.guests) readGuests(data)
     if (data.action === 'open') {
       if (!/^[a-f0-9]{64}$/.test(data.scope) || !/^[\w-]{16,128}$/.test(data.profile)) return {error:'请核对绑定'}
+      selfOnly = data.self_only === 'true'
       if (self && !self.isDestroyed()) {
         if (scope === data.scope && profile === data.profile) { readGuests(data); return {} }
         return {error:'接待窗口已打开，请先停止后重开'}
@@ -1182,7 +1345,8 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       latestDM = response === 3
       scope = data.scope
       profile = data.profile
-      const partition = session.fromPartition('persist:douyin-' + scope)
+      const partName = /^persist:douyin-[a-f0-9]{16,64}$/.test(data.partition || '') ? data.partition : 'persist:douyin-' + scope
+      const partition = session.fromPartition(partName)
       partition.setPermissionRequestHandler((_w,_p,grant)=>grant(false))
       partition.setPermissionCheckHandler(()=>false)
       self = site(partition, origin + '/user/self', true)
@@ -1232,19 +1396,19 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       if (!live() && current===self) await recover()
       if (!live() || current!==self) return {status:'等待本机连接恢复'}
     }
-    const reading = (data.action==='observe' || data.action==='followup') && listening && peer
+    const reading = !selfOnly && (data.action==='observe' || data.action==='followup') && listening && peer
     const [me, snapshot] = await Promise.all([inspect(current,'identify'),reading && inspect(reading,ready.has('dm') && !reopening ? 'read' : 'open')])
     if (!me.number) return data.action==='send' ? {error:'接待号未确认'} : {status:me.status || '等待接待主页'}
     if (me.role !== 'self') return {error:'请返回接待号主页'}
     if (!live() || current !== self) return {status:'等待本机连接恢复'}
     if (!peer) {
       service = me.number
-      peer = site(current.webContents.session, origin + '/user/' + profile, false)
+      peer = site(current.webContents.session, selfOnly ? origin + '/message' : origin + '/user/' + profile, false)
       peer.once('closed', stop)
     }
     if (service !== me.number) return {error:'接待账号已改变'}
     const chat = peer
-    const other = snapshot || await inspect(chat, 'identify')
+    const other = selfOnly ? {number: me.number, role: 'peer', alias: me.alias || ''} : (snapshot || await inspect(chat, 'identify'))
     if (!other.number) return data.action==='send' ? {error:'本人主页未确认'} : {status:'等待本人主页'}
     if (snapshot ? other.role==='self' : other.role !== 'peer') return {error:'本人主页不匹配'}
     if (owner && owner !== other.number) return {error:'本人账号已改变'}
@@ -1254,17 +1418,20 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       listening = true
       current.webContents.setAudioMuted(true)
       chat.webContents.setAudioMuted(true)
-      const args = ['profile',profile,false,owner].map(v=>JSON.stringify(v)).join(',')
-      const inspectRelation = async ():Promise<Data> => chat.webContents.executeJavaScriptInIsolatedWorld(1001, [
-        {code:'('+inspectFollow.toString()+')('+args+')'}
-      ]).catch(()=>({state:'unavailable'}))
-      let relation = await inspectRelation()
-      if (relation.state==='loading' && !chat.isDestroyed()) {
-        await delay(350)
+      let relation: Data = {state:'self'}
+      if (!selfOnly) {
+        const args = ['profile',profile,false,owner].map(v=>JSON.stringify(v)).join(',')
+        const inspectRelation = async ():Promise<Data> => chat.webContents.executeJavaScriptInIsolatedWorld(1001, [
+          {code:'('+inspectFollow.toString()+')('+args+')'}
+        ]).catch(()=>({state:'unavailable'}))
         relation = await inspectRelation()
+        if (relation.state==='loading' && !chat.isDestroyed()) {
+          await delay(350)
+          relation = await inspectRelation()
+        }
+        console.info('[小X接待] 本人主页关注状态只读',relation.state,relation.detail || '')
+        await inspect(chat,'open')
       }
-      console.info('[小X接待] 本人主页关注状态只读',relation.state,relation.detail || '')
-      await inspect(chat,'open')
       return {status:'已绑定，正在建立接待基线',relation:relation.state}
     }
     if (!listening) return {action:'bind',service,owner,alias:other.alias || '',status:'正在核对等级与账号'}
@@ -1451,8 +1618,9 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       if (await verified(win,event.id)) return receipt()
       return {error:'发送状态未确认，已暂停，请在抖音核对，勿重发'}
     }
-    const dm = snapshot || await inspect(chat,'read')
+    const dm: Data = selfOnly ? { number: owner } : (snapshot || await inspect(chat,'read'))
     if (data.action === 'followup') {
+      if (selfOnly) return {status:'单接待号模式不发送本人私信回执'}
       if (data.scope !== scope || !listening) return {error:'接待授权已变化'}
       if (pending) return {status:'正在处理当前来信'}
       if (dm.number !== owner) return {status:'正在核对本人会话'}
@@ -1545,6 +1713,9 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       const now = Date.now()
       if (now - lastFanScan > 12000 || changedInbox) {
         lastFanScan = now
+        if (selfOnly && !chat.webContents.getURL().startsWith(origin + '/message')) {
+          void chat.loadURL(origin + '/message').catch(() => undefined)
+        }
         const rows = await chat.webContents.executeJavaScript('(' + fanConversationList.toString() + ')()', true).catch(() => []) as Array<{slug?:string;sortOrder?:number;bizType?:string;unread?:string;title?:string;preview?:string}>
         if (current!==self || !live()) return {status:'接待已停止'}
         if (Array.isArray(rows)) {
@@ -1626,7 +1797,138 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
     armed = Boolean(dm.id && notes.list)
     return {status, guestInfo:JSON.stringify(Object.fromEntries(guestInfo)), watch:armed ? 'ready' : ''}
   }
+  async function douyinLogin(): Promise<Record<string, unknown>> {
+    const partName = 'persist:douyin-' + hash('kellai-douyin-reception').slice(0, 32)
+    const ses = session.fromPartition(partName)
+    ses.setPermissionRequestHandler((_w, _p, grant) => grant(false))
+    ses.setPermissionCheckHandler(() => false)
+    const loginWin = site(ses, origin + '/user/self', true)
+    loginWin.setTitle('抖音扫码登录 · 客来来绑定接待号')
+    loginWin.show()
+    loginWin.focus()
+    try {
+      const deadline = Date.now() + 180_000
+      let navigated = false
+      while (Date.now() < deadline) {
+        if (loginWin.isDestroyed()) throw Error('扫码窗口已关闭，未完成绑定')
+        const cookies = await ses.cookies.get({ url: origin }).catch(() => [])
+        const loggedIn = cookies.some(c => (c.name === 'sessionid' || c.name === 'sessionid_ss') && c.value)
+        if (!loggedIn) {
+          if (!loginWin.webContents.isLoadingMainFrame()) {
+            await loginWin.webContents.executeJavaScript('(' + ensureDouyinQr.toString() + ')()', true).catch(() => undefined)
+          }
+          await delay(1800)
+          continue
+        }
+        const url = loginWin.webContents.getURL()
+        if (!navigated || !url.startsWith(origin + '/user/')) {
+          navigated = true
+          await loginWin.loadURL(origin + '/user/self').catch(() => undefined)
+          await delay(2200)
+          continue
+        }
+        const id = await loginWin.webContents.executeJavaScript(
+          '(' + readDouyinSelfIdentity.toString() + ')()', true,
+        ).catch(() => null) as { number?: string; profile?: string; alias?: string } | null
+        if (id?.number && /^[a-zA-Z0-9_.-]{3,64}$/.test(id.number)
+          && id.profile && /^[a-zA-Z0-9_-]{16,128}$/.test(id.profile)) {
+          const all = await ses.cookies.get({}).catch(() => [])
+          const dump = JSON.stringify(all.filter(c => (c.domain || '').includes('douyin.com')).slice(0, 80)
+            .map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path,
+              expirationDate: c.expirationDate, secure: c.secure, httpOnly: c.httpOnly })))
+          const backupOk = saveVaultSecret('kellai-douyin-cookies', dump)
+          const saved = await apiPost('/api/kellai/binding/hub', {
+            action: 'douyin_bind', account_number: id.number, profile: id.profile,
+            nickname: (id.alias || '').slice(0, 60), partition: partName, cookie_backup: backupOk,
+          })
+          if (saved.error || saved.ok === false) throw Error(String(saved.error || '保存抖音绑定失败'))
+          await ses.cookies.flushStore().catch(() => undefined)
+          if (!loginWin.isDestroyed()) loginWin.destroy()
+          if (loopActive || self) stop()
+          return { ok: true, channel: saved.channel || null, message: '抖音接待号绑定成功' }
+        }
+        await delay(1500)
+      }
+      throw Error('扫码超时（3分钟），请重新点击扫码绑定')
+    } finally {
+      if (!loginWin.isDestroyed()) loginWin.destroy()
+    }
+  }
+  async function startReception(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    try {
+      if (!live()) await recover()
+      const mode = typeof payload.mode === 'string' && payload.mode ? payload.mode : 'new'
+      const approval = typeof payload.chat_approval_mode === 'string' ? payload.chat_approval_mode : undefined
+      await loopStart(mode, approval)
+      const deadline = Date.now() + 60_000
+      while (Date.now() < deadline) {
+        const s = receptionSnapshot()
+        if (s.listening) return { ...s, ok: true, message: '全自动接待已启动' }
+        if (!s.running) return { ...s, ok: false, error: String(s.status || '抖音接待启动失败') }
+        await delay(1000)
+      }
+      return { ...receptionSnapshot(), ok: false, error: String(receptionSnapshot().status || '抖音接待尚未进入监听') }
+    } catch (e) {
+      return { ...receptionSnapshot(), ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+  async function bridge(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const action = String(payload?.action || '')
+    if (action === 'status') return { ok: true, reception: receptionSnapshot() }
+    if (action === 'start_reception') return startReception(payload || {})
+    if (action === 'stop_reception') { stop(); return { ok: true, reception: receptionSnapshot() } }
+    if (action === 'douyin_login') {
+      try { return await douyinLogin() }
+      catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) } }
+    }
+    try {
+      if (action === 'overview') {
+        const hub = await apiPost('/api/kellai/binding/hub', { action: 'overview' })
+        return { ...hub, ok: true, reception: receptionSnapshot() }
+      }
+      if (action === 'connect') {
+        const fields = (payload.fields && typeof payload.fields === 'object' ? payload.fields : {}) as Record<string, string>
+        const res = await apiPost('/api/kellai/binding/hub', {
+          action: 'connect', channel_type: String(payload.channel_type || ''), fields,
+        })
+        const entryId = String(res.channel?.entry_id || '')
+        const secretKeys: Record<string, string[]> = {
+          wechat_mp: ['app_secret'], wecom: ['secret'],
+          douyin_open: ['client_secret'], webhook: ['token'],
+        }
+        const picked: Record<string, string> = {}
+        for (const key of secretKeys[String(payload.channel_type || '')] || []) picked[key] = String(fields[key] || '')
+        const keyName = ('kellai-' + entryId).slice(0, 120)
+        const plain = JSON.stringify(picked)
+        const ok = Boolean(entryId) && saveVaultSecret(keyName, plain)
+        if (!ok) {
+          if (entryId) await apiPost('/api/kellai/binding/hub', { action: 'remove', entry_id: entryId }).catch(() => undefined)
+          return { ok: false, error: '加密凭据存储写入失败，凭据未保存' }
+        }
+        return res
+      }
+      if (action === 'remove') {
+        const entryId = String(payload.entry_id || '')
+        const res = await apiPost('/api/kellai/binding/hub', { action: 'remove', entry_id: entryId })
+        deleteVaultSecret(('kellai-' + entryId).slice(0, 120))
+        if (entryId === 'douyin') deleteVaultSecret('kellai-douyin-cookies')
+        return res
+      }
+      if (action === 'wechat_sync') {
+        return await apiPost('/api/kellai/binding/hub', {
+          action: 'wechat_sync',
+          source: payload.source === 'kellai' ? 'kellai' : 'xiaox',
+          allowlist_count: Number(payload.allowlist_count || 0),
+          running: payload.running === true,
+        })
+      }
+      return { ok: false, error: '未知的渠道操作' }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e), reception: receptionSnapshot() }
+    }
+  }
   function attach(sender: Electron.WebContents) {
+    if (senders.has(sender)) return
     senders.add(sender)
     void captureAuth(sender.session)
     sender.once('destroyed', () => { senders.delete(sender) })
@@ -1641,9 +1943,11 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
       await captureAuth(sender.session)
       return handle(payload || {})
     })
+    attachKellaiChannelIpc(sender)
   }
   sharedHost = {
-    handle, attach,
+    handle, bridge, attach, captureAuth,
+    ensureAuth: async () => { if (!cachedSid) await loadAuthFile() },
     dispose: () => { sharedHost = undefined },
   }
   attach(admin)

@@ -293,6 +293,17 @@ fn stop<'p>(
     }
     let limit = event.copy()?;
     limit.set_item("observations", len)?;
+    // Count admitted calls only. A generated call_id in the rejected arguments
+    // is not a reservation, nor is the stop event evidence of completion.
+    if let Some(attempt) = meta.get_item("runtime_attempt")? {
+        for key in ["generation", "host_attempt"] {
+            limit.set_item(key, attempt.get_item(key)?)?;
+        }
+        let calls = dict_field!(meta, "calls");
+        if calls.is_instance_of::<PyDict>() {
+            limit.set_item("admissions", calls.len()?)?;
+        }
+    }
     limit.set_item(
         "used_tool_calls",
         meta.get_item("tool_invocation_count")?

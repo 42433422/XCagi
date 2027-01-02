@@ -503,7 +503,9 @@ async def respond(request, context, data, background=None):
                         "guests": json.dumps(await asyncio.to_thread(wallet.chat_contacts, scope, binding))}
             await asyncio.to_thread(wallet.chat_contacts, scope, binding, data.get("operation"), [data.get("profile", "")])
         profile = await asyncio.to_thread(wallet.reception_profile, scope, binding)
-        return {"scope": binding, "profile": profile, "authority": "primary" if primary_admin(context) else "admin",
+        partition, self_only = await asyncio.to_thread(wallet.reception_session, scope, binding)
+        return {"scope": binding, "profile": profile, "partition": partition, "self_only": self_only,
+                "authority": "primary" if primary_admin(context) else "admin",
                 "guests": json.dumps(await asyncio.to_thread(wallet.chat_contacts, scope, binding))}
     if (
         data.get("scope") != binding
@@ -587,6 +589,13 @@ async def respond(request, context, data, background=None):
     if action == "bind":
         await asyncio.to_thread(
             wallet.reception_profile, scope, binding, verified=(data["profile"], data["owner"])
+        )
+        from app.domain.shared_services import kellai_channel_store
+
+        await asyncio.to_thread(
+            kellai_channel_store.record_xiaox_douyin,
+            scope, account_number=str(data.get("service") or ""), profile=str(data["profile"]),
+            owner_number=str(data.get("owner") or ""), alias=str(data.get("alias") or "")[:60],
         )
         await asyncio.to_thread(release_stale_drafts, binding)
         if background is not None:

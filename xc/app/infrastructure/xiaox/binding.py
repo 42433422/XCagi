@@ -49,7 +49,7 @@ from app.application.agent_runtime.verification_budget import (
 )
 from app.domain.employee.trigger_binding import event_repair_limits
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest, goal_answers
 from app.infrastructure.xiaox import lifecycle
 
 _KEY = "xiaox_runtime"
@@ -143,6 +143,12 @@ def prepare_xiaox_resume(run: AgentRun, *, requested_by: str, command_id: str) -
         "command_id": command_id,
     }
     run.add_event("run.resumed", "原 Xiaox 任务恢复", {"command_id": command_id})
+
+
+def reconciliation_pending(run):
+    return run.metadata.get("non_retryable") or (
+        run.metadata.get("recovery") or {}
+    ).get("state") == "manual_reconciliation_required"
 
 
 class XiaoxBindingStore:
@@ -364,6 +370,7 @@ class XiaoxBindingStore:
                 version=1,
                 identity_digest=_identity(run),
                 goal_digest=self._validate_goal(run, metadata),
+                answers_digest=canonical_digest(goal_answers(run)),
                 runtime_config=config,
                 allowed_actions=normalized,
                 coordinator_active=True,
@@ -379,7 +386,7 @@ class XiaoxBindingStore:
         binding = self.update(run_id, grant)
         return XiaoxGrant(binding, tokens["mcp"], tokens["model"])
 
-    def _validate_control(self, run: AgentRun, *, for_ancestor: bool = False) -> None:
+    def _validate_control(self, run: AgentRun, *, for_ancestor: bool = False, observing=False) -> None:
         from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
         from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
@@ -391,7 +398,9 @@ class XiaoxBindingStore:
             if run.run_id in seen:
                 raise XiaoxBindingError("owner_changed", "任务父子关联形成循环")
             seen.add(run.run_id)
-            self._validate_run_control(run, for_ancestor=for_ancestor or run is not original)
+            self._validate_run_control(
+                run, for_ancestor=for_ancestor or run is not original, observing=observing and run is original
+            )
             parent_id = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
             if not parent_id:
                 break
@@ -413,7 +422,7 @@ class XiaoxBindingStore:
         except SubtaskContractError as exc:
             raise XiaoxBindingError(exc.code, str(exc)) from exc
 
-    def _validate_run_control(self, run: AgentRun, *, for_ancestor: bool = False) -> None:
+    def _validate_run_control(self, run: AgentRun, *, for_ancestor: bool = False, observing=False) -> None:
         if "_employee_event_binding" in (run.metadata.get("runtime_context") or {}):
             from app.application.employee_runtime.triggers import recheck_employee_event_admission
 
@@ -430,10 +439,7 @@ class XiaoxBindingStore:
                 unreconciled = _parent_reconciliation_required(db, run)
             if unreconciled:
                 raise XiaoxBindingError("reconciliation_required", "业务执行结果尚未确定，禁止重放")
-        elif (
-            run.metadata.get("non_retryable")
-            or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-        ):
+        elif not observing and reconciliation_pending(run):
             raise XiaoxBindingError("reconciliation_required", "业务执行结果尚未确定，禁止重放")
         command = self.repository.latest_task_control(run.run_id)
         if command is not None and command.status in {"requested", "applied"}:
@@ -442,6 +448,8 @@ class XiaoxBindingStore:
                 raise XiaoxBindingError(code, "任务已请求取消或暂停")
         if run.status in {"cancelled", "paused"}:
             raise XiaoxBindingError(run.status, "任务已取消或暂停")
+        if observing and run.status in {"unknown", "blocked"}:
+            return
         if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
@@ -549,7 +557,7 @@ class XiaoxBindingStore:
         return (slots, ReadWindow(metadata, canonical_digest)) if slots > 1 else ()
 
     def admit_tool_invocation(
-        self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int
+        self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int, _poll=None
     ) -> XiaoxBinding:
         """Charge every MCP operation to the original SQL task, including discovery."""
         if name not in XIAOX_TOOL_NAMES or not isinstance(arguments, dict):
@@ -558,6 +566,16 @@ class XiaoxBindingStore:
 
         def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal denied
+            if _poll is not None:
+                if name != "task_evidence" or not reconciliation_pending(run):
+                    raise XiaoxBindingError("call_conflict", "原任务状态已变化")
+                if _poll not in metadata.get("calls", {}):
+                    raise XiaoxBindingError("call_missing", "原任务未登记此调用")
+                self._validate_control(run, observing=True)
+                self._validate_grant(run, metadata, generation)
+                self._validate_authority(run, metadata)
+                if metadata.get("active_phase") == "verification":
+                    raise XiaoxBindingError("verification_only", "核验期间不能调用业务通道")
             _, steps, _ = event_repair_limits(run.metadata.get("runtime_context") or {})
             denied, emit = tool_start_denial(
                 metadata, generation, (name, _MAX_TOOL_INVOCATIONS, steps, run.metadata.get(INTERACTIVE_BUDGET_KEY))
@@ -581,7 +599,9 @@ class XiaoxBindingStore:
             if emit:
                 run.add_event("runtime.tool.stopped", _TOOL_STOP_MESSAGES[denied], {"reason": denied})
 
-        binding = self.update(run_id, admit, generation=generation, skip_unchanged=True)
+        binding = self.update(
+            run_id, admit, generation=generation if _poll is None else None, skip_unchanged=True
+        )
         if denied:
             raise XiaoxBindingError(denied, _TOOL_STOP_MESSAGES[denied])
         return binding
@@ -615,7 +635,6 @@ class XiaoxBindingStore:
         outcome = canonical_digest(["screen", screen] if screen else [name, observation])
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
-            from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
             if name == "capability_describe" and metadata.get("calls"):
                 from app.infrastructure.xiaox.read_recovery import prepare_alternate_read
@@ -642,7 +661,7 @@ class XiaoxBindingStore:
         )
 
     @contextmanager
-    def scope(self, token: str, audience: str = "mcp") -> Iterator[XiaoxBinding]:
+    def scope(self, token: str, audience: str = "mcp", *, _poll=None) -> Iterator[XiaoxBinding]:
         """Rebuild request context for every callback, including reused HTTP connections."""
         from app.domain.aiopen.principal import ScreenPrincipal
         from app.http.request_context import reset_current_http_request, set_current_http_request
@@ -660,7 +679,15 @@ class XiaoxBindingStore:
             set_request_active_mod_id,
         )
 
-        binding = self.authenticate(token, audience)
+        try:
+            binding = self.authenticate(token, audience)
+        except XiaoxBindingError as error:
+            if error.code != "reconciliation_required" or audience != "mcp" or not _poll:
+                raise
+            original = self._token_binding(token, audience)
+            binding = self.admit_tool_invocation(
+                original.run_id, "task_evidence", {"call_id": _poll}, generation=original.generation, _poll=_poll
+            )
         context = binding.context
         tenant = str(context.get("tenant_id") or "")
         if not (tenant.isdigit() and int(tenant) > 0) and owned_tenant_id() is not None:

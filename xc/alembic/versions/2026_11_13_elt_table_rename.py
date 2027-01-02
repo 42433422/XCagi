@@ -89,7 +89,10 @@ def _rename_permissions(bind) -> None:
     if "permissions" not in inspector.get_table_names():
         return
     op.execute(
-        "UPDATE permissions SET code = replace(code, 'etl.', 'elt.') WHERE code LIKE 'etl.%'"
+        # Leave collisions for the grant-preserving merge in 11_16_elt_permission_cutover.
+        "UPDATE permissions SET code = 'elt.' || substr(code, 5) WHERE code LIKE 'etl.%' "
+        "AND NOT EXISTS (SELECT 1 FROM permissions target "
+        "WHERE target.code = 'elt.' || substr(permissions.code, 5))"
     )
     op.execute("UPDATE permissions SET module = 'elt' WHERE module = 'etl'")
 

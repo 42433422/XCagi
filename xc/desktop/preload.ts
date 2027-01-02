@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('xcagiDesktop', {
   platform: process.platform,
   versions: process.versions,
   getDataDir: () => ipcRenderer.invoke('xcagi:get-data-dir'),
+  kellaiChannel: (data: Record<string, unknown>) => ipcRenderer.invoke('xcagi:kellai-channel', data),
   getAppIdentity: () => ipcRenderer.invoke('xcagi:get-app-identity'),
   consumeBootstrapSessionHint: () => ipcRenderer.invoke('xcagi:consume-bootstrap-session-hint'),
   exportSupportBundle: () => ipcRenderer.invoke('xcagi:export-support-bundle'),
@@ -12,7 +13,6 @@ contextBridge.exposeInMainWorld('xcagiDesktop', {
   downloadUpdate: () => ipcRenderer.invoke('xcagi:download-update'),
   installUpdate: () => ipcRenderer.invoke('xcagi:install-update'),
   getPairingQrPayload: () => ipcRenderer.invoke('xcagi:pairing-qr'),
-  openKellaiDesktop: () => ipcRenderer.invoke('xcagi:open-kellai-desktop'),
   liveStage: process.argv.includes('--xcagi-main-workspace')
     ? (action: string, text?: string) => ipcRenderer.invoke('xcagi:live-stage', action, text) : undefined,
   liveStudio: process.argv.includes("--xcagi-main-workspace")

@@ -416,7 +416,40 @@ async def finalize_enterprise_login(
             await sync_delivery_receipts()
         else:
             background_tasks.add_task(sync_delivery_receipts)
+    _attach_login_company_identity(result, session_id)
     return result
+
+
+def _attach_login_company_identity(result: dict[str, Any], session_id: str | None) -> None:
+    """Attach the single canonical company identity and data scope to the login response."""
+    if not session_id or result.get("success") is False:
+        return
+    from app.application.tenant_rbac_policy import company_identity_for, login_permissions
+    from app.db.models.user import Session as UserSession
+    from app.db.models.user import User
+    from app.db.session import get_host_db
+
+    try:
+        with get_host_db() as db:
+            row = db.query(UserSession).filter(UserSession.session_id == str(session_id)).first()
+            if row is not None:
+                db.refresh(row)
+            user_id = (result.get("user") or {}).get("id") or (row.user_id if row else None)
+            user = db.get(User, int(user_id)) if user_id is not None else None
+            if user is None:
+                return
+            identity = company_identity_for(
+                user,
+                session_row=row,
+                execution_tenant_id=str(user.tenant_id or ""),
+                fallback_company_name=str(result.get("company_brand") or ""),
+            )
+            permissions = login_permissions(db, user)
+        result["company_identity"] = identity
+        if "permissions" not in result or isinstance(result.get("permissions"), list):
+            result["permissions"] = list(permissions)
+    except _DELIVERY_ERRORS:
+        logger.exception("attach login company identity failed")
 
 
 def _existing_guarded_login(
@@ -469,4 +502,15 @@ def _existing_guarded_login(
                 refuse()
         # No token, tenant, subscription, role, session metadata or entitlement
         # writes, no refresh/reload callbacks, and no invitation acceptance.
-        return {**result, **meta}
+        from app.application.tenant_rbac_policy import company_identity_for, login_permissions
+
+        identity = company_identity_for(
+            user,
+            session_row=row,
+            execution_tenant_id=str(meta.get("tenant_id") or user.tenant_id or ""),
+            fallback_company_name=str(meta.get("company_brand") or result.get("company_brand") or ""),
+        )
+        merged = {**result, **meta, "company_identity": identity}
+        if "permissions" not in merged or isinstance(merged.get("permissions"), list):
+            merged["permissions"] = list(login_permissions(db, user))
+        return merged

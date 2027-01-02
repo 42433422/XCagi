@@ -26,50 +26,6 @@ pub fn read_retry_allowed(
         }
 }
 
-/// Like Codex default_exec_approval_requirement, select the route before
-/// consulting live authority. Staging and resumption have distinct barriers.
-#[cfg_attr(feature = "python", pyo3::pyfunction)]
-pub fn approval_route(
-    mode: &str,
-    risk: &str,
-    idempotent: bool,
-    staged: bool,
-    continuation: bool,
-) -> Option<&'static str> {
-    match mode {
-        _ if staged && !matches!(mode, "auto" | "full") => None,
-        _ if continuation && !matches!(risk, "low" | "medium") => None,
-        _ if !continuation && risk == "low" && idempotent => Some("allow"),
-        "full" => Some("full"),
-        "auto" if !continuation => Some("auto"),
-        _ => None,
-    }
-}
-
-/// The live host policy has already evaluated the bound actor. A lower
-/// registered risk may never override a higher frozen declaration.
-#[cfg_attr(feature = "python", pyo3::pyfunction)]
-pub fn approved_risk(
-    decision: &str,
-    allowed: bool,
-    confirmation: bool,
-    actual: &str,
-    declared: &str,
-    desktop: bool,
-    continuation: bool,
-) -> bool {
-    use crate::risk::rank;
-    allowed
-        && !confirmation
-        && decision != "blocked"
-        && (!desktop || decision == "auto_approve")
-        && (!continuation
-            || (matches!(decision, "allow" | "auto_approve") && matches!(actual, "low" | "medium")))
-        && rank(actual)
-            .zip(rank(declared))
-            .is_some_and(|(a, d)| a >= d)
-}
-
 /// ToolSpec counts the initial call. Only an exact integer zero is unspecified.
 /// Preserve Python's unbounded counters without truncating or accepting bool.
 #[cfg(feature = "python")]
@@ -97,5 +53,5 @@ fn repair_limit(
 
 #[cfg(feature = "python")]
 native_functions!(pub(crate) register;
-    approval_route, approved_risk, read_retry_allowed, repair_limit,
+    read_retry_allowed, repair_limit,
 );

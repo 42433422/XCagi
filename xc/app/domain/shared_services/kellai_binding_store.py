@@ -582,7 +582,8 @@ def _site(scope: tuple[str, str, str], url: str) -> str:
 
 
 def save_browser_account(scope: tuple[str, str, str], url: str, account: str | None, *,
-                         owner_profile: str = "", owner_number: str = "") -> None:
+                         owner_profile: str = "", owner_number: str = "",
+                         self_only: bool = False, partition: str = "") -> None:
     """Operator-managed bookmarks. The browser owns login. None forgets only this site."""
     origin = _site(scope, url)
     with _locked():
@@ -595,12 +596,20 @@ def save_browser_account(scope: tuple[str, str, str], url: str, account: str | N
                 raise ValueError("invalid public account ID")
             record = {"account": evidence_hash(account)}
             if owner_profile or owner_number:
-                if (origin != "https://www.douyin.com" or owner_number == account
+                if (origin != "https://www.douyin.com"
+                        or (owner_number == account and not self_only)
                         or not re.fullmatch(r"[a-zA-Z0-9_.-]{3,64}", owner_number)
                         or not re.fullmatch(r"[a-zA-Z0-9_-]{16,128}", owner_profile)):
                     raise ValueError("invalid Douyin profile pair")
                 record["owner"] = evidence_hash([owner_profile, owner_number])
                 record["profile"] = owner_profile
+            if self_only:
+                if not owner_profile or owner_number != account or not re.fullmatch(
+                    r"persist:douyin-[a-f0-9]{16,64}", partition
+                ):
+                    raise ValueError("invalid Douyin single-account binding")
+                record["self_only"] = True
+                record["partition"] = partition
             previous = sites.get(origin, {})
             if record.get("owner") and all(previous.get(k) == record[k] for k in ("account", "owner")):
                 record["guests"] = previous.get("guests", [])
@@ -611,8 +620,16 @@ def save_browser_account(scope: tuple[str, str, str], url: str, account: str | N
 def browser_reception_scope(scope):
     record = _read().get("browser_accounts", {}).get(evidence_hash(scope), {}).get("https://www.douyin.com")
     if not record or not record.get("owner") or not record.get("account"):
-        raise PermissionError("请先在客来来绑定接待号和本人主页")
+        raise PermissionError("请先在客来来模块扫码绑定抖音接待号")
     return evidence_hash([scope, record["account"], record["owner"]])
+
+
+def reception_session(scope: tuple[str, str, str], binding: str) -> tuple[str, bool]:
+    record = _read().get("browser_accounts", {}).get(evidence_hash(scope), {}).get("https://www.douyin.com") or {}
+    part = str(record.get("partition") or "")
+    if not re.fullmatch(r"persist:douyin-[a-f0-9]{16,64}", part):
+        part = "persist:douyin-" + binding
+    return part, bool(record.get("self_only"))
 
 
 @contextmanager

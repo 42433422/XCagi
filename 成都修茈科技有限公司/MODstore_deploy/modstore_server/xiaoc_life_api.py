@@ -178,7 +178,7 @@ def cast_state(value: Any) -> dict[str, Any]:
 
 @router.post("/wake")
 def wake_life(body: RevisionBody, admin: User = Depends(require_admin)) -> dict[str, Any]:
-    # Only changes the persistent due time. The existing scheduler claims work.
+    # Wake can settle original receipts. Only the scheduler claims work.
     return cast_state(
         _call(wake, actor_user_id=int(admin.id), expected_revision=body.expected_revision)
     )

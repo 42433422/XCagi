@@ -646,23 +646,29 @@ def test_notice_of_original_event_uses_one_approved_dispatch_and_independent_rea
         _,
     ):
         orchestrator = AgentOrchestrator(repository=runs)
-        source = orchestrator.start_task_from_plan(
-            user_id=str(authorized.user_id),
-            message="等待原步骤审批",
-            runtime_context=authorized.context,
-            plan=PlanGraph(
-                plan_id="owner-notification-proof",
-                intent="create",
-                nodes=[
-                    WorkflowNode(
-                        node_id="create",
-                        tool_id="customers",
-                        action="create",
-                        params={"unit_name": "隔离测试"},
-                    )
-                ],
-            ),
-        )
+        # Routine creation no longer waits for approval. Never dispatch the protected source.
+        def protected_source(plan_id):
+            return orchestrator.start_task_from_plan(
+                user_id=str(authorized.user_id),
+                message="删除隔离测试客户",
+                runtime_context=authorized.context,
+                plan=PlanGraph(
+                    plan_id=plan_id,
+                    intent="delete",
+                    nodes=[
+                        WorkflowNode(
+                            node_id="delete",
+                            tool_id="customers",
+                            action="delete",
+                            params={"id": 31},
+                            risk="high",
+                            idempotent=False,
+                        )
+                    ],
+                ),
+            )
+
+        source = protected_source("owner-notification-proof")
         event = next(e for e in source.events if e.event_type == "task.approval_required")
         url = f"/api/agent/runs/{source.run_id}/events/{event.event_id}/notify-owner"
         assert client.post(url, json={"content": "任务已完成"}).status_code == 400
@@ -764,23 +770,7 @@ def test_notice_of_original_event_uses_one_approved_dispatch_and_independent_rea
             with kellai_binding_store.outbound_grant(ticket, "messages.send"):
                 pytest.fail("stale owner cannot acquire the provider credential")
         for control in ("cancel", "revoke"):
-            another = orchestrator.start_task_from_plan(
-                user_id=source.user_id,
-                message="隔离测试原任务",
-                runtime_context=authorized.context,
-                plan=PlanGraph(
-                    plan_id="stopped-notice-" + control,
-                    intent="待测试步骤",
-                    nodes=[
-                        WorkflowNode(
-                            node_id="create",
-                            tool_id="customers",
-                            action="create",
-                            params={"unit_name": "隔离测试客户"},
-                        )
-                    ],
-                ),
-            )
+            another = protected_source("stopped-notice-" + control)
             waiting = next(e for e in another.events if e.event_type == "task.approval_required")
             other_url = f"/api/agent/runs/{another.run_id}/events/{waiting.event_id}/notify-owner"
             prepared = client.post(other_url).json()

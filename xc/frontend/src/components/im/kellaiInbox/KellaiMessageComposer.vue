@@ -23,7 +23,7 @@
       <span v-if="item.state === 'accepted'">渠道已受理；尚无送达确认。</span>
       <span v-if="item.state === 'sent'">平台已确认发出；尚无送达确认。</span>
       <span v-if="item.state === 'unknown' || item.state === 'sending'">请查询原请求回执，暂不重复发送。</span>
-      <span v-if="item.state === 'requires_desktop_execution'">此渠道需要在客来来桌面端执行。</span>
+      <span v-if="item.state === 'requires_desktop_execution'">此渠道不支持模块内发送。</span>
       <span v-if="item.delivery.receipt.error || item.delivery.error">{{ item.delivery.receipt.error || item.delivery.error }}</span>
       <span v-if="item.delivery.receipt.persisted === false">发送记录尚未同步到会话，请保留此回执。</span>
       <small>请求 {{ item.delivery.request_id }}</small>

@@ -580,7 +580,7 @@ def test_mcp_cannot_supply_host_facts_authorization_or_identity(setup, injected)
     assert _protected(saved) == _protected(original)
 
 
-def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_evidence(
+def test_frozen_read_scope_blocks_writes_but_original_read_pipeline_collects_evidence(
     setup_factory, monkeypatch
 ):
     from app.application.facades.tools_facade import execute_registered_workflow_tool
@@ -589,9 +589,9 @@ def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_ev
     setup = setup_factory(inventory_kind="read")
     with setup.actor.factory.begin() as db:
         db.add(PurchaseUnit(unit_name="authorized-read", tenant_id=setup.actor.tenant_id))
-    written = _action(setup, "create", params={"unit_name": "must-not-exist"})
-    assert written["error_code"] == "complexity_assessment_required"
-    assert written["status"] == "not_started"
+    with pytest.raises(XiaoxBindingError) as refused:
+        _action(setup, "create", params={"unit_name": "must-not-exist"})
+    assert refused.value.code == "goal_scope_denied" and refused.value.before_dispatch
     assert setup.binding().metadata["calls"] == {}
     assert len(setup.repository.list_recent()) == 1
     seen = []
@@ -643,12 +643,12 @@ def test_assess_feedback_and_delegation_gate(setup_factory):
     params = {"employee_id": "acc", "task": "税率"}
     assert execution_advice(binding, spec, params) is None
     write = mk(tool_id="c", action="create", risk="high", is_read_only_call=lambda p: False)
-    assert execution_advice(binding, write, {})["error_code"] == "complexity_assessment_required"
+    assert execution_advice(binding, write, {}) is None
     binding.run.metadata[KEY]["status"] = "blocked"
-    assert execution_advice(binding, spec, params)["error_code"] == "complexity_assessment_required"
+    assert execution_advice(binding, spec, params) is None
 
 
-def test_c1_high_risk_assessment_preserves_original_approval_and_deduplication(setup_factory):
+def test_assessment_score_cannot_change_reversible_write_or_deduplication(setup_factory):
     setup = setup_factory(inventory_kind="write")
     report = _report(tools=["customers.create"])
     report["dimensions"]["risk"]["score"] = 5
@@ -656,9 +656,8 @@ def test_c1_high_risk_assessment_preserves_original_approval_and_deduplication(s
     assert assessed["complexity"]["level"] == "C1"
     assert assessed["complexity"]["risks"]["minimum_score"] == 5
     first = _action(setup, "create", params={"unit_name": "approval-required"})
-    assert first["pending_approval"] is True
-    assert first["status"] == "waiting_user" and first["verified"] is False
-    assert first["tool_calls"] == []
+    assert first["pending_approval"] is False and first["verified"] is True
+    assert first["status"] == "completed" and len(first["tool_calls"]) == 1
     repeated = _action(
         setup, "create", call_id="new-sdk-id", params={"unit_name": "approval-required"}
     )
@@ -667,7 +666,8 @@ def test_c1_high_risk_assessment_preserves_original_approval_and_deduplication(s
     assert len(setup.repository.list_recent()) == 2
     child = setup.repository.get(first["run_id"])
     assert child.metadata["runtime_context"]["parent_run_id"] == setup.run.run_id
-    assert child.steps[0].status == "waiting_user"
+    assert child.steps[0].status == "completed"
+    assert not any("approv" in event.event_type for event in child.events)
 
 
 @pytest.mark.parametrize("linked", [False, True])
@@ -812,9 +812,9 @@ def test_new_user_answer_invalidates_old_assessment_before_any_new_write(setup):
     saved = setup.current()
     original = copy.deepcopy(saved.metadata[KEY])
     _answer(setup, saved, question="还有哪些约束？", answer="现在先只读查询，不要创建客户")
-    result = _action(setup, "create", params={"unit_name": "must-not-be-created"})
-    assert result["error_code"] == "complexity_assessment_required"
-    assert result["status"] == "not_started"
+    with pytest.raises(XiaoxBindingError) as refused:
+        _action(setup, "create", params={"unit_name": "must-not-be-created"})
+    assert refused.value.code == "goal_scope_changed" and refused.value.before_dispatch
     persisted = setup.current()
     assert persisted.metadata[KEY] == original
     assert persisted.metadata["xiaox_runtime"]["calls"] == {}
@@ -862,7 +862,7 @@ def test_real_runtime_reply_completion_reuses_existing_review_without_extra_sdk_
         assert _assessment_events(store.run) == []
 
 
-def test_only_initial_table_export_can_skip_assessment(setup_factory):
+def test_table_export_uses_same_route_after_optional_reassessment(setup_factory):
     from app.application.agent_runtime.task_complexity import execution_advice
 
     setup = setup_factory()
@@ -871,4 +871,4 @@ def test_only_initial_table_export_can_skip_assessment(setup_factory):
     params = {"file_path": "Full1934.xlsx", "rows": [{"Pen": 3}]}
     assert execution_advice(binding, spec, params) is None
     binding.run.metadata["task_complexity_reassessment"] = True
-    assert execution_advice(binding, spec, params)["error_code"] == "complexity_assessment_required"
+    assert execution_advice(binding, spec, params) is None

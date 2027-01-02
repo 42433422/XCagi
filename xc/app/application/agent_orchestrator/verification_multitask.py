@@ -119,7 +119,7 @@ def _active_mod(context):
 
 def _observed_steps(child, planned, *, gate=None, bindings=None):
     """Re-read the original SQL snapshot, retaining the live handoff or employee authority."""
-    from app.application.agent_orchestrator.result_verification import verify_step_result
+    from app.application.agent_orchestrator.result_verification import observe_step_result
     from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
@@ -141,7 +141,7 @@ def _observed_steps(child, planned, *, gate=None, bindings=None):
             or gate(step.tool_id, step.action, step.params).get("ok") is not True
         ):
             return None
-        return verify_step_result(run=child, step=step, call=call, context=observed)
+        return observe_step_result(run=child, step=step, call=call, context=observed)
 
     return employee_step_evidence(child, planned, read, bindings is None)
 

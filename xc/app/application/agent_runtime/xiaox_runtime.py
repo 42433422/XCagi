@@ -36,6 +36,7 @@ from app.application.agent_runtime.goal_verification_task import (
     interrupted_verification,
     resumable_verification,
     save_verification_progress,
+    verified_goal_checkpoint,
     verify_artifact_bytes,
 )
 from app.application.agent_runtime.instructions import (
@@ -263,12 +264,22 @@ async def run_xiaox_agent(
     def structured_delivery(binding):
         return binding.run.metadata["runtime_goal_contract"]["scope"].get("plan_delivery_version") == 1
 
+    review_ns = review_calls = 0
+
     async def review_candidate(output, rows, *, plan_delivery=None):
+        nonlocal review_ns, review_calls
         from app.application.agent_runtime.goal_verifier import verify_runtime_goal
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
         from app.infrastructure.xiaox.model_checkpoint import verification_replay_response
 
         reviewed_output = plan_delivery.output if plan_delivery is not None else output
+        binding = store.get(run_id)
+        prior = binding.run.metadata.get("runtime_goal_verification")
+        if prior and verified_goal_checkpoint(binding.run, binding.metadata, prior, reviewed_output):
+            store.check_current(run_id, generation=generation)
+            verify_artifact_bytes(rows)
+            return copy.deepcopy(prior)
+        started = time.monotonic_ns()
         job = begin_verification(
             store,
             run_id,
@@ -284,6 +295,7 @@ async def run_xiaox_agent(
         def progress(value):
             save_verification_progress(store, run_id, job_id=job["job_id"], generation=generation, progress=value)
 
+        review_calls += 1
         review = await asyncio.to_thread(
             verify_runtime_goal,
             binding,
@@ -319,6 +331,7 @@ async def run_xiaox_agent(
             state["last_review_signature"] = review_signature(run, rows, reviewed_output)
 
         mutate(checkpoint_review)
+        review_ns += time.monotonic_ns() - started
         return review
 
     def read_options(current, rows):
@@ -478,6 +491,7 @@ async def run_xiaox_agent(
                 and cancelled is None
                 and fatal_error is None
             )
+            delivery_start = time.monotonic_ns()
             facts = classification_metadata(binding.run)
             files = office_files(rows, result["output"]) if direct else []
             if direct:
@@ -501,23 +515,27 @@ async def run_xiaox_agent(
                 native_item_completion_missing,
                 native_terminal_observed,
                 record_host_exit,
+                settled_loop_effects,
             )
 
+            delivery_ns = time.monotonic_ns() - delivery_start
             native = binding.run.metadata["xiaox_runtime"]
             native_items_missing = native_item_completion_missing(native) or bool(
                 result.get("native_item_completion_missing")
             )
             native_end_missing = bool(native.get("runtime_attempt")) and not native_terminal_observed(native)
             budget_stop = runtime_budget_stop_reason(native)
-            discovery_stopped = (
-                budget_stop == "tool_loop_detected"
-                and all(row.get("read_only") is True and outcomes.receipt_verified(row) for row in rows)
-                and all(call.get("read_only") is True and call.get("state") == "completed"
-                        for call in (native.get("calls") or {}).values())
-                and not outcomes.model_unsettled(native)
-                and not transport_outcome_unknown
-                and not native.get("model_reconciliation_required")
-            )
+            loop_effects = None
+            if (
+                budget_stop == "tool_loop_detected" and native_end_missing and not native_items_missing
+                and not transport_outcome_unknown and not result.get("reconciliation_required")
+                and runtime_status not in {"cancelled", "paused"} and cancelled is None and fatal_error is None
+                and {row.get("call_id"): {k: v for k, v in row.items() if k != "call_id"} for row in rows}
+                == native.get("calls")
+            ):
+                loop_effects = settled_loop_effects(native)
+                if loop_effects:
+                    result["settled_tool_effects"] = loop_effects
             from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
             from app.application.agent_runtime.goal_admission import (
                 INVENTORY_KEY,
@@ -539,7 +557,7 @@ async def run_xiaox_agent(
                 result, status, runtime_status, budget_stop,
                 missing_items=native_items_missing, missing_end=native_end_missing,
                 unknown=transport_outcome_unknown, review_interrupted=verification_interrupted,
-                recoverable=cancelled is None and fatal_error is None, discovery_stopped=discovery_stopped,
+                recoverable=cancelled is None and fatal_error is None, discovery_stopped=bool(loop_effects),
                 evidence=(withhold_runtime_output, inventory, checkpoint),
             )
 
@@ -708,10 +726,11 @@ async def run_xiaox_agent(
                     run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
                 # Close host observation in the same SQL CAS as the result; do not
                 # forge native item/turn completion or release the replay fence.
-                record_host_exit(run, metadata, runtime_status)
+                record_host_exit(run, metadata, runtime_status, loop_effects=loop_effects if not result.get("reconciliation_required") else None)
                 run.add_event(
                     "runtime.xiaox.finished",
                     (
+                        "工具回执已核对，原生轮次结束事件缺失" if loop_effects else
                         "宿主运行已退出；原生终态待核对"
                         if native_end_missing
                         else "原生轮次已结束；条目完成回执待核对"
@@ -724,6 +743,11 @@ async def run_xiaox_agent(
                         "native_item_completion_missing": native_items_missing,
                         "business_completed": result["business_completed"],
                         "receipt_count": len(rows),
+                        "root_run_id": (run.metadata.get("task_context") or {}).get("root_run_id")
+                        or (run.metadata.get("runtime_context") or {}).get("root_run_id") or run_id,
+                        "classification_ns": delivery_ns,
+                        "goal_review_ns": review_ns,
+                        "goal_review_calls": review_calls,
                         **({"read_stop": result["error_code"], "execution_state": result["execution_state"]}
                            if result.get("read_stop") else {}),
                     },

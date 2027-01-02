@@ -228,6 +228,9 @@ async def _application_lifespan(app: FastAPI):
 
     from app.neuro_async_bridge import set_neuro_main_loop
 
+    from app.desktop_runtime.migrate import migrate_web_host
+
+    await asyncio.to_thread(migrate_web_host)
     set_neuro_main_loop(asyncio.get_running_loop())
 
     await asyncio.gather(

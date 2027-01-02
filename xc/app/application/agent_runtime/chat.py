@@ -53,7 +53,25 @@ def xiaox_admin(context: dict[str, Any]) -> bool:
 
 
 def assistant_identity(context: dict[str, Any]) -> str:
-    return "你是修茈科技管理端助手小X。" if xiaox_admin(context) else "你是 XCAGI 企业助手小C。"
+    base = "你是修茈科技管理端助手小X。" if xiaox_admin(context) else "你是 XCAGI 企业助手小C。"
+    from app.infrastructure.auth.agent_mod_scope import actor_binding_is_sealed
+
+    binding = context.get("_actor_authorization")
+    if not isinstance(binding, dict) or not actor_binding_is_sealed(binding):
+        return base
+    company = binding.get("company_identity")
+    if not isinstance(company, dict):
+        return base
+    company_id = str(company.get("company_id") or "").strip()
+    if company_id:
+        name = str(company.get("company_name") or "").strip() or f"企业{company_id}"
+        return (
+            f"{base}当前代表公司「{name}」（公司ID：{company_id}）办事，"
+            "只能在该公司的数据与授权范围内使用权限，不跨公司读取或操作。"
+        )
+    if company.get("scope_kind") == "platform":
+        return f"{base}当前为平台级管理身份，数据使用范围以当前已授权平台范围为界。"
+    return base
 
 
 _INSTRUCTIONS = (

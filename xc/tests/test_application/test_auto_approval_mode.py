@@ -1,4 +1,4 @@
-"""自动审批模式：只有用户明确开启后才按共享自治策略授权步骤。"""
+"""聊天模式不授予写权限，真实身份与作用域由执行环境核对。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repair import RunRepair
+from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -16,14 +17,13 @@ def _step(tool_id: str = "employee", action: str = "execute", risk: str = "mediu
     return AgentStep(node_id="n1", tool_id=tool_id, action=action, risk=risk, idempotent=False)
 
 
-def test_medium_write_step_still_waits_without_auto_mode():
-    assert RunRepair.can_auto_execute(_step()) is False
-    assert RunRepair.can_auto_execute(_step(), {}) is False
-    assert RunRepair.can_auto_execute(_step(), {"chat_approval_mode": "manual"}) is False
+@pytest.mark.parametrize("context", [None, {}, {"chat_approval_mode": "manual"}, {"chat_approval_mode": "auto"}])
+def test_employee_execution_requires_authority(context):
+    assert not RunRepair.can_auto_execute(_step(), context)
 
 
-@pytest.mark.parametrize("mode,wait", [("manual", True), ("AUTO", True), (" auto ", False), ("full", False)])
-def test_read_shortcut_respects_staging_and_never_resumes_user_wait(mode, wait):
+@pytest.mark.parametrize("mode", ["manual", "AUTO", " auto ", "full"])
+def test_read_shortcut_skips_staging_and_never_resumes_user_wait(mode):
     from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
     from app.application.workflow.workflow_types import PlanGraph
 
@@ -32,8 +32,8 @@ def test_read_shortcut_respects_staging_and_never_resumes_user_wait(mode, wait):
     context = {"chat_approval_mode": mode}
     assert RunRepair.can_auto_execute(step, context)
     UnifiedTaskPlanMixin._stage_first_task_approval(run, PlanGraph("p", "query"), context)
-    assert (run.status, step.status) == (("waiting_user", "waiting_user") if wait else ("queued", "pending"))
-    assert [e.data["step_id"] for e in run.events] == ([step.step_id] if wait else [])
+    assert (run.status, step.status) == ("queued", "pending")
+    assert not run.events
     assert RunRepair.auto_execution_decision(step, context, waiting_continuation=True) is None
 
 
@@ -41,9 +41,7 @@ def test_read_shortcut_respects_staging_and_never_resumes_user_wait(mode, wait):
 def medium_employee_policy(tmp_path, monkeypatch):
     from app.domain.autonomy import autonomy_guard
 
-    registry = json.loads(
-        (Path(__file__).parents[2] / "config/risk_actions.registry.json").read_text()
-    )
+    registry = json.loads((Path(__file__).parents[2] / "config/risk_actions.registry.json").read_text())
     registry["tools"]["employee"]["actions"]["execute"]["allow_auto_execute"] = True
     path = tmp_path / "risk-actions.json"
     path.write_text(json.dumps(registry))
@@ -53,18 +51,12 @@ def medium_employee_policy(tmp_path, monkeypatch):
     monkeypatch.setattr(autonomy_guard, "_GUARD_POLICY_ENV", "")
 
 
-def test_auto_mode_uses_shared_autonomy_policy_for_registered_medium_action(medium_employee_policy):
+def test_auto_policy_cannot_mint_worker_permission(medium_employee_policy):
     decision = RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"})
-    assert decision is not None
-    assert decision["decision"] == "auto_approved"
-    assert decision["risk"] == "medium"
+    assert decision is None
 
 
-def test_auto_mode_preserves_registered_human_approval_requirement():
-    assert RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"}) is None
-
-
-def test_full_mode_uses_shared_autonomy_policy_with_owner_authorization(medium_employee_policy, trusted_actor):
+def test_ownership_does_not_mint_worker_permission(medium_employee_policy, trusted_actor):
     from app.db.models import Tenant
     from app.db.models.user import Session as UserSession
     from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
@@ -81,11 +73,9 @@ def test_full_mode_uses_shared_autonomy_policy_with_owner_authorization(medium_e
     assert decide(member.context) is None
     assert decide({**owner.context, "tenant_id": "7"}) is None
     assert decide({**owner.context, "_credential_authorization": {}}) is None
-    decision = decide(owner.context)
-    assert decision is not None
-    assert decision["decision"] == "auto_approved"
-    assert decision["risk"] == "medium"
-    assert "full" in decision["reason"]
+    assert validate_actor_context(owner.context) is None
+    assert validate_actor_context({**owner.context, "tenant_id": "7"})
+    assert decide(owner.context) is None
 
     with owner.factory.begin() as db:
         db.get(Tenant, 8).is_active = False
@@ -100,9 +90,11 @@ def test_full_mode_uses_shared_autonomy_policy_with_owner_authorization(medium_e
         db.get(UserSession, owner.session_row_id).impersonating_market_user_id = None
         db.get(Tenant, 8).owner_user_id = member.user_id
     assert decide(owner.context) is None
-    assert decide(member.context)["decision"] == "auto_approved"
+    assert decide(member.context) is None
+    assert validate_actor_context(member.context) is None
     with owner.factory.begin() as db:
         db.delete(db.get(UserSession, member.session_row_id))
+    assert validate_actor_context(member.context)
     assert decide(member.context) is None
 
 
@@ -128,7 +120,7 @@ def test_primary_admin_policy_uses_live_host_designation_and_full_mode(monkeypat
     assert decide(_step(), ctx, preview=True) is None
     monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
     assert primary_admin(ctx)
-    assert decide(_step(), ctx, preview=True)["decision"] == "auto_approved"
+    assert decide(_step(), ctx, preview=True) is None
     for changes in ({"tenant_id": "8"}, {"mod_id": "another"}, {"_credential_authorization": {}},
                     {"_actor_authorization": dict(binding, role="admin")}):
         assert not primary_admin({**ctx, **changes})
@@ -139,11 +131,12 @@ def test_primary_admin_policy_uses_live_host_designation_and_full_mode(monkeypat
         assert decide(step, ctx, preview=True) is None
     with actor.factory.begin() as db:
         db.get(Session, actor.session_row_id).market_is_admin = False
+    assert validate_actor_context(ctx)
     assert decide(_step(), ctx, preview=True) is None
 
 
 @pytest.mark.parametrize("tenant_id", ["8", 8])
-def test_verified_enterprise_founder_approval_is_scoped_and_revocable(trusted_actor, tenant_id):
+def test_founder_session_is_scoped_and_revocable_without_granting_approvals(trusted_actor, tenant_id):
     from app.application.tenant_rbac_app_service import bind_verified_market_identity
     from app.db.models import Tenant, User, UserSession
     from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
@@ -161,11 +154,13 @@ def test_verified_enterprise_founder_approval_is_scoped_and_revocable(trusted_ac
     binding = bind_agent_actor_scope(session_id=owner.session_id, user_id="31")
     ctx = dict(owner.context, tenant_id=tenant_id, _actor_authorization=binding, chat_approval_mode="full")
     decide = RunRepair.auto_execution_decision
-    for step in (_step("excel_analysis", "export"), _step("generate_office_document"), _step()):
-        assert decide(step, ctx, preview=True)["decision"] == "auto_approved"
-        assert decide(step, dict(ctx, chat_approval_mode="manual"), preview=True) is None
-        assert decide(step, dict(ctx, tenant_id=9), preview=True) is None
+    assert validate_actor_context(ctx) is None
+    assert validate_actor_context(dict(ctx, tenant_id=9))
+    for step in (_step("excel_analysis", "export"), _step("generate_office_document")):
+        for mode in ("full", "manual"):
+            assert decide(step, dict(ctx, chat_approval_mode=mode), preview=True)["decision"] == "allow"
+    assert decide(_step(), ctx, preview=True) is None
     assert decide(_step("system_maintenance", "enable_startup"), ctx, preview=True) is None
     with owner.factory.begin() as db:
         db.get(UserSession, owner.session_row_id).market_is_enterprise = False
-    assert decide(_step("excel_analysis", "export"), ctx, preview=True) is None
+    assert validate_actor_context(ctx)
