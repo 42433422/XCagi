@@ -12,7 +12,6 @@ import {
   session,
   shell,
 } from 'electron'
-import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { APP_NAME, DEFAULT_PORT, readPackagedProductSku, shellIconPath } from './desktop-config'
@@ -23,7 +22,6 @@ import { readLocalProductVersion, runUpdateCheckWithDirectNet } from './updater'
 import { parseDesktopDeepLink } from './desktop-navigation'
 import { syncDesktopAssistant } from './desktop-assistant'
 
-const KELLAI_BUNDLE_ID = 'com.kellai.desktop'
 
 // ---------- 设置持久化（开机自启初始化标记 / 遥测开关等） ----------
 function desktopSettingsPath(): string {
@@ -225,26 +223,6 @@ export async function exportSupportBundleInteractive(): Promise<void> {
       error instanceof Error ? error.message : String(error)
     )
   }
-}
-
-export function openKellaiDesktop(): Promise<{ ok: boolean; reason?: string }> {
-  const notInstalledReason = '未检测到客来来桌面端，请先安装并打开一次客来来。'
-  if (process.platform !== 'darwin') {
-    return shell
-      .openExternal('kellai://messages?source=xcmax')
-      .then(() => ({ ok: true }))
-      .catch(() => ({ ok: false, reason: notInstalledReason }))
-  }
-
-  return new Promise(resolve => {
-    execFile('open', ['-b', KELLAI_BUNDLE_ID], error => {
-      if (!error) {
-        resolve({ ok: true })
-        return
-      }
-      resolve({ ok: false, reason: notInstalledReason })
-    })
-  })
 }
 
 type DesktopWorkspaceMenuCommand = 'palette' | 'chat' | 'new-chat' | 'new-task' | 'sessions' | 'tasks'

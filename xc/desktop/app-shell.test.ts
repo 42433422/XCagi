@@ -35,16 +35,14 @@ vi.mock('electron', () => ({
   session: { defaultSession: { cookies: { get: vi.fn(() => Promise.resolve([])) } } },
   shell: { openPath: vi.fn(), openExternal: vi.fn(() => Promise.resolve()) },
 }))
-vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 vi.mock('./desktop-config', () => ({ APP_NAME: 'XCAGI', DEFAULT_PORT: 17500, readPackagedProductSku: () => 'enterprise', shellIconPath: vi.fn(() => '/tmp/icon.png') }))
 vi.mock('./window-manager', () => ({ broadcastToRenderer: vi.fn(), toggleMainWindow: vi.fn(), showMainWindow: vi.fn() }))
 vi.mock('./backend-process', () => ({ writeBackendLog: vi.fn() }))
 vi.mock('./updater', () => ({ readLocalProductVersion: vi.fn(() => '1.0.0.1'), runUpdateCheckWithDirectNet: vi.fn() }))
 vi.mock('./desktop-navigation', () => ({ parseDesktopDeepLink: vi.fn(() => null) }))
 
-import { execFile } from 'node:child_process'
 import { BrowserWindow, clipboard, Menu } from 'electron'
-import { openKellaiDesktop, captureFullScreenScreenshot, createMenu, createTray, dispatchWorkspaceMenuCommand } from './app-shell'
+import { captureFullScreenScreenshot, createMenu, createTray, dispatchWorkspaceMenuCommand } from './app-shell'
 import { desktopRuntime } from './runtime-state'
 import { showMainWindow } from './window-manager'
 
@@ -179,20 +177,6 @@ describe('createTray（单击弹出主窗口，右键才是菜单）', () => {
       expect(showMainWindow).not.toHaveBeenCalled()
     } finally {
       restore()
-    }
-  })
-})
-
-describe('openKellaiDesktop（客来来第三方联动）', () => {
-  it.each([false, true])('macOS application missing: %s', async missing => {
-    const originalPlatform = process.platform
-    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
-    try {
-      vi.mocked(execFile).mockImplementationOnce(((_cmd: string, _args: string[], cb: (err: Error | null) => void) => cb(missing ? new Error('application not found') : null)) as typeof execFile)
-      expect(await openKellaiDesktop()).toEqual(missing
-        ? { ok: false, reason: '未检测到客来来桌面端，请先安装并打开一次客来来。' } : { ok: true })
-    } finally {
-      Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true })
     }
   })
 })

@@ -12,7 +12,6 @@ contextBridge.exposeInMainWorld('xcagiDesktop', {
   downloadUpdate: () => ipcRenderer.invoke('xcagi:download-update'),
   installUpdate: () => ipcRenderer.invoke('xcagi:install-update'),
   getPairingQrPayload: () => ipcRenderer.invoke('xcagi:pairing-qr'),
-  openKellaiDesktop: () => ipcRenderer.invoke('xcagi:open-kellai-desktop'),
   liveStage: process.argv.includes('--xcagi-main-workspace')
     ? (action: string, text?: string) => ipcRenderer.invoke('xcagi:live-stage', action, text) : undefined,
   liveStudio: process.argv.includes("--xcagi-main-workspace")
