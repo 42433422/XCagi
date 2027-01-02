@@ -944,3 +944,46 @@ def test_previous_observation_supports_only_the_bound_historical_reply(verifier,
                             "source_excerpt": "three retries", "response_excerpt": "三次"}]
     report = _verify_goals(verifier, g)
     assert report["accepted"] is (variant == "past"), report
+
+
+def test_settled_read_receipts_deliver_despite_unavailable_goal_report():
+    from types import SimpleNamespace
+
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_evidence_snapshot
+    from app.domain.task_lifecycle.runtime_receipts import (
+        read_goal_requires_review,
+        receipt_read_complete,
+    )
+
+    run = SimpleNamespace(
+        user_id="71",
+        message="viewer 角色关联了多少个权限？请查真实数据库，不要猜。",
+        run_id="p-read-settled",
+        metadata={"runtime_completion_basis": "receipts", "runtime_completion_mode": "auto"},
+    )
+    full_contract = build_goal_contract(run)
+    assert full_contract["scope"]["completion_basis"] == "receipts"
+    checked = _contract_checked_read_row()
+    assert checked.get("read_only") is True
+    rows = [checked]
+    assert receipt_read_complete(checked, peers=rows) is True
+
+    output = "查了真实数据库：viewer 角色在 role_permissions 表中共关联 6 个权限。"
+    assert read_goal_requires_review(full_contract, rows, output, None) is False
+
+    snap = goal_evidence_snapshot(full_contract, rows, output, None)
+    failed_report = {
+        "protocol": full_contract["protocol"],
+        "goal_digest": full_contract["digest"],
+        "evidence_digest": snap["digest"],
+        "response_digest": snap["response_digest"],
+        "digest": "",
+        "status": "unavailable",
+        "accepted": False,
+        "error_code": "goal_verification_invalid_gap",
+    }
+    failed_report["report_digest"] = canonical_digest(
+        {k: v for k, v in failed_report.items() if k != "report_digest"}
+    )
+    cov = goal_report_coverage(full_contract, rows, output, None, failed_report)
+    assert cov["completed"] is True, cov

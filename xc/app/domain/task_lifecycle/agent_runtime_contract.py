@@ -708,7 +708,10 @@ def goal_report_coverage(
                         "errors": ["答复与原清单、已核验档案或补充要求不一致，未发送资料。"]}
             semantic_read = read_goal_requires_review(contract, rows, output, answers or ())
             if verified == len(rows) and not semantic_read:
-                result["completed"] = report.get("status") == "not_required" and (bool(rows) if business else bool(output.strip()))
+                settled_reads = bool(rows) and all(row.get("read_only") is True for row in rows)
+                result["completed"] = (report.get("status") == "not_required" or settled_reads) and (
+                    bool(rows) if business else bool(output.strip())
+                )
                 return result
             if not semantic_read and (
                 not output.strip() or not recovered_read_candidate(rows)
