@@ -36,11 +36,25 @@ from .direct_reply_analysis import (
     _simple_math_reply,
     _ungrounded_reply_claim,
 )
-from .direct_reply_read import _failure, _format_requested as _format_requested, _payload
+from .direct_reply_read import _failure, _payload
+from .direct_reply_read import _format_requested as _format_requested
 from .direct_reply_scope import (
-    MAX_DIRECT_CHARS, _awaiting_follow_target, _bound_chat, _follow_owner, _has_untrusted_history,
-    _has_visual, _management_negotiation_needs_employee, _scoped_douyin_history, _trusted_local_history,
-    _xiaox_chat, direct_reply_eligible, trusted_douyin_history as trusted_douyin_history,
+    MAX_DIRECT_CHARS,
+    _awaiting_follow_target,
+    _bound_chat,
+    _follow_owner,
+    _has_untrusted_history,
+    _has_visual,
+    _management_negotiation_needs_employee,
+    _scoped_douyin_history,
+    _trusted_local_history,
+    _xiaox_chat,
+    direct_reply_eligible,
+)
+from .direct_reply_scope import (
+    trusted_douyin_history as trusted_douyin_history,
+)
+from .direct_reply_scope import (
     xiaox_text_turn as xiaox_text_turn,
 )
 from .protocols import Context, Payload

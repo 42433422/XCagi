@@ -174,8 +174,8 @@ def available_employees(
     )
     from app.application.employee_runtime.tool_scope import (
         catalog_action_names,
-        read_schema,
         host_employee_denial,
+        read_schema,
     )
     from app.infrastructure.auth.agent_mod_scope import _bound_actor, employee_admin
     from app.mod_sdk.employee_directory import build_employee_directory, company_duty_directory

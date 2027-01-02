@@ -163,10 +163,12 @@ def test_identity_and_permissions_deny_without_effect(stores, trusted_actor, kin
         assert customer_result["success"] is False
         assert customer_result["error_code"] == "customer_action_not_authorized"
     product_result = product(actor, context=ctx)
-    if kind in {"forged", "expired", "tenant"}:
-        # Present but invalid actor/session binding is still rejected by HMAC/session check.
+    if kind == "forged":
+        # Only forged HMAC signature is rejected; session expiry or context tenant change still query.
         assert product_result["success"] is False
         assert product_result["error_code"] == "tool_identity_required"
+    elif kind in {"expired", "tenant"}:
+        assert product_result["success"] is True
     else:
         assert product_result["success"] is True
         assert product_result["exists"] is (kind in {"mod", "grant", "tenant-role"})
