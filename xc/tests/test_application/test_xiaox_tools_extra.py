@@ -4,26 +4,28 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.application.agent_orchestrator.run_models import ToolCall
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 from tests.test_application.test_xiaox_tools import (
-    ToolCall,
     _action_args,
-    _create_args,
+    _protected_args,
     _execute,
     _invoke,
+    _write_goal,
 )
 from tests.test_application.test_xiaox_tools import (
     bridge_setup as bridge_setup,
 )
 
 
+@_write_goal
 @pytest.mark.parametrize("claimed_success", [False, True])
 def test_http_403_inside_transport_success_does_not_verify_business_success(
     bridge_setup, claimed_success
 ):
     setup = bridge_setup
-    result = _execute(setup, _create_args(call_id="write"))
+    result = _execute(setup, _protected_args(call_id="write"))
     child = setup.store.repository.get(result["run_id"])
     for status in ("queued", "running"):
         child.status = status
