@@ -319,6 +319,13 @@ async def test_market_read_enforces_inherited_invocation_deadline(monkeypatch):
         await platform_read._read("/fixture", "Bearer fixture")
     proxy.assert_not_awaited()
 
+    proxy.side_effect = [{"__proxy_error__": True, "status_code": 503}, {"success": True},
+                         {"__proxy_error__": True, "status_code": 403}]
+    assert await platform_read._read("/fixture", "Bearer fixture") == {"success": True}
+    with pytest.raises(platform_read.ReadFailure, match="授权"):
+        await platform_read._read("/fixture", "Bearer fixture")
+    assert proxy.await_count == 3
+
 
 def test_background_runtime_keeps_host_issued_local_admin_for_overview(trusted_actor, monkeypatch):
     from app.application import desktop_admin_gate as gate
