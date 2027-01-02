@@ -116,6 +116,14 @@ def _actor_binding(
     }
     if getattr(row, "market_is_enterprise", False):
         binding["market_authorization"]["is_enterprise"] = True
+    from app.application.tenant_rbac_policy import company_identity_for
+
+    binding["company_identity"] = company_identity_for(
+        user,
+        session_row=row,
+        execution_tenant_id=binding["execution_tenant_id"],
+        fallback_company_name=str(getattr(row, "company_brand", None) or ""),
+    )
     binding["proof"] = _actor_proof(binding)
     return binding
 
@@ -258,10 +266,18 @@ def _bound_actor(
         if not isinstance(actor_mod, str) or normalize_active_mod_id(actor_mod) != actor_mod:
             raise AgentModAuthorizationError("任务 Mod 授权不完整")
         actual = _actor_binding(row, effective_tenant, actor_mod)
+        if "company_identity" in binding:
+            comparable = actual
+            proof_ok = hmac.compare_digest(str(actual["proof"]), str(binding.get("proof") or ""))
+        else:
+            # Tasks admitted before company identity was sealed carry the original
+            # signature shape; verify that signature and compare all original fields.
+            comparable = {k: v for k, v in actual.items() if k != "company_identity"}
+            proof_ok = actor_binding_is_sealed(binding)
         if (
-            actual.keys() != binding.keys()
-            or not hmac.compare_digest(str(actual["proof"]), str(binding.get("proof") or ""))
-            or {k: v for k, v in actual.items() if k != "proof"}
+            comparable.keys() != binding.keys()
+            or not proof_ok
+            or {k: v for k, v in comparable.items() if k != "proof"}
             != {k: v for k, v in binding.items() if k != "proof"}
             or str(context.get("user_id") or "") != actual["user_id"]
             or str(context.get("actor_id") or actual["user_id"]) != actual["user_id"]

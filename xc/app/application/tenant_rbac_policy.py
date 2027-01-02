@@ -73,3 +73,72 @@ def login_permissions(db, user: User) -> list[str]:
     if owner_permission_for_user(user) and "tenant.manage_roles" not in codes:
         codes.append("tenant.manage_roles")
     return codes
+
+
+def company_identity_for(
+    user: User,
+    *,
+    session_row=None,
+    execution_tenant_id: str | None = None,
+    fallback_company_name: str = "",
+) -> dict:
+    """Canonical company identity and data scope derived purely from user and session fields.
+
+    Derived without extra SQL from already-loaded ``users``/``sessions`` columns so
+    creation and single-query revalidation produce identical sealed mappings, and
+    minimal schemas without a ``tenants`` table keep working. HTTP, background workers
+    and delegated child employees all read this sealed mapping instead of guessing
+    company membership from local context keys. Tool permissions remain enforced live
+    per call via ``login_permissions`` / ``has_permission``.
+    """
+    from app.infrastructure.auth.tenant_context import is_platform_admin
+
+    membership_tenant = getattr(user, "tenant_id", None) or getattr(session_row, "tenant_id", None)
+    company_id = (
+        str(int(membership_tenant))
+        if str(membership_tenant or "").strip().isdigit() and int(membership_tenant) > 0
+        else ""
+    )
+    exec_tenant = (
+        execution_tenant_id
+        if execution_tenant_id is not None and str(execution_tenant_id).strip()
+        else membership_tenant
+    )
+    exec_company_id = (
+        str(int(exec_tenant))
+        if str(exec_tenant or "").strip().isdigit() and int(exec_tenant) > 0
+        else ""
+    )
+    company_name = str(getattr(session_row, "company_brand", None) or "").strip() or str(
+        fallback_company_name or ""
+    ).strip()
+
+    account_kind = str(getattr(session_row, "account_kind", "") or "").strip().lower()
+    if account_kind not in {"admin", "enterprise", "personal"}:
+        from app.application.session_account_meta import derive_account_kind_from_user
+
+        account_kind = derive_account_kind_from_user(
+            tier=getattr(user, "tier", None),
+            market_is_admin=bool(getattr(session_row, "market_is_admin", False)),
+            market_is_enterprise=bool(getattr(session_row, "market_is_enterprise", False)),
+        )
+
+    if is_platform_admin(user) and not company_id:
+        scope_kind = "platform"
+        data_scope = {"scope": "platform", "tenant_id": None}
+    elif company_id or exec_company_id:
+        scope_kind = "company"
+        data_scope = {"scope": "company", "tenant_id": int(exec_company_id or company_id)}
+    else:
+        scope_kind = "personal"
+        data_scope = {"scope": "personal", "tenant_id": None}
+
+    return {
+        "schema": "xcagi.company-identity.v1",
+        "user_id": str(user.id),
+        "company_id": company_id,
+        "company_name": company_name,
+        "account_kind": account_kind,
+        "scope_kind": scope_kind,
+        "data_scope": data_scope,
+    }

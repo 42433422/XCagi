@@ -801,11 +801,21 @@ def handoff_runtime_context(
     parent_task_id: str,
     parent_run_id: str,
 ) -> dict[str, Any]:
-    """Child employees keep the parent tenant and task, and receive only their own allowlist."""
-    inherited = ("workspace_id", "workspace_path", "root_run_id", "_credential_authorization")
+    """Child employees keep the parent identity and task, and receive only their own allowlist."""
+    inherited = (
+        "workspace_id", "workspace_path", "root_run_id", "_credential_authorization",
+        "_local_admin_request",
+    )
+    parent_actor = (
+        parent.get("_actor_authorization")
+        if isinstance(parent.get("_actor_authorization"), dict)
+        else {}
+    )
+    bound_tenant = parent_actor.get("execution_tenant_id")
+    bound_user = parent_actor.get("user_id")
     return {
-        "tenant_id": parent.get("tenant_id"),
-        "user_id": parent.get("user_id"),
+        "tenant_id": bound_tenant if isinstance(bound_tenant, str) else parent.get("tenant_id"),
+        "user_id": str(bound_user) if bound_user is not None else parent.get("user_id"),
         "task_id": parent.get("task_id") or parent_task_id,
         "parent_task_id": parent_task_id,
         "parent_run_id": parent_run_id,

@@ -121,7 +121,13 @@ def authenticated_runtime_context(raw: dict[str, Any], principal: AgentPrincipal
         context["_mod_authorization"] = dict(principal.mod_authorization)
         context["mod_id"] = str(principal.mod_authorization["mod_id"])
     if principal.actor_authorization:
-        context["_actor_authorization"] = dict(principal.actor_authorization)
+        actor = dict(principal.actor_authorization)
+        context["_actor_authorization"] = actor
+        if actor.get("execution_tenant_id") is not None:
+            context["tenant_id"] = actor["execution_tenant_id"]
+        if actor.get("user_id") is not None:
+            context["user_id"] = str(actor["user_id"])
+            context["actor_id"] = str(actor["user_id"])
     return context
 
 
