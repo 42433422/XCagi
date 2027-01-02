@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.xiaox import receipts
@@ -72,8 +72,15 @@ def _create_args(**extra):
     return _action_args("customers", "create", {"unit_name": "fixture"}, **extra)
 
 
+_write_goal = pytest.mark.parametrize("bridge_setup", ["write"], indirect=True)
+
+
+def _protected_args(**extra):
+    return _action_args("customers", "delete", {"id": 31}, **extra)
+
+
 def _original_customer_request(setup):
-    return _execute(setup, _create_args(call_id="original"))
+    return _execute(setup, _protected_args(call_id="original"))
 
 
 def _assert_pending_approval(receipt):
@@ -85,7 +92,7 @@ def _assert_pending_approval(receipt):
 def _assert_published_create_replays(setup, bridge, args):
     # Use the already published contract, without an intervening describe call.
     first = bridge.invoke(setup.grant.mcp_token, "execute_action", args)
-    _assert_pending_approval(first)
+    assert first["verified"] and not first["pending_approval"] and len(first["tool_calls"]) == 1
     assert first["call_id"].startswith("action_")
     again = bridge.invoke(setup.grant.mcp_token, "execute_action", args)
     assert again["call_id"] == first["call_id"] and again["run_id"] == first["run_id"]
@@ -255,8 +262,10 @@ def test_dispatch_exception_settles_child_and_releases_next_call(bridge_setup, m
     assert setup.store.repository.get(first["run_id"]).status == "failed"
     assert setup.store.get(setup.run.run_id).metadata.get("reserved_cost_units", 0) == 0
 
+    same = _execute(setup, args, call_id="alias")
+    assert same["duplicate_suppressed"] and same["run_id"] == first["run_id"] and not same["verified"]
     with pytest.raises(AssertionError, match="vendored source mismatch"):
-        _execute(setup, args, call_id="second")
+        _execute(setup, args, call_id="second", params={"keyword": "changed"})
     next_call = _evidence(setup, "second")
     assert next_call["status"] == "failed"
     assert next_call["run_id"] != first["run_id"]
@@ -276,9 +285,10 @@ def test_operational_dispatch_failure_returns_original_receipt(bridge_setup, mon
     assert setup.store.get(setup.run.run_id).metadata.get("reserved_cost_units", 0) == 0
 
 
+@_write_goal
 def test_write_uses_original_approval_and_stable_task_for_repeated_model_calls(bridge_setup):
     setup = bridge_setup
-    args = _create_args(call_id="first")
+    args = _protected_args(call_id="first")
     first = _execute(setup, args)
     _assert_pending_approval(first)
     assert first["tool_calls"] == []
@@ -345,7 +355,8 @@ def test_employee_execute_describe_then_execute_dispatches_real_child(trusted_ac
     assert repeated["call_id"] == receipt["call_id"]
 
 
-def test_host_owned_generic_write_contract_preserves_approval_and_deduplication(bridge_setup):
+@_write_goal
+def test_host_owned_generic_write_contract_preserves_authorization_and_deduplication(bridge_setup):
     setup = bridge_setup
     args = _create_args()
     missing = setup.bridge.invoke(setup.grant.mcp_token, "execute_action", args)
@@ -372,7 +383,8 @@ def _reopen_customer_create(setup, invalidate=None):
     return XiaoxToolBridge(store, setup.bridge.orchestrator), args
 
 
-def test_published_contract_survives_reopened_bridge_with_original_approval(bridge_setup):
+@_write_goal
+def test_published_contract_survives_reopened_bridge_with_original_receipt(bridge_setup):
     reopened, args = _reopen_customer_create(bridge_setup)
     _assert_published_create_replays(bridge_setup, reopened, args)
 
@@ -399,7 +411,8 @@ def test_published_contract_snapshot_fails_closed(bridge_setup, invalidated, err
     assert len(setup.store.repository.list_recent()) == 1
 
 
-def test_changed_write_cannot_reuse_an_approved_request_identity(bridge_setup):
+@_write_goal
+def test_changed_write_cannot_reuse_a_completed_request_identity(bridge_setup):
     setup = bridge_setup
     args = _create_args(call_id="original")
     first = _execute(setup, args)
@@ -612,8 +625,10 @@ def test_acknowledged_child_completion_uses_original_independent_readback(
     args = _action_args("customers", "query", {}, call_id="original")
     first = _execute(setup, args)
     assert first["status"] == "running" and first["verified"] is False
+    same = _execute(setup, args, call_id="alias")
+    assert same["duplicate_suppressed"] and same["run_id"] == first["run_id"] and not same["verified"]
     with binding_error("call_in_progress"):
-        _execute(setup, args, call_id="next")
+        _execute(setup, args, call_id="next", params={"keyword": "changed"})
     original = copy.deepcopy(setup.store.repository.get(first["run_id"]).tool_calls[0].output)
     with sqlite3.connect(source) as db:
         db.execute("UPDATE result SET completed = 1 WHERE request_id = 'original-request'")
@@ -696,6 +711,7 @@ def _drop_child_ack(_run, metadata):
 
 
 @pytest.mark.parametrize("bound", [False, True])
+@_write_goal
 def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup, bound):
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
     from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
@@ -746,6 +762,7 @@ def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup
 
 @pytest.mark.parametrize("field", ["run_id", "task_id"])
 @pytest.mark.parametrize("missing", [False, True])
+@_write_goal
 def test_receipt_identity_mismatch_cannot_release_original_reservation(
     bridge_setup, field, missing
 ):
@@ -782,9 +799,10 @@ def test_receipt_identity_mismatch_cannot_release_original_reservation(
     ("action", "params", "state"),
     [
         ("query", {"keyword": "direct"}, "completed"),
-        ("create", {"unit_name": "fixture"}, "waiting_user"),
+        ("delete", {"id": 31}, "waiting_user"),
     ],
 )
+@_write_goal
 def test_late_child_ack_preserves_business_receipt_and_avoids_empty_artifact_sync(
     bridge_setup, monkeypatch, action, params, state
 ):
@@ -798,7 +816,7 @@ def test_late_child_ack_preserves_business_receipt_and_avoids_empty_artifact_syn
     result = _execute(setup, args)
     assert result["status"] == state, result
     assert not result.get("artifacts")
-    if action == "create":
+    if action == "delete":
         alias = _execute(setup, args, call_id="alias")
         assert alias["run_id"] == result["run_id"]
     before = setup.store.get(setup.run.run_id)
@@ -820,6 +838,7 @@ def test_late_child_ack_preserves_business_receipt_and_avoids_empty_artifact_syn
     assert syncs == []
 
 
+@_write_goal
 def test_lost_child_binding_ack_recovers_only_original_sql_admission(bridge_setup):
     setup = bridge_setup
     original = _original_customer_request(setup)
@@ -833,6 +852,7 @@ def test_lost_child_binding_ack_recovers_only_original_sql_admission(bridge_setu
 
 
 @pytest.mark.parametrize("consumer", ["receipt", "browser", "artifact"])
+@_write_goal
 def test_evidence_consumers_reject_an_unsupported_parent_binding(
     bridge_setup, monkeypatch, consumer
 ):

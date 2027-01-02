@@ -21,7 +21,7 @@ def seeded_rbac(tmp_path):
 
     from app.db.bootstrap.seeding import seed_rbac
     from app.db.db_base import Base
-    from app.db.models.permission import OFFICE_DOCUMENT_PERMISSIONS, Permission, Role
+    from app.db.models.permission import OFFICE_DOCUMENT_PERMISSIONS, Role
 
     engine = create_engine(
         f"sqlite:///{tmp_path / 'rbac.sqlite'}",

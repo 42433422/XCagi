@@ -17,10 +17,9 @@ def _step(tool_id: str = "employee", action: str = "execute", risk: str = "mediu
     return AgentStep(node_id="n1", tool_id=tool_id, action=action, risk=risk, idempotent=False)
 
 
-def test_medium_write_step_still_waits_without_auto_mode():
-    assert RunRepair.can_auto_execute(_step()) is False
-    assert RunRepair.can_auto_execute(_step(), {}) is False
-    assert RunRepair.can_auto_execute(_step(), {"chat_approval_mode": "manual"}) is False
+@pytest.mark.parametrize("context", [None, {}, {"chat_approval_mode": "manual"}, {"chat_approval_mode": "auto"}])
+def test_employee_execution_requires_authority(context):
+    assert not RunRepair.can_auto_execute(_step(), context)
 
 
 @pytest.mark.parametrize("mode", ["manual", "AUTO", " auto ", "full"])
@@ -42,9 +41,7 @@ def test_read_shortcut_skips_staging_and_never_resumes_user_wait(mode):
 def medium_employee_policy(tmp_path, monkeypatch):
     from app.domain.autonomy import autonomy_guard
 
-    registry = json.loads(
-        (Path(__file__).parents[2] / "config/risk_actions.registry.json").read_text()
-    )
+    registry = json.loads((Path(__file__).parents[2] / "config/risk_actions.registry.json").read_text())
     registry["tools"]["employee"]["actions"]["execute"]["allow_auto_execute"] = True
     path = tmp_path / "risk-actions.json"
     path.write_text(json.dumps(registry))
@@ -57,10 +54,6 @@ def medium_employee_policy(tmp_path, monkeypatch):
 def test_auto_policy_cannot_mint_worker_permission(medium_employee_policy):
     decision = RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"})
     assert decision is None
-
-
-def test_auto_mode_preserves_registered_human_approval_requirement():
-    assert RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"}) is None
 
 
 def test_ownership_does_not_mint_worker_permission(medium_employee_policy, trusted_actor):

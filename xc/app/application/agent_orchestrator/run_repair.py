@@ -21,32 +21,27 @@ from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
-def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
-    """Desktop input needs a live, consented administrator session."""
+def _desktop_authorized(context: dict[str, Any], step: AgentStep) -> bool:
     from sqlalchemy.exc import SQLAlchemyError
 
+    from app.application.desktop_consent import permits_admin_action
     from app.db.session import get_host_db
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
-    if "_credential_authorization" in context or not context.get("_actor_authorization"):
-        return None
+    binding = context.get("_actor_authorization")
+    if not (
+        binding and "_credential_authorization" not in context and context.get("chat_approval_mode") == "full"
+        and (step.tool_id, step.action, step.risk) == ("desktop_automation", "computer_execute", "high")
+        and context.get("source") == "xiaox_runtime" and context.get("parent_run_id")
+        and step.params.get("target") == "desktop" and step.params.get("snapshot_id")
+    ):
+        return False
     try:
         with get_host_db() as db:
             _bound_actor(context, session=db)
-            binding = context["_actor_authorization"]
-            market = binding["market_authorization"]
-            if market.get("is_admin"):
-                from app.application.desktop_consent import permits_admin_action
-
-                return "desktop_session" if (
-                    step.action == "computer_execute" and step.risk == "high"
-                    and context.get("source") == "xiaox_runtime" and bool(context.get("parent_run_id"))
-                    and step.params.get("target") == "desktop" and bool(step.params.get("snapshot_id"))
-                    and permits_admin_action(binding, step.action, inputs=True)
-                ) else None
-            return None
+            return binding["market_authorization"]["is_admin"] and permits_admin_action(binding, step.action, inputs=True)
     except (AgentModAuthorizationError, SQLAlchemyError) + RECOVERABLE_ERRORS:
-        return None
+        return False
 
 
 def _requires_frozen_parameters(
@@ -379,7 +374,6 @@ class RunRepair:
         step: AgentStep,
         runtime_context: dict[str, Any] | None = None,
         *,
-        staged: bool = False,
         waiting_continuation: bool = False,
         preview: bool = False,
     ) -> dict[str, Any] | None:
@@ -419,11 +413,7 @@ class RunRepair:
         elif local_edit:
             effect = "reversible"
         elif policy.get("approval") == "desktop_session":
-            if (
-                action != ("desktop_automation", "computer_execute")
-                or context.get("chat_approval_mode") != "full"
-                or _live_full_scope(context, step) != "desktop_session"
-            ):
+            if not _desktop_authorized(context, step):
                 return None
             effect = "desktop_session"
         elif policy.get("approval") not in (None, "never") or policy.get("requires_write_approval"):
