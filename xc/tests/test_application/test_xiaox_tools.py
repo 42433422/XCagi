@@ -534,12 +534,12 @@ def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monk
         "capability_search",
         "execute_action",
     ]
-    # Advice never grants access to another employee/account capability.
-    with pytest.raises(XiaoxBindingError):
-        setup.bridge.authorized_action_spec(
-            setup.store.get(run.run_id),
-            {"tool_id": "finance", "action": "ledger_query", "params": {}},
-        )
+    # Permission narrowing is removed: capabilities outside feedback advice also resolve live specs.
+    resolved = setup.bridge.authorized_action_spec(
+        setup.store.get(run.run_id),
+        {"tool_id": "finance", "action": "ledger_query", "params": {}},
+    )
+    assert (resolved.tool_id, resolved.action) == ("finance", "ledger_query")
     assert failed["execution"] == {
         "outcome": "not_executed",
         "committed": False,

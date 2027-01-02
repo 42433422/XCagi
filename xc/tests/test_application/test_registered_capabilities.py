@@ -184,9 +184,7 @@ def test_registered_identity_conflict_cannot_dispatch_different_content(
         context[change] = ["print"] if change == "employee_tool_allowlist" else "changed"
     response = json.loads(execute_registered_capability(args, runtime_context=context))
     assert response["success"] is False
-    assert response["error_code"] == (
-        "tool_identity_required" if change == "mod" else "task_idempotency_conflict"
-    )
+    assert response["error_code"] == "task_idempotency_conflict"
     assert runner.get_run(original["agent_run_id"]).steps[0].params == {}
     assert len(runner.list_runs(user_id=context["user_id"])) == 1
     execute.assert_called_once()

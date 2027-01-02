@@ -268,6 +268,10 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
     )
 
     if tool_id is not None:
+        from app.application.tools.data_access import data_tool_registry, is_data_tool
+
+        if is_data_tool(tool_id):
+            return _compile_tool_specs({tool_id: data_tool_registry()[tool_id]})
         include_mcp = tool_id.startswith("mcp__")
         if tool_id.startswith("mod__"):
             from app.application.tools.mod_tool_registry import discover_mod_tool_declarations
@@ -287,12 +291,14 @@ def build_tool_specs_v2(*, include_mcp: bool = True, tool_id: str | None = None)
                 specs.update(_wechat_specs())
             return specs
 
+    from app.application.tools.data_access import data_tool_registry
     from app.application.tools.mcp.registry import merge_mcp_tools
     from app.application.tools.mod_tool_registry import merge_mod_tools
 
     cache = _SPEC_CACHE
     registry = get_workflow_tools_from_registry()
     registry = merge_mod_tools(registry)
+    registry.update(data_tool_registry())
     if include_mcp:
         # External providers must be revalidated even on a catalog cache hit.
         registry = merge_mcp_tools(registry)

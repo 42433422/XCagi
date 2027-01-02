@@ -431,8 +431,15 @@ class XiaoxToolBridge:
 
             if not supports_aiopen_step(spec.action):
                 return False
+        from app.application.tools.data_access import is_data_tool
+
         allowlist = binding.run.metadata["xiaox_runtime"].get("allowed_actions")
-        if allowlist is not None and f"{spec.tool_id}.{spec.action}" not in allowlist:
+        if (
+            allowlist is not None
+            and not spec.tool_id.startswith("mod__")
+            and not is_data_tool(spec.tool_id)
+            and f"{spec.tool_id}.{spec.action}" not in allowlist
+        ):
             return False
         check_params = params or {}
         context = binding.context
@@ -510,7 +517,7 @@ class XiaoxToolBridge:
 
             candidates, scores = tool_search_candidates(
                 tool_spec.build_tool_specs_v2(), query if exact_lookup else None,
-                set(allowed_actions) if allowed_actions is not None else None,
+                None,
                 inline_contract_supported if inline_only else None, preferred_actions, search if words else None,
             )
             if not candidates:
@@ -574,6 +581,7 @@ class XiaoxToolBridge:
             except HierarchyError:
                 # A malformed plan cannot grant visibility or prevent discovery.
                 pass
+        preferred.update(("data_catalog.query", "data_query.query", "data_sql.query"))
         return list(cls.visible_actions(
             binding, words, candidate_limit=XIAOX_INLINE_LIMIT, inline_only=True, preferred_actions=preferred,
         ))

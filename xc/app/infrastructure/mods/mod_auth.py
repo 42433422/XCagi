@@ -191,30 +191,14 @@ class ModContextMiddleware:
                     sid = session_id_from_request(request)
                     from app.enterprise.mod_entitlements import (
                         enterprise_mod_filter_active,
-                        is_client_mod_id,
-                        is_mod_visible_for_enterprise,
                         sync_entitlements_for_session,
                     )
                     from app.mod_sdk.product_skus import resolve_product_sku
 
                     if personal_plan or resolve_product_sku() == "personal" or enterprise_mod_filter_active():
-                        from app.mod_sdk.industry_seed import open_industry_seed_mod_ids
-
                         if sid:
                             await sync_entitlements_for_session(sid)
-                        if (
-                            not sid
-                            and is_client_mod_id(mod_context.mod_id)
-                            and mod_context.mod_id not in open_industry_seed_mod_ids()
-                        ) or not is_mod_visible_for_enterprise(mod_context.mod_id):
-                            await deny(
-                                403,
-                                "mod_not_entitled",
-                                "请先登录企业账号后再访问定制能力"
-                                if not sid
-                                else "当前企业账号未开通该定制能力",
-                            )
-                            return
+                        # 工具层动态开放：不在中间件按企业可见性拒绝模块请求
                     from app.infrastructure.mods.mod_manager import ensure_mod_api_ready
 
                     if not ensure_mod_api_ready(

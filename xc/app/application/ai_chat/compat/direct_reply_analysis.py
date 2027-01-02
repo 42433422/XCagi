@@ -120,6 +120,76 @@ def _needs_enterprise(reply: str) -> bool:
     return bool(_TOOL_CALL_MARKUP.search(reply) or _LOOKUP_PROMISE.search(reply))
 
 
+_TOOL_REF_RE = re.compile(r"(?<![a-zA-Z0-9_])([a-z][a-z0-9_-]{1,60})\.([a-z][a-z0-9_-]{0,60})(?![a-zA-Z0-9_])")
+_EXPLICIT_TOOL_INTENT_RE = re.compile(
+    r"(?:调用|使用|执行|运行|用一下)\s*(?:一下|个|该|这个)?\s*(?:工具|接口|函数|能力)"
+    r"|(?:工具|接口)\s*(?:列表|调用|查询)"
+    r"|\b(?:data_catalog|data_query|data_sql)\b"
+    r"|\bSQL\s*(?:查询|语句)"
+    r"|(?:执行|运行)\s*(?:一条|这段)?\s*SQL\b"
+    r"|\bSELECT\b[\s\S]{1,200}?\bFROM\b"
+    r"|SQL\s*(?:查询|语句|执行)"
+    r"|(?:数据表|数据库表|原始数据表|底层表|全部字段|所有字段|跨表|跨库|其他数据源|所有数据源)"
+    r"|(?:查询|查一下|查看|列出|找出).{0,10}(?:数据库|数据表|所有的表|有哪些表|表结构|字段结构)",
+    re.IGNORECASE,
+)
+_CLAIMED_EXEC_RE = re.compile(
+    r"(?:已|已经|刚刚|刚才)\s*(?:调用|执行|运行)\s*(?:了)?\s*(?:工具|接口|函数|查询)?\s*[a-zA-Z_][a-zA-Z0-9_.-]*"
+    r"|(?:已|已经|刚刚)\s*(?:调用|执行)\s*(?:了)?\s*(?:工具|接口|employee|data_)"
+    r"|(?:已|已经)\s*(?:执行|运行)\s*(?:了)?\s*(?:SQL|sql|查询语句)"
+    r"|(?:接口|工具|查询)\s*返回了\s*\d+\s*条"
+    r"|(?:接口|工具|列表|数据|查询)\S{0,12}(?:已|已经)(?:经)?(?:查询|调用|执行|获取|读取)(?:成功|完成)"
+    r"|(?:查询|调用|读取|检索)(?:成功|完成)[，,。:\s]*(?:返回|获取|共(?:有)?|查到|找到)?\s*\d+\s*(?:条|个|项|笔|行)"
+    r"|(?:查询|统计|SQL)\s*结果(?:如下|显示|为)"
+    r"|返回了\s*\d+\s*(?:条|个|项|笔|行)\s*(?:记录|数据|结果|员工|商品|订单|客户|任务)"
+)
+_CLAIMED_SUMMARY_NUMBER_RE = re.compile(
+    r"(?:共|总计|合计|平均(?:值)?|汇总)[^\n]{0,30}?\d+(?:\.\d+)?\s*(?:行|条|个|笔|项)"
+)
+
+
+def _explicit_tool_refs(text: str) -> list[tuple[str, str]]:
+    """提取用户消息里明确点到名的已注册 tool.action 标识。"""
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    refs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for match in _TOOL_REF_RE.finditer(str(text or "")):
+        tool, action = match.group(1), match.group(2)
+        key = (tool, action)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if get_tool_action_spec(tool, action) is not None:
+                refs.append(key)
+        except (ImportError, ValueError, RuntimeError):
+            continue
+        if len(refs) >= 5:
+            break
+    return refs
+
+
+def _requires_real_tool_turn(text: str) -> bool:
+    raw = str(text or "")
+    return bool(_explicit_tool_refs(raw) or _EXPLICIT_TOOL_INTENT_RE.search(raw))
+
+
+def _ungrounded_reply_claim(message: str, reply: str) -> bool:
+    """识别纯文本车道里没有实际执行工具却声称已调用/已查出条数的回复。"""
+    body = str(reply or "").strip()
+    if not body:
+        return False
+    if _requires_real_tool_turn(message):
+        if _CLAIMED_SUMMARY_NUMBER_RE.search(body):
+            return True
+        if re.search(r"\b[a-z][a-z0-9_-]{1,60}\.[a-z][a-z0-9_-]{0,60}\b", body):
+            return True
+    elif re.search(r"\b[a-z][a-z0-9_-]{1,60}\.[a-z][a-z0-9_-]{0,60}\b", body) and "调用" in str(message or ""):
+        return True
+    return bool(_CLAIMED_EXEC_RE.search(body))
+
+
 _PLACEHOLDER_REPLIES = frozenset(
     {
         "...",

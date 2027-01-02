@@ -93,6 +93,28 @@ class TraceRunService:
         else:
             from .business_harness import guard_unexecuted_payload, mark_unexecuted_order_run
 
+            payload_data = _payload_data(payload)
+            if (
+                payload_data.get("lane") == "direct"
+                and payload.get("success") is not False
+                and not payload_data.get("module_tool")
+            ):
+                from app.application.ai_chat.compat.direct_reply_analysis import (
+                    _ungrounded_reply_claim,
+                )
+
+                if _ungrounded_reply_claim(message, str(payload.get("message") or response_text)):
+                    text = "本轮未实际执行任何工具调用，已拦截未核实的工具执行描述；请重试或转入任务执行。"
+                    data = {**payload_data, "text": text, "error_code": "ungrounded_tool_claim"}
+                    payload = {
+                        **payload, "success": False, "execution_state": "failed",
+                        "message": text, "response": text, "data": data,
+                    }
+                    run.final_output["chat_payload"] = _trace_safe_value(payload)
+                    run.status = "failed"
+                    run.error = "ungrounded_tool_claim"
+                    response_text = text
+
             if mark_unexecuted_order_run(run, message):
                 payload = guard_unexecuted_payload(run, payload)
                 response_text = str(payload.get("response") or "")

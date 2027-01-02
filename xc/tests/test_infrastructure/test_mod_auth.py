@@ -274,11 +274,9 @@ class TestRequestContext:
             patch("app.infrastructure.mods.mod_manager.ensure_mod_api_ready", return_value=True),
         ):
             await ModContextMiddleware(app)(scope, AsyncMock(), send)
-        if status == 204:
-            app.assert_awaited_once()
-        else:
-            app.assert_not_called()
-            assert send.call_args_list[0].args[0]["status"] == status
+        # Entitlement visibility (allowed=False/None) no longer blocks dispatch.
+        app.assert_awaited_once()
+        assert scope["state"]["mod_context"].mod_id == mid
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

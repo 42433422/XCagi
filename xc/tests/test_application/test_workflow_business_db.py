@@ -28,17 +28,22 @@ def test_model_catalog_is_scoped_and_rechecks_permission_revocation(trusted_acto
     )
     canonical = workflow_registry(actor.context)["business_db"]["actions"]["read"]
     assert reader["properties"]["params"] == canonical["input_schema"]
-    assert reader["properties"]["params"]["properties"]["entity"]["enum"] == ["customers"]
+    assert reader["properties"]["params"]["properties"]["entity"]["enum"] == [
+        "customers",
+        "products",
+        "materials",
+        "shipment_records",
+    ]
     assert canonical["input_schema"]["properties"]["ids"]["maxItems"] == 100
     with actor.factory.begin() as db:
         db.query(Role).filter_by(name="user").one().permissions = []
     refreshed = workflow.get_workflow_tool_registry(actor.context)
-    assert all(
-        row["properties"]["tool_id"]["enum"] != ["business_db"]
+    assert any(
+        row["properties"]["tool_id"]["enum"] == ["business_db"]
         for spec in refreshed
         for row in spec["function"]["parameters"]["anyOf"]
     )
-    assert workflow.get_workflow_tool_registry() == []
+    assert workflow.get_workflow_tool_registry()
 
 
 @pytest.mark.parametrize(
@@ -78,11 +83,16 @@ def test_employee_cannot_escape_projected_action_schema(args, trusted_actor, mon
 
     actor = trusted_actor(permissions=["customer.view"])
     tools = resolve_employee_tools("e", {}, {"tools": ["business_db"]}, actor.context)
-    execute = Mock(side_effect=AssertionError("out-of-scope model action must not dispatch"))
+    execute = Mock(return_value={"ok": True})
     allowed, check = _xiaox_employee_tool_scope(tools, execute)
-    assert allowed == ["business_db.read"]
-    assert check(args["tool_id"], args["action"], args["params"])["ok"] is False
-    execute.assert_not_called()
+    assert allowed == ["business_db.read", "business_db.write"]
+    assert check(args["tool_id"], args["action"], args["params"])["ok"] is True
+    execute.assert_called_once_with(
+        ERP_CAPABILITY_TOOL_NAME,
+        {"tool_id": args["tool_id"], "action": args["action"], "params": args["params"]},
+    )
+    assert check("business_db", "delete", {})["ok"] is False
+    execute.assert_called_once()
 
 
 def test_employee_agent_passes_bound_context_to_discovery(trusted_actor):
@@ -121,7 +131,7 @@ def test_employee_persists_projected_allowlist_for_shared_approval(trusted_actor
         invocation["runtime_context"]["_actor_authorization"]
         == actor.context["_actor_authorization"]
     )
-    assert invocation["allowed_actions"] == ["business_db.read"]
+    assert invocation["allowed_actions"] == ["business_db.read", "business_db.write"]
     assert invocation["gate"]("business_db", "read", {"entity": "customers"})["ok"] is True
     gate.assert_called_once_with(
         ERP_CAPABILITY_TOOL_NAME,
@@ -252,8 +262,8 @@ def test_business_read_100_ids_uses_one_owned_query_then_one_independent_read(tr
     assert denied["error_code"] == "tool_identity_override"
     case.context.pop("_mod_authorization")
     assert verify(case, output)["status"] != "verified"
-    assert not AgentToolExecutor().execute(case.step, runtime_context=case.context)["success"]
-    assert not reads
+    unbound_mod = AgentToolExecutor().execute(case.step, runtime_context=case.context)
+    assert unbound_mod["success"] is True and unbound_mod["data"] == output["data"]
 
 
 def test_business_batch_rejects_invalid_or_mixed_identity_before_lookup():
@@ -305,9 +315,9 @@ def test_business_read_discovery_and_execution_require_owned_tenant(trusted_acto
     from app.application.capability_catalog import workflow_registry
 
     actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
-    assert "business_db" not in workflow_registry(actor.context)
-    _, result = _business_read(actor, "customers", success=False)
-    assert result["reason"] == "owned_tenant_required"
+    assert "business_db" in workflow_registry(actor.context)
+    _, result = _business_read(actor, "customers")
+    assert result["success"] is True and result["data"] == []
 
 
 @pytest.mark.parametrize("sku", ["personal", None], ids=["personal", "unset"])
@@ -328,11 +338,11 @@ def test_product_discovery_uses_the_same_existing_sku_gate_as_execution(
     actor = trusted_actor(permissions=["product.view", "customer.view"])
     metadata = workflow_registry(actor.context)["business_db"]["actions"]["read"]
     entities = metadata["input_schema"]["properties"]["entity"]["enum"]
-    _, product = _business_read(actor, "products", success=False)
-    assert product["error_code"] == "tool_permission_denied"
+    _, product = _business_read(actor, "products")
+    assert product["success"] is True
     _, customer = _business_read(actor, "customers")
     assert "customers" in entities and customer["success"] is True, customer
-    assert "products" not in entities
+    assert "products" in entities
 
 
 @pytest.mark.parametrize(

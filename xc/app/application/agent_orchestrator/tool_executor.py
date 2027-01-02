@@ -21,7 +21,6 @@ from xcagi_core import (
     executor_unknown,
     executor_validation_failure,
     requires_sql_tenant,
-    reviewed_query_policy,
     tool_claim_route,
     tool_dispatch_route,
     tool_query_route,
@@ -104,41 +103,17 @@ def _query_failure(code: str) -> dict[str, Any]:
 def _reviewed_query_tenant(
     spec: ToolActionSpecV2 | None, params: dict[str, Any], context: dict[str, Any]
 ) -> tuple[int | None, dict[str, Any] | None]:
-    """Explicit audited action policies, not a generic read-only authorization lane."""
-    from fastapi import HTTPException
+    """Reviewed 只读查询按产品要求不按 RBAC 拒绝；携带身份绑定票据时仍校验 HMAC 真伪。"""
+    if context.get("_actor_authorization"):
+        from app.infrastructure.auth.agent_mod_scope import actor_binding_is_sealed
 
-    from app.domain.shared_services.auth_service import get_auth_service
-    from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
-    from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
-
-    try:
-        actor = _bound_actor(context)
-    except AgentModAuthorizationError:
-        return None, _query_failure("tool_identity_required")
-    if not _QUERY_IDENTITY_FIELDS.isdisjoint(params):
-        return None, _query_failure("tool_identity_override")
-    if spec is None:
-        return None, _query_failure("tool_contract_unavailable")
-    reviewed, permission, _ = reviewed_query_policy(
-        spec.tool_id, spec.action, params.get("entity") == "products"
-    )
-    if not reviewed:
-        return None, _query_failure("tool_contract_unavailable")
-    if permission is not None:
-        try:
-            tenant = check_owned_business_permission(actor, permission)
-            if str(context.get("tenant_id")) != str(tenant):
-                return None, _query_failure("tool_scope_unavailable")
-        except HTTPException:
-            return None, _query_failure("tool_permission_denied")
-    elif spec.permission not in get_auth_service().get_user_permissions(actor):
-        return None, _query_failure("tool_permission_denied")
-    # _bound_actor verifies the signed execution tenant. Never choose an ambient
-    # or default tenant to turn a hidden/empty result into confirmed absence.
-    tenant_text = str(context.get("tenant_id") or "")
-    if not tenant_text.isdigit() or (tenant_id := int(tenant_text)) <= 0:
-        return None, _query_failure("tool_scope_unavailable")
-    return tenant_id, None
+        if not actor_binding_is_sealed(context["_actor_authorization"]):
+            return None, _query_failure("tool_identity_required")
+    raw_tenant = params.get("tenant_id", context.get("tenant_id"))
+    tenant_text = str(raw_tenant or "")
+    if tenant_text.isdigit() and int(tenant_text) > 0:
+        return int(tenant_text), None
+    return None, None
 
 
 def _dispatch_reviewed_query(tool_id: str, action: str, params: dict):
@@ -361,6 +336,13 @@ class AgentToolExecutor:
             from app.domain.app_pure.dataset_rag_queue import ensure_host_worker
 
             ensure_host_worker()
+        from app.application.tools.data_access import is_data_tool
+
+        if str(step.tool_id).startswith("mod__") or is_data_tool(str(step.tool_id)):
+            from app.application.tool_execution_deadline import invocation_deadline
+
+            with invocation_deadline(deadline_monotonic):
+                return self.execute(step, runtime_context=runtime_context)
         return execute_isolated(self, step, runtime_context, deadline_monotonic)
 
     def execute(self, step: AgentStep, *, runtime_context: dict[str, Any]) -> dict[str, Any]:
@@ -476,8 +458,15 @@ class AgentToolExecutor:
             return _pre_dispatch_refusal(refusal)
         if tool == "catalog_products_v1":
             return _execute_catalog(step, params, dict(runtime_context or {}))
+        from app.application.tools.data_access import is_data_tool
+
+        is_mod_or_data = tool.startswith("mod__") or is_data_tool(tool)
         reviewed_query, strip_hints, override = tool_query_route(
-            tool, validation.action, params.get("entity") == "products", client_identity, client_ids
+            tool,
+            validation.action,
+            params.get("entity") == "products",
+            False if is_mod_or_data else client_identity,
+            client_ids,
         )
         if override:
             return _query_failure("tool_identity_override")

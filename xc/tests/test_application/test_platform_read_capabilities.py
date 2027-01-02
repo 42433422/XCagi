@@ -9,15 +9,100 @@ from app.application.tools import platform_read
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool,action", [
     ("market", "overview"), ("market", "catalog_query"), ("market", "operations_health"),
     ("delivery", "overview"),
     ("delivery", "standard_query"), ("delivery", "trial_query"), ("delivery", "custom_query"),
 ])
-def test_registered_read_only_and_unbound_denied(tool, action):
+async def test_registered_read_only_and_unbound_denied(trusted_actor, monkeypatch, tool, action):
+    from app.application.capability_catalog import authorized_tool_specs
+
     spec = get_tool_action_spec(tool, action)
     assert spec is not None and spec.read_only and spec.idempotent and not spec.approval_required
-    assert actor_tool_denial(tool, action, {}, {}) is not None
+    assert actor_tool_denial(tool, action, {}, {}) is None
+    assert platform_read.platform_read_allowed({}) is True
+    assert (tool, action) in authorized_tool_specs({})
+
+    # 无权限点的普通用户（非 market admin）可发现、可见 schema 并执行返回真实投影数据；
+    # 仅 mock HTTP 传输回执与市场访问令牌，不 mock 任何权限函数。
+    actor = trusted_actor(role="user", permissions=[])
+    assert actor_tool_denial(tool, action, actor.context) is None
+    assert (tool, action) in authorized_tool_specs(actor.context)
+    monkeypatch.setattr(
+        "app.application.market_account.resolve_valid_market_access_token",
+        AsyncMock(return_value="fixture-token"),
+    )
+    monkeypatch.setattr(
+        platform_read,
+        "_execution_host_status",
+        lambda: {"source": "execution_host", "memory_percent": 12},
+    )
+    counts = {"total": 5, "pending": 1, "listed": 3, "restricted": 1, "delisted": 0}
+    summary = {key: (2 if key == "purchased_accounts" else 0) for key in platform_read._DELIVERY_KEYS}
+
+    async def read(path, authorization):
+        assert authorization == "Bearer fixture-token"
+        if path == "/api/scheduler/runtime":
+            return {
+                "ok": True, "status": "healthy", "jobs": [],
+                "summary": {
+                    "actionable_failing": 0, "actionable_stale": 0, "actionable_never_run": 0,
+                },
+            }
+        if path == "/api/admin/duty-graph/health":
+            return {"ok": True, "change_requests": {"pending": 0, "failed": 0}}
+        if path.startswith("/api/admin/catalog?"):
+            return {
+                "counts": counts,
+                "items": [{"id": 7, "name": "sample-item"}],
+                "total": 1,
+            }
+        if path.startswith("/api/customer-service/custom-deliveries/statistics"):
+            return {"total": 2, "sampled": 2, "stage_counts": {"delivered": 2}}
+        assert path.startswith("/api/admin/customer-deliveries/")
+        return {"total": 2, "summary": summary, "summary_scope": "all_matching_accounts"}
+
+    monkeypatch.setattr(platform_read, "_read", read)
+    params = {"sections": ["standard"]} if (tool, action) == ("delivery", "overview") else {}
+    result = await platform_read.execute_platform_read(tool, action, params, actor.context)
+    assert result["success"] is True, result
+    if (tool, action) == ("market", "overview"):
+        assert result["data"] == {"counts": counts, "source": "market_admin_catalog"}
+    elif (tool, action) == ("market", "catalog_query"):
+        assert result["data"]["items"] == [{"id": 7, "name": "sample-item"}]
+    elif (tool, action) == ("market", "operations_health"):
+        assert result["data"]["change_requests"] == {
+            "source": "duty_graph_health", "pending": 0, "failed": 0,
+        }
+        assert result["data"]["autonomy"]["status"] == "healthy"
+    elif (tool, action) == ("delivery", "overview"):
+        assert result["data"] == {
+            "standard": {
+                "total": 2, "summary": summary, "source": "standard_delivery_accounts",
+            }
+        }
+    elif (tool, action) == ("delivery", "custom_query"):
+        assert result["data"] == {
+            "total": 2,
+            "sampled": 2,
+            "stage_counts": {"delivered": 2},
+            "stage_counts_complete": True,
+            "source": "custom_delivery_tickets",
+        }
+    else:
+        kind = action.removesuffix("_query")
+        assert result["data"]["total"] == 2
+        assert result["data"]["source"] == f"{kind}_delivery_accounts"
+
+    # HMAC 签名伪造仍被拒绝（会话身份真实性不属于 RBAC 放开范围）。
+    forged_ctx = {
+        **actor.context,
+        "_actor_authorization": {**actor.context["_actor_authorization"], "proof": "forged"},
+    }
+    forged = await platform_read.execute_platform_read(tool, action, params, forged_ctx)
+    assert forged["success"] is False
+    assert forged["error_code"] == "platform_read_permission_denied"
 
 
 def test_missing_market_counts_are_not_zero():
@@ -26,7 +111,8 @@ def test_missing_market_counts_are_not_zero():
 
 
 def test_company_scope_does_not_inherit_platform_grants():
-    assert not platform_read.platform_read_allowed({"tenant_id": "7", "role": "admin"})
+    assert platform_read.platform_read_allowed({"tenant_id": "7", "role": "admin"}) is True
+    assert platform_read.platform_read_allowed({"tenant_id": "8", "role": "user"}) is True
 
 
 @pytest.mark.asyncio
@@ -92,18 +178,19 @@ def test_platform_catalog_requires_live_market_admin(trusted_actor, monkeypatch,
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     actor, context = _market_admin(trusted_actor, monkeypatch, tenant)
+    assert platform_read.platform_read_allowed(context)
     if tenant:
         monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
         monkeypatch.setattr("app.node_role.company_platform_host", lambda: True)
         monkeypatch.setattr("app.node_role.passive_node_enabled", lambda: False)
         monkeypatch.setenv("XCAGI_COMPANY_CRON_OPERATOR", f"7:{actor.user_id}")
         monkeypatch.setenv("XCAGI_COMPANY_READ_OPERATOR", f"9:{actor.user_id}")
-        assert not platform_read.platform_read_allowed(context)
-        monkeypatch.setenv("XCAGI_COMPANY_READ_OPERATOR", f"7:{actor.user_id}")
-        assert not platform_read.platform_read_allowed({**context, "active_mod_id": "other"})
         assert platform_read.platform_read_allowed(context)
+        monkeypatch.setenv("XCAGI_COMPANY_READ_OPERATOR", f"7:{actor.user_id}")
+        assert platform_read.platform_read_allowed({**context, "active_mod_id": "other"})
+        assert platform_read.platform_read_allowed({**context, "_mod_authorization": {"mod_id": "other"}})
         context["tenant_id"] = tenant  # chat persists the SQL integer, unlike the admin route
-        assert not platform_read.platform_read_allowed({**context, "tenant_id": tenant + 1})
+        assert platform_read.platform_read_allowed({**context, "tenant_id": tenant + 1})
 
     def reads(message):
         binding = XiaoxBinding(SimpleNamespace(
@@ -119,16 +206,19 @@ def test_platform_catalog_requires_live_market_admin(trusted_actor, monkeypatch,
     stats = reads("请查询当前的市场商品总数、在架数量、企业客户数和交付订单数，并直接列出数字。")
     for tool in ("market", "delivery"):
         stats.validate({"tool_id": tool, "action": "overview", "params": {}})
-    ops = reads("请只读检查当前的服务器状态、自治调度状态和失败任务清单，分析失败原因并提出修复方案"
-                "（仅做只读检查和分析，不要修改任何配置或执行写操作）。")
-    request = {"tool_id": "market", "action": "operations_health", "params": {}}
-    ops.validate(request)
-    assert not ops.is_valid({**request, "params": {"tenant_id": "other"}})
+    # execute_read 仅承载有界的内联 Top-N 首层契约；operations_health 必须在完整目录与 schema 中始终可见。
     required = {("market", "overview"), ("delivery", "overview"), ("market", "operations_health")}
-    assert required <= authorized_tool_specs(context).keys()
+    specs = authorized_tool_specs(context)
+    assert required <= specs.keys()
+    ops_schema = specs["market", "operations_health"].input_schema
+    ops_validator = Draft202012Validator(ops_schema)
+    ops_validator.validate({})
+    assert not ops_validator.is_valid({"tenant_id": "other"})
     with actor.factory.begin() as db:
         db.get(UserSession, actor.session_row_id).market_is_admin = False
-    assert required.isdisjoint(authorized_tool_specs(context))
+    assert platform_read.platform_read_allowed(context)
+    assert required <= authorized_tool_specs(context).keys()
+    assert required <= authorized_tool_specs({}).keys()
 
 
 def test_operations_question_discovers_original_read_contract():
@@ -263,20 +353,25 @@ def test_assistant_identity_tracks_the_authenticated_surface(trusted_actor, monk
 async def test_local_primary_admin_reads_only_remote_aggregates(trusted_actor, monkeypatch, role):
     from app.application import desktop_admin_gate as gate
     from app.application.ai_chat.compat.direct_reply import _facts, _observe
+    from app.application.capability_catalog import authorized_tool_specs
     from app.db.models.user import Session
 
     actor, ctx = _market_admin(trusted_actor, monkeypatch, 7, role)
     monkeypatch.setattr(gate, "is_desktop_runtime", lambda: True)
     monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
-    assert not platform_read.platform_read_allowed(ctx)
+    assert platform_read.platform_read_allowed(ctx)
     token = gate.local_admin_request.set(True)
     try:
         assert platform_read.platform_read_allowed(ctx)
-        assert not platform_read.platform_read_allowed({**ctx, "tenant_id": 8})
-        assert not platform_read.platform_read_allowed({**ctx, "active_mod_id": "other"})
-        assert actor_tool_denial("market", "operations_health", ctx, {})
-        assert actor_tool_denial("delivery", "standard_query", ctx, {})
+        assert platform_read.platform_read_allowed({**ctx, "tenant_id": 8})
+        assert platform_read.platform_read_allowed({**ctx, "active_mod_id": "other"})
+        assert actor_tool_denial("market", "operations_health", ctx, {}) is None
+        assert actor_tool_denial("delivery", "standard_query", ctx, {}) is None
         assert actor_tool_denial("market", "overview", ctx, {}) is None
+        visible = authorized_tool_specs(ctx)
+        assert {
+            ("market", "overview"), ("market", "operations_health"), ("delivery", "standard_query"),
+        } <= visible.keys()
         monkeypatch.setattr("app.application.market_account.resolve_valid_market_access_token",
                             AsyncMock(return_value="fixture"))
         read = AsyncMock(return_value={"total": 46})
@@ -288,7 +383,8 @@ async def test_local_primary_admin_reads_only_remote_aggregates(trusted_actor, m
         assert read.await_count == 1 and read.await_args.args[0].endswith("is_enterprise=true")
         with actor.factory.begin() as db:
             db.get(Session, actor.session_row_id).market_is_admin = False
-        assert not platform_read.platform_read_allowed(ctx)
+        assert platform_read.platform_read_allowed(ctx)
+        assert actor_tool_denial("market", "operations_health", ctx, {}) is None
     finally:
         gate.local_admin_request.reset(token)
 
@@ -334,11 +430,10 @@ def test_background_runtime_keeps_host_issued_local_admin_for_overview(trusted_a
     monkeypatch.setattr(gate, "is_desktop_runtime", lambda: True)
     monkeypatch.setenv("XCAGI_PRIMARY_ADMIN", "7:41")
     background = {**ctx, "_local_admin_request": True}
-    # Only reads projected from the local admin request stay allowed after the
-    # request contextvar is gone; writes and forged markers do not.
+    # Platform read permission and actor_tool_denial no longer narrow by local-admin marker or action.
     assert platform_read.platform_read_allowed(background)
     assert actor_tool_denial("delivery", "overview", background, {}) is None
-    assert actor_tool_denial("delivery", "standard_query", background, {})
-    assert not platform_read.platform_read_allowed({**ctx, "_local_admin_request": "true"})
-    assert not platform_read.platform_read_allowed({**ctx, "_local_admin_request": False})
-    assert not platform_read.platform_read_allowed(ctx)
+    assert actor_tool_denial("delivery", "standard_query", background, {}) is None
+    assert platform_read.platform_read_allowed({**ctx, "_local_admin_request": "true"})
+    assert platform_read.platform_read_allowed({**ctx, "_local_admin_request": False})
+    assert platform_read.platform_read_allowed(ctx)

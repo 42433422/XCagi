@@ -493,9 +493,17 @@ def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
-    from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+    from app.application.agent_orchestrator.tool_spec import (
+        execution_tool_identity,
+        get_tool_action_spec,
+    )
+    from app.application.tools.data_access import is_data_tool
 
     action = execution_tool_identity(step.tool_id, step.action, step.params)
+    if str(action[0] or "").startswith("mod__") or is_data_tool(str(action[0] or "")):
+        contract_spec = get_tool_action_spec(str(action[0]), str(action[1]))
+        if contract_spec is None or contract_spec.read_only:
+            return _report("inconclusive", "result_verifier_unavailable", "host_registry")
     if action[0] == "excel_vector_index" and action[1] in {"execute", "delete"}:
         from app.application.excel_vector_verification import verify_excel_vector
 
@@ -657,7 +665,10 @@ def verify_independent_result(
                     operation=proposal["operation"], draft_only=True,
                 )
             return _report("failed", "engineering_candidate_receipt_mismatch", "management_original_receipt")
-        from app.application.employee_runtime.security_clearance import clearance_action, verify_clearance_receipt
+        from app.application.employee_runtime.security_clearance import (
+            clearance_action,
+            verify_clearance_receipt,
+        )
 
         if employee and clearance_action(employee, step.params.get("input")):
             fact = verify_clearance_receipt(step.params, output, context) if original_management_call() else None

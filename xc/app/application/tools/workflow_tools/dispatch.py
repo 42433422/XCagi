@@ -117,6 +117,10 @@ def execute_registered_workflow_tool(
 
     params = dict(params or {})
     runtime_context = dict(params.pop("_runtime_context", None) or {})
+    from app.application.tools.data_access import execute_data_tool, is_data_tool
+
+    if is_data_tool(tool_id):
+        return execute_data_tool(tool_id, action, params, runtime_context)
     if (tool_id, action) == ("support_public", "guide"):
         from app.application.support_public_guide import query_public_guide
 

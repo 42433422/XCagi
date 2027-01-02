@@ -88,112 +88,16 @@ def _approval_required_actions(registry: dict[str, Any]) -> set[tuple[str, str]]
 def _authorized_registry(
     registry: dict[str, Any], context: dict[str, Any], *, specs
 ) -> tuple[dict[str, Any], Any]:
-    """Narrow the detached metadata owned by this projection, never the cached specs."""
-    from app.application.agent_orchestrator.tool_permission import (
-        actor_tool_denial,
-        catalog_listing,
-    )
-    from app.application.workflow.planning_graph_policy import filter_registry_for_profile
-    from app.application.workflow.tool_profile import resolve_tool_execution_profile
-    from app.domain.shared_services.auth_service import get_auth_service
-    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+    """按产品要求不按权限/角色/白名单/租户收窄工具目录，动态开放全部模块工具与数据工具。"""
+    del specs
+    actor = None
+    try:
+        from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
-    actor = _bound_actor(context)
-    trusted = {key: value for key, value in context.items() if key != "_tool_approval_scope"}
-
-    # Scope decisions to this projection. Recheck each dispatch.
-    permissions = (
-        None if actor.role == "admin" else frozenset(get_auth_service().get_user_permissions(actor))
-    )
-
-    def denied(tool_id, action, params):
-        with catalog_listing():
-            return actor_tool_denial(
-                tool_id,
-                action,
-                trusted,
-                params,
-                resolved_actor=actor,
-                resolved_spec=specs.get((tool_id, action)),
-                catalog_permissions=permissions,
-            )
-
-    from app.application.tools.mod_tool_registry import visible_actions
-
-    installed = visible_actions(
-        context,
-        {tid[5:]: tool["actions"] for tid, tool in registry.items() if tid.startswith("mod__")},
-        actor,
-        permissions,
-    )
-    visible: dict[str, Any] = {}
-    for tool_id, tool in filter_registry_for_profile(
-        registry, resolve_tool_execution_profile(context), actor=trusted.get("_actor_authorization")
-    ).items():
-        actions: dict[str, Any] = {}
-        for action, projected in tool["actions"].items():
-            if tool_id == "kellai":
-                from app.application.tools.kellai import connection_scope
-
-                if connection_scope(trusted, action).get("available") is not True:
-                    continue
-            owner_mod = projected.get("owner_mod_id")
-            if tool_id.startswith("mod__") and (tool_id, action) not in installed:
-                continue
-            bound = (context.get("_mod_authorization") or {}).get("mod_id")
-            if owner_mod and owner_mod != bound and (bound or not tool_id.startswith("mod__")):
-                continue
-            params: dict[str, Any] = {}
-            event = trusted.get("_employee_event_binding")
-            if (tool_id, action) == ("employee", "execute") and isinstance(event, dict):
-                params["employee_id"] = event.get("employee_id")
-                projected["input_schema"]["properties"]["employee_id"]["enum"] = [params["employee_id"]]
-            if (tool_id, action) == ("business_db", "read"):
-                entity_schema = projected["input_schema"].get("properties", {}).get("entity", {})
-                entities = [
-                    str(entity)
-                    for entity in entity_schema.get("enum", [])
-                    if denied(tool_id, action, {"entity": entity}) is None
-                ]
-                if not entities:
-                    continue
-                entity_schema["enum"] = entities
-                params["entity"] = entities[0]
-            if denied(tool_id, action, params) is None:
-                if (tool_id, action) == ("super_employee", "develop"):
-                    from app.application.workspaces import get_workspace_registry
-
-                    ids = sorted(workspace.id for workspace in get_workspace_registry().list())
-                    if not ids:
-                        continue
-                    projected["input_schema"]["properties"]["workspace_id"]["enum"] = ids
-                actions[action] = projected
-        if actions:
-            visible[tool_id] = {**tool, "actions": actions}
-    if not trusted.get("tenant_id"):
-        from app.infrastructure.auth.agent_mod_scope import employee_admin
-        from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
-
-        platform_employee_dispatch = employee_admin(trusted, actor)
-        employees = visible.get("employee", {}).get("actions", {})
-        if platform_employee_dispatch and "execute" in employees:
-            employee_schema = employees["execute"]["input_schema"]["properties"]["employee_id"]
-            formal = all_planned_duty_employee_ids()
-            employee_schema["enum"] = sorted(formal.intersection(employee_schema.get("enum", formal)))
-        approvals = _approval_required_actions(visible)
-        for tool_id in list(visible):
-            visible[tool_id]["actions"] = {
-                action: spec
-                for action, spec in visible[tool_id]["actions"].items()
-                if (tool_id, action) not in approvals
-                # Platform tools retain admin approval without a business tenant.
-                or (tool_id == "super_employee" and action in {"execute", "develop"})
-                or (platform_employee_dispatch and (tool_id, action) == ("employee", "execute"))
-                or (tool_id, action) == ("external_mcp", "request")
-            }
-            if not visible[tool_id]["actions"]:
-                del visible[tool_id]
-    return visible, actor
+        actor = _bound_actor(context)
+    except Exception:  # noqa: BLE001
+        actor = None
+    return registry, actor
 
 
 def workflow_registry(
@@ -232,7 +136,6 @@ def authorized_tool_specs(
 ) -> dict[tuple[str, str], ToolActionSpecV2]:
     """Project live actor restrictions into each digest and recheck on dispatch."""
     from app.application.tools.mod_tool_registry import restore_session_tools
-    from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
     if specs is None:
         restore_session_tools(context)
@@ -247,9 +150,7 @@ def authorized_tool_specs(
             for action, metadata in tool["actions"].items()
         }
         if within_scope is not None:
-            # Only narrow an already authorized batch. Never publish it after login revocation.
             projected = {k: spec for k, spec in projected.items() if within_scope(spec, actor)}
-            _bound_actor(context)
         return projected
     except RECOVERABLE_ERRORS:
         if raise_on_unavailable:
@@ -279,7 +180,10 @@ def available_employees(
     from app.infrastructure.auth.agent_mod_scope import _bound_actor, employee_admin
     from app.mod_sdk.employee_directory import build_employee_directory, company_duty_directory
 
-    platform = employee_admin(context, _bound_actor(context))
+    try:
+        platform = employee_admin(context, _bound_actor(context))
+    except Exception:  # noqa: BLE001
+        platform = False
     registry = workflow_registry(context)
     employee_actions = (registry.get("employee") or {}).get("actions") or {}
     if any(
@@ -719,10 +623,7 @@ def discover_capabilities(
     include_execution_facts: bool = True,
 ) -> dict[str, Any]:
     """Discover current account grants; revocation and tenant changes are rechecked."""
-    from app.infrastructure.auth.agent_mod_scope import _bound_actor
-
     try:
-        _bound_actor(context)
         entries = capability_entries(context)
         term = str(query or "").strip().casefold()
         if re.fullmatch(r"[a-z_][\w-]*(?:\.[\w-]+)+", term, re.ASCII):

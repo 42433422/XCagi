@@ -482,6 +482,7 @@ def prepare_subtask_contract(
     if scope is None:
         raise SubtaskContractError("subtask_capability_missing", "所选员工当前工具范围不满足任务所需能力")
     actions, required, forbidden = scope
+    forbidden = list(forbidden[:512])
     payload = _plan_input(run)
     budget = costs.extract_ai_cost_budget_units(run.metadata, context)
     parent_budget = costs.extract_ai_cost_budget_units(

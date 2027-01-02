@@ -283,7 +283,43 @@ def test_public_exact_lookup_does_not_substitute_other_authorized_actions(monkey
     permitted.add(target)
     assert _pairs(binding, "super_employee.develop", exact_lookup=True) == [target]
     binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["employee.context"]
-    assert _pairs(binding, "super_employee.develop", exact_lookup=True) == []
+    # visible_actions no longer pre-filters candidates by allowed_actions;
+    # _allowed (mocked open here) owns tool-level allowlist decisions.
+    assert _pairs(binding, "super_employee.develop", exact_lookup=True) == [target]
+
+
+def test_visible_actions_allowlist_exempts_mod_and_data_tools(monkeypatch):
+    def mk(tool, action):
+        return tool_spec.ToolActionSpecV2(
+            tool_id=tool, action=action,
+            input_schema={"type": "object", "properties": {}, "required": []},
+        )
+
+    specs = {
+        ("mod__demo", "submit_order"): mk("mod__demo", "submit_order"),
+        ("data_sql", "query"): mk("data_sql", "query"),
+        ("data_query", "query"): mk("data_query", "query"),
+        ("customers", "query"): mk("customers", "query"),
+    }
+    monkeypatch.setattr(tool_spec, "build_tool_specs_v2", lambda **kw: specs)
+    binding = _binding()
+    binding.run.metadata["xiaox_runtime"]["allowed_actions"] = []
+    assert {
+        (s.tool_id, s.action) for s in XiaoxToolBridge.visible_actions(binding, [], exact_lookup=True)
+    } == {("mod__demo", "submit_order"), ("data_sql", "query"), ("data_query", "query")}
+    assert all(
+        XiaoxToolBridge._allowed(specs[key], binding)
+        for key in (("mod__demo", "submit_order"), ("data_sql", "query"), ("data_query", "query"))
+    )
+    assert not XiaoxToolBridge._allowed(specs[("customers", "query")], binding)
+
+    binding.run.metadata["xiaox_runtime"]["allowed_actions"] = ["customers.query"]
+    assert {
+        (s.tool_id, s.action) for s in XiaoxToolBridge.visible_actions(binding, [], exact_lookup=True)
+    } == {
+        ("customers", "query"), ("mod__demo", "submit_order"),
+        ("data_sql", "query"), ("data_query", "query"),
+    }
 
 
 def test_dense_index_reuses_only_compatible_descriptors_and_requeries_each_turn(monkeypatch):
