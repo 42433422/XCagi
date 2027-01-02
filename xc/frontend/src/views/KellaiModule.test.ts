@@ -11,36 +11,59 @@ vi.mock('@/api/kellaiBinding', () => ({ default: api }))
 vi.mock('@/components/LocalFileAccessCard.vue', () => ({ default: { template: '<div>本机文件授权</div>' } }))
 
 describe('Kellai product module', () => {
+  const kellaiChannel = vi.fn()
+  const wechatReception = vi.fn().mockResolvedValue({ list: [], running: false, status: '未开启' })
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     api.status.mockResolvedValue({ state: 'not_connected' })
-    api.start.mockResolvedValue({ request_id: 'pending-request' })
+    wechatReception.mockResolvedValue({ list: [], running: false, status: '未开启' })
+    kellaiChannel.mockImplementation(async (payload: { action?: string }) => {
+      if (payload.action === 'overview') return { ok: true, presets: [{ id: 'douyin', name: '抖音', method: 'qr', description: '扫码登录', fields: [] }], channels: [], reception: { running: false, listening: false, status: '抖音接待未开启' } }
+      if (payload.action === 'douyin_login') return { ok: true, channel: { entry_id: 'douyin', type: 'douyin', name: '抖音接待号', account_label: '修茈小x', source: 'kellai', has_credential: true, public: { account_number: 'douyin123' } } }
+      if (payload.action === 'start_reception') return { ok: true, running: true, listening: true, active: true, status: '已绑定，正在建立接待基线' }
+      return { ok: true, channels: [] }
+    })
+    ;(window as Window & { xcagiDesktop?: unknown }).xcagiDesktop = { kellaiChannel, wechatReception }
   })
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => { delete (window as Window & { xcagiDesktop?: unknown }).xcagiDesktop })
 
-  it('shows the five workspaces and requests send permission only after explicit selection', async () => {
+  it('binds Douyin via QR in module and starts full-auto reception on it', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/kellai', component: KellaiView }] })
     await router.push('/kellai')
     await router.isReady()
     const wrapper = mount(KellaiView, { global: { plugins: [router] } })
     await flushPromises()
     expect(wrapper.find('main[aria-label="客来来"]').exists()).toBe(true)
-    expect(wrapper.text()).not.toContain('智能生态 / 客来来')
     expect(wrapper.findAll('[role="tab"]').map(item => item.text())).toEqual(['连接与账号', '消息中心', '联系人', '数据接入', '自动化'])
-    const open = vi.spyOn(window, 'open').mockReturnValue(null)
-    expect(wrapper.text()).not.toContain('客来来设置')
-    const authorize = () => wrapper.findAll('button').find(item => item.text() === '连接客来来')!
-    api.status.mockResolvedValueOnce({ state: 'pending', pending: { expires_at: '2030-01-01T00:00:00Z' } })
-    await authorize().trigger('click')
+    expect(wrapper.text()).not.toContain('客来来桌面端')
+
+    const bindBtn = wrapper.find('[data-testid="douyin-bind-btn"]')
+    expect(bindBtn.text()).toBe('扫码绑定抖音接待号')
+    await bindBtn.trigger('click')
     await flushPromises()
-    expect(open).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('2030-01-01T00:00:00Z')
-    expect(api.start).toHaveBeenLastCalledWith(['customer_profiles.read', 'customer_conversations.read', 'channels.read'])
-    await wrapper.get('.el-switch').trigger('click')
-    await authorize().trigger('click')
+
+    expect(kellaiChannel).toHaveBeenCalledWith({ action: 'douyin_login' })
+    expect(kellaiChannel).toHaveBeenCalledWith(expect.objectContaining({ action: 'start_reception' }))
+    expect(wrapper.get('[data-testid="douyin-reception-state"]').text()).toBe('全自动接待中')
+    expect(wrapper.get('[data-testid="douyin-status"]').text()).toContain('全自动接待已启动')
+    wrapper.unmount()
+  })
+
+  it('shows saved channel credentials and their source', async () => {
+    kellaiChannel.mockImplementation(async (payload: { action?: string }) => {
+      if (payload.action === 'overview') return { ok: true, presets: [], channels: [
+        { entry_id: 'wechat', type: 'wechat', name: '微信', source: 'xiaox', used_by_xiaox: true, account_label: '本机微信 · 接待名单 4 个', public: {}, has_credential: false, running: true },
+      ] }
+      return { ok: true, channels: [] }
+    })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/kellai', component: KellaiView }] })
+    await router.push('/kellai')
+    await router.isReady()
+    const wrapper = mount(KellaiView, { global: { plugins: [router] } })
     await flushPromises()
-    expect(api.start).toHaveBeenLastCalledWith(['customer_profiles.read', 'customer_conversations.read', 'channels.read', 'messages.send'])
+    expect(wrapper.get('[data-entry-id="wechat"]').text()).toContain('小X')
+    expect(wrapper.get('[data-entry-id="wechat"]').text()).toContain('凭据已保存')
     wrapper.unmount()
   })
 

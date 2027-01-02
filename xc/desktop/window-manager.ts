@@ -10,6 +10,7 @@ import {
   shouldClearFrontendCache,
 } from './desktop-config'
 import { desktopRuntime, hasVerifiedDesktopBackend } from './runtime-state'
+import { attachKellaiChannelIpc } from './douyin-reception'
 import {
   checkForceUpgrade,
   packagedBackendHealthTimeoutMs,
@@ -214,6 +215,7 @@ export function openAuxiliaryWindow(rawUrl: string): Electron.BrowserWindow | nu
     },
   })
   desktopRuntime.auxiliaryWindows.add(win)
+  attachKellaiChannelIpc(win.webContents)
   attachAuxiliaryGuards(win)
   attachWorkAreaRecovery(win)
   win.on('closed', () => {
@@ -405,6 +407,7 @@ export async function createWindow(): Promise<void> {
     backgroundThrottling: false,
   } })
   desktopRuntime.mainWindow = mainWindow
+  attachKellaiChannelIpc(mainWindow.webContents)
   attachWorkAreaRecovery(mainWindow)
   attachRendererSurfaceRecovery(mainWindow, writeBackendLog)
   desktopRuntime.rendererFailedDuringStartup = false

@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('xcagiDesktop', {
   platform: process.platform,
   versions: process.versions,
   getDataDir: () => ipcRenderer.invoke('xcagi:get-data-dir'),
+  kellaiChannel: (data: Record<string, unknown>) => ipcRenderer.invoke('xcagi:kellai-channel', data),
   getAppIdentity: () => ipcRenderer.invoke('xcagi:get-app-identity'),
   consumeBootstrapSessionHint: () => ipcRenderer.invoke('xcagi:consume-bootstrap-session-hint'),
   exportSupportBundle: () => ipcRenderer.invoke('xcagi:export-support-bundle'),
