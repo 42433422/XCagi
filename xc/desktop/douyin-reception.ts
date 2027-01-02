@@ -9,7 +9,6 @@ import { join } from 'node:path'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
 import { desktopRuntime, hasVerifiedDesktopBackend } from './runtime-state'
-import { app } from 'electron'
 
 // 本地 AES-256-GCM 凭据仓库：避免 safeStorage 因钥匙串 ACL 弹窗阻塞主进程；密钥与密文均 0600 保存于 userData/secure。
 function vaultPaths(): { dir: string; keyFile: string; dataFile: string } {
