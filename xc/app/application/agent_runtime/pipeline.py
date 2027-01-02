@@ -289,7 +289,12 @@ def record_run_outcome(
         return {**receipt, "reason": "memory_owner_unavailable"}
 
     # Child runs share their parent's conversation context; only root turns append to user chat.
-    if session_id and not context.get("parent_run_id"):
+    summary_text = str(summary or "").strip().lower()
+    substantive_summary = bool(summary_text) and summary_text not in {
+        "completed", "failed", "blocked", "queued", "running", "not_started",
+        "success", "succeeded", "cancelled", "canceled",
+    }
+    if session_id and not context.get("parent_run_id") and substantive_summary:
         from sqlalchemy.exc import SQLAlchemyError
 
         from app.domain.shared_services.conversation_service import (
