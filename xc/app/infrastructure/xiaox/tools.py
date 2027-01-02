@@ -58,6 +58,7 @@ from app.infrastructure.xiaox.binding import (
     XiaoxBindingStore,
     canonical_digest,
 )
+from app.infrastructure.xiaox.receipt_projection_admission import reusable_read
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from app.infrastructure.xiaox.tool_schemas import (
     WORD_DRAFT_HINT,
@@ -754,8 +755,7 @@ class XiaoxToolBridge:
                         name = "execute_action"
                         if not params:
                             arguments["params"] = {"include_controls": True}
-                        # Each verified input changes the screen. Re-observing it
-                        # must not replay a snapshot from before that input.
+                        # Stale frames and verified input both invalidate the previous observation.
                         calls = (binding.metadata.get("calls") or {}).values()
                         last = last_desktop_change(calls, binding.generation)
                         if last is not None:
@@ -1330,15 +1330,9 @@ class XiaoxToolBridge:
         except AgentRuntimeContractError as exc:
             raise XiaoxBindingError(exc.code, str(exc)) from exc
         safe_read = spec.is_read_only_call(params) and spec.risk == "low"
-        if (
-            not safe_read
-            and spec.tool_id == "desktop_automation"
-            and spec.action in {"computer_status", "computer_observe"}
-            and spec.risk == "low"
-            and str(binding.context.get("chat_approval_mode") or "").strip() in {"auto", "full"}
-        ):
-            # 自动审批模式下低风险本机观察直接按只读轻任务派发，不再拆人工审批子任务。
-            safe_read = True
+        if not safe_read and spec.tool_id == "desktop_automation" and spec.risk == "low":
+            mode = str(binding.context.get("chat_approval_mode") or "").strip()
+            safe_read = spec.action in {"computer_status", "computer_observe"} and mode in {"auto", "full"}
         review, approval_preview = {}, ""
         isolated_artifact = False
         if action == ("super_employee", "develop"):
@@ -1409,55 +1403,9 @@ class XiaoxToolBridge:
                         f"{json.dumps(change['after'][1], ensure_ascii=False, default=str)}"
                         for change in changes
                     )
-        # A matching query alone cannot prove a plan dependency or rebind an existing call.
-        planned = "goal_node_id" in args or binding.run.metadata.get("runtime_hierarchy")
-        # A fresh snapshot supersedes prior page references. The SQL claim
-        # still reuses an identical call_id, including the host-generated one.
-        snapshot = action == ("browser", "observe") or (
-            spec.tool_id.startswith("mcp__") and spec.action == "browser_snapshot"
-        )
-        if safe_read and not planned and not snapshot:
-            runtime = binding.run.metadata["xiaox_runtime"]
-            calls = runtime.get("calls", {})
-            fingerprint = canonical_digest(
-                {"tool_id": spec.tool_id, "action": spec.action, "params": params}
-            )
-            generation = runtime.get("generation")
-            transient_failures = 0
-            progressed = False
-            for existing_id, existing in reversed(calls.items()):
-                if existing.get("generation") != generation or existing.get("read_only") is not True:
-                    break
-                receipt = existing.get("receipt") or {}
-                if existing.get("fingerprint") != fingerprint:
-                    progressed |= existing.get("state") == "completed" and receipt.get("verified") is True
-                    continue
-                if existing.get("goal_node_id") or (call_id != existing_id and call_id in calls):
-                    break
-                if existing.get("state") in {"blocked", "failed"} and not progressed:
-                    # Only an explicit, safe transient failure admits a second identical read.
-                    # Each new dispatch still crosses the original SQL budget/authorization gate.
-                    records = receipt.get("tool_calls") or []
-                    output = records[-1].get("output") if records else None
-                    if not isinstance(output, dict) or output.get("success") is not False:
-                        break
-                    if output.get("retryable") is True and not receipt.get("reconciliation_required"):
-                        transient_failures += 1
-                        if transient_failures == 1:
-                            continue
-                    return {
-                        **self._evidence(binding, existing_id),
-                        "duplicate_suppressed": True,
-                        "retryable": False,
-                        "next_step": "原参数未取得新证据，已保留失败回执。请修正参数或换其他已授权途径。",
-                    }
-                if existing.get("state") == "completed" and receipt.get("success") is True:
-                    return {
-                        **self._evidence(binding, existing_id),
-                        "message": "相同查询本轮已完成，直接使用原结果，不要重复查询。",
-                        "duplicate_suppressed": True,
-                    }
-                break
+        if safe_read and (reuse := reusable_read(binding.run, spec, params, args, call_id)):
+            original_id, hints = reuse
+            return {**self._evidence(binding, original_id), **hints, "duplicate_suppressed": True}
         call, created = self.store.claim_call(
             binding.run_id,
             call_id,

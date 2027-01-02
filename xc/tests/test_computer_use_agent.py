@@ -274,6 +274,10 @@ def desktop_actor(tmp_path, monkeypatch):
 
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    # Native consent tests use the same isolated usage ledger as the other agent fixtures.
+    monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
+    monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
+    monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)
     engine = create_engine(sqlite_database_url(tmp_path), poolclass=NullPool)
     yield from trusted_actors_on_engine(engine, monkeypatch)
 
