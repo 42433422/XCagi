@@ -519,7 +519,7 @@ def _check_admin_dispatch(actor, full, params, monkeypatch):
     assert refreshed["tool_calls"][0]["output"]["snapshot_id"] != params["snapshot_id"]
     assert not observed_desktop_batch(store.get(parent.run_id), params)
     child = repo.get(next(c["child_run_id"] for c in calls.values() if c["action"] == "computer_execute"))
-    assert any(event.event_type == "step.auto_approved" for event in child.events), child.status
+    assert not any("approv" in event.event_type for event in child.events), child.status
     assert child.steps[0].params["request_id"] == params["snapshot_id"]
     assert child.steps[0].output["executed"] is True, child.steps[0].output
     assert [steps for steps, _ in adapter.calls] == [[

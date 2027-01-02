@@ -225,8 +225,8 @@ class ComputerUseService:
                     and call.get("action") == action and call.get("tool_id") == step.tool_id
                     for call in parent[1].metadata["calls"].values()
                 )
-                and any(e.event_type == "step.auto_approved" and e.data.get("step_id") == step_id for e in run.events)
-                and RunRepair.auto_execution_decision(step, stored, preview=True)
+                and stored.get("_actor_authorization") == context.get("_actor_authorization")
+                and RunRepair.can_auto_execute(step, stored)
             )
         if (
             not approved

@@ -12,7 +12,7 @@ import xcagi_core as core
 from app.application.agent_runtime.verification_budget import (
     fold_runtime_time as fold_runtime_time,
 )
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun, RunEvent
@@ -236,6 +236,7 @@ def begin_runtime_attempt(
 ) -> None:
     """Fence the host intent before the SDK can call back with a tool request."""
     _admit_runtime_attempt(metadata, generation=generation, host_attempt=host_attempt)
+    metadata["answers_digest"] = canonical_digest(goal_answers(run))
     run.add_event(
         _ATTEMPT_ADMITTED,
         data={"generation": generation, "host_attempt": host_attempt},

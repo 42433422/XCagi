@@ -39,7 +39,7 @@ from tests.fixtures.xiaox_workbook_runtime import approved_native_actions
 
 
 @pytest.fixture
-def office(trusted_actor, monkeypatch, tmp_path):
+def private_office(trusted_actor, monkeypatch, tmp_path):
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
@@ -113,6 +113,21 @@ def office(trusted_actor, monkeypatch, tmp_path):
         )
     finally:
         set_agent_run_repository_for_tests(None)
+
+
+@pytest.fixture
+def protected_drafts(monkeypatch):
+    """Exercise the original signed path under an explicit tenant boundary."""
+    from app.domain.autonomy.autonomy_guard import get_autonomy_guard
+
+    guard = get_autonomy_guard()
+    boundaries = {**guard.boundaries_snapshot(), ".".join(OFFICE_ACTION): "confirm"}
+    monkeypatch.setattr(guard, "boundaries_snapshot", lambda: boundaries)
+
+
+@pytest.fixture
+def office(private_office, protected_drafts):
+    return private_office
 
 
 def proposal(paragraphs, previous=None):
@@ -639,31 +654,16 @@ def test_original_conversation_projection_and_separate_final_evidence(
     assert not history(state.turn).get("draftArtifacts")
 
 
-def test_draft_honors_the_original_automatic_approval_policy(office):
-    state = office
-    state.store.update(
-        state.parent.run_id,
-        lambda run, _: run.metadata["runtime_context"].update(
-            chat_approval_mode="auto"
-        ),
-    )
+@pytest.mark.parametrize("mode", ["manual", "auto", "full"])
+def test_private_draft_needs_no_approval(private_office, mode):
+    state = private_office
+    state.store.update(state.parent.run_id, lambda run, _: run.metadata["runtime_context"].update(chat_approval_mode=mode))
     receipt = state.invoke(
         "policy", proposal(["讨论每个未交事项的负责人和可交付日期。"]), *OFFICE_ACTION
     )
     child = state.repository.get(receipt["run_id"])
-    if receipt.get("pending_approval"):
-        assert child.status == "waiting_user" and not published_drafts(
-            state.repository.get(state.parent.run_id), state.repository.get
-        )
-        child = state.approve(receipt)
-    else:
-        assert receipt.get("verified"), (
-            child.status,
-            child.error,
-            child.steps[0].output,
-            receipt,
-        )
-        assert any(e.event_type == "step.auto_approved" for e in child.events)
+    assert receipt.get("verified") and not receipt.get("pending_approval"), receipt
+    assert not any("approv" in e.event_type for e in child.events)
     state.store.receipt_snapshot(state.parent.run_id)
     assert [
         f["run_id"]
@@ -794,7 +794,7 @@ def test_failed_native_turn_keeps_previously_published_files(office, monkeypatch
 
 
 @pytest.fixture
-def cooperation_office(trusted_actor, monkeypatch, tmp_path, request):
+def cooperation_office(trusted_actor, monkeypatch, tmp_path, request, protected_drafts):
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path / "workspace"))
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))

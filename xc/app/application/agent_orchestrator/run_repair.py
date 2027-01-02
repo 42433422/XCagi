@@ -29,17 +29,18 @@ def _desktop_authorized(context: dict[str, Any], step: AgentStep) -> bool:
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
     binding = context.get("_actor_authorization")
-    if not (
-        binding and "_credential_authorization" not in context and context.get("chat_approval_mode") == "full"
-        and (step.tool_id, step.action, step.risk) == ("desktop_automation", "computer_execute", "high")
-        and context.get("source") == "xiaox_runtime" and context.get("parent_run_id")
+    inputs = step.action == "computer_execute"
+    if not binding or "_credential_authorization" in context or context.get("chat_approval_mode") != "full":
+        return False
+    if inputs and not (
+        step.risk == "high" and context.get("source") == "xiaox_runtime" and context.get("parent_run_id")
         and step.params.get("target") == "desktop" and step.params.get("snapshot_id")
     ):
         return False
     try:
         with get_host_db() as db:
             _bound_actor(context, session=db)
-            return binding["market_authorization"]["is_admin"] and permits_admin_action(binding, step.action, inputs=True)
+            return permits_admin_action(binding, step.action, inputs=inputs)
     except (AgentModAuthorizationError, SQLAlchemyError) + RECOVERABLE_ERRORS:
         return False
 
@@ -408,14 +409,14 @@ class RunRepair:
 
             if event_repair_limits(context)[2] or development_action(step.params)[1] in {"write_file", "run_pytest"}:
                 return None
-        if spec.is_read_only_call(step.params):
-            effect = "read"
-        elif local_edit:
-            effect = "reversible"
-        elif policy.get("approval") == "desktop_session":
+        if action in {("desktop_automation", "computer_observe"), ("desktop_automation", "computer_execute")}:
             if not _desktop_authorized(context, step):
                 return None
             effect = "desktop_session"
+        elif spec.is_read_only_call(step.params):
+            effect = "read"
+        elif local_edit:
+            effect = "reversible"
         elif policy.get("approval") not in (None, "never") or policy.get("requires_write_approval"):
             return None
         elif spec.risk == "low" and spec.idempotent and step.idempotent:
