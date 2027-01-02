@@ -1,19 +1,92 @@
 import { BrowserWindow, app, dialog, net, session } from 'electron'
 import { comments } from './reception-comments'
 import { follow, inspectFollow } from './douyin-follow'
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { promises as fs } from 'node:fs'
+import syncFs from 'node:fs'
 import { join } from 'node:path'
 import { desktopWorkspaceToken } from './backend-env'
 import { DEFAULT_PORT } from './desktop-config'
 import { desktopRuntime, hasVerifiedDesktopBackend } from './runtime-state'
-import { deleteSecret, getSecret, setSecret } from './secure-store'
+
+// 本地 AES-256-GCM 凭据仓库：避免 safeStorage 因钥匙串 ACL 弹窗阻塞主进程；密钥与密文均 0600 保存于 userData/secure。
+function vaultPaths(): { dir: string; keyFile: string; dataFile: string } {
+  const dir = join(app.getPath('userData'), 'secure')
+  return { dir, keyFile: join(dir, 'kellai-secrets.key'), dataFile: join(dir, 'kellai-secrets.json') }
+}
+
+function vaultKey(): Buffer {
+  const { dir, keyFile } = vaultPaths()
+  syncFs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try { syncFs.chmodSync(dir, 0o700) } catch { /* ignore */ }
+  if (syncFs.existsSync(keyFile)) {
+    const existing = syncFs.readFileSync(keyFile)
+    if (existing.length === 32) return existing
+  }
+  const key = randomBytes(32)
+  const tmp = `${keyFile}.${process.pid}.tmp`
+  syncFs.writeFileSync(tmp, key, { mode: 0o600 })
+  syncFs.renameSync(tmp, keyFile)
+  syncFs.chmodSync(keyFile, 0o600)
+  return key
+}
+
+function readVaultData(dataFile: string): Record<string, string> {
+  try {
+    const raw = JSON.parse(syncFs.readFileSync(dataFile, 'utf8'))
+    return raw && typeof raw === 'object' ? (raw as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeVaultData(dataFile: string, map: Record<string, string>): void {
+  const tmp = `${dataFile}.${process.pid}.tmp`
+  syncFs.writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 })
+  syncFs.renameSync(tmp, dataFile)
+  syncFs.chmodSync(dataFile, 0o600)
+}
+
+function getVaultSecret(key: string): string | null {
+  try {
+    const packed = readVaultData(vaultPaths().dataFile)[key]
+    if (!packed) return null
+    const buf = Buffer.from(packed, 'base64')
+    if (buf.length < 29) return null
+    const decipher = createDecipheriv('aes-256-gcm', vaultKey(), buf.subarray(0, 12))
+    decipher.setAuthTag(buf.subarray(12, 28))
+    return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8')
+  } catch {
+    return null
+  }
+}
 
 function saveVaultSecret(key: string, plain: string): boolean {
-  if (!setSecret(key, plain).ok) return false
-  const back = getSecret(key)
-  return Boolean(back.ok && back.value === plain)
+  try {
+    const { dataFile } = vaultPaths()
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', vaultKey(), iv)
+    const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+    const packed = Buffer.concat([iv, cipher.getAuthTag(), enc]).toString('base64')
+    const map = readVaultData(dataFile)
+    map[key] = packed
+    writeVaultData(dataFile, map)
+    return getVaultSecret(key) === plain
+  } catch {
+    return false
+  }
+}
+
+function deleteVaultSecret(key: string): void {
+  try {
+    const { dataFile } = vaultPaths()
+    const map = readVaultData(dataFile)
+    if (key in map) {
+      delete map[key]
+      writeVaultData(dataFile, map)
+    }
+  } catch { /* ignore */ }
 }
 import { waitForBackendPing } from './backend-process'
 
@@ -1816,15 +1889,15 @@ export function reception(main: BrowserWindow, admin: Electron.WebContents, live
         const ok = Boolean(entryId) && saveVaultSecret(keyName, plain)
         if (!ok) {
           if (entryId) await apiPost('/api/kellai/binding/hub', { action: 'remove', entry_id: entryId }).catch(() => undefined)
-          return { ok: false, error: '系统钥匙串加密不可用，凭据未保存' }
+          return { ok: false, error: '加密凭据存储写入失败，凭据未保存' }
         }
         return res
       }
       if (action === 'remove') {
         const entryId = String(payload.entry_id || '')
         const res = await apiPost('/api/kellai/binding/hub', { action: 'remove', entry_id: entryId })
-        deleteSecret(('kellai-' + entryId).slice(0, 120))
-        if (entryId === 'douyin') deleteSecret('kellai-douyin-cookies')
+        deleteVaultSecret(('kellai-' + entryId).slice(0, 120))
+        if (entryId === 'douyin') deleteVaultSecret('kellai-douyin-cookies')
         return res
       }
       if (action === 'wechat_sync') {
