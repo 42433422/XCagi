@@ -114,6 +114,8 @@ def _actor_binding(
             "impersonating_owner_id": getattr(row, "impersonating_market_user_id", None),
         },
     }
+    if getattr(row, "market_is_enterprise", False):
+        binding["market_authorization"]["is_enterprise"] = True
     binding["proof"] = _actor_proof(binding)
     return binding
 

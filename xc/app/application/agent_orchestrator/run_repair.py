@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from threading import Event
 from typing import Any
 
-from xcagi_core import approval_route, approved_risk, read_retry_allowed, repair_limit
+from xcagi_core import read_retry_allowed, repair_limit
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, same_run_snapshot
@@ -18,16 +18,13 @@ from app.application.agent_orchestrator.run_usage import RunUsageLedger
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
 from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
-from app.infrastructure.auth.agent_mod_scope import primary_admin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
 def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
-    """Check live owner or local administrator authority for this step. A mode preference grants no authority."""
+    """Desktop input needs a live, consented administrator session."""
     from sqlalchemy.exc import SQLAlchemyError
 
-    from app.application.tenant_rbac_policy import active_owner
-    from app.db.models import UserSession
     from app.db.session import get_host_db
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
@@ -35,41 +32,18 @@ def _live_full_scope(context: dict[str, Any], step: AgentStep) -> str | None:
         return None
     try:
         with get_host_db() as db:
-            actor = _bound_actor(context, session=db)
+            _bound_actor(context, session=db)
             binding = context["_actor_authorization"]
             market = binding["market_authorization"]
             if market.get("is_admin"):
                 from app.application.desktop_consent import permits_admin_action
 
-                if step.tool_id != "desktop_automation":
-                    return "primary_admin" if primary_admin(context) else None
-                if step.action == "computer_observe" and step.risk == "low":
-                    return "observe" if permits_admin_action(binding, step.action) else None
                 return "desktop_session" if (
                     step.action == "computer_execute" and step.risk == "high"
                     and context.get("source") == "xiaox_runtime" and bool(context.get("parent_run_id"))
                     and step.params.get("target") == "desktop" and bool(step.params.get("snapshot_id"))
                     and permits_admin_action(binding, step.action, inputs=True)
                 ) else None
-            if (
-                actor.tier != "enterprise"
-                or not actor.tenant_id
-                or str(actor.tenant_id) != str(context.get("tenant_id") or "")
-                or market.get("account_kind") not in {"", "enterprise"}
-                or market.get("impersonating_owner_id") is not None
-            ):
-                return None
-            if not active_owner(db, actor, actor.tenant_id):
-                return None
-            if not actor.market_user_id and not market.get("session_owner_id"):
-                return "owner"  # Local-only sessions retain the ordinary policy.
-            if (
-                market["account_kind"] == "enterprise" and actor.market_user_id
-                and market["session_owner_id"] == actor.market_user_id
-                and market["session_tenant_id"] == actor.tenant_id
-                and db.get(UserSession, binding["session_row_id"]).market_is_enterprise
-            ):
-                return "enterprise_owner"
             return None
     except (AgentModAuthorizationError, SQLAlchemyError) + RECOVERABLE_ERRORS:
         return None
@@ -136,7 +110,7 @@ class RunRepair:
         if tokens or steps:
             # Native execution owns these counters, including retries.
             return False
-        if self.requires_reconciliation(run, step) or not self.can_auto_execute(step):
+        if not step.idempotent or self.requires_reconciliation(run, step) or not self.can_auto_execute(step):
             return False
         previous = None
         for source_name, overrides in self.repair_sources(run, runtime_context):
@@ -409,77 +383,58 @@ class RunRepair:
         waiting_continuation: bool = False,
         preview: bool = False,
     ) -> dict[str, Any] | None:
-        """Apply the shared autonomy policy without overriding mandatory human decisions."""
-        from app.application.agent_orchestrator.verification_development import development_action
-        from app.domain.employee.trigger_binding import event_repair_limits
-
-        context = runtime_context if isinstance(runtime_context, dict) else {}
-        mode = str(context.get("chat_approval_mode") or "").strip()
-        risk = str(step.risk or "").lower()
-        approval_mode = approval_route(
-            mode if mode.isascii() else "", risk if risk.isascii() else "",
-            bool(step.idempotent), staged, waiting_continuation,
-        )
-        action = step.tool_id, step.action
-        if approval_mode is None or action == ("super_employee", "develop"):
-            return None
-        if action == ("employee", "execute") and (
-            development_action(step.params)[1] in {"write_file", "run_pytest"} or event_repair_limits(context)[2]
-        ):
-            return None
-        if approval_mode == "allow":
-            return {"decision": "allow", "reason": "low-risk idempotent step", "risk": "low"}
-        authority = _live_full_scope(context, step) if approval_mode == "full" else None
-        if approval_mode == "full" and not authority:
-            return None
+        """Route by the registered effect. No chat preference or prior grant authorizes a new action."""
+        from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
         from app.domain.autonomy.autonomy_guard import get_autonomy_guard
-        from app.domain.autonomy.risk_types import (
-            ProhibitedActionError,
-            RiskLevel,
-            parse_risk_level,
-        )
 
-        guard = get_autonomy_guard()
-        session_input = action == ("desktop_automation", "computer_execute")
-        if session_input and authority != "desktop_session":
-            return None
+        context = runtime_context or {}
         if waiting_continuation:
-            spec = guard.get_action_spec(step.tool_id, step.action)
-            if spec is None or spec.get("approval") in {"always", "interactive"}:
-                return None
-        scope = authority if authority in {"primary_admin", "desktop_session", "enterprise_owner"} else None
-        evaluate = guard.preview if preview else guard.evaluate
-        try:
-            decision = evaluate(
-                {
-                    "action": f"{step.tool_id}.{step.action}" if step.tool_id else step.action,
-                    "tool_id": step.tool_id,
-                    "operation": step.action,
-                },
-                context,
-                action_id=f"auto_approval:{step.step_id}",
-                source="agent_orchestrator.chat_auto_approval",
-                **({"session_scope": scope} if scope else {}),
-            )
-        except ProhibitedActionError:
             return None
-        if not approved_risk(
-            decision.decision, bool(decision.allowed), bool(decision.requires_confirmation),
-            decision.risk_level.value, parse_risk_level(step.risk, default=RiskLevel.MEDIUM).value,
-            session_input, waiting_continuation,
+        action = step.tool_id, step.action
+        spec = get_tool_action_spec(*action)
+        guard = get_autonomy_guard()
+        policy = guard.get_action_spec(*action)
+        if spec is None or not policy or spec.risk != step.risk or policy.get("risk") != spec.risk:
+            return None
+        local_edit = (
+            policy.get("execution_effect") == "reversible"
+            and policy.get("action_class") == "business_db.write"
+            and policy.get("approval") == "interactive" and spec.risk == "medium"
+        )
+        if (
+            (policy.get("approval") in {"always", "interactive"} and not local_edit)
+            or policy.get("allow_auto_execute") is False
+            or ".".join(action) in guard.veto_boundaries_snapshot()
+            or ".".join(action) in guard.boundaries_snapshot()
         ):
             return None
-        return {
-            "decision": "auto_approved",
-            "reason": (
-                "chat_approval_mode=full: 主管理员在当前授权范围内自动审批"
-                if scope == "primary_admin" else "chat_approval_mode=full: 企业所有者在本企业授权范围内自动审批"
-                if scope == "enterprise_owner" else "chat_approval_mode=full: 当前会话已授权，按共享自治策略自动审批"
-                if approval_mode == "full"
-                else "chat_approval_mode=auto: 用户已对本轮开启自动审批"
-            ),
-            "risk": decision.risk_level.value,
-        }
+        if action == ("employee", "execute"):
+            from app.application.agent_orchestrator.verification_development import development_action
+            from app.domain.employee.trigger_binding import event_repair_limits
+
+            if event_repair_limits(context)[2] or development_action(step.params)[1] in {"write_file", "run_pytest"}:
+                return None
+        if spec.is_read_only_call(step.params):
+            effect = "read"
+        elif local_edit:
+            effect = "reversible"
+        elif policy.get("approval") == "desktop_session":
+            if (
+                action != ("desktop_automation", "computer_execute")
+                or context.get("chat_approval_mode") != "full"
+                or _live_full_scope(context, step) != "desktop_session"
+            ):
+                return None
+            effect = "desktop_session"
+        elif policy.get("approval") not in (None, "never") or policy.get("requires_write_approval"):
+            return None
+        elif spec.risk == "low" and spec.idempotent and step.idempotent:
+            effect = "local"
+        elif spec.risk == "medium" and policy.get("execution_effect") in {"private_artifact", "preview", "reversible"}:
+            effect = policy["execution_effect"]
+        else:
+            return None
+        return {"decision": "allow", "reason": effect, "risk": spec.risk}
 
     @staticmethod
     def can_auto_execute(step: AgentStep, runtime_context: dict[str, Any] | None = None) -> bool:

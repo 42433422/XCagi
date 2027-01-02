@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.domain.shared_services.tools_workflow_common import _result_record_id as _nested_id
 
 
-def verify_independent_business_read(step, output: dict, context: dict) -> dict:
+def _business_snapshot(step, context: dict):
     """Reopen the original source and compare all returned facts without redispatch."""
     from app.application.agent_orchestrator.verification_readback import _report
     from app.domain.shared_services.auth_service import get_auth_service
@@ -19,7 +19,6 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
         supported_read_fields,
         unique_active_customer_name,
     )
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
     from app.infrastructure.auth.agent_mod_scope import _bound_actor, agent_mod_execution_scope
     from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
     from app.infrastructure.tenant_scope import owned_tenant_scope, tenant_scope
@@ -136,6 +135,18 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     expected = json_safe(expected)
     if expected.get("success") is not True:
         return _report("inconclusive", "result_source_unavailable", "business_readback")
+    return expected, entity, tenant
+
+
+def verify_independent_business_read(step, output: dict, context: dict) -> dict:
+    from app.application.agent_orchestrator.verification_readback import _report
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_hash
+    from app.utils.json_safe import json_safe
+
+    snapshot = _business_snapshot(step, context)
+    if isinstance(snapshot, dict):
+        return snapshot
+    expected, entity, tenant = snapshot
     # Optional port metadata may be omitted. Every supplied field, including
     # the ordered hits and misses, must exactly match the reopened source.
     observed = json_safe(output)
@@ -597,9 +608,7 @@ def verify_product_creation(step, output: dict[str, Any], context: dict[str, Any
 __all__ = ["verify_business_db_write"]
 
 
-def verify_customer_creation(
-    step: Any, output: dict[str, Any], context: dict[str, Any]
-) -> dict[str, Any]:
+def _creation_snapshot(step, context):
     from app.application.agent_orchestrator.tool_permission import (
         _customer_create_effect,
         _fingerprint,
@@ -638,7 +647,43 @@ def verify_customer_creation(
         reset_request_active_mod_id(token)
     if effect != "matched" or not isinstance(receipt, dict):
         return _report("inconclusive", "result_receipt_unavailable", "customer_transaction")
-    actual = receipt["data"]
+    return receipt["data"], fingerprint
+
+
+def unchanged_business_evidence(step, context, check, route):
+    """Read only the source revision of the already bound tenant and operation."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+    from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
+
+    evidence = check.get("evidence") or {}
+    if evidence.get("tenant_id") != str(context.get("tenant_id") or ""):
+        return False
+    if route == "business_read" and check.get("source") == "business_readback":
+        current = _business_snapshot(step, context)
+        return isinstance(current, tuple) and canonical_digest(current[0]) == evidence.get("current_sha256")
+    if check.get("source") == "customer_transaction" and (step.tool_id, step.action) == ("customers", "create"):
+        tenant = check_owned_business_permission(_bound_actor(context), "customer.view")
+        if str(tenant) != evidence["tenant_id"]:
+            return False
+        current = _creation_snapshot(step, context)
+        if isinstance(current, tuple):
+            row, fingerprint = current
+            return (row["id"], row["version"], fingerprint) == (
+                evidence.get("customer_id"), evidence.get("version"), evidence.get("params_sha256")
+            )
+    return False
+
+
+def verify_customer_creation(
+    step: Any, output: dict[str, Any], context: dict[str, Any]
+) -> dict[str, Any]:
+    from app.application.agent_orchestrator.verification_readback import _report
+
+    snapshot = _creation_snapshot(step, context)
+    if isinstance(snapshot, dict):
+        return snapshot
+    actual, fingerprint = snapshot
     returned = output.get("data")
     returned = returned if isinstance(returned, dict) else {}
     claimed_id = output.get("id", returned.get("id"))

@@ -1475,6 +1475,7 @@
           "permission": "customer.view"
         },
         "ensure_exists": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": true,
           "required_params": [
@@ -1485,6 +1486,7 @@
           "permission": "customer.edit"
         },
         "create": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1505,6 +1507,7 @@
           "permission": "customer.edit"
         },
         "update": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1706,6 +1709,7 @@
           "permission": "product.view"
         },
         "create": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1728,6 +1732,7 @@
           "permission": "product.edit"
         },
         "update": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1844,6 +1849,7 @@
           "permission": "material.view"
         },
         "create": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1863,6 +1869,7 @@
           "permission": "material.edit"
         },
         "update": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1967,12 +1974,14 @@
       "availability": "shared",
       "actions": {
         "create_storage_location": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],
           "availability": "shared"
         },
         "update_storage_location": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -1981,12 +1990,14 @@
           "availability": "shared"
         },
         "create_warehouse": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],
           "availability": "shared"
         },
         "update_warehouse": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -2083,12 +2094,14 @@
       "availability": "shared",
       "actions": {
         "create_supplier": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],
           "availability": "shared"
         },
         "update_supplier": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -2509,6 +2522,7 @@
       "availability": "shared",
       "actions": {
         "execute": {
+          "execution_effect": "private_artifact",
           "data_scope": "owner",
           "risk": "medium",
           "idempotent": false,
@@ -2945,12 +2959,14 @@
           "availability": "shared"
         },
         "create": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],
           "availability": "shared"
         },
         "update": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": false,
           "required_params": [
@@ -3042,6 +3058,7 @@
           "availability": "shared"
         },
         "create": {
+          "execution_effect": "private_artifact",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],
@@ -3706,6 +3723,7 @@
       "availability": "shared",
       "actions": {
         "propose_candidate": {
+          "execution_effect": "reversible",
           "risk": "medium",
           "idempotent": true,
           "required_params": [
@@ -3848,6 +3866,7 @@
           "availability": "shared"
         },
         "export": {
+          "execution_effect": "private_artifact",
           "data_scope": "owner",
           "risk": "medium",
           "idempotent": true,
@@ -3899,6 +3918,7 @@
       "availability": "shared",
       "actions": {
         "preview": {
+          "execution_effect": "preview",
           "risk": "medium",
           "idempotent": false,
           "required_params": [],

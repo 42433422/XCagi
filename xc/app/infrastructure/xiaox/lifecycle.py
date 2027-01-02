@@ -115,6 +115,29 @@ native_attempt_unsettled = core.native_attempt_unsettled
 native_item_completion_missing = core.native_item_completion_missing
 
 
+def settled_loop_effects(metadata):
+    """Project only admitted calls from the stopped attempt, never model arguments."""
+    from app.domain.task_lifecycle.runtime_receipts import model_unsettled, receipt_read_complete, receipt_verified
+
+    limit = metadata.get("tool_call_limit") or {}
+    prior = metadata.get("runtime_attempt") or {}
+    calls = metadata.get("calls")
+    if (
+        limit.get("reason") != "tool_loop_detected" or not limit.get("observations")
+        or not isinstance(calls, dict) or limit.get("admissions") != len(calls)
+        or not prior or any(not prior.get(k) or prior[k] != limit.get(k) for k in ("generation", "host_attempt"))
+        or metadata.get("model_reconciliation_required") or model_unsettled(metadata)
+        or metadata.get("waiting_input") or native_item_completion_missing(metadata)
+    ):
+        return None
+    rows = [{"call_id": key, **call} for key, call in calls.items()]
+    for row in rows:
+        complete = receipt_read_complete if row.get("read_only") is True else receipt_verified
+        if row.get("state") != "completed" or not complete(row, peers=rows):
+            return None
+    return "completed" if rows else "not_started"
+
+
 def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
     """Close the local observation, preserving the original native evidence."""
     prior = metadata.get("runtime_attempt") or {}
@@ -126,6 +149,10 @@ def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
         _conflict("宿主中断原因无效")
     if prior.get("host_exit") is not None:
         _conflict("宿主中断已经记录")
+    if effect := fact.get("loop_effects"):
+        if effect != settled_loop_effects(metadata):
+            _conflict("防循环退出与原调用回执不一致")
+        prior["loop_effects"] = effect
     prior["host_exit"] = fact["reason"]
     turn = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(prior.get("turn_id"))
     if turn:
@@ -136,12 +163,14 @@ def _reduce_host_exit(metadata: dict[str, Any], fact: dict[str, Any]) -> None:
                 item["state"] = "interrupted"
 
 
-def record_host_exit(run: Any, metadata: dict[str, Any], reason: str) -> None:
+def record_host_exit(run: Any, metadata: dict[str, Any], reason: str, *, loop_effects=None) -> None:
     prior = metadata.get("runtime_attempt") or {}
     if not native_attempt_unsettled(metadata) or prior.get("host_exit") is not None:
         return
     fact = {key: prior.get(key) for key in ("generation", "host_attempt", "turn_id")}
     fact.update(thread_id=metadata.get("thread_id"), reason=reason)
+    if loop_effects:
+        fact["loop_effects"] = loop_effects
     _reduce_host_exit(metadata, fact)
     run.add_event(_HOST_EXIT, data=fact)
 
@@ -187,6 +216,12 @@ def require_settled_runtime_attempt(metadata: dict[str, Any]) -> None:
     if native_attempt_unsettled(metadata):
         key = metadata.get("released_model_attempt")
         prior = metadata.get("runtime_attempt") or {}
+        if (
+            prior.get("host_exit") in {"failed", "interrupted", "running", "completed"}
+            and prior.get("loop_effects") and prior["loop_effects"] == settled_loop_effects(metadata)
+            and metadata.get("generation") == prior.get("generation", 0) + 1
+        ):
+            return
         if key and metadata.get("generation") == prior.get("generation", 0) + 1 and released_dispatch(metadata, key):
             return
         from app.infrastructure.xiaox.binding import XiaoxBindingError
@@ -211,6 +246,12 @@ def _admit_runtime_attempt(metadata: dict[str, Any], *, generation: int, host_at
     """Share dispatch-intent admission with the original SQL history replay."""
     if error := core.admit_lifecycle_attempt(metadata, generation, host_attempt, require_settled_runtime_attempt):
         _conflict(error)
+    prior = metadata.get("runtime_attempt") or {}
+    if prior.get("loop_effects") and generation == prior["generation"] + 1:
+        require_settled_runtime_attempt(metadata)
+        metadata.pop("tool_call_limit", None)
+        for field in ("tool_observation_stalled", "tool_no_business_progress", "tool_observation_history", "tool_observation_seen"):
+            metadata.pop(field, None)
     metadata["runtime_attempt"] = {
         "generation": generation,
         "host_attempt": host_attempt,
@@ -356,6 +397,9 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     expected = {key: copy.deepcopy(metadata.get(key)) for key in ("thread_id", "generation")}
     expected["runtime_attempt"] = copy.deepcopy(previous_metadata.get("runtime_attempt"))
     expected["turn_id"] = previous_metadata.get("turn_id")
+    if previous_metadata.get("tool_call_limit"):
+        for field in ("tool_call_limit", "calls", "model_requests", "model_reconciliation_required", "waiting_input"):
+            expected[field] = previous_metadata.get(field)
     if previous_metadata.get("released_model_attempt"):
         for field in ("released_model_attempt", "model_requests", "calls", "model_reconciliation_required"):
             expected[field] = previous_metadata.get(field)
