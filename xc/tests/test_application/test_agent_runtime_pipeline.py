@@ -236,6 +236,41 @@ class TestRecallKnowledgeContext:
         assert result["chunks"] == []
 
 
+def test_status_only_summary_skips_transcript_write(monkeypatch):
+    from app.application.agent_runtime import pipeline as mod
+    from app.domain.shared_services import conversation_service as cs_mod
+
+    saved: list[dict] = []
+
+    class _FakeConvService:
+        def save_turn(self, **kwargs):
+            saved.append(kwargs)
+            return {"ok": True}
+
+    monkeypatch.setattr(mod, "memory_capture_enabled", lambda ctx: True)
+    monkeypatch.setattr(
+        "app.application.ai_chat.conversation_history.authorized_memory_context",
+        lambda *a, **k: (object(), {}),
+    )
+    monkeypatch.setattr(cs_mod, "ConversationService", _FakeConvService)
+
+    base = {
+        "user_id": "1",
+        "task": "查询模块用户列表",
+        "success": True,
+        "session_id": "conv-status-check",
+        "context": {"user_id": "1", "conversation_id": "conv-status-check"},
+        "metadata": {"run_id": "run-status-only", "feedback_id": "a" * 64},
+    }
+    mod.record_run_outcome(**base, summary="completed")
+    assert saved == []
+
+    mod.record_run_outcome(**base, summary="查询成功，共返回 2 个用户。")
+    assert len(saved) == 1
+    contents = [m["content"] for m in saved[0]["messages"]]
+    assert "查询成功，共返回 2 个用户。" in contents
+
+
 def _history_outcome(actor, context, task, summary, *, metadata, tool_calls=(("customers", "query"),)):
     return record_run_outcome(
         user_id=str(actor.user_id),
