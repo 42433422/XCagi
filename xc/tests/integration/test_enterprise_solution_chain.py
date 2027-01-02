@@ -77,12 +77,13 @@ def test_one_original_order_from_contact_to_desktop(
     from modstore_server.db.identity import User as MarketUser
     from modstore_server.payment_fulfilment import FulfilContext, PlanFulfilStrategy
 
-    from app.application import market_account
+    from app.application import market_account, private_mod_delivery_artifacts
     from app.application.enterprise_solution_handoff import enterprise_solution_plans
     from app.db.models import Tenant, User, UserSession
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.fastapi_routes import private_mod_delivery_routes, workspace_prefs_routes
     from app.fastapi_routes.admin_control import solution_reception as host_api
+    from app.infrastructure.mods import catalog_client
     from app.utils.time import utc_now_naive
 
     # Keep outbound incident notification outside the local acceptance database.
@@ -114,7 +115,13 @@ def test_one_original_order_from_contact_to_desktop(
     files.mkdir(parents=True)
     monkeypatch.setenv("MODSTORE_CATALOG_DIR", str(catalog))
     packages = []
+    provider, model = "test", "example"
     with models.get_session_factory().begin() as db:
+        # The simulated planner needs its own explicit delivery rates, independent of the customer license.
+        db.add(models.AiModelPrice(
+            provider=provider, model=model, enabled=True,
+            official_input_price_per_1k=0.01, official_output_price_per_1k=0.02,
+        ))
         for code_name in ("mes", "scm", "wms", "qms", "tms", "fms"):
             source = root / "xc" / "mods" / "system" / ("xcagi-" + code_name)
             meta = json.loads((source / "manifest.json").read_text())
@@ -149,7 +156,7 @@ def test_one_original_order_from_contact_to_desktop(
                 for name in [p["name"] for p in packages] + ["橙汁多层级BOM维护与版本控制"]
             ],
         }, ensure_ascii=False)}
-    monkeypatch.setattr(agent_butler_api, "_resolve_corp_credentials", lambda *_: ("test", "example", "", None))
+    monkeypatch.setattr(agent_butler_api, "_resolve_corp_credentials", lambda *_: (provider, model, "", None))
     monkeypatch.setattr(agent_butler_api, "chat_dispatch", public_plan_model)
     operator_id = 15
     subject = "fixture-company-17"
@@ -225,12 +232,12 @@ def test_one_original_order_from_contact_to_desktop(
             options.update(transport=transport, event_hooks={"response": [lose_first_receipt_response]})
         return original_client(**options)
 
-    monkeypatch.setattr(
-        host_api, "httpx", SimpleNamespace(AsyncClient=local_client, HTTPError=httpx.HTTPError)
-    )
+    # Scope the ASGI bridge to market consumers. Other SDKs subclass httpx.AsyncClient.
+    market_http = SimpleNamespace(**{**vars(httpx), "AsyncClient": local_client})
+    for consumer in (host_api, private_mod_delivery_artifacts, catalog_client):
+        monkeypatch.setattr(consumer, "httpx", market_http)
     from modstore_server import customer_issue_api
     market_app.include_router(customer_issue_api.router, prefix="/api/customer-service")
-    monkeypatch.setattr(httpx, "AsyncClient", local_client)
     desktop_http = market_account._http_transport()
     monkeypatch.setattr(
         market_account,
