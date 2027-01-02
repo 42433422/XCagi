@@ -685,31 +685,6 @@ fn tool_request_review<'py>(
     ))
 }
 
-/// Codex tools/approvals.rs keeps human checkpoints out of automatic review.
-/// Only the original wait notice can enter the live actor and policy checks.
-#[cfg(feature = "python")]
-#[pyfunction]
-fn automatic_approval_candidate(
-    step: &Bound<'_, PyAny>,
-    event: &Bound<'_, PyAny>,
-    claims: &Fields<'_>,
-) -> PyResult<bool> {
-    if step.is_none()
-        || step.getattr("tool_id")?.eq("catalog_products_v1")?
-        || event.is_none()
-        || dict_field!(claims, "waiting_event_id").ne(event.getattr("event_id")?)?
-    {
-        return Ok(false);
-    }
-    let data = event.getattr("data")?.cast_into::<PyDict>()?;
-    Ok(!dict_field!(&data, "reason").is_truthy()?
-        && data.contains("idempotent")?
-        && !step
-            .getattr("output")?
-            .call_method1("get", ("requires_user_decision",))?
-            .is_truthy()?)
-}
-
 // Signed grants and historical receipts must carry the same optional
 // evidence families. Preserve their rejection order across all three gates.
 #[cfg(feature = "python")]
@@ -1110,7 +1085,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .into_py_dict(py)?,
     )?;
     native_functions!(m;
-        automatic_approval_candidate, approval_scope_change, approval_claims_match,
+        approval_scope_change, approval_claims_match,
         employee_scope_matches, requires_sql_tenant, receipt_permission, reviewed_query_policy,
         tool_query_route, tool_write_policy,
     )?;

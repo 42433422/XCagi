@@ -273,8 +273,21 @@ pub(crate) fn runtime_budget_stop_reason(metadata: Option<&Row<'_>>) -> PyResult
     Ok(String::new())
 }
 
-/// A missing native terminal fences recovery before any host checkpoint lookup.
-/// As in Codex session/mod.rs, a terminal error belongs to its original turn.
+/// A loop stop can settle admitted effects independently of native turn completion.
+fn loop_exit(
+    budget: &str,
+    runtime: &str,
+    settled: bool,
+    missing_items: bool,
+    unknown: bool,
+) -> bool {
+    settled
+        && budget == "tool_loop_detected"
+        && !unknown
+        && !missing_items
+        && !matches!(runtime, "cancelled" | "paused")
+}
+
 #[pyfunction(signature=(result,status,runtime,budget,*,missing_items,missing_end,unknown,review_interrupted,recoverable,discovery_stopped,evidence))]
 #[allow(clippy::too_many_arguments)]
 fn settle_runtime_exit<'a, 'py>(
@@ -305,7 +318,12 @@ fn settle_runtime_exit<'a, 'py>(
         )?;
         publish!(result, native_item_completion_missing: true, error_code: FENCE);
     }
-    if missing_end && (unknown || !matches!(runtime, "cancelled" | "paused")) {
+    let closed = missing_end
+        && loop_exit(budget, runtime, discovery_stopped, missing_items, unknown)
+        && (text(result, "settled_tool_effects", "completed")?
+            || text(result, "settled_tool_effects", "not_started")?)
+        && !dict_field!(result, "reconciliation_required").is_truthy()?;
+    if missing_end && !closed && (unknown || !matches!(runtime, "cancelled" | "paused")) {
         let code = default_text(result, "error_code", "xiaox_native_stream_incomplete")?;
         retract(
             "原生轮次终态缺失，原任务与回执已保留；不得重复执行未知效果。",
@@ -353,7 +371,7 @@ fn settle_runtime_exit<'a, 'py>(
             pending = request;
         }
     }
-    status = project_runtime_stop(result, status, runtime, budget, &pending, discovery_stopped)?;
+    status = project_runtime_stop(result, status, runtime, budget, &pending, closed)?;
     Ok((status, pending))
 }
 
@@ -375,9 +393,18 @@ fn project_runtime_stop<'a>(
         publish!(result, execution_state: status, exit_status: "model_receipt_pending", error_code: "model_receipt_pending",
             pending_model_checkpoint: pending, reconciliation_required: false, needs_verification: false,
             retryable: false, resume_required: false, runtime_completed: false, error: message, output: message);
-    } else if discovery_stopped && unresolved {
-        let message = "工具调用未取得进展，已停止。本轮未发起业务写入，模型结束回执尚未收到。";
-        publish!(result, error: message, output: message);
+    } else if discovery_stopped && settled && budget == "tool_loop_detected" {
+        let done = text(result, "settled_tool_effects", "completed")?;
+        let state = if done { "partial" } else { "not_started" };
+        let message = if done {
+            "已完成的工具调用保留原回执。请沿原任务补齐剩余目标。"
+        } else {
+            "本轮未派发业务操作，可沿原任务继续。"
+        };
+        publish!(result, ok:false, business_completed:false, reply_completed:false, runtime_completed:false,
+            execution_state:state, exit_status:budget, error_code:budget, planning_stop_reason:budget,
+            retryable:true, resume_required:true, error:message, output:message);
+        return Ok("blocked");
     }
     if let Some(message) = budget_message(budget) {
         result.set_item("planning_stop_reason", budget)?;

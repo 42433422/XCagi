@@ -21,7 +21,7 @@ def seeded_rbac(tmp_path):
 
     from app.db.bootstrap.seeding import seed_rbac
     from app.db.db_base import Base
-    from app.db.models.permission import OFFICE_DOCUMENT_PERMISSIONS, Permission, Role
+    from app.db.models.permission import OFFICE_DOCUMENT_PERMISSIONS, Role
 
     engine = create_engine(
         f"sqlite:///{tmp_path / 'rbac.sqlite'}",
@@ -316,6 +316,8 @@ def test_office_document_generation_exempt_from_complexity_gate(monkeypatch):
         action="create_order",
         is_read_only_call=lambda p: False,
     )
-    blocked = tc.execution_advice(binding, write_spec, {})
-    assert blocked is not None
-    assert blocked["error_code"] in {"complexity_assessment_required", "complexity_plan_required"}
+    assert tc.execution_advice(binding, write_spec, {}) is None
+    from app.application.agent_orchestrator.run_models import AgentStep
+    from app.application.agent_orchestrator.run_repair import RunRepair
+
+    assert not RunRepair.can_auto_execute(AgentStep("n1", write_spec.tool_id, write_spec.action, risk="high"))

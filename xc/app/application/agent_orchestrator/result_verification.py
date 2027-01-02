@@ -81,6 +81,7 @@ def freeze_verification_contract(
         "action": step.action,
         "input_sha256": canonical_hash(call.params),
         "tool_version": str(spec.version) if spec else "",
+        "schema_digest": spec.schema_digest if spec else "",
         "read_only": bool(spec and spec.is_read_only_call(call.params)),
     }
     declared = (step.tool_id, step.action)
@@ -205,6 +206,46 @@ def _pending_report(call: ToolCall, code: str) -> None:
 
 def _binding_valid(run, step, call, context, contract) -> bool:
     return verification_binding(step, call, contract, (run, context), canonical_hash)
+
+
+def observe_step_result(*, run, step, call, context):
+    """Project the original immutable observation. A requested live recheck uses verify_step_result."""
+    from xcagi_core import readback_routes
+
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    contract = call.metadata.get("verification_contract") or {}
+    report = call.metadata.get("verification") or {}
+    action = step.tool_id, step.action
+    spec = get_tool_action_spec(*action)
+    if (
+        spec and contract.get("read_only") is spec.is_read_only_call(call.params)
+        and contract.get("schema_digest") == spec.schema_digest
+        and contract.get("tool_version") == str(spec.version)
+        and "_credential_authorization" not in context
+        and not _declared_files(call.output)
+        and _binding_valid(run, step, call, context, contract)
+        and _accepted_report_valid(run, step, call)
+        and actor_tool_denial(*action, context, call.params) is None
+    ):
+        _, route = readback_routes(action, execution_tool_identity(*action, call.params))
+        if (
+            contract.get("read_only") is True and contract.get("result_semantics") == "observation"
+            and report.get("code") == "read_only_output_contract_checked"
+        ):
+            return clone_contract(report)
+        checks = report.get("checks") or []
+        if report.get("status") == "verified" and len(checks) == 1:
+            from app.application.business_db_write_verification import unchanged_business_evidence
+
+            try:
+                if unchanged_business_evidence(replace(step, params=call.params), context, checks[0], route):
+                    return clone_contract(report)
+            except RECOVERABLE_ERRORS + BOUNDARY_ERRORS:
+                # An unavailable version must go through the original live denial path.
+                pass
+    return verify_step_result(run=run, step=step, call=call, context=context)
 
 
 def verify_step_result(

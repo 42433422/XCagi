@@ -390,7 +390,9 @@ class StepExecution:
         context: dict[str, Any], observed_step: AgentStep,
     ) -> dict[str, Any]:
         """Verify the original attempt, then observe it without permitting a retry."""
+        started = time.monotonic_ns()
         verify_step_result(run=run, step=observed_step, call=call, context=context)
+        elapsed_ns = time.monotonic_ns() - started
         restore_verified_artifacts(run, step, call, self.attach_artifacts)
         report = copy.deepcopy(call.metadata.get("verification") or {})
         project_verification(run)
@@ -415,7 +417,9 @@ class StepExecution:
         run.add_event(
             "verification." + str(report.get("status") or "inconclusive"),
             "独立结果核验" if report.get("status") != "not_required" else "只读输出契约检查",
-            {"step_id": step.step_id, "call_id": call.call_id, "verification": report},
+            {"step_id": step.step_id, "call_id": call.call_id, "verification": report,
+             "root_run_id": context.get("root_run_id") or (run.metadata.get("task_context") or {}).get("root_run_id")
+             or run.run_id, "verification_ns": elapsed_ns},
         )
 
         run.metadata["observation_recovery_pending"] = True

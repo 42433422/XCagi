@@ -72,11 +72,11 @@ def test_direct_employee_guidance_only_reflects_existing_host_fast_path(setup):
     binding.context.clear()
     run.metadata["task_complexity_reassessment"] = True
     assert _available_direct_actions(binding, facts) == []
-    assert execution_advice(binding, spec, {})["error_code"] == "complexity_assessment_required"
+    assert execution_advice(binding, spec, {}) is None
     run.metadata.pop("task_complexity_reassessment")
     run.metadata["ai_cost_budget_exceeded"] = True
     assert _available_direct_actions(binding, facts) == []
     run.metadata.pop("ai_cost_budget_exceeded")
     run.metadata[KEY]["status"] = "blocked"
     assert _available_direct_actions(binding, facts) == []
-    assert execution_advice(binding, spec, {})["error_code"] == "complexity_assessment_required"
+    assert execution_advice(binding, spec, {}) is None

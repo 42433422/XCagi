@@ -23,7 +23,7 @@ pub(crate) fn dispatch_attempts<'p>(
 ) -> PyResult<Reply<'p>> {
     let py = run.py();
     let (context, outputs, approved) = request;
-    let (clock, matches, deny, budget) = authorization;
+    let (_clock, matches, deny, budget) = authorization;
     let (blocked, admitted, verified, terminal) = receipts;
     let (sync, validate) = repair;
     let status = |tag| (tag, py.None().into_bound(py));
@@ -31,85 +31,30 @@ pub(crate) fn dispatch_attempts<'p>(
         host.call_method1(intern!(py, "_apply_requested_control"), (run,))?
             .is_truthy()
     };
-    let save = || attr!(host, "_repo").call_method1(intern!(py, "save"), (run,));
     let metadata = attr!(run, "metadata").cast_into::<PyDict>()?;
     let dispatch = dict_field!(&metadata, "dispatch");
-    let binding = if dispatch.is_truthy()? {
-        dict_field!(dispatch.cast::<PyDict>()?, "automatic_continuation")
-    } else {
-        py.None().into_bound(py)
-    };
-    let binding = if binding.is_truthy()? {
-        Some(binding.cast_into::<PyDict>()?)
-    } else {
-        None
-    };
+    if dispatch.is_truthy()?
+        && dict_field!(dispatch.cast::<PyDict>()?, "automatic_continuation").is_truthy()?
+    {
+        return Ok(status("automatic_scope_changed"));
+    }
     let id = attr!(step, "step_id");
     let node = attr!(step, "node_id");
     let tool = attr!(step, "tool_id");
     let action = attr!(step, "action");
     let explicit = id.eq(&approved)? || node.eq(&approved)?;
-    let grant = match &binding {
-        Some(b) if dict_field!(b, "step_id").eq(&id)? => Some(b),
-        _ => None,
+    let needs_confirmation = || -> PyResult<bool> {
+        Ok(host
+            .call_method1(intern!(py, "auto_execution_decision"), (step, &context))?
+            .is_none())
     };
-    let automatic = grant.is_some();
-    let decide = |preview: bool| -> PyResult<Obj<'p>> {
-        let kwargs = if let Some(grant) = grant {
-            if !clock.call0()?.lt(grant
-                .get_item("exp")?
-                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("exp"))?)?
-                || !matches
-                    .call((run, step), Some(&object!(py;receipt:grant)))?
-                    .is_truthy()?
-            {
-                return Ok(py.None().into_bound(py));
-            }
-            let kw = object!(py;waiting_continuation:true);
-            if preview {
-                kw.set_item("preview", true)?;
-            }
-            Some(kw)
-        } else {
-            None
-        };
-        host.call_method(
-            intern!(py, "auto_execution_decision"),
-            (step, &context),
-            kwargs.as_ref(),
-        )
-    };
-    let decision = decide(false)?;
-    let identity =
-        || -> PyResult<Row<'p>> { Ok(object!(py;step_id:&id, tool_id:&tool, action:&action)) };
-    if decision.is_none() {
-        if automatic || !explicit {
-            return Ok(status("approval"));
-        }
-    } else if automatic
-        || !attr!(host, "_repair")
-            .call_method1(intern!(py, "can_auto_execute"), (step,))?
-            .is_truthy()?
-    {
-        let event = identity()?;
-        let row = decision.cast::<PyDict>()?;
-        for key in ["risk", "decision", "reason"] {
-            event.set_item(key, row.get_item(key)?)?;
-        }
-        run.call_method1(
-            intern!(py, "add_event"),
-            (
-                "step.auto_approved",
-                format!("自动审批模式按策略授权步骤 {node}"),
-                event,
-            ),
-        )?;
-        save()?;
+    if !explicit && needs_confirmation()? {
+        return Ok(status("approval"));
     }
     let scope = format!("{tool}.{action}");
     let mut retry = false;
     loop {
-        if retry && automatic && decide(true)?.is_none() {
+        if retry && !explicit && needs_confirmation()? {
             return Ok(status("automatic_scope_changed"));
         }
         // A repair can change the payload or outlive its authorization. Do not

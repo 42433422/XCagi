@@ -46,9 +46,9 @@ def test_actual_exam_uses_existing_planning_path_not_single_file_shortcut(monkey
         is_read_only_call=lambda params: False,
     )
     advice = tc.execution_advice(binding, spec, {"output_name": "North_L4_1218.xlsx"})
-    assert advice["error_code"] == "complexity_plan_required"
-    assert advice["status"] == "not_started"
-    assert advice["success"] is False
+    assert advice is None
+    assert tc._requires_explicit_named_plan(binding)
+    assert run.metadata["runtime_goal_contract"]["request"]["text"] == EXAM
     run.message = "制作 only.xlsx"
     run.metadata["runtime_goal_contract"]["request"]["text"] = run.message
     assert tc.execution_advice(binding, spec, {"output_name": "only.xlsx"}) is None

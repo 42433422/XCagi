@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast
@@ -106,7 +107,8 @@ class UnifiedTaskPlanMixin:
         from app.application.agent_orchestrator.run_repair import RunRepair
         from app.application.agent_orchestrator.step_execution import step_identity
 
-        if step is None or RunRepair.auto_execution_decision(step, runtime_context, staged=True) is not None:
+        started = time.monotonic_ns()
+        if step is None or RunRepair.can_auto_execute(step, runtime_context):
             return
         step.status = run.status = "waiting_user"
         run.metadata["task_model"] = {
@@ -116,7 +118,10 @@ class UnifiedTaskPlanMixin:
             "evidence": "steps_tool_calls_events_artifacts",
         }
         run.metadata["provided_plan"] = plan_to_dict(plan)
-        run.add_event("task.approval_required", f"任务 {step.node_id} 等待审批", step_identity(step))
+        run.add_event("task.approval_required", f"任务 {step.node_id} 等待确认", {
+            **step_identity(step), "root_run_id": (runtime_context or {}).get("root_run_id") or run.run_id,
+            "preflight_ns": time.monotonic_ns() - started,
+        })
 
 
 __all__ = ["UnifiedTaskPlanMixin"]

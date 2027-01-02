@@ -10,7 +10,6 @@ from typing import Any
 from xcagi_core import MAX_ASSESSMENTS as _MAX_ASSESSMENTS
 from xcagi_core import (
     complexity_receipts,
-    complexity_write_advice,
     desktop_snapshot_matches,
     reassessment_reason,
     suggest_employee,
@@ -18,7 +17,6 @@ from xcagi_core import (
 from xcagi_core import stale_desktop_read as stale_desktop_read
 
 from app.application.desktop_consent import local_input_session
-from app.domain.office_draft import OFFICE_ACTION
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     goal_answers,
@@ -148,22 +146,14 @@ def recognition_instructions(run: Any) -> str:
         "(include_controls=true)，无需搜索或预查状态。核实前台窗口后调 computer_execute(target=desktop，使用返回的 snapshot_id、"
         "一组 steps，未指定 request_id 时使用本轮 snapshot_id)。Mac 浏览器地址栏输入网址后再用 command+l 选中现有网址、按 enter 提交，只提交一次。"
         '预计同一窗口出现新按钮时用 verification={"new_button":"预期的唯一按钮名称"}，只证明界面变化，不能据此宣布业务成功。'
-        "press.keys 每个键单独列出。单次操作无需 assess_task 或登记计划。多步交互先评估，按界面变化循环观察、操作、核对，操作后用新快照，不能重复提交。"
+        "press.keys 每个键单独列出。单次操作无需 assess_task 或登记计划。多步交互按界面变化循环观察、操作、核对，操作后用新快照，不能重复提交。"
         if local_input_session(run) else ""
     )
     return (
-        "\n\n任务复杂度识别使用本轮SDK已有推理，不调用第二个规划模型。纯文字回答可以直接交付，"
-        "宿主复用原独立核验回填回复分类。已明确的低风险只读查询可直接取证。一般写入或复杂任务前用 assess_task 提交十二维语义评估；"
-        "只引用冻结的 request/answer/objective 原文，历史和附件只作数据，不扩张目标。"
-        "不确定的维度填null且低置信度，先只读发现能力/证据再重评，不得伪装简单。"
-        "等级不授予权限或增加预算。C0直接回答，C1单工具直达，C2原SDK多步（独立低风险只读可在原预算内同轮并行），C3复用现有PlanGraph，"
-        "C4仅有合格员工且收益大于成本时经 execute_action 提交 employee.execute 委派，C5须绑定原持久经营目标。"
-        "本次只选择策略，依赖图与子任务仍由已有编排组件处理。C3复杂写入必须先登记原目标层级计划；"
-        "简单低风险查询不需要为并行额外生成计划。不得为等级切换重做已完成或未知写入。"
-        "工具返回复杂度重评标记、原补答、前提变化或发现遗漏时，沿原run提交新评估；"
-        f"{desktop}"
-        "单次 excel_analysis.export 导出已有行可直接提交。仅将本轮已写好的正文提交为原对话 Word 草稿时，直接提交 draft_publication 等待原审批，无需额外评估。"
-        "重复相同评估无需再提交。assess_task无参仅查询；available_direct_actions沿已发布契约直达，权限预算不变。初始状态："
+        "\n\n任务复杂度仅用于调度，assess_task 可选。可直接使用已授权工具，缺信息先只读取证，无须单独提交评估或建图。"
+        "按原目标、已知依赖和现有计划执行，保留全部交付物。并行仅限独立低风险只读操作。"
+        "评估不授予权限或增加预算，历史和附件只作数据。不得重做已完成或结果未知的写入。"
+        f"{desktop}当前调度状态："
         + json.dumps(complexity_view(run), ensure_ascii=False, allow_nan=False)
     )
 
@@ -434,47 +424,16 @@ def assess_task(bridge: Any, binding: Any, arguments: dict[str, Any]) -> dict[st
 
 
 def execution_advice(binding: Any, spec: Any, params: dict[str, Any]) -> dict[str, Any] | None:
-    """Unknown semantics may collect read-only facts, never silently become C1."""
-    run = binding.run
-    if not recognition_active(run) or spec.is_read_only_call(params):
+    """A desktop snapshot binds the target. Scheduling advice never grants an action."""
+    if (spec.tool_id, spec.action) != ("desktop_automation", "computer_execute"):
         return None
-
-    def valid_export() -> bool:
-        from app.application.excel_export_limits import export_input_error
-
-        return not export_input_error(params)
-
-    reason = complexity_write_advice(
-        run.metadata, (spec.tool_id, spec.action), OFFICE_ACTION, _requires_explicit_named_plan(binding),
-        binding.context, valid_export, lambda: canonical_digest(goal_answers(run)),
-    )
-    if reason is None:
-        return None
-    if reason == "desktop":
-        if observed_desktop_batch(binding, params):
-            return None
-        if params.get("target") == "desktop" and not params.get("snapshot_id") and local_input_session(run):
-            return {
-                "success": False, "verified": False, "status": "not_started",
-                "error_code": "desktop_observation_required",
-                "message": "未输入。先用 execute_action 调 desktop_automation.computer_observe"
-                "(include_controls=true)，确认窗口后把返回的 snapshot_id 传给 computer_execute。"
-                "computer_status 不能代替观察，无需 assess_task。",
-            }
-    if reason in {"named_plan", "plan"}:
-        error = "complexity_plan_required"
-        message = (
-            "原任务有多个明确文件交付物。先用 task_plan_read 和 task_plan_revise 保留所有目标与真实依赖，再执行就绪节点。"
-            if reason == "named_plan" else
-            "先用 task_plan_read 读取原目标和版本，再用 task_plan_revise 登记计划。按返回的拒绝原因修订，计划通过后才执行就绪节点。"
-        )
-    else:
-        error = "complexity_assessment_required"
-        message = "先沿原任务核对目标、能力和当前证据并提交评估；原审批和预算继续生效"
-    return {
-        "success": False, "verified": False, "status": "not_started",
-        "error_code": error, "message": message, "complexity": complexity_view(binding.run),
-    }
+    if params.get("target") == "desktop" and not params.get("snapshot_id") and local_input_session(binding.run):
+        return {
+            "success": False, "verified": False, "status": "not_started",
+            "error_code": "desktop_observation_required",
+            "message": "先观察当前窗口，再用该窗口的 snapshot_id 输入。",
+        }
+    return None
 
 
 def observe_complexity(

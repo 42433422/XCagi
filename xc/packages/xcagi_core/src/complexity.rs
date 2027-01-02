@@ -578,57 +578,6 @@ fn suggest_employee(
     Ok(true)
 }
 
-#[cfg(feature = "python")]
-#[pyfunction]
-fn complexity_write_advice(
-    meta: &Value<'_>,
-    action: (&str, &str),
-    office: (&str, &str),
-    named_plan: bool,
-    context: &Value<'_>,
-    valid_export: &Value<'_>,
-    answers_digest: &Value<'_>,
-) -> PyResult<Option<Text>> {
-    let employee = action == ("employee", "execute");
-    let export = action == ("excel_analysis", "export");
-    if named_plan && (action == office || employee || export) {
-        return Ok(Some("named_plan"));
-    }
-    if action == office || (employee && employee_ready(meta)?) {
-        return Ok(None);
-    }
-    let current = meta.field("task_complexity")?;
-    let status = current.field("status")?;
-    let reassess = meta.field("task_complexity_reassessment")?.truthy()?;
-    let initial = status.eq("unknown")? && !current.field("revision")?.truthy()? && !reassess;
-    let planned = meta.field("runtime_hierarchy")?.truthy()?;
-    if export
-        && initial
-        && !meta.field("ai_cost_budget_exceeded")?.truthy()?
-        && !planned
-        && !context.field("parent_run_id")?.truthy()?
-        && valid_export.call0()?.is_true()
-    {
-        return Ok(None);
-    }
-    let strategy = current.field("strategy")?;
-    let required = current.field("assessment")?.field("required_tools")?;
-    if matches!(status.string(), Some("unknown" | "blocked"))
-        || current.field("reassessment_required")?.truthy()?
-        || reassess
-        || current
-            .field("answers_digest")?
-            .ne(answers_digest.call0()?)?
-        || strategy.eq("direct_answer")?
-        || !required.truthy()?
-        || !required.contains(format!("{}.{}", action.0, action.1))?
-    {
-        let desktop = initial && action == ("desktop_automation", "computer_execute");
-        return Ok(Some(if desktop { "desktop" } else { "assessment" }));
-    }
-    Ok((strategy.eq("plan_graph")? && !planned).then_some("plan"))
-}
-
 pub const MAX_ASSESSMENTS: usize = 32;
 
 // The goal id in Codex state/runtime/goals.rs is a write precondition.
@@ -826,7 +775,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_ASSESSMENTS", MAX_ASSESSMENTS)?;
     native_functions!(m;
         check_complexity_commit, routing_level, previous_complexity, complexity_receipts,
-        suggest_employee, complexity_write_advice, complexity_evaluation, complexity_budget,
+        suggest_employee, complexity_evaluation, complexity_budget,
         complexity_advice,
     )
 }

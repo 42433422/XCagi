@@ -1,14 +1,13 @@
-"""A durable worker rechecks the original automatic decision before it runs a tool."""
+"""A legacy grant cannot enqueue a waiting task or authorize a worker."""
 
 import time
 
 import pytest
 
-from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+from app.application.agent_orchestrator.approval_grant import ApprovalGrantError, ManualApprovalRequired, issue_approval_grant
 from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
@@ -76,20 +75,12 @@ def test_worker_rechecks_automatic_waiting_step(change, trusted_actor, monkeypat
     )
     runs.save(run)
     queue.enqueue_waiting_approval(run, requested_by=owner_id, approver=owner_id)
-    grant = issue_approval_grant(run, principal_id=owner_id, ttl_seconds=30)
-    approve_and_enqueue(
-        runs,
-        queue,
-        run_id=run.run_id,
-        token=grant["grant"],
-        principal_id=owner_id,
-        runtime_context={"source": "chat_approval_full_auto"},
-        authenticated_actor_binding=owner.principal.actor_authorization,
-    )
+    with monkeypatch.context() as clock:
+        if change == "expired":
+            past = time.time() - 120
+            clock.setattr(time, "time", lambda: past)
+        grant = issue_approval_grant(run, principal_id=owner_id, ttl_seconds=30)
     queued = runs.get(run.run_id)
-    receipt = queued.metadata["dispatch"]["automatic_continuation"]
-    assert queued.status == "queued" and receipt["exp"] == grant["expires_at"]
-    assert "approval_receipt" not in queued.metadata
     if change == "owner_transferred":
         with owner.factory.begin() as db:
             db.get(Tenant, 8).owner_user_id = successor.user_id
@@ -99,29 +90,18 @@ def test_worker_rechecks_automatic_waiting_step(change, trusted_actor, monkeypat
         queued.metadata["plan"]["nodes"][0]["params"] = changed.copy()
         runs.save(queued)
 
-    # A new worker opens independent SQL sessions after the original decision was queued.
-    worker = AgentTaskDispatcher(
-        run_repository=SQLAlchemyAgentRunRepository(session_factory=owner.factory),
-        execution_repository=SQLAlchemyTaskExecutionRepository(session_factory=owner.factory),
-    )
-    claim = queue.claim(worker.instance_id, run_id=run.run_id, lease_seconds=120)
-    assert claim is not None
-    with monkeypatch.context() as clock:
-        if change == "expired":
-            clock.setattr(time, "time", lambda: receipt["exp"] + 1)
-        worker._execute_claim(claim, worker.instance_id)
-    final = runs.get(run.run_id)
-    events = [event.event_type for event in final.events]
-    assert "step.approved" not in events and "approval_receipt" not in final.metadata
-    if change == "none":
-        assert events.count("step.auto_approved") == 1, (final.status, final.error, events)
-        assert len(final.tool_calls) == 1 and final.tool_calls[0].output["success"]
-        assert final.status == "completed" and queue.get(run.run_id).state == "succeeded"
-    elif change == "invalid":
-        assert final.status == "blocked" and "workflow.plan_audit_rejected" in events
-        assert not final.tool_calls and "step.auto_approved" not in events
-    else:
-        assert final.status == "waiting_user" and queue.get(run.run_id).state == "waiting_approval"
-        assert final.steps[0].status == "waiting_user"
-        assert "step.auto_approved" not in events and "tool.started" not in events
-        assert final.tool_calls == []
+    expected = ManualApprovalRequired if change in {"none", "owner_transferred"} else ApprovalGrantError
+    with pytest.raises(expected):
+        approve_and_enqueue(
+            runs, queue, run_id=run.run_id, token=grant["grant"], principal_id=owner_id,
+            runtime_context={"source": "chat_approval_full_auto"},
+            authenticated_actor_binding=owner.principal.actor_authorization,
+        )
+    worker = SQLAlchemyTaskExecutionRepository(session_factory=owner.factory)
+    assert worker.claim("worker", run_id=run.run_id, lease_seconds=120) is None
+    final = SQLAlchemyAgentRunRepository(session_factory=owner.factory).get(run.run_id)
+    assert final.status == final.steps[0].status == "waiting_user"
+    assert worker.get(run.run_id).state == "waiting_approval"
+    assert not final.tool_calls and "approval_receipt" not in final.metadata
+    assert "automatic_continuation" not in final.metadata.get("dispatch", {})
+    assert not {"step.approved", "step.auto_approved", "tool.started"}.intersection(e.event_type for e in final.events)

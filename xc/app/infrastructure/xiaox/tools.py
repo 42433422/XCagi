@@ -183,8 +183,7 @@ def tool_refusal(code: str, message: str, **details: Any) -> dict[str, Any]:
 # diagnostic. Never log caller arguments, model text, or exception messages.
 _PLANNED_REFUSAL_CODES = CONTRACT_ERRORS | {
     "invalid_arguments", "invalid_call", "identity_override", "schema_validation_failed",
-    "contract_not_published", "execution_mode_plan_blocked", "complexity_assessment_required",
-    "complexity_plan_required", "hierarchy_node_required", "hierarchy_capability_mismatch",
+    "contract_not_published", "execution_mode_plan_blocked", "hierarchy_node_required", "hierarchy_capability_mismatch",
     "hierarchy_dependency_pending", "hierarchy_call_conflict", "hierarchy_authority_changed",
     "hierarchy_version_conflict", "management_dispatch_changed", "subtask_budget_unknown",
     "binding_conflict", "binding_missing", "goal_changed", "verification_required",
@@ -342,6 +341,14 @@ class XiaoxToolBridge:
         from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
         from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
+        if not spec.is_read_only_call(params):
+            answers = goal_answers(binding.run)
+            if binding.metadata.get("answers_digest", canonical_digest([])) != canonical_digest(answers):
+                raise XiaoxBindingError("goal_scope_changed", "补充输入已更新，须按当前任务范围继续")
+            contract = binding.run.metadata.get("runtime_goal_contract") or {}
+            goals = (contract.get("obligations") or {}).get("goals", ())
+            if goals and all(g["kind"] in {"read", "reply", "constraint"} for g in goals):
+                raise XiaoxBindingError("goal_scope_denied", "原任务未授权写入")
         if "management_dispatch_sha256" in binding.run.metadata and (
             (spec.tool_id, spec.action) != ("employee", "execute")
             or canonical_digest(params) != binding.run.metadata["management_dispatch_sha256"]
@@ -448,8 +455,8 @@ class XiaoxToolBridge:
         ) is None
 
     @contextmanager
-    def _scope(self, token: str) -> Iterator[XiaoxBinding]:
-        with self.store.scope(token, "mcp") as binding:
+    def _scope(self, token: str, **options) -> Iterator[XiaoxBinding]:
+        with self.store.scope(token, "mcp", **options) as binding:
             if self.run_id is not None and binding.run_id != self.run_id:
                 raise XiaoxBindingError("scope_conflict", "运行凭据不属于此工具入口")
             yield binding
@@ -731,7 +738,23 @@ class XiaoxToolBridge:
         from app.domain.task_lifecycle.subtask_contract import schema_check_scope
 
         arguments = dict(arguments)
-        with time_decode_scope(), self._scope(token) as binding, schema_check_scope():
+        from app.infrastructure.xiaox.binding import reconciliation_pending
+
+        poll = arguments.get("call_id") if name == "task_evidence" and set(arguments) == {"call_id"} else None
+        options = {"_poll": poll} if isinstance(poll, str) and poll else {}
+        with time_decode_scope(), self._scope(token, **options) as binding, schema_check_scope():
+            if options and reconciliation_pending(binding.run):
+                # Only the registered receipt can be observed. Never dispatch, clear
+                # the replay fence, or project an unsettled result as success.
+                call = binding.call_snapshot(poll)
+                self.authorized_action_spec(binding, call)
+                receipt = read_call_receipt(self.store, binding, call)
+                return {
+                    "status": "unknown" if receipt.get("status") == "unknown" else "blocked",
+                    "success": False, "verified": False, "retryable": False,
+                    "reconciliation_required": True, "run_id": call.get("child_run_id"),
+                    "task_id": call["child_task_id"], "observed_status": receipt.get("status"),
+                }
             if name not in XIAOX_TOOL_NAMES:
                 raise _before_dispatch(
                     "unknown_tool", "工具不属于当前运行接口；已提交动作请通过原 call_id 读取 task_evidence，不得重复执行。"
@@ -1256,10 +1279,6 @@ class XiaoxToolBridge:
                     retryable=False,
                 )
             args["schema_digest"] = digest
-        if args.get("call_id") is None:
-            args["call_id"] = self._host_call_id(
-                binding, spec, params, args.get("goal_node_id", "")
-            )
         from app.application.agent_runtime.task_complexity import execution_advice
 
         if advice := execution_advice(binding, spec, params):
@@ -1316,6 +1335,8 @@ class XiaoxToolBridge:
                 return tool_refusal("verification_required", "请先提供同 session_id 的明确 verification 后置条件；本次未执行。")
         with _pre_dispatch():
             self._check_gate(binding, spec, params)
+        if args.get("call_id") is None:
+            args["call_id"] = self._host_call_id(binding, spec, params, args.get("goal_node_id", ""))
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
@@ -1484,7 +1505,7 @@ class XiaoxToolBridge:
             self.orchestrator.cancel_run(child.run_id, requested_by=binding.run.user_id)
             raise
         if child.status in {"queued", "running"}:
-            # 只读子任务必须派发；自动审批模式下的写子任务也不再停在审批断点。
+            # The scheduler owns the child plan and the original dispatch identity.
             try:
                 self.orchestrator.execute_dispatched_run(child.run_id)
             except BOUNDARY_ERRORS as exc:

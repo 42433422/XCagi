@@ -180,31 +180,12 @@ def pending_approval_preview(child, principal, read_run):
         return None
 
 
-def _original_approval(child, step):
-    """Both original execution policies bind an immutable action on its SQL child."""
+def _draft_authorized(child, step):
     from app.application.agent_orchestrator.approval_grant import approval_scope_matches
-    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.run_repair import RunRepair
 
-    if approval_scope_matches(child, step):
-        return True
-    context = child.metadata.get("runtime_context") or {}
-    if context.get("chat_approval_mode") not in {"auto", "full"}:
-        return False
-    decision = AgentOrchestrator.auto_execution_decision(step, context, preview=True)
-    if not decision:
-        return False
-    expected = {
-        "step_id": step.step_id,
-        "tool_id": step.tool_id,
-        "action": step.action,
-        "decision": decision["decision"],
-        "risk": decision["risk"],
-    }
-    return any(
-        event.event_type == "step.auto_approved"
-        and all(event.data.get(k) == v for k, v in expected.items())
-        for event in child.events
-    )
+    decision = RunRepair.auto_execution_decision(step, child.metadata.get("runtime_context"))
+    return bool(decision and decision["reason"] == "private_artifact") or approval_scope_matches(child, step)
 
 
 def publish_approved_draft(params, context):
@@ -237,9 +218,9 @@ def publish_approved_draft(params, context):
             original["draft_scope"].get(key) != value for key, value in scope.items()
         )
         or canonical_digest(step.params) != context.get("input_sha256")
-        or not _original_approval(child, step)
+        or not _draft_authorized(child, step)
     ):
-        raise PermissionError("原草稿审批或作用域不可核对")
+        raise PermissionError("原草稿授权或作用域不可核对")
     store._validate_authority(binding.run, binding.metadata)
     previous = proposal["previous_version"]
     version = original["draft_scope"]["version"]
@@ -311,7 +292,7 @@ def draft_readable(
                 "previous_version": step.params[DRAFT]["previous_version"],
                 "content_sha256": content_digest(step.params[DRAFT]),
             }
-            or not _original_approval(child, step)
+            or not _draft_authorized(child, step)
         ):
             return False
         XiaoxBindingStore._validate_authority(

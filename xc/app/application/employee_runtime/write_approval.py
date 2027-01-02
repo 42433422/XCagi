@@ -32,7 +32,7 @@ def build_write_approval_gate(
     """返回员工工具 gate：(tool_name, args) -> {ok, reason}。
 
     代码修改工具（``patch_file`` / ``write_file``）统一委托 autonomy_guard；
-    业务写操作从当前注册契约解析动作，绑定原 AgentRun 后持久化审批。
+    业务写操作从当前注册契约解析动作，绑定原 AgentRun 后按实际影响执行。
     模型参数和员工输入不能自我声明批准，也不能携带服务端写令牌绕过审批。
     """
     # Legacy positional input is model/user data, never approval evidence.
@@ -82,6 +82,8 @@ def build_write_approval_gate(
                 "pending_approval": decision.requires_confirmation,
                 "risk_decision": decision.to_dict(),
             }
+        from app.application.agent_orchestrator.run_models import AgentStep
+        from app.application.agent_orchestrator.run_repair import RunRepair
         from app.application.employee_runtime.result_verifier import pending_employee_result
         from app.application.tools.registered_capabilities import execute_registered_capability
         from resources.config.risk_actions_loader import (
@@ -114,12 +116,16 @@ def build_write_approval_gate(
                 if isinstance(args.get("params"), dict)
                 else {key: value for key, value in args.items() if key != "action"}
             )
+            step = AgentStep(
+                "action", name, action, params, risk=actions[action].get("risk", ""),
+                idempotent=actions[action].get("idempotent") is True,
+            )
             receipt = json.loads(
                 execute_registered_capability(
                     {"tool_id": name, "action": action, "params": params},
                     workspace_root=payload.get("workspace_root"),
                     runtime_context=payload,
-                    require_approval=True,
+                    require_approval=not RunRepair.can_auto_execute(step, payload),
                 )
             )
             return {
@@ -134,7 +140,7 @@ def build_write_approval_gate(
             logger.exception(
                 "employee approval receipt unavailable emp=%s tool=%s", employee_id, name
             )
-            return _unknown_receipt("原任务审批回执尚未确认，请核对原任务，勿重复提交。")
+            return _unknown_receipt("原任务执行回执尚未确认，请核对原任务，勿重复提交。")
 
     return gate
 

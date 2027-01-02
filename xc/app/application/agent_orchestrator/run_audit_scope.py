@@ -221,7 +221,7 @@ def _independently_verified_child(
         summarize_verification,
         verified_effect_receipt,
         verified_step_output,
-        verify_step_result,
+        observe_step_result,
     )
     from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
@@ -259,22 +259,14 @@ def _independently_verified_child(
                 "step_id": step.step_id,
                 "node_id": step.node_id,
             }
-            # summarize_verification already checked the bound output digest,
-            # call, scope and report. Reconfirm permission, not a volatile reading.
             contract = call.metadata.get("verification_contract") or {}
-            snapshot = (
-                contract.get("result_semantics") == "observation"
-                and (call.metadata.get("verification") or {}).get("code")
-                == "read_only_output_contract_checked"
-                and "_credential_authorization" not in observed
-            )
             if (
                 contract.get("read_only") is True
-                and (snapshot or (step.node_id in prior_reads and verified_effect_receipt(child, step)))
+                and step.node_id in prior_reads and verified_effect_receipt(child, step)
                 and actor_tool_denial(step.tool_id, step.action, observed, step.params) is None
             ):
                 continue
-            checked = verify_step_result(run=child, step=step, call=call, context=observed)
+            checked = observe_step_result(run=child, step=step, call=call, context=observed)
             if not checked.get("accepted") and readback_failure is not None:
                 readback_failure.update(checked)
             if not checked.get("accepted") or (
