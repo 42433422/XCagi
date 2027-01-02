@@ -428,3 +428,57 @@ def _owner_context(request, *, mutation=False):
 
 
 register_owner_contact_routes(router, _owner_context)
+
+
+class ChannelHubBody(BaseModel):
+    action: Literal["overview", "connect", "douyin_bind", "remove", "wechat_sync"]
+    channel_type: str = Field(default="", max_length=32)
+    fields: dict[str, Any] = Field(default_factory=dict)
+    entry_id: str = Field(default="", max_length=64)
+    account_number: str = Field(default="", max_length=64)
+    profile: str = Field(default="", max_length=128)
+    nickname: str = Field(default="", max_length=120)
+    partition: str = Field(default="", max_length=80)
+    cookie_backup: bool = False
+    allowlist_count: int = Field(default=0, ge=0, le=10000)
+    running: bool = False
+    source: Literal["kellai", "xiaox"] = "kellai"
+
+
+def _hub_scope(request: Request) -> tuple[str, str, str]:
+    _require_loopback(request)
+    from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+    actor = request_runtime_context(request).get("_actor_authorization") or {}
+    market = actor.get("market_authorization") or {}
+    scope = (actor.get("tenant_id"), actor.get("user_id"), market.get("session_owner_id"))
+    if not all(isinstance(v, (str, int)) and str(v) for v in scope):
+        raise HTTPException(status_code=401, detail="请先登录后再管理渠道凭据")
+    return tuple(map(str, scope))  # type: ignore[return-value]
+
+
+@router.post("/hub")
+def channel_hub(request: Request, body: ChannelHubBody):
+    from app.domain.shared_services import kellai_channel_store as hub
+
+    scope = _hub_scope(request)
+    try:
+        if body.action == "overview":
+            return hub.overview(scope)
+        if body.action == "connect":
+            channel = hub.save_form(scope, body.channel_type, body.fields)
+        elif body.action == "douyin_bind":
+            channel = hub.save_douyin(
+                scope, account_number=body.account_number, profile=body.profile,
+                nickname=body.nickname, partition=body.partition, cookie_backup=body.cookie_backup,
+            )
+        elif body.action == "remove":
+            hub.remove(scope, body.entry_id)
+            return {"ok": True, "channels": hub.list_channels(scope)}
+        else:
+            channel = hub.wechat_sync(
+                scope, source=body.source, allowlist_count=body.allowlist_count, running=body.running,
+            )
+        return {"ok": True, "channel": channel, "channels": hub.list_channels(scope)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
