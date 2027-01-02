@@ -6,7 +6,6 @@ session may discover or execute these fixed read contracts.
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 from datetime import UTC, datetime
 from typing import Any
@@ -98,25 +97,29 @@ async def _read(path: str, authorization: str) -> dict[str, Any]:
         remaining_invocation_seconds,
     )
 
-    # HTTPX bounds each idle socket operation. A caller may own a tighter deadline.
     check_invocation_deadline()
-
-    remaining = remaining_invocation_seconds(math.inf)
-    async with asyncio.timeout(remaining if math.isfinite(remaining) else None):
-        result = await _proxy_json(
-            "GET", path, authorization=authorization, return_error_payload=True,
-            sensitive=True, timeout=remaining_invocation_seconds(_market_http_timeout()), retries=1,
-        )
+    # Bound both attempts together. Retry only the failed GET, never the full plan.
+    remaining = remaining_invocation_seconds(_market_http_timeout())
+    async with asyncio.timeout(remaining):
+        for attempt in range(2):
+            result = await _proxy_json(
+                "GET", path, authorization=authorization, return_error_payload=True,
+                sensitive=True, timeout=remaining, retries=1,
+            )
+            status = result.get("status_code") if isinstance(result, dict) else getattr(result, "status_code", None)
+            if isinstance(result, dict) and not result.get("__proxy_error__") and result.get("success") is not False:
+                check_invocation_deadline()
+                return result
+            if attempt or status not in (502, 503, 504):
+                break
+            check_invocation_deadline()
     check_invocation_deadline()
-    if not isinstance(result, dict) or result.get("__proxy_error__") or result.get("success") is False:
-        status = result.get("status_code") if isinstance(result, dict) else getattr(result, "status_code", None)
-        if status in (401, 403):
-            raise ReadFailure("platform_read_permission_denied", "市场管理员登录或授权已失效。")
-        if status in (408, 504) or (status == 503 and not isinstance(result, dict)):
-            raise ReadFailure("platform_read_timeout", "市场服务查询超时，请稍后重试。")
-        detail = f"（HTTP {status}）" if type(status) is int else ""
-        raise ReadFailure("platform_read_unavailable", f"市场服务查询失败{detail}，请稍后重试。")
-    return result
+    if status in (401, 403):
+        raise ReadFailure("platform_read_permission_denied", "市场管理员登录或授权已失效。")
+    if status in (408, 504) or (status == 503 and not isinstance(result, dict)):
+        raise ReadFailure("platform_read_timeout", "市场服务查询超时，请稍后重试。")
+    detail = f"（HTTP {status}）" if type(status) is int else ""
+    raise ReadFailure("platform_read_unavailable", f"市场服务查询失败{detail}，请稍后重试。")
 
 
 def _execution_host_status() -> dict:
@@ -239,6 +242,8 @@ async def _delivery_overview(params: dict, authorization: str) -> dict:
             if section == "enterprise_customers":
                 return await _enterprise_count(authorization)
             return await _delivery(section, authorization)
+        except TimeoutError:
+            raise
         except (ReadFailure, PermissionError, *RECOVERABLE_ERRORS) as exc:
             if isinstance(exc, ReadFailure):
                 code, message = exc.code, exc.message

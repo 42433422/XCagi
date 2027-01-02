@@ -551,17 +551,32 @@ def is_schema_current(data_dir: str | os.PathLike[str] | None = None) -> bool:
 def ensure_startup_migration(
     data_dir: str | os.PathLike[str] | None = None, version: str = "startup"
 ) -> dict[str, str]:
-    """桌面每次启动的 schema 兜底：已在 head 直接跳过，否则热备份后补迁移。
-
-    背景：Electron 仅在更新安装流程执行 ``--migrate-only``；常规启动从不
-    迁移。存量库停在旧迁移版本时，新代码按新 ORM 查询即 500（2026-09-10
-    实测：老库缺 ``products.base_uom_id`` / ``inventory_transactions.ordered_quantity``
-    导致产品/库存页整页不可用）。
-
-    失败时抛出异常让调用方（run_fastapi / Electron）捕获退出码引导用户，
-    而不是带病启动后静默 500。
-    """
+    """Back up the selected desktop database before upgrading it."""
     configure_desktop_environment(data_dir)
+    return _upgrade_if_pending(data_dir, version, run_alembic_upgrade)
+
+
+def migrate_web_host():
+    """Run only for the configured local host, before mods or ORM boot."""
+    from sqlalchemy.engine import make_url
+    from .desktop_runtime_paths import is_desktop_mode
+
+    root, url = os.getenv("XCAGI_DATA_DIR"), os.getenv("DATABASE_URL", "")
+    if not root or is_desktop_mode() or not url.startswith("sqlite"):
+        return
+    db = Path(make_url(url).database or "")
+    if not db.is_absolute() or db.resolve() != (Path(root) / "data/xcagi.db").resolve():
+        return
+
+    def upgrade(directory):
+        _run_alembic_cli("upgrade", "heads")
+        if not is_schema_current(directory):
+            raise RuntimeError("web database did not reach packaged migration heads")
+
+    return _upgrade_if_pending(root, "web", upgrade)
+
+
+def _upgrade_if_pending(data_dir, version, upgrade):
     if is_schema_current(data_dir):
         return {"action": "skipped", "detail": "schema already at head"}
     with migration_lock(data_dir):
@@ -586,7 +601,7 @@ def ensure_startup_migration(
             if backup is None:
                 # 与 --migrate-only 的备份门禁保持一致：宁可不启动，不做无备份迁移
                 raise RuntimeError("migration backup failed; refusing to continue")
-        run_alembic_upgrade(data_dir)
+        upgrade(data_dir)
     return {"action": "upgraded", "detail": "schema migrated at startup"}
 
 

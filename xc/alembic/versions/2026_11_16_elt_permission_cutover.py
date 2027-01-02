@@ -27,67 +27,32 @@ def upgrade() -> None:
     columns = {column["name"] for column in inspector.get_columns("permissions")}
     if "code" not in columns:
         return
-    has_module = "module" in columns
-    has_roles = "role_permissions" in tables
-    rows = (
-        bind.execute(sa.text("SELECT id, code FROM permissions WHERE code LIKE 'etl.%'"))
-        .mappings()
-        .all()
-    )
-    for row in rows:
-        new_code = "elt." + str(row["code"])[4:]
-        existing = bind.execute(
-            sa.text("SELECT id FROM permissions WHERE code = :code"),
-            {"code": new_code},
-        ).first()
-        if existing is None:
-            if has_module:
-                bind.execute(
-                    sa.text(
-                        "UPDATE permissions SET code = :new_code, "
-                        "module = CASE WHEN module = 'etl' THEN 'elt' ELSE module END "
-                        "WHERE id = :id"
-                    ),
-                    {"new_code": new_code, "id": row["id"]},
-                )
-            else:
-                bind.execute(
-                    sa.text("UPDATE permissions SET code = :new_code WHERE id = :id"),
-                    {"new_code": new_code, "id": row["id"]},
-                )
+    # Capture the old and canonical IDs in one query, keeping the existing canonical row.
+    pairs = bind.execute(sa.text(
+        "SELECT old.id, target.id FROM permissions old LEFT JOIN permissions target "
+        "ON target.code = 'elt.' || substr(old.code, 5) WHERE old.code LIKE 'etl.%'"
+    )).all()
+    for old, target in pairs:
+        ids = {"old": old, "target": target}
+        if target is None:
+            module = ", module = CASE WHEN module = 'etl' THEN 'elt' ELSE module END" if "module" in columns else ""
+            bind.execute(sa.text("UPDATE permissions SET code = 'elt.' || substr(code, 5)" + module + " WHERE id = :old"), ids)
             continue
-        if has_roles:
-            # Keep already-granted elt.* links; move any unique leftover grants, then drop the old row.
-            bind.execute(
-                sa.text(
-                    "INSERT INTO role_permissions (role_id, permission_id) "
-                    "SELECT role_id, :new_id FROM role_permissions "
-                    "WHERE permission_id = :old_id AND role_id NOT IN "
-                    "(SELECT role_id FROM role_permissions WHERE permission_id = :new_id)"
-                ),
-                {"new_id": existing[0], "old_id": row["id"]},
-            )
-            bind.execute(
-                sa.text("DELETE FROM role_permissions WHERE permission_id = :old_id"),
-                {"old_id": row["id"]},
-            )
-        bind.execute(sa.text("DELETE FROM permissions WHERE id = :id"), {"id": row["id"]})
+        if "role_permissions" in tables:
+            bind.execute(sa.text(
+                "DELETE FROM role_permissions WHERE permission_id = :old AND role_id IN "
+                "(SELECT role_id FROM role_permissions WHERE permission_id = :target)"
+            ), ids)
+            bind.execute(sa.text("UPDATE role_permissions SET permission_id = :target WHERE permission_id = :old"), ids)
+        bind.execute(sa.text("DELETE FROM permissions WHERE id = :old"), ids)
     leftover = bind.execute(sa.text("SELECT code FROM permissions WHERE code LIKE 'etl.%'")).first()
     if leftover:
-        raise RuntimeError(
-            "权限升级未完成，仍有历史 etl.* 权限码："
-            + str(leftover[0])
-            + "。请修复后重新执行 alembic upgrade。"
-        )
+        raise RuntimeError(f"权限升级未完成，仍有历史 etl.* 权限码：{leftover[0]}。请修复后重新执行 alembic upgrade。")
 
 
 def _run_rows_table(inspector) -> str | None:
     names = set(inspector.get_table_names())
-    if "elt_run_rows" in names:
-        return "elt_run_rows"
-    if "etl_run_rows" in names:
-        return "etl_run_rows"
-    return None
+    return next((t for t in ("elt_run_rows", "etl_run_rows") if t in names), None)
 
 
 def downgrade() -> None:
