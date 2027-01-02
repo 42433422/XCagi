@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Protocol, cast
@@ -61,12 +61,14 @@ def load_session_ports() -> SessionPorts:
         session_market_token,
     )
 
-    return SessionPorts(
-        session_id_from_request,
-        session_market_token,
-        _user_id_from_session,
-        latest_session_market_token,
-    )
+    def login_id(request: Request) -> str:
+        # Match the authenticated actor's explicit session before a stale shell cookie.
+        # A model authorization header is never a local session ID.
+        headers = getattr(request, "headers", None)
+        value = headers.get("X-Session-ID") if isinstance(headers, Mapping) else None
+        return (value.strip() if isinstance(value, str) else "") or session_id_from_request(request)
+
+    return SessionPorts(login_id, session_market_token, _user_id_from_session, latest_session_market_token)
 
 
 def _strip_bearer_prefix(value: str) -> str:
@@ -88,10 +90,7 @@ def resolve_credential(
         return Credential(explicit, "kwargs")
     # Session-bound calls must not silently inherit a process-wide env token
     # (#2619 request-model isolation).
-    bound = bool(session_id or request)
-    if environment and not bound:
-        return Credential(environment, "env")
-    if not bound:
+    if not session_id and request is None:
         return Credential(environment or "", "env")
     empty = Credential("", "session")
     try:
@@ -100,8 +99,8 @@ def resolve_credential(
         if not sid:
             return empty
         token = ports.token(sid)
-        if token:
-            return Credential(token, "session")
+        if token or request is not None:
+            return Credential(token or "", "session")
         # An unresolved session must never turn into the repository's global
         # latest-token query. Only a known owner can borrow their own token.
         owner = ports.owner(sid)
@@ -109,10 +108,8 @@ def resolve_credential(
             token = ports.latest(user_id=owner)
             if token:
                 return Credential(token, "session")
-    except ImportError as exc:
-        logger.error("无法导入market_account模块: %s", exc)
-    except RECOVERABLE_ERRORS as exc:
-        logger.error("从Session获取Token失败: %s", exc, exc_info=True)
+    except RECOVERABLE_ERRORS:
+        logger.error("从登录会话获取模型授权失败")
     return empty
 
 
@@ -129,8 +126,8 @@ def refresh_credential(
             logger.warning("refresh_token_from_session: 无有效Session ID")
             return ""
         return _strip_bearer_prefix(ports.token(sid))
-    except RECOVERABLE_ERRORS as exc:
-        logger.error("刷新Token失败: %s", exc, exc_info=True)
+    except RECOVERABLE_ERRORS:
+        logger.error("刷新模型授权失败")
         return ""
 
 
